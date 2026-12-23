@@ -261,12 +261,9 @@ class timedelta:
         return self._us != 0
     def total_seconds(self):
         return self._us / 1000000
+    @staticmethod
     def _mk(us):
-        if us < _TD_MIN_US or us > _TD_MAX_US:
-            raise OverflowError('days=%d; must have magnitude <= 999999999' % (us // _US_DAY,))
-        o = object.__new__(timedelta)
-        o._us = us
-        return o
+        return _ndt._new_timedelta_us(us)
     def __add__(self, other):
         if isinstance(other, timedelta):
             return timedelta._mk(self._us + other._us)
@@ -355,10 +352,12 @@ class timedelta:
         return 'datetime.timedelta(' + ', '.join(parts) + ')'
 
 
-timedelta.min = timedelta(days=-999999999)
-timedelta.max = timedelta(days=999999999, hours=23, minutes=59, seconds=59,
-                          microseconds=999999)
-timedelta.resolution = timedelta(microseconds=1)
+_ndt._adopt_type(_ndt.timedelta, timedelta)
+timedelta = _ndt.timedelta
+_ndt._set_attr(timedelta, 'min', timedelta(days=-999999999))
+_ndt._set_attr(timedelta, 'max', timedelta(days=999999999, hours=23, minutes=59, seconds=59,
+                                          microseconds=999999))
+_ndt._set_attr(timedelta, 'resolution', timedelta(microseconds=1))
 
 
 class tzinfo:
@@ -640,6 +639,9 @@ class date:
         return 'datetime.date(%d, %d, %d)' % (self.year, self.month, self.day)
 
 
+_ndt._bind_datetime(date, tzinfo, timezone)
+
+
 class time:
     """时刻（CPython time 同形；fold 仅存储）。"""
     __setattr__ = _dt_setattr
@@ -777,9 +779,7 @@ class datetime(date):
                                         microsecond, tzinfo, fold))
     @classmethod
     def _mk_t(cls, t):
-        o = object.__new__(cls)
-        object.__setattr__(o, '_t', t)
-        return o
+        return _ndt._mk_datetime(t[0], t[1], t[2], t[3], t[4], t[5], t[6], t[7], t[8])
     @property
     def hour(self):
         return self._t[3]
@@ -1000,45 +1000,11 @@ class datetime(date):
         days = _days_from_civil(t[0], t[1], t[2])
         return (days * 86400 + t[3] * 3600 + t[4] * 60 + t[5]) * 1000000 + t[6]
     def __add__(self, other):
-        if isinstance(other, timedelta):
-            # CPython：datetime ± timedelta 是墙钟字段运算，不改 tzinfo/不查偏移
-            t = self._t
-            r = _ndt.add_wall(t[0], t[1], t[2], t[3], t[4], t[5], t[6], other._us)
-            if r is not None:
-                o = object.__new__(datetime)
-                object.__setattr__(o, '_t', (r[0], r[1], r[2], r[3], r[4], r[5], r[6], t[7], t[8]))
-                return o
-            days = _days_from_civil(t[0], t[1], t[2])
-            us = (days * 86400 + t[3] * 3600 + t[4] * 60 + t[5]) * 1000000 + t[6]
-            return datetime._from_wall_us(us + other._us, t[7], t[8])
-        return NotImplemented
+        return _ndt._dt_add(self, other)
     def __radd__(self, other):
-        return self.__add__(other)
+        return _ndt._dt_add(self, other)
     def __sub__(self, other):
-        if isinstance(other, timedelta):
-            t = self._t
-            r = _ndt.add_wall(t[0], t[1], t[2], t[3], t[4], t[5], t[6], -other._us)
-            if r is not None:
-                o = object.__new__(datetime)
-                object.__setattr__(o, '_t', (r[0], r[1], r[2], r[3], r[4], r[5], r[6], t[7], t[8]))
-                return o
-            days = _days_from_civil(t[0], t[1], t[2])
-            us = (days * 86400 + t[3] * 3600 + t[4] * 60 + t[5]) * 1000000 + t[6]
-            return datetime._from_wall_us(us - other._us, t[7], t[8])
-        if isinstance(other, datetime):
-            t = self._t
-            o = other._t
-            if (t[7] is None) != (o[7] is None):
-                raise TypeError("can't subtract offset-naive and offset-aware datetimes")
-            if t[7] is None:
-                d = _ndt.diff_us(t[0], t[1], t[2], t[3], t[4], t[5], t[6],
-                                 o[0], o[1], o[2], o[3], o[4], o[5], o[6])
-                if d is not None:
-                    td = object.__new__(timedelta)
-                    td._us = d
-                    return td
-            return timedelta._mk(self._total_us() - other._total_us())
-        return NotImplemented
+        return _ndt._dt_sub(self, other)
     def __eq__(self, other):
         if not isinstance(other, datetime):
             return False
@@ -1080,6 +1046,10 @@ class datetime(date):
         return 'datetime.datetime(' + args + ')'
 
 
+_ndt._adopt_type(_ndt.datetime, datetime)
+datetime = _ndt.datetime
+
+
 date.min = date(1, 1, 1)
 date.max = date(9999, 12, 31)
 date.resolution = timedelta(days=1)
@@ -1088,8 +1058,8 @@ time.min = time(0, 0)
 time.max = time(23, 59, 59, 999999)
 time.resolution = timedelta(microseconds=1)
 
-datetime.min = datetime(1, 1, 1)
-datetime.max = datetime(9999, 12, 31, 23, 59, 59, 999999)
-datetime.resolution = timedelta(microseconds=1)
+_ndt._set_attr(datetime, 'min', datetime(1, 1, 1))
+_ndt._set_attr(datetime, 'max', datetime(9999, 12, 31, 23, 59, 59, 999999))
+_ndt._set_attr(datetime, 'resolution', timedelta(microseconds=1))
 
 UTC = timezone.utc

@@ -1180,6 +1180,7 @@ void rt_register_methods(VM &vm) {
     methods_reg_bytes_io(vm);
     rt_register_collections_native(vm);
     rt_register_functools_native(vm);
+    rt_register_datetime_native(vm);
     reg_method(vm, PK_INT, "bit_length", m_int_bit_length);
     reg_method(vm, PK_INT, "to_bytes", m_int_to_bytes);
     reg_method(vm, PK_BOOL, "bit_length", m_int_bit_length);

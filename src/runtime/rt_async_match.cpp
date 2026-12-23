@@ -524,6 +524,8 @@ static Value n_abs(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
     NARGC(nargs, 1);
     if (v_is_decimal(ARG(0)))
         return dec_abs(vm, ARG(0));
+    if (v_is_ptr(ARG(0)) && v_ptr(ARG(0))->tt == T_TIMEDELTA)
+        return pyl_timedelta_abs(vm, ARG(0));
     if (v_is_ptr(ARG(0)) && v_ptr(ARG(0))->tt == T_INSTANCE) {
         Instance *in = (Instance *)v_ptr(ARG(0));
         Value f = type_find_attr(vm, in->type, pyl_str_c(vm, "__abs__"));

@@ -285,6 +285,8 @@ enum TypeTag : uint8_t {
     T_PARTIAL,     // functools.partial 原生可调用对象（尾部追加；functools_native.cpp）
     T_DEQUE,       // collections.deque 原生环形缓冲（尾部追加；collections_native.cpp）
     T_DEFAULTDICT, // collections.defaultdict 原生字典（尾部追加；collections_native.cpp）
+    T_TIMEDELTA,   // datetime.timedelta 原生值对象（尾部追加；datetime_core.cpp）
+    T_DATETIME,    // datetime.datetime 原生值对象（尾部追加；datetime_core.cpp）
     T_COUNT
 };
 static_assert(sizeof(TypeTag) == 1, "TypeTag 必须是单字节（与 GCObject::tt 一致）");
@@ -845,6 +847,24 @@ struct DefaultDict {
     Dict *d;
     Value default_factory;
 };
+// datetime.timedelta 原生值对象：总微秒（__int128，覆盖 ±999999999 天；非移动标量）
+struct TimeDelta {
+    GCObject h;
+    __int128 us;
+};
+// datetime.datetime 原生值对象：墙钟字段内联 + tzinfo（None 或 tzinfo 实例）
+struct DateTime {
+    GCObject h;
+    int32_t year;
+    uint8_t month;
+    uint8_t day;
+    uint8_t hour;
+    uint8_t minute;
+    uint8_t second;
+    uint8_t fold;
+    uint32_t microsecond;
+    Value tzinfo;
+};
 // 文件对象（open）：fp 归属本对象
 struct File {
     GCObject h;
@@ -1060,6 +1080,8 @@ enum PrimKind : uint8_t {
     PK_PARTIAL,     // functools.partial 原生类型（尾部追加）
     PK_DEQUE,       // collections.deque 原生类型（尾部追加）
     PK_DEFAULTDICT, // collections.defaultdict 原生类型（尾部追加）
+    PK_TIMEDELTA,   // datetime.timedelta 原生值类型（尾部追加）
+    PK_DATETIME,    // datetime.datetime 原生值类型（尾部追加）
     PK_MAX
 };
 
@@ -1683,6 +1705,9 @@ struct VM {
     Type *exc_types[EXC_KIND_COUNT];
     Type *frozenset_type; // frozenset 的 Type 对象（与 set 同 PK_SET）
     Type *object_type;
+    Type *dt_tzinfo_type; // datetime.tzinfo 脚本类（原生 datetime 构造/时区校验用；脚本绑定）
+    Type *dt_date_type;   // datetime.date 脚本类（原生 datetime 的 MRO 基类；脚本绑定）
+    Type *dt_timezone_type; // datetime.timezone 脚本类（fromisoformat 偏移构造用；脚本绑定）
     // decimal：当前 Context（T_DECCTX）+ 9 个信号异常类（脚本 decimal.pyl 经_decimal._use_exceptions 注册——值存此保
     // pyl_arith 隐式 context 路径零 dict 查找；根扫描各挂一行/一圈）
     Value dec_ctx;
@@ -2765,6 +2790,27 @@ void pyl_deque_delitem(VM &vm, Value self, Value key);
 Str *pyl_deque_repr(VM &vm, Value v);
 Value pyl_partial_new(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw);
 Str *pyl_partial_repr(VM &vm, Value v);
+
+// datetime / timedelta 原生值对象（datetime_core.cpp）
+Value pyl_timedelta_new(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw);
+Value pyl_datetime_new(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw);
+Value pyl_timedelta_from_us(VM &vm, __int128 us);
+Value pyl_datetime_from_fields(VM &vm, int64_t y, int64_t mo, int64_t d, int64_t h, int64_t mi, int64_t s,
+                               int64_t us, Value tz, int64_t fold);
+Value pyl_datetime_arith(VM &vm, Op op, Value a, Value b);
+bool pyl_datetime_eq(VM &vm, Value a, Value b);
+int pyl_datetime_cmp(VM &vm, Value a, Value b);
+uint64_t pyl_datetime_hash(VM &vm, Value v);
+bool pyl_datetime_truthy(VM &vm, Value v);
+Str *pyl_datetime_repr(VM &vm, Value v);
+Str *pyl_datetime_str(VM &vm, Value v);
+Str *pyl_timedelta_repr(VM &vm, Value v);
+Str *pyl_timedelta_str(VM &vm, Value v);
+bool pyl_dt_getattr(VM &vm, Value obj, Str *name, Value *out);
+bool pyl_dt_mk_t(VM &vm, Value obj, Value *out);
+void rt_register_datetime_native(VM &vm);
+Value pyl_timedelta_abs(VM &vm, Value v);
+Value pyl_timedelta_neg(VM &vm, Value v);
 // 内部字节入口（不进脚本 API）：编码缓冲所有权交调用方（malloc/free）；loads 直接解析外部字节。
 bool pyl_ser_dumps_buf(VM &vm, Value v, char **p, uint32_t *n);
 Value pyl_ser_loads_buf(VM &vm, const char *p, uint32_t n, Handle<Dict> classes);

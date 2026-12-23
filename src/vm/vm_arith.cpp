@@ -660,6 +660,13 @@ static Value seq_repeat(VM &vm, Value a, int64_t n) {
 Value pyl_arith(VM &vm, Op op, Value a, Value b) {
     chk_def(vm, a);
     chk_def(vm, b);
+    // datetime / timedelta 原生值对象快路径（零脚本帧、零属性回调）
+    if ((v_is_ptr(a) && (v_ptr(a)->tt == T_DATETIME || v_ptr(a)->tt == T_TIMEDELTA)) ||
+        (v_is_ptr(b) && (v_ptr(b)->tt == T_DATETIME || v_ptr(b)->tt == T_TIMEDELTA))) {
+        Value dr = pyl_datetime_arith(vm, op, a, b);
+        if (dr != VAL_UNDEF)
+            return dr;
+    }
     // 数值快路径前置：避开 ~15 个字符串/容器/集合特判分支
     if (v_is_int(a) && v_is_int(b)) {
         int64_t x = v_int(a), y = v_int(b);
@@ -1236,6 +1243,8 @@ Value pyl_unary(VM &vm, Op op, Value a) {
             return v_dblv(-v_dbl(a));
         if (v_is_decimal(a))
             return dec_unary(vm, OP_SUB, a);
+        if (v_is_ptr(a) && v_ptr(a)->tt == T_TIMEDELTA)
+            return pyl_timedelta_neg(vm, a);
         if (v_is_ptr(a) && v_ptr(a)->tt == T_INSTANCE) {
             Instance *in = (Instance *)v_ptr(a);
             Value f = type_find_attr(vm, in->type, pyl_str_c(vm, "__neg__"));

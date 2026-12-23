@@ -40,6 +40,10 @@ static PrimKind prim_kind(VM &vm, Value v) {
         return PK_DEQUE;
     case T_DEFAULTDICT:
         return PK_DEFAULTDICT;
+    case T_TIMEDELTA:
+        return PK_TIMEDELTA;
+    case T_DATETIME:
+        return PK_DATETIME;
     case T_FRAME:
         return PK_FRAME;
     case T_INT64:
@@ -158,6 +162,10 @@ const char *pyl_type_name(VM &vm, Value v) {
         return "deque";
     case T_DEFAULTDICT:
         return "defaultdict";
+    case T_TIMEDELTA:
+        return "timedelta";
+    case T_DATETIME:
+        return "datetime";
     case T_INT64:
         return "int";
     case T_BIGINT:
@@ -875,7 +883,18 @@ static int meta_data_descr_get(VM &vm, Type *t, Value obj, Str *name, Value *out
 // 内建值的类字典回落：方法表未命中后由下方三处属性路径回落。
 static bool builtin_clsdict_lookup(VM &vm, PrimKind k, Str *name, Value *raw) {
     Type *t = vm.prim_types[k];
-    return t && t->dict && dict_get_str(vm, ::pyl::root_arg(vm, t->dict), name, raw);
+    if (!t)
+        return false;
+    if (k == PK_DATETIME) {
+        // datetime 原生类型以脚本 date 为基类：沿 MRO 继承 weekday/isocalendar 等
+        for (uint32_t i = 0; i < t->nmro; i++) {
+            Type *c = t->mro[i];
+            if (c && c->dict && dict_get_str(vm, ::pyl::root_arg(vm, c->dict), name, raw))
+                return true;
+        }
+        return false;
+    }
+    return t->dict && dict_get_str(vm, ::pyl::root_arg(vm, t->dict), name, raw);
 }
 
 // 内建值的类字典属性解析：描述符统一走 __get__（原生三件套含在内），普通函数绑 self。
@@ -1703,6 +1722,14 @@ bool pyl_trygetattr(VM &vm, Value obj, Str *name, Value *out) {
         }
         if (o->tt == T_DECCTX && dec_ctx_getattr(vm, (DecCtx *)o, name, out))
             return true;
+        if (o->tt == T_TIMEDELTA || o->tt == T_DATETIME) {
+            Value dv;
+            if (pyl_dt_getattr(vm, obj, name, &dv)) {
+                *out = dv;
+                return true;
+            }
+            name = NAME();
+        }
     }
     // 原生方法表（含非对象接收者：int/str/list... 的方法）
     PrimKind k = prim_kind(vm, obj);
@@ -2848,6 +2875,13 @@ static Value pyl_getattr_impl(VM &vm, Value obj, Str *name, bool use_getattr, bo
         Value out;
         if (mon_frame_getattr(vm, (FrameObj *)v_ptr(obj), name, &out))
             return out;
+    }
+    // datetime / timedelta 原生值对象字段（year/month/...、days/seconds/microseconds/_us/_t）
+    if (v_is_ptr(obj) && (v_ptr(obj)->tt == T_TIMEDELTA || v_ptr(obj)->tt == T_DATETIME)) {
+        Value dv;
+        if (pyl_dt_getattr(vm, obj, name, &dv))
+            return dv;
+        name = NAME();
     }
     // 原生类型方法表
     PrimKind k = prim_kind(vm, obj);

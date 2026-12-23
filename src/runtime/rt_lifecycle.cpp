@@ -41,7 +41,8 @@ void register_subclass(VM &vm, Type *b, Type *cls) {
 }
 
 static Type *new_prim_type(VM &vm, const char *name, PrimKind kind) {
-    Type *t = (Type *)gc_alloc(vm, T_TYPE, sizeof(Type) + 2 * sizeof(Type *));
+    // 4 槽 mro 容量：预留 object 根类尾接与 datetime 的原生→脚本 date 基类绑定（[self, date, object]）
+    Type *t = (Type *)gc_alloc(vm, T_TYPE, sizeof(Type) + 4 * sizeof(Type *));
     // 先清字段：gc_alloc 不清零且对象已链入 objects——半建对象被回收扫到时不读垃圾字段（trav 判空化为第二道防线）
     type_attr_cache_init(t);
     t->name = nullptr;
@@ -562,13 +563,16 @@ VM *vm_create(void *(*alloc_fn_param)(void *, void *, size_t, size_t), void *all
     vm->prim_types[PK_PARTIAL] = new_prim_type(*vm, "partial", PK_PARTIAL);
     vm->prim_types[PK_DEQUE] = new_prim_type(*vm, "deque", PK_DEQUE);
     vm->prim_types[PK_DEFAULTDICT] = new_prim_type(*vm, "defaultdict", PK_DEFAULTDICT);
+    vm->prim_types[PK_TIMEDELTA] = new_prim_type(*vm, "timedelta", PK_TIMEDELTA);
+    vm->prim_types[PK_DATETIME] = new_prim_type(*vm, "datetime", PK_DATETIME);
     // 带所属模块的内建类型（CPython：repr 是 <class 're.Pattern'>、__module__ 是 're'）
     static const struct {
         PrimKind k;
         const char *mod = nullptr;
     } OWNED[] = {{PK_REGEX, "re"},       {PK_REMATCH, "re"},      {PK_DECIMAL, "decimal"},
                  {PK_DECCTX, "decimal"}, {PK_WEAKREF, "weakref"}, {PK_SHARED, "thread_shared"},
-                 {PK_PARTIAL, "functools"}, {PK_DEQUE, "collections"}, {PK_DEFAULTDICT, "collections"}};
+                 {PK_PARTIAL, "functools"}, {PK_DEQUE, "collections"}, {PK_DEFAULTDICT, "collections"},
+                 {PK_TIMEDELTA, "datetime"}, {PK_DATETIME, "datetime"}};
     for (const auto &e : OWNED)
         dict_set_str(*vm, ::pyl::root_arg(*vm, vm->prim_types[e.k]->dict), pyl_str_c(*vm, "__module__"),
                      v_ptrv(pyl_str_c(*vm, e.mod)));

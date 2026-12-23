@@ -727,6 +727,10 @@ static void gc_trav_defaultdict(mm::Heap &, GCObject *o, mm::SlotVisitor &v) {
     gc_mark_obj(v, &d->d);
     gc_mark_value(v, &d->default_factory);
 }
+static void gc_trav_datetime(mm::Heap &, GCObject *o, mm::SlotVisitor &v) {
+    DateTime *d = (DateTime *)o;
+    gc_mark_value(v, &d->tzinfo);
+}
 static void gc_trav_set(mm::Heap &heap, GCObject *o, mm::SlotVisitor &v) {
     // 判空化：pyl_new_set 先清 items 再建内层 dict——半建 Set（items==nullptr、内层 dict
     // 未建）被回收扫到时这里会遇到空指针
@@ -831,6 +835,9 @@ static void gc_mark_roots(VM &vm, bool minor) {
     }
     gc_mark_obj(vm, &vm.object_type);
     gc_mark_obj(vm, &vm.frozenset_type);
+    gc_mark_obj(vm, &vm.dt_tzinfo_type);
+    gc_mark_obj(vm, &vm.dt_date_type);
+    gc_mark_obj(vm, &vm.dt_timezone_type);
     gc_mark_obj(vm, &vm.empty_tuple); // 空元组单例（old 出生；major 需根）
     gc_mark_obj(vm, &vm.ext_self);
     gc_mark_obj(vm, &vm.ext_kw);
@@ -1537,6 +1544,8 @@ static void gc_register_builtins_static() {
     gc_register_type(T_PARTIAL, "partial", gc_trav_partial, gc_free_none);
     gc_register_type(T_DEQUE, "deque", gc_trav_deque, gc_free_deque);
     gc_register_type(T_DEFAULTDICT, "defaultdict", gc_trav_defaultdict, gc_free_none);
+    gc_register_type(T_TIMEDELTA, "timedelta", gc_trav_none, gc_free_none);
+    gc_register_type(T_DATETIME, "datetime", gc_trav_datetime, gc_free_none);
 }
 
 static void gc_ensure_registry() {

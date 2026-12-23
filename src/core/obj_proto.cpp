@@ -111,6 +111,9 @@ uint64_t pyl_hash(VM &vm, Value v) {
     }
     case T_DECIMAL:
         return dec_hash(vm, (Decimal *)o);
+    case T_TIMEDELTA:
+    case T_DATETIME:
+        return pyl_datetime_hash(vm, v);
     case T_BYTEARRAY:
         pyl_error(vm, EXC_TYPE, "unhashable type: 'bytearray'"); // 可变容器（同 list/set）
     case T_ARRAY:
@@ -762,6 +765,25 @@ bool pyl_eq(VM &vm, Value a, Value b) {
             return dec_eq_values(vm, a, b);
         return false;
     }
+    // datetime / timedelta 原生值对象：同类型按值比较，与普通标量比较恒 False（脚本 __eq__ 语义）
+    if (v_is_ptr(a) && v_ptr(a)->tt == T_DATETIME) {
+        if (v_is_ptr(b) && v_ptr(b)->tt == T_DATETIME)
+            return pyl_datetime_eq(vm, a, b);
+        if (!(v_is_ptr(b) && v_ptr(b)->tt == T_INSTANCE))
+            return false;
+    } else if (v_is_ptr(b) && v_ptr(b)->tt == T_DATETIME) {
+        if (!(v_is_ptr(a) && v_ptr(a)->tt == T_INSTANCE))
+            return false;
+    }
+    if (v_is_ptr(a) && v_ptr(a)->tt == T_TIMEDELTA) {
+        if (v_is_ptr(b) && v_ptr(b)->tt == T_TIMEDELTA)
+            return pyl_datetime_eq(vm, a, b);
+        if (!(v_is_ptr(b) && v_ptr(b)->tt == T_INSTANCE))
+            return false;
+    } else if (v_is_ptr(b) && v_ptr(b)->tt == T_TIMEDELTA) {
+        if (!(v_is_ptr(a) && v_ptr(a)->tt == T_INSTANCE))
+            return false;
+    }
     // mappingproxy 按字典内容比较
     if (v_is_mappingproxy(a) || v_is_mappingproxy(b)) {
         a = mp_unwrap(a);
@@ -1248,6 +1270,9 @@ static int instance_cmp_chain(VM &vm, Value a, Value b, uint8_t cmpop, bool *han
 
 int pyl_cmp(VM &vm, Value a, Value b, uint8_t cmpop) {
     // 返回值约定：-1/0/1
+    if ((v_is_ptr(a) && (v_ptr(a)->tt == T_DATETIME || v_ptr(a)->tt == T_TIMEDELTA)) ||
+        (v_is_ptr(b) && (v_ptr(b)->tt == T_DATETIME || v_ptr(b)->tt == T_TIMEDELTA)))
+        return pyl_datetime_cmp(vm, a, b);
     if (v_is_decimal(a) || v_is_decimal(b)) {
         Value o = v_is_decimal(a) ? b : a;
         if (v_is_decimal(o) || v_is_int_kind(vm, o) || v_is_bigint(o) || v_is_double(o))
@@ -2691,6 +2716,8 @@ bool pyl_truthy(VM &vm, Value v) {
     }
     case T_DECIMAL:
         return dec_truthy((Decimal *)o);
+    case T_TIMEDELTA:
+        return ((TimeDelta *)o)->us != 0;
     case T_PLUGIN: { // v5：有 len 钩子 → len != 0；无钩子 → 恒真（v4 行为）
         PluginObj *po = (PluginObj *)o;
         const pyl_obj_hooks *hk = po->hooks;

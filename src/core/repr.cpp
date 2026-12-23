@@ -451,6 +451,10 @@ static Str *repr_impl(VM &vm, Value v, int depth) {
         return pyl_deque_repr(vm, v);
     case T_DEFAULTDICT:
         return pyl_defaultdict_repr(vm, v);
+    case T_TIMEDELTA:
+        return pyl_timedelta_repr(vm, v);
+    case T_DATETIME:
+        return pyl_datetime_repr(vm, v);
     case T_FUNCTION: {
         Function *f = (Function *)o;
         return pyl_str_fmt(vm, "<function %s at %p>", f->p->name ? f->p->name->data : "<lambda>", (void *)o);
@@ -709,6 +713,10 @@ Str *pyl_strvalue(VM &vm, Value v) {
         return (Str *)v_ptr(v);
     if (v_is_ptr(v) && v_ptr(v)->tt == T_DECIMAL)
         return dec_to_str(vm, (Decimal *)v_ptr(v));
+    if (v_is_ptr(v) && v_ptr(v)->tt == T_TIMEDELTA)
+        return pyl_timedelta_str(vm, v);
+    if (v_is_ptr(v) && v_ptr(v)->tt == T_DATETIME)
+        return pyl_datetime_str(vm, v);
     if (v_is_ptr(v) && v_ptr(v)->tt == T_INSTANCE) {
         Instance *in = (Instance *)v_ptr(v);
         const char *which = "__str__";
