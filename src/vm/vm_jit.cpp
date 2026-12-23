@@ -830,15 +830,13 @@ struct JitCompiler {
             break;
         }
         case OP_FORLOOP_II:
-            if (pc != H)
-                return false;
             if (pc + 2 > B + 1)
                 return false;
             break;
         default:
             return false;
         }
-        // 控制流约束：只允许回边 JMP(B->H)、区内前向/退出分支
+        // 控制流约束：允许 [H, B] 内前向/回边（含嵌套循环与 continue）及退出分支，不允许跳到 H 之前
         if (op == OP_JMP || op == OP_JMPF || op == OP_JMPT) {
             int64_t tgt;
             if (op == OP_JMP)
@@ -847,12 +845,8 @@ struct JitCompiler {
                 tgt = (int64_t)pc + 1 + i_sbx(inst);
             if (tgt < 0 || tgt >= (int64_t)p->ncode)
                 return false;
-            if (op == OP_JMP && (uint32_t)tgt == H) {
-                if (pc != B)
-                    return false; // 只允许触发回边自身
-            } else if (tgt < (int64_t)H) {
-                return false; // 其它回边（嵌套循环/continue）暂不编译
-            }
+            if (tgt < (int64_t)H)
+                return false;
         } else if (op == OP_FCMPLT || op == OP_FCMPLE || op == OP_FCMPGT || op == OP_FCMPGE || op == OP_FCMPEQ ||
                    op == OP_FCMPNE) {
             if (pc + 1 > B)
@@ -862,14 +856,14 @@ struct JitCompiler {
         return true;
     }
 
-    void emit_poll() {
+    void emit_poll(uint32_t bail_pc) {
         // 每 64 次迭代查一次 eval_breaker 与只读判定
         a.dec_r(R15);
         int l_ok = a.new_label();
         a.jcc_label(CC_NE, l_ok);
         a.mov_ri32(R15, 64);
         a.cmp_m8_imm(R14, 0, 0);
-        emit_return_if(CC_NE, H);
+        emit_return_if(CC_NE, bail_pc);
         a.mov_ri64(RAX, (uint64_t)(uintptr_t)&pyl_jit_backedge_due);
 #ifndef _WIN32
         a.store64_rsp(32, RSI);
@@ -880,7 +874,7 @@ struct JitCompiler {
         a.load64_rsp(RSI, 32);
 #endif
         a.test_rr(RAX, RAX);
-        emit_return_if(CC_NE, H);
+        emit_return_if(CC_NE, bail_pc);
         a.bind_label(l_ok);
     }
 
@@ -1237,13 +1231,13 @@ struct JitCompiler {
             a.bind_label(l_run);
             a.mov_rr(R8, RAX);
             a.alu_rr(0x01, R8, RDX); // niv = cur + step
-            // 48 位越界：bail 到 H（此时尚未写 state）
+            // 48 位越界：bail 到 pc（此时尚未写 state）
             a.mov_ri64(R10, 0xFFFF800000000000ull);
             a.alu_rr(0x39, R8, R10);
-            emit_return_if(CC_L, H);
+            emit_return_if(CC_L, pc);
             a.mov_ri64(R10, 0x0000800000000000ull);
             a.alu_rr(0x39, R8, R10);
-            emit_return_if(CC_GE, H);
+            emit_return_if(CC_GE, pc);
             // base[Bv] = encode(cur)；base[A] = encode(niv)
             a.mov_rr(R9, RAX);
             emit_store_int((int)Bv, R9);
@@ -2406,12 +2400,23 @@ struct JitCompiler {
         a.mov_ri64(R12, TAG_INT48);
         a.mov_ri64(R13, TAG_SINGLE);
         a.mov_ri32(R15, 64);
-        // 头标签 + 轮询
-        a.bind_label(pc_label[0]);
-        emit_poll();
+        // 收集内层回边目标，在所有循环头插入 safepoint 轮询
+        std::vector<bool> is_loop_hdr((size_t)(end_pc - H), false);
+        is_loop_hdr[0] = true;
         for (uint32_t pc = H; pc < end_pc; pc++) {
-            if (pc != H)
-                a.bind_label(pc_label[pc - H]);
+            Instruction inst = p->code[pc];
+            Op op = (Op)i_op(inst);
+            if (op == OP_JMP || op == OP_JMPF || op == OP_JMPT) {
+                int64_t tgt = (op == OP_JMP) ? ((int64_t)pc + 1 + i_sj(inst)) : ((int64_t)pc + 1 + i_sbx(inst));
+                if (tgt >= (int64_t)H && tgt <= (int64_t)pc)
+                    is_loop_hdr[(size_t)(tgt - H)] = true;
+            }
+        }
+        // 头标签 + 轮询
+        for (uint32_t pc = H; pc < end_pc; pc++) {
+            a.bind_label(pc_label[pc - H]);
+            if (is_loop_hdr[pc - H])
+                emit_poll(pc);
             emit_inst(pc);
         }
         // 区域右端：返回 end_pc
@@ -2454,36 +2459,46 @@ struct JitCompiler {
     }
 };
 
-} // namespace
+constexpr int kMaxLoopsPerProto = 8;
 
-bool pyl_jit_try_compile(VM &vm, Proto *p, uint32_t entry_pc, uint32_t backedge_pc) {
-    if (!jit_enabled())
-        return false;
-    if (p->jit_data)
-        return true;
-    if (entry_pc >= p->ncode || backedge_pc >= p->ncode || entry_pc > backedge_pc)
-        return false;
-    // 触发点必须是回边 JMP -> entry_pc
-    Instruction bi = p->code[backedge_pc];
-    if (i_op(bi) != OP_JMP || (int64_t)backedge_pc + 1 + i_sj(bi) != (int64_t)entry_pc)
-        return false;
-    try {
-        JitCompiler jc;
-        jc.p = p;
-        jc.H = entry_pc;
-        jc.B = backedge_pc;
-        ProtoJit *pj = jc.compile(vm);
-        if (!pj)
-            return false;
-        p->jit_data = pj;
-        return true;
-    } catch (...) {
-        return false;
+struct LoopSlot {
+    uint32_t entry_pc = 0;
+    uint32_t backedge_pc = 0;
+    uint32_t hot = 0; // bit31 = 永久放弃该循环
+    ProtoJit *jit = nullptr;
+};
+
+struct ProtoJitTable {
+    LoopSlot slots[kMaxLoopsPerProto];
+    uint8_t count = 0;
+};
+
+LoopSlot *find_or_add_slot(ProtoJitTable *tbl, uint32_t entry_pc, uint32_t backedge_pc) {
+    for (uint8_t i = 0; i < tbl->count; i++) {
+        if (tbl->slots[i].entry_pc == entry_pc && tbl->slots[i].backedge_pc == backedge_pc)
+            return &tbl->slots[i];
     }
+    if (tbl->count >= kMaxLoopsPerProto)
+        return nullptr;
+    LoopSlot *s = &tbl->slots[tbl->count++];
+    *s = LoopSlot{};
+    s->entry_pc = entry_pc;
+    s->backedge_pc = backedge_pc;
+    return s;
 }
 
-uint32_t pyl_jit_run(VM &vm, Frame *ci, Proto *p) {
-    ProtoJit *pj = (ProtoJit *)p->jit_data;
+ProtoJitTable *ensure_jit_table(VM &vm, Proto *p) {
+    if (p->jit_data)
+        return (ProtoJitTable *)p->jit_data;
+    ProtoJitTable *tbl = (ProtoJitTable *)vm.alloc_fn(vm.alloc_ud, nullptr, 0, sizeof(ProtoJitTable));
+    if (!tbl)
+        return nullptr;
+    *tbl = ProtoJitTable{};
+    p->jit_data = tbl;
+    return tbl;
+}
+
+uint32_t pyl_jit_exec(VM &vm, Frame *ci, Proto *p, ProtoJit *pj) {
     JitCtx ctx;
     ctx.vm = &vm;
     ctx.ci = ci;
@@ -2496,32 +2511,77 @@ uint32_t pyl_jit_run(VM &vm, Frame *ci, Proto *p) {
     return fn(&ctx);
 }
 
+} // namespace
+
+bool pyl_jit_try_compile(VM &vm, Proto *p, uint32_t entry_pc, uint32_t backedge_pc) {
+    if (!jit_enabled())
+        return false;
+    if (entry_pc >= p->ncode || backedge_pc >= p->ncode || entry_pc > backedge_pc)
+        return false;
+    // 触发点必须是回边 JMP -> entry_pc
+    Instruction bi = p->code[backedge_pc];
+    if (i_op(bi) != OP_JMP || (int64_t)backedge_pc + 1 + i_sj(bi) != (int64_t)entry_pc)
+        return false;
+    ProtoJitTable *tbl = ensure_jit_table(vm, p);
+    if (!tbl)
+        return false;
+    LoopSlot *slot = find_or_add_slot(tbl, entry_pc, backedge_pc);
+    if (!slot)
+        return false;
+    if (slot->jit)
+        return true;
+    try {
+        JitCompiler jc;
+        jc.p = p;
+        jc.H = entry_pc;
+        jc.B = backedge_pc;
+        ProtoJit *pj = jc.compile(vm);
+        if (!pj)
+            return false;
+        slot->jit = pj;
+        return true;
+    } catch (...) {
+        return false;
+    }
+}
+
+uint32_t pyl_jit_run(VM &vm, Frame *ci, Proto *p) {
+    ProtoJitTable *tbl = (ProtoJitTable *)p->jit_data;
+    if (!tbl || tbl->count == 0 || !tbl->slots[0].jit)
+        return 0;
+    return pyl_jit_exec(vm, ci, p, tbl->slots[0].jit);
+}
+
 bool pyl_jit_try_run(VM &vm, Frame *ci, Proto *p, uint32_t entry_pc, uint32_t backedge_pc, uint32_t *next_pc) {
     if (!jit_enabled())
         return false;
-    ProtoJit *pj = (ProtoJit *)p->jit_data;
+    ProtoJitTable *tbl = ensure_jit_table(vm, p);
+    if (!tbl)
+        return false;
+    LoopSlot *slot = find_or_add_slot(tbl, entry_pc, backedge_pc);
+    if (!slot)
+        return false;
+    ProtoJit *pj = slot->jit;
     if (!pj) {
-        if (p->jit_hot & 0x80000000u)
+        if (slot->hot & 0x80000000u)
             return false;
-        if (++p->jit_hot < 32u)
+        if (++slot->hot < 32u)
             return false;
         if (!pyl_jit_try_compile(vm, p, entry_pc, backedge_pc)) {
             if (jit_debug())
                 fprintf(stderr, "[jit] compile FAIL entry=%u back=%u proto=%s\n", entry_pc, backedge_pc,
                         p->name ? p->name->data : "?");
-            p->jit_hot |= 0x80000000u;
+            slot->hot |= 0x80000000u;
             return false;
         }
-        pj = (ProtoJit *)p->jit_data;
+        pj = slot->jit;
         if (!pj)
             return false;
         if (jit_debug())
             fprintf(stderr, "[jit] compile OK entry=%u end=%u full=%d bytes=%zu proto=%s\n", pj->entry_pc, pj->end_pc,
                     (int)pj->full_loop, pj->code_size, p->name ? p->name->data : "?");
     }
-    if (pj->entry_pc != entry_pc)
-        return false;
-    *next_pc = pyl_jit_run(vm, ci, p);
+    *next_pc = pyl_jit_exec(vm, ci, p, pj);
     if (jit_debug()) {
         static int dbg_n = 0;
         if (dbg_n < 20) {
@@ -2535,16 +2595,24 @@ bool pyl_jit_try_run(VM &vm, Frame *ci, Proto *p, uint32_t entry_pc, uint32_t ba
 void pyl_jit_free_proto(VM &vm, Proto *p) {
     if (!p || !p->jit_data)
         return;
-    ProtoJit *pj = (ProtoJit *)p->jit_data;
-    if (pj->slab) {
-        arena_release(pj->slab);
-        pj->slab = nullptr;
-    } else if (pj->code) {
-        free_exec(pj->code, pj->code_size);
+    ProtoJitTable *tbl = (ProtoJitTable *)p->jit_data;
+    for (uint8_t i = 0; i < tbl->count; i++) {
+        ProtoJit *pj = tbl->slots[i].jit;
+        if (!pj)
+            continue;
+        if (pj->slab) {
+            arena_release(pj->slab);
+            pj->slab = nullptr;
+        } else if (pj->code) {
+            free_exec(pj->code, pj->code_size);
+        }
+        pj->code = nullptr;
+        vm.alloc_fn(vm.alloc_ud, pj, 0, 0);
+        pj = nullptr;
+        tbl->slots[i].jit = nullptr;
     }
-    pj->code = nullptr;
-    vm.alloc_fn(vm.alloc_ud, pj, 0, 0);
-    pj = nullptr;
+    vm.alloc_fn(vm.alloc_ud, tbl, 0, 0);
+    tbl = nullptr;
     p->jit_data = nullptr;
 }
 
