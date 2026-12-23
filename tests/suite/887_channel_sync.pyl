@@ -1,0 +1,49 @@
+# 887_channel_sync — channel 按通道锁/条件变量与收发/关闭回归
+# 覆盖无界收发、try_recv、关闭 EOF、有界容量超时、超时后腾位、异步 watch 收消息与关闭。
+import asyncio
+import threads
+
+# 无界
+ch = threads.channel()
+threads.send(ch, 1)
+threads.send(ch, 2)
+print('unbounded', threads.recv(ch), threads.try_recv(ch), threads.try_recv(ch))
+threads.close(ch)
+try:
+    threads.recv(ch)
+    print('eof', 'NO-ERROR')
+except threads.Closed:
+    print('eof', 'Closed', threads.try_recv(ch))
+try:
+    threads.send(ch, 3)
+    print('send-closed', 'NO-ERROR')
+except ValueError:
+    print('send-closed', 'ValueError')
+
+# 有界 + 超时
+cb = threads.channel(1)
+threads.send(cb, 'a')
+try:
+    threads.send(cb, 'b', timeout=0.01)
+    print('bounded', 'NO-TIMEOUT')
+except RuntimeError as e:
+    print('bounded', 'timeout', str(e))
+print('drain', threads.recv(cb))
+threads.send(cb, 'b', timeout=0.01)
+print('after-drain', threads.recv(cb))
+threads.close(cb)
+
+# 异步 watch：有数据立即取；关闭后抛 Closed
+async def one():
+    ac = threads.channel()
+    threads.send(ac, 42)
+    print('arecv', await threads.arecv(ac))
+    threads.close(ac)
+    try:
+        await threads.arecv(ac)
+        print('aclosed', 'NO-ERROR')
+    except threads.Closed:
+        print('aclosed', 'Closed')
+
+asyncio.run(one())
+print('887 ok')

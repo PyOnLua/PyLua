@@ -2,6 +2,7 @@
 
 #include "../pyl.h"
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstdlib>
@@ -62,11 +63,19 @@ struct MsgBuf {
     }
 };
 struct ChanImpl {
+    // 通道自身锁/条件变量：发送/接收只在本通道上等待，不再共用全局 g_m + g_chan_cv.notify_all
+    // （多通道互不阻塞；单通道唤醒只触发本通道等待者）。状态字段受 mu 保护。
+    std::mutex mu;
+    std::condition_variable cv_not_empty; // 接收方等待数据/关闭/写端结束
+    std::condition_variable cv_not_full;  // 有界发送方等待腾位
+    std::atomic<uint32_t> seq{0};         // 状态变化序号：等待前短自旋，命中活跃对端免 OS 睡眠
     std::deque<MsgBuf> q; // serialize 编码消息（owned malloc 缓冲）
     size_t cap = 0;       // 0 = 无界
     bool closed = false;
-    int refs = 0;                   // 存活 T_CHANNEL 句柄数（跨 VM 计数；0 → 删除）
-    std::vector<void *> wait_wakes; // 多个等待 VM 的唤醒句柄（旧版单槽互相覆盖 → 挂死）
+    int refs = 0;                   // 存活 T_CHANNEL 句柄数（g_m 保护；0 → 摘链待删）
+    int ops = 0;                    // 在途收发/等待操作数（g_m 保护；dead 后等 ops 归零才 delete）
+    bool dead = false;              // 已从 g_chans 摘链（g_m 保护）
+    std::vector<void *> wait_wakes; // 多个等待 VM 的唤醒句柄（旧版单槽互相覆盖 → 挂死；mu 保护）
     // 写端生命周期绑定（Rust-mpsc 型，防写端死亡挂死读者）：spawn 绑定 +1 / 线程结束 -1
     int writers = 0;
     bool ever_bound = false;
@@ -102,9 +111,8 @@ struct ThreadImpl {
 static bool thread_joinable_impl(ThreadImpl *t);
 static void thread_join_impl(ThreadImpl *t);
 
-// 进程级注册表（全部操作持 g_m）
+// 进程级注册表（g_m 仅保护注册表/refs/ops/dead 与 ThreadImpl 状态；通道数据用各自 mu/cv）
 std::mutex g_m;
-std::condition_variable g_chan_cv;   // channel 收发唤醒（send/recv/close 通知）
 std::condition_variable g_thread_cv; // join 等待（线程完成通知）
 std::map<int, ChanImpl *> g_chans;
 std::map<int, ThreadImpl *> g_threads;
@@ -132,6 +140,36 @@ ChanImpl *chan_find(int cid) {
 ThreadImpl *thread_find(int tid) {
     auto it = g_threads.find(tid);
     return it == g_threads.end() ? nullptr : it->second;
+}
+// 通道在途操作引用：g_m 下查表并 ++ops，操作结束后 --ops；dead 且 ops==0 时由释放方 delete。
+// 等待方在 cv.wait 期间不持 g_m，ops 保证实体不会在等待中被 shutdown/unref 释放。
+ChanImpl *chan_acquire(int cid) {
+    std::lock_guard<std::mutex> g(g_m);
+    ChanImpl *c = chan_find(cid);
+    if (c)
+        c->ops++;
+    return c;
+}
+void chan_release(ChanImpl *c) {
+    bool del = false;
+    {
+        std::lock_guard<std::mutex> g(g_m);
+        if (c->ops > 0)
+            c->ops--;
+        if (c->ops == 0 && c->dead)
+            del = true;
+    }
+    if (del)
+        delete c;
+}
+static inline void cpu_relax() {
+#if defined(__x86_64__) || defined(__i386__) || defined(_M_X64) || defined(_M_IX86)
+    __builtin_ia32_pause();
+#elif defined(__aarch64__)
+    __asm__ __volatile__("yield");
+#else
+    std::this_thread::yield();
+#endif
 }
 // 唤醒句柄集合：登记去重；通知时整批取走（锁内调用，锁外逐个 pyl_aio_wake）
 static void wake_add(std::vector<void *> &v, void *h) {
@@ -304,13 +342,25 @@ static void thread_body(std::string mod, std::string qual, std::string args_ser,
             // 写端生命周期解绑：曾绑定且归零 → 排空存量后读者得 EOF
             for (int cid : cids) { // nogc: 锁内纯 C++ 向量操作与原子引用计数，无 VM/GC
                 if (ChanImpl *c = chan_find(cid)) {
-                    if (c->writers > 0)
-                        c->writers--;
-                    if (c->writers == 0 && c->ever_bound && c->q.empty())
-                        wake_take(c->wait_wakes, wakes);
+                    bool notify_eof = false;
+                    {
+                        std::lock_guard<std::mutex> cl(c->mu);
+                        if (c->writers > 0)
+                            c->writers--;
+                        if (c->writers == 0 && c->ever_bound) {
+                            notify_eof = true;
+                            if (c->q.empty())
+                                wake_take(c->wait_wakes, wakes);
+                        }
+                        c->seq.fetch_add(1, std::memory_order_release);
+                    }
+                    if (notify_eof)
+                        c->cv_not_empty.notify_all();
                     if (--c->refs <= 0) {
                         g_chans.erase(cid);
-                        delete c;
+                        c->dead = true;
+                        if (c->ops == 0)
+                            delete c;
                     }
                 }
             }
@@ -332,7 +382,6 @@ static void thread_body(std::string mod, std::string qual, std::string args_ser,
         }
     }
     g_thread_cv.notify_all();
-    g_chan_cv.notify_all(); // 同步 recv 等待者（EOF 可取）
     for (void *wk : wakes) {
         pyl_aio_wake(wk);
         pyl_aio_wake_unref(wk);
@@ -454,6 +503,106 @@ static inline std::chrono::steady_clock::time_point safe_deadline_ms(int64_t tms
     return std::chrono::steady_clock::now() + std::chrono::milliseconds(tms);
 }
 
+// 自适应等待：先短自旋（对端活跃时免 OS 睡眠），再落到本通道条件变量；
+// 进入/返回时持 lk（c->mu）。c 由调用方的 chan_acquire 钉住，等待期间不会释放。
+template <class Pred>
+static bool chan_wait_ready(ChanImpl *c, std::unique_lock<std::mutex> &lk, std::condition_variable &cv,
+                            int64_t tms, Pred ready) {
+    if (ready())
+        return true;
+    auto deadline = safe_deadline_ms(tms);
+    int changed_rounds = 0;
+    while (!ready()) {
+        if (tms >= 0 && std::chrono::steady_clock::now() >= deadline)
+            return false;
+        uint32_t s = c->seq.load(std::memory_order_relaxed);
+        lk.unlock();
+        bool changed = false;
+        for (int i = 0; i < 4096; i++) {
+            if (c->seq.load(std::memory_order_acquire) != s) {
+                changed = true;
+                break;
+            }
+            cpu_relax();
+        }
+        lk.lock();
+        if (ready())
+            return true;
+        if (!changed || ++changed_rounds >= 4) {
+            changed_rounds = 0;
+            if (tms < 0)
+                cv.wait(lk);
+            else
+                cv.wait_until(lk, deadline);
+        }
+    }
+    return true;
+}
+
+// 通道发送核心（n_send / n_send_ser 共用）：0=入队 1=已关闭 2=超时
+static int chan_send_buf(int cid, MsgBuf &&payload, int64_t tms, std::vector<void *> &wakes) {
+    ChanImpl *c = chan_acquire(cid);
+    if (!c)
+        return 1;
+    int rc;
+    bool pushed = false;
+    {
+        std::unique_lock<std::mutex> lk(c->mu);
+        auto ready = [&]() { return c->closed || !(c->cap && c->q.size() >= c->cap); };
+        if (chan_wait_ready(c, lk, c->cv_not_full, tms, ready)) {
+            if (c->closed)
+                rc = 1;
+            else if (c->cap && c->q.size() >= c->cap)
+                rc = 2;
+            else {
+                c->q.push_back(std::move(payload));
+                wake_take(c->wait_wakes, wakes);
+                c->seq.fetch_add(1, std::memory_order_release);
+                pushed = true;
+                rc = 0;
+            }
+        } else {
+            rc = 2;
+        }
+    }
+    if (pushed)
+        c->cv_not_empty.notify_one();
+    chan_release(c);
+    return rc;
+}
+
+// 通道接收核心（n_recv / n_recv_ser 共用）：0=取到 1=EOF 2=超时
+static int chan_recv_buf(int cid, int64_t tms, MsgBuf &payload) {
+    ChanImpl *c = chan_acquire(cid);
+    if (!c)
+        return 1;
+    int rc;
+    bool popped = false;
+    {
+        std::unique_lock<std::mutex> lk(c->mu);
+        auto ready = [&]() { return !c->q.empty() || c->closed || (c->ever_bound && c->writers == 0); };
+        if (chan_wait_ready(c, lk, c->cv_not_empty, tms, ready)) {
+            if (!c->q.empty()) {
+                payload = std::move(c->q.front());
+                c->q.pop_front();
+                c->seq.fetch_add(1, std::memory_order_release);
+                popped = true;
+                rc = 0;
+            } else if (c->closed || (c->ever_bound && c->writers == 0)) {
+                rc = 1;
+            } else {
+                rc = 2;
+            }
+        } else {
+            rc = 2;
+        }
+    }
+    if (popped)
+        c->cv_not_full.notify_one();
+    chan_release(c);
+    return rc;
+}
+
 // send(ch, payload_str, timeout_ms)：True=入队；False=已关闭；超时 → RuntimeError
 static Value n_send(VM &vm, uint32_t ab, int nargs, Handle<Dict>) {
     TNARG(2);
@@ -474,48 +623,13 @@ static Value n_send(VM &vm, uint32_t ab, int nargs, Handle<Dict>) {
         memcpy(pp, s->data, pn);
     MsgBuf payload(pp, pn);
     int cid = ((Channel *)v_ptr(chv))->cid;
-    int rc; // 0 ok / 1 closed / 2 timeout
     std::vector<void *> wakes;
-    {
-        std::unique_lock<std::mutex> lk(g_m);
-        ChanImpl *cc = chan_find(cid);
-        if (!cc || cc->closed)
-            rc = 1;
-        else {
-            auto deadline = safe_deadline_ms(tms);
-            while (cc->cap && cc->q.size() >= cc->cap) {
-                if (cc->closed)
-                    break;
-                if (tms < 0)
-                    g_chan_cv.wait(lk);
-                else {
-                    auto now = std::chrono::steady_clock::now();
-                    if (now >= deadline)
-                        break;
-                    g_chan_cv.wait_until(lk, deadline);
-                }
-                // 等待可跨 pyl_threads_shutdown 清场（closed 置位 + 摘链 delete）——每次唤醒后重查，落空即按 closed
-                // 退出（不再触碰已释放实体）
-                if (!(cc = chan_find(cid)))
-                    break;
-            }
-            if (!cc || cc->closed)
-                rc = 1;
-            else if (cc->cap && cc->q.size() >= cc->cap)
-                rc = 2;
-            else {
-                cc->q.push_back(std::move(payload));
-                wake_take(cc->wait_wakes, wakes);
-                rc = 0;
-            }
-        }
-    }
+    int rc = chan_send_buf(cid, std::move(payload), tms, wakes); // 0 ok / 1 closed / 2 timeout
     if (rc == 0) {
-        g_chan_cv.notify_all(); // 唤醒（有界）发送方与接收方
         for (void *w : wakes) {
             pyl_aio_wake(w);
             pyl_aio_wake_unref(w);
-        } // nogc: 纯 OS 唤醒与原子释放，无 VM/GC  // nogc: 纯 OS 唤醒与原子释放，无 VM/GC
+        } // nogc: 纯 OS 唤醒与原子释放，无 VM/GC
         return VAL_TRUE;
     }
     if (rc == 2) {
@@ -534,39 +648,9 @@ static Value n_recv(VM &vm, uint32_t ab, int nargs, Handle<Dict>) {
     if (nargs >= 2 && !v_as_int64(vm, TARG(1), &tms))
         pyl_error(vm, EXC_TYPE, "timeout must be int");
     int cid = ((Channel *)v_ptr(chv))->cid;
-    int rc; // 0 got / 1 eof / 2 timeout
     MsgBuf payload;
-    {
-        std::unique_lock<std::mutex> lk(g_m);
-        ChanImpl *c = chan_find(cid);
-        if (!c)
-            rc = 1;
-        else {
-            auto deadline = safe_deadline_ms(tms);
-            while (c->q.empty() && !c->closed && !(c->ever_bound && c->writers == 0)) {
-                if (tms < 0)
-                    g_chan_cv.wait(lk);
-                else {
-                    auto now = std::chrono::steady_clock::now();
-                    if (now >= deadline)
-                        break;
-                    g_chan_cv.wait_until(lk, deadline);
-                }
-                if (!(c = chan_find(cid)))
-                    break;
-            }
-            if (c && !c->q.empty()) {
-                payload = std::move(c->q.front());
-                c->q.pop_front();
-                rc = 0;
-            } else if (!c || c->closed || (c->ever_bound && c->writers == 0))
-                rc = 1;
-            else
-                rc = 2;
-        }
-    }
+    int rc = chan_recv_buf(cid, tms, payload); // 0 got / 1 eof / 2 timeout
     if (rc == 0) {
-        g_chan_cv.notify_all(); // 有界发送方腾位
         return v_ptrv(pyl_str_new(vm, payload.p ? payload.p : "", payload.n, false));
     }
     if (rc == 1)
@@ -582,14 +666,18 @@ static Value n_close(VM &vm, uint32_t ab, int nargs, Handle<Dict>) {
         pyl_error(vm, EXC_TYPE, "close expects a channel");
     int cid = ((Channel *)v_ptr(chv))->cid;
     std::vector<void *> wakes;
-    {
-        std::lock_guard<std::mutex> g(g_m);
-        if (ChanImpl *c = chan_find(cid)) {
+    ChanImpl *c = chan_acquire(cid);
+    if (c) {
+        {
+            std::lock_guard<std::mutex> lk(c->mu);
             c->closed = true;
+            c->seq.fetch_add(1, std::memory_order_release);
             wake_take(c->wait_wakes, wakes);
         }
+        c->cv_not_empty.notify_all();
+        c->cv_not_full.notify_all();
+        chan_release(c);
     }
-    g_chan_cv.notify_all();
     for (void *w : wakes) {
         pyl_aio_wake(w);
         pyl_aio_wake_unref(w);
@@ -666,10 +754,16 @@ static Value n_spawn(VM &vm, uint32_t ab, int nargs, Handle<Dict>) {
             prev_ever.reserve(cids.size());
             for (int cid : cids)
                 if (ChanImpl *c = chan_find(cid)) {
-                    prev_ever.push_back({cid, c->ever_bound});
+                    bool pe;
+                    {
+                        std::lock_guard<std::mutex> cl(c->mu);
+                        pe = c->ever_bound;
+                        c->writers++;
+                        c->ever_bound = true;
+                        c->seq.fetch_add(1, std::memory_order_release);
+                    }
+                    prev_ever.push_back({cid, pe});
                     c->refs++;
-                    c->writers++;
-                    c->ever_bound = true;
                 }
             if (!thread_create(ti, st)) {
                 spawn_fail = true;
@@ -677,11 +771,15 @@ static Value n_spawn(VM &vm, uint32_t ab, int nargs, Handle<Dict>) {
                 // 回滚：写端计数/引用/绑定标记与注册表项（旧版创建失败后 writers 永久锁死）
                 for (auto it = prev_ever.rbegin(); it != prev_ever.rend(); ++it)
                     if (ChanImpl *c = chan_find(it->first)) {
-                        if (c->writers > 0)
-                            c->writers--;
+                        {
+                            std::lock_guard<std::mutex> cl(c->mu);
+                            if (c->writers > 0)
+                                c->writers--;
+                            c->ever_bound = it->second;
+                            c->seq.fetch_add(1, std::memory_order_release);
+                        }
                         if (c->refs > 0)
                             c->refs--;
-                        c->ever_bound = it->second;
                     }
                 g_threads.erase(tid);
                 delete ti;
@@ -777,25 +875,32 @@ static Value n_watch(VM &vm, uint32_t ab, int nargs, Handle<Dict>) {
     if (v_ptr(obj)->tt == T_CHANNEL) {
         int cid = ((Channel *)v_ptr(obj))->cid;
         int rc; // 0 payload / 1 eof / 3 registered
+        bool popped = false;
         MsgBuf payload;
-        {
-            std::lock_guard<std::mutex> g(g_m);
-            ChanImpl *c = chan_find(cid);
-            if (!c)
-                rc = 1;
-            else if (!c->q.empty()) {
-                payload = std::move(c->q.front());
-                c->q.pop_front();
-                rc = 0; // 其余等待者继续等下一消息（各自唤醒句柄保留在集合里）
-            } else if (c->closed || (c->ever_bound && c->writers == 0))
-                rc = 1;
-            else {
-                wake_add(c->wait_wakes, wake);
-                rc = 3;
+        ChanImpl *c = chan_acquire(cid);
+        if (!c) {
+            rc = 1;
+        } else {
+            {
+                std::lock_guard<std::mutex> lk(c->mu);
+                if (!c->q.empty()) {
+                    payload = std::move(c->q.front());
+                    c->q.pop_front();
+                    c->seq.fetch_add(1, std::memory_order_release);
+                    popped = true;
+                    rc = 0; // 其余等待者继续等下一消息（各自唤醒句柄保留在集合里）
+                } else if (c->closed || (c->ever_bound && c->writers == 0))
+                    rc = 1;
+                else {
+                    wake_add(c->wait_wakes, wake);
+                    rc = 3;
+                }
             }
+            if (popped)
+                c->cv_not_full.notify_one();
+            chan_release(c);
         }
         if (rc == 0) {
-            g_chan_cv.notify_all();
             return v_ptrv(pyl_str_new(vm, payload.p ? payload.p : "", payload.n, false));
         }
         if (rc == 1)
@@ -837,42 +942,9 @@ static Value n_send_ser(VM &vm, uint32_t ab, int nargs, Handle<Dict>) {
     pyl_ser_dumps_buf(vm, TARG(1), &bp, &bn);
     MsgBuf payload(bp, bn);
     int cid = ((Channel *)v_ptr(chv))->cid;
-    int rc; // 0 ok / 1 closed / 2 timeout
     std::vector<void *> wakes;
-    {
-        std::unique_lock<std::mutex> lk(g_m);
-        ChanImpl *cc = chan_find(cid);
-        if (!cc || cc->closed)
-            rc = 1;
-        else {
-            auto deadline = safe_deadline_ms(tms);
-            while (cc->cap && cc->q.size() >= cc->cap) {
-                if (cc->closed)
-                    break;
-                if (tms < 0)
-                    g_chan_cv.wait(lk);
-                else {
-                    auto now = std::chrono::steady_clock::now();
-                    if (now >= deadline)
-                        break;
-                    g_chan_cv.wait_until(lk, deadline);
-                }
-                if (!(cc = chan_find(cid)))
-                    break;
-            }
-            if (!cc || cc->closed)
-                rc = 1;
-            else if (cc->cap && cc->q.size() >= cc->cap)
-                rc = 2;
-            else {
-                cc->q.push_back(std::move(payload));
-                wake_take(cc->wait_wakes, wakes);
-                rc = 0;
-            }
-        }
-    }
+    int rc = chan_send_buf(cid, std::move(payload), tms, wakes); // 0 ok / 1 closed / 2 timeout
     if (rc == 0) {
-        g_chan_cv.notify_all();
         for (void *w : wakes) {
             pyl_aio_wake(w);
             pyl_aio_wake_unref(w);
@@ -894,41 +966,11 @@ static Value n_recv_ser(VM &vm, uint32_t ab, int nargs, Handle<Dict>) {
     if (nargs >= 2 && !v_as_int64(vm, TARG(1), &tms))
         pyl_error(vm, EXC_TYPE, "timeout must be int");
     int cid = ((Channel *)v_ptr(chv))->cid;
-    int rc; // 0 got / 1 eof / 2 timeout
     MsgBuf payload;
-    {
-        std::unique_lock<std::mutex> lk(g_m);
-        ChanImpl *c = chan_find(cid);
-        if (!c)
-            rc = 1;
-        else {
-            auto deadline = safe_deadline_ms(tms);
-            while (c->q.empty() && !c->closed && !(c->ever_bound && c->writers == 0)) {
-                if (tms < 0)
-                    g_chan_cv.wait(lk);
-                else {
-                    auto now = std::chrono::steady_clock::now();
-                    if (now >= deadline)
-                        break;
-                    g_chan_cv.wait_until(lk, deadline);
-                }
-                if (!(c = chan_find(cid)))
-                    break;
-            }
-            if (c && !c->q.empty()) {
-                payload = std::move(c->q.front());
-                c->q.pop_front();
-                rc = 0;
-            } else if (!c || c->closed || (c->ever_bound && c->writers == 0))
-                rc = 1;
-            else
-                rc = 2;
-        }
-    }
+    int rc = chan_recv_buf(cid, tms, payload); // 0 got / 1 eof / 2 timeout
     // 审计-15 H-44：统一返回 (status, payload) 包装，业务值 None/False 不再与
     // EOF/超时哨兵重合。status: 0=消息 1=关闭 2=超时。
     if (rc == 0) {
-        g_chan_cv.notify_all();
         Value got = pyl_ser_loads_buf(vm, payload.p ? payload.p : "", payload.n, ::pyl::root_arg<Dict>(vm, nullptr));
         Root<Value> pg(vm, got);
         Value items[2] = {pyl_int(vm, 0), pg.get()};
@@ -984,25 +1026,32 @@ static Value n_watch_ser(VM &vm, uint32_t ab, int nargs, Handle<Dict>) {
     if (v_ptr(obj)->tt == T_CHANNEL) {
         int cid = ((Channel *)v_ptr(obj))->cid;
         int rc;
+        bool popped = false;
         MsgBuf payload;
-        {
-            std::lock_guard<std::mutex> g(g_m);
-            ChanImpl *c = chan_find(cid);
-            if (!c)
-                rc = 1;
-            else if (!c->q.empty()) {
-                payload = std::move(c->q.front());
-                c->q.pop_front();
-                rc = 0;
-            } else if (c->closed || (c->ever_bound && c->writers == 0))
-                rc = 1;
-            else {
-                wake_add(c->wait_wakes, wake);
-                rc = 3;
+        ChanImpl *c = chan_acquire(cid);
+        if (!c) {
+            rc = 1;
+        } else {
+            {
+                std::lock_guard<std::mutex> lk(c->mu);
+                if (!c->q.empty()) {
+                    payload = std::move(c->q.front());
+                    c->q.pop_front();
+                    c->seq.fetch_add(1, std::memory_order_release);
+                    popped = true;
+                    rc = 0;
+                } else if (c->closed || (c->ever_bound && c->writers == 0))
+                    rc = 1;
+                else {
+                    wake_add(c->wait_wakes, wake);
+                    rc = 3;
+                }
             }
+            if (popped)
+                c->cv_not_full.notify_one();
+            chan_release(c);
         }
         if (rc == 0) {
-            g_chan_cv.notify_all();
             Value got =
                 pyl_ser_loads_buf(vm, payload.p ? payload.p : "", payload.n, ::pyl::root_arg<Dict>(vm, nullptr));
             Root<Value> pg(vm, got);
@@ -1105,7 +1154,9 @@ void pyl_channel_unref(int cid) {
         return;
     if (--c->refs <= 0) {
         g_chans.erase(cid);
-        delete c;
+        c->dead = true;
+        if (c->ops == 0)
+            delete c; // 有在途等待操作时由最后一次 chan_release 释放
     }
 }
 
@@ -1131,6 +1182,7 @@ void pyl_threads_note_vm_destroy(VM &vm) {
         return;
     std::lock_guard<std::mutex> g(g_m);
     for (auto &kv : g_chans) {
+        std::lock_guard<std::mutex> cl(kv.second->mu);
         auto &v = kv.second->wait_wakes;
         v.erase(std::remove(v.begin(), v.end(), h), v.end());
     }
@@ -1153,12 +1205,22 @@ void pyl_threads_shutdown(bool join_all) {
         }
         g_threads.clear();
         for (auto &kv : g_chans) {
-            kv.second->closed = true;
-            cs.push_back(kv.second);
+            ChanImpl *c = kv.second;
+            c->dead = true;
+            c->ops++; // shutdown 自身钉住：等待方退出后由最后一次 chan_release 释放
+            cs.push_back(c);
         }
         g_chans.clear();
     }
-    g_chan_cv.notify_all();
+    for (ChanImpl *c : cs) {
+        {
+            std::lock_guard<std::mutex> cl(c->mu);
+            c->closed = true;
+            c->seq.fetch_add(1, std::memory_order_release);
+        }
+        c->cv_not_empty.notify_all();
+        c->cv_not_full.notify_all();
+    }
     g_thread_cv.notify_all();
     bool any_detached = false;
     for (ThreadImpl *t : ts) {
@@ -1173,10 +1235,8 @@ void pyl_threads_shutdown(bool join_all) {
         // ThreadImpl 不释放：daemon 完成路径可能仍在读（seized 已挡住状态写，但指针本身需存活至线程退出）——shutdown
         // 后一次性泄漏（进程退出场景，量级=线程数）
     }
-    for (ChanImpl *c : cs) {
-        delete c;
-        c = nullptr;
-    } // 线程已 join/detach，无阻塞中的收发方触碰
+    for (ChanImpl *c : cs)
+        chan_release(c); // 释放 shutdown 钉住；仍被等待方引用时由最后一次释放回收
     if (join_all && !any_detached)
         pyl_thread_shared_clear_shutdown();
 }

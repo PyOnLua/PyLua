@@ -1,0 +1,9 @@
+unbounded 1 2 None
+eof Closed None
+send-closed ValueError
+bounded timeout send timeout
+drain a
+after-drain b
+arecv 42
+aclosed Closed
+887 ok
