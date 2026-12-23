@@ -153,6 +153,21 @@ def _dataclass_impl(cls, do_init, do_repr, do_eq, do_order, frozen, slots, kw_on
             raise TypeError(_nm + ': non-default argument ' + repr(f) +
                             ' follows default argument')
 
+    # 简单全必填位置字段（无默认/kw_only/冻结/post_init）：直接生成原生 Python __init__，
+    # 免通用实现里的 dict/循环/反射开销（热路径类实例化）。
+    simple = (not frozen) and len(pos_fields) == len(fields)
+    if simple:
+        if getattr(cls, '__post_init__', None) is not None:
+            simple = False
+        else:
+            for f in fields:
+                if f == 'self' or not f or not (f[0].isalpha() or f[0] == '_') or \
+                        not all(ch.isalnum() or ch == '_' for ch in f):
+                    simple = False
+                    break
+                if kw_only_map.get(f, False) or not _fopt(f, 'init', True) or _marker(f) is not MISSING:
+                    simple = False
+                    break
     setter = object.__setattr__ if frozen else setattr
 
     def __init__(self, *args, **kw):
@@ -201,6 +216,14 @@ def _dataclass_impl(cls, do_init, do_repr, do_eq, do_order, frozen, slots, kw_on
         post_init = getattr(self, '__post_init__', None)
         if post_init is not None:
             post_init()
+
+    if simple:
+        src = 'def __init__(self, ' + ', '.join(fields) + '):\n'
+        for f in fields:
+            src = src + '    self.' + f + ' = ' + f + '\n'
+        _ns = {}
+        exec(src, _ns)
+        __init__ = _ns['__init__']
 
     def __repr__(self):
         parts = []

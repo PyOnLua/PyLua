@@ -1,0 +1,11 @@
+p1 (1, 2, 3, 0) (1, 2, 4, 0) (1, 2, 3, 5)
+p2 (1, 9, 2, 0) (1, 9, 2, 7) (1, 9, 8, 0)
+pattrs True (1, 2) {} {'c': 2}
+prepr True True
+P P(x=1, y=2) P(x=3, y=4) P(x=5, y=6) True False
+D D(x=1, y=5) D(x=1, y=2) D(x=1, y=9)
+E E(x=3, y=2) 5
+Fr Fr(x=4, y=1) True
+frac 13/21 1/2 0 2/3 4/3 6
+frac-norm 2 3 3 2
+891 ok

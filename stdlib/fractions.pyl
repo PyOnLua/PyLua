@@ -115,6 +115,24 @@ class Fraction(numbers.Rational):
     __slots__ = ('_n', '_d')
 
     def __init__(self, numerator=0, denominator=None):
+        if type(numerator) is int and type(denominator) is int:
+            if denominator == 0:
+                raise ZeroDivisionError('Fraction(%s, 0)' % (numerator,))
+            n = numerator
+            d = denominator
+            if d < 0:
+                n = -n
+                d = -d
+            a = n if n >= 0 else -n
+            b = d
+            while b:
+                a, b = b, a % b
+            if a > 1:
+                n = n // a
+                d = d // a
+            self._n = n
+            self._d = d
+            return
         if denominator is None:
             if isinstance(numerator, Fraction):
                 n, d = numerator._n, numerator._d
@@ -280,6 +298,8 @@ class Fraction(numbers.Rational):
         return None
 
     def __add__(self, other):
+        if type(other) is Fraction:
+            return Fraction(self._n * other._d + other._n * self._d, self._d * other._d)
         o = Fraction._as_frac(other)
         if o is not None:
             return Fraction(self._n * o._d + o._n * self._d, self._d * o._d)
@@ -291,6 +311,8 @@ class Fraction(numbers.Rational):
         return self.__add__(other)
 
     def __sub__(self, other):
+        if type(other) is Fraction:
+            return Fraction(self._n * other._d - other._n * self._d, self._d * other._d)
         o = Fraction._as_frac(other)
         if o is not None:
             return Fraction(self._n * o._d - o._n * self._d, self._d * o._d)
