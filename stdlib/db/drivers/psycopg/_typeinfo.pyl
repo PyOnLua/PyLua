@@ -22,10 +22,24 @@ class TypeInfo:
 
     @classmethod
     def fetch(cls, conn, name):
-        """Query a system catalog to read information about a type."""
+        """Query a system catalog to read information about a type.
+
+        Sync Connection returns the info; AsyncConnection returns an awaitable.
+        """
+        from .connection import Connection
+        from .connection_async import AsyncConnection
+
         if isinstance(name, sql.Composable):
             name = name.as_string(conn)
-        return cls._fetch(conn, name)
+
+        if isinstance(conn, Connection):
+            return cls._fetch(conn, name)
+        elif isinstance(conn, AsyncConnection):
+            return cls._fetch_async(conn, name)
+        else:
+            raise TypeError(
+                f"expected Connection or AsyncConnection, got {type(conn).__name__}"
+            )
 
     @classmethod
     def _fetch(cls, conn, name):
@@ -38,6 +52,22 @@ class TypeInfo:
                     cur.execute("set local client_encoding to utf8")
                 cur.execute(cls._get_info_query(conn), {"name": name})
                 recs = cur.fetchall()
+        except e.UndefinedObject:
+            return None
+        return cls._from_records(name, recs)
+
+    @classmethod
+    async def _fetch_async(cls, conn, name):
+        from .rows import dict_row
+        from .cursor_async import AsyncCursor
+
+        try:
+            async with conn.transaction():
+                async with AsyncCursor(conn, row_factory=dict_row) as cur:
+                    if conn_encoding(conn) == "ascii":
+                        await cur.execute("set local client_encoding to utf8")
+                    await cur.execute(cls._get_info_query(conn), {"name": name})
+                    recs = await cur.fetchall()
         except e.UndefinedObject:
             return None
         return cls._from_records(name, recs)

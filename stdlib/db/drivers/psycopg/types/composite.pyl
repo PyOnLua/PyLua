@@ -1,0 +1,447 @@
+# types.composite — 复合类型适配（上游 types/composite.py）
+# 本仓差异：去掉 ABC/Generic/typing；转义用脚本（不依赖带回调的 re.sub）；
+# 行分词正则去 inline (?x) 改紧凑形式。
+import re
+import struct
+import logging
+from functools import cache
+from collections import namedtuple
+from collections.abc import Sequence
+
+from .. import errors as e
+from .. import postgres, pq, sql
+from .._oids import TEXT_OID
+from ..adapt import Dumper, Loader, PyFormat, RecursiveDumper, RecursiveLoader
+from ..adapt import Transformer
+from .._struct import pack_len, unpack_len
+from .._typeinfo import TypeInfo
+from .._encodings import _as_python_identifier
+
+logger = logging.getLogger("psycopg")
+
+_struct_oidlen = struct.Struct("!Ii")
+_pack_oidlen = _struct_oidlen.pack
+_unpack_oidlen = _struct_oidlen.unpack_from
+
+
+class CompositeInfo(TypeInfo):
+    """Manage information about a composite type."""
+
+    def __init__(self, name, oid, array_oid, *, regtype="", field_names,
+                 field_types):
+        super().__init__(name, oid, array_oid, regtype=regtype)
+        self.field_names = tuple(field_names)
+        self.field_types = tuple(field_types)
+        # Will be set by register() if the factory is a type
+        self.python_type = None
+
+    def __hash__(self):
+        return hash((self.name, self.field_names, self.field_types))
+
+    @classmethod
+    def _get_info_query(cls, conn):
+        return sql.SQL("""\
+SELECT
+    t.typname AS name, t.oid AS oid, t.typarray AS array_oid,
+    t.oid::regtype::text AS regtype,
+    coalesce(a.fnames, '{{}}') AS field_names,
+    coalesce(a.ftypes, '{{}}') AS field_types
+FROM pg_type t
+LEFT JOIN (
+    SELECT
+        attrelid,
+        array_agg(attname) AS fnames,
+        array_agg(atttypid) AS ftypes
+    FROM (
+        SELECT a.attrelid, a.attname, a.atttypid
+        FROM pg_attribute a
+        JOIN pg_type t ON t.typrelid = a.attrelid
+        WHERE t.oid = {regtype}
+        AND a.attnum > 0
+        AND NOT a.attisdropped
+        ORDER BY a.attnum
+    ) x
+    GROUP BY attrelid
+) a ON a.attrelid = t.typrelid
+WHERE t.oid = {regtype}
+""").format(regtype=cls._to_regtype(conn))
+
+
+class TupleDumper(RecursiveDumper):
+    def dump(self, obj):
+        return _dump_text_sequence(obj, self._tx)
+
+
+class _SequenceDumper(RecursiveDumper):
+    """Base for text dumpers taking an object and dumping it as a composite."""
+
+    info = None
+
+    def dump(self, obj):
+        seq = type(self).make_sequence(obj, self.info)
+        return _dump_text_sequence(seq, self._tx)
+
+    @staticmethod
+    def make_sequence(obj, info):
+        raise NotImplementedError
+
+
+class _SequenceBinaryDumper(Dumper):
+    """Base for binary dumpers taking an object and dumping it as a composite."""
+
+    format = pq.Format.BINARY
+    info = None
+
+    def __init__(self, cls, context=None):
+        super().__init__(cls, context)
+
+        # Don't use RecursiveDumper: a separate Transformer is needed so that
+        # nested composite dump_sequence() doesn't conflict.
+        self._tx = Transformer(context)
+        self._tx.set_dumper_types(self.info.field_types, self.format)
+
+        nfields = len(self.info.field_types)
+        self._formats = (PyFormat.from_pq(self.format),) * nfields
+
+    def dump(self, obj):
+        seq = type(self).make_sequence(obj, self.info)
+        return _dump_binary_sequence(seq, self.info.field_types, self._formats, self._tx)
+
+    @staticmethod
+    def make_sequence(obj, info):
+        raise NotImplementedError
+
+
+class RecordLoader(RecursiveLoader):
+    """Load a record field from PostgreSQL (text mode: all fields as text)."""
+
+    def load(self, data):
+        if not isinstance(data, bytes):
+            data = bytes(data)
+        if data == b"()":
+            return ()
+
+        cast = self._tx.get_loader(TEXT_OID, self.format).load
+        record = _parse_text_record(data[1:-1])
+        for i in range(len(record)):
+            f = record[i]
+            if f is not None:
+                record[i] = cast(f)
+        return tuple(record)
+
+
+class RecordBinaryLoader(Loader):
+    """Load a record field in binary mode (per-field oids in data)."""
+
+    format = pq.Format.BINARY
+
+    def __init__(self, oid, context=None):
+        super().__init__(oid, context)
+        self._ctx = context
+        self._txs = {}
+
+    def load(self, data):
+        record, oids = _parse_binary_record(data)
+        if not record:
+            return ()
+        tx = self._get_transformer(tuple(oids))
+        return tx.load_sequence(record)
+
+    def _get_transformer(self, key):
+        try:
+            return self._txs[key]
+        except KeyError:
+            pass
+        tx = Transformer(self._ctx)
+        tx.set_loader_types(list(key), self.format)
+        self._txs[key] = tx
+        return tx
+
+
+class _CompositeLoader(Loader):
+    """Base for text loaders of specific composite types."""
+
+    info = None
+
+    def __init__(self, oid, context=None):
+        super().__init__(oid, context)
+        # A separate Transformer is required (field types must not conflict).
+        self._tx = Transformer(context)
+        self._tx.set_loader_types(self.info.field_types, self.format)
+
+    def load(self, data):
+        if not isinstance(data, bytes):
+            data = bytes(data)
+        if data == b"()":
+            args = ()
+        else:
+            args = self._tx.load_sequence(tuple(_parse_text_record(data[1:-1])))
+        return type(self).make_object(args, self.info)
+
+    @staticmethod
+    def make_object(args, info):
+        raise NotImplementedError
+
+
+class _CompositeBinaryLoader(Loader):
+    """Base for binary loaders of specific composite types."""
+
+    format = pq.Format.BINARY
+    info = None
+
+    def __init__(self, oid, context=None):
+        super().__init__(oid, context)
+        self._tx = Transformer(context)
+        self._tx.set_loader_types(self.info.field_types, self.format)
+
+    def load(self, data):
+        brecord, _ = _parse_binary_record(data)
+        record = self._tx.load_sequence(brecord)
+        return type(self).make_object(record, self.info)
+
+    @staticmethod
+    def make_object(args, info):
+        raise NotImplementedError
+
+
+def register_composite(info, context=None, factory=None, *, make_object=None,
+                       make_sequence=None):
+    """Register the adapters to load and dump a composite type."""
+    if not info:
+        raise TypeError("no info passed. Is the requested composite available?")
+
+    info.register(context)
+
+    if not factory:
+        factory = _nt_from_info(info)
+
+    if not make_object:
+        make_object = _make_object_from_factory(factory)
+
+    adapters = context.adapters if context else postgres.adapters
+
+    loader = _make_loader(info, make_object)
+    adapters.register_loader(info.oid, loader)
+
+    loader = _make_binary_loader(info, make_object)
+    adapters.register_loader(info.oid, loader)
+
+    if isinstance(factory, type):
+        if not make_sequence:
+            if not issubclass(factory, Sequence):
+                logger.warning(
+                    "the type %r is not a sequence: dumping these objects to the"
+                    " database will fail. Please specify a `make_sequence`"
+                    " argument in the `register_composite()` call",
+                    factory.__name__,
+                )
+                make_sequence = _make_sequence_unsupported
+            else:
+                make_sequence = _make_sequence_from_sequence
+
+        type_name = factory.__name__
+        dumper = _make_binary_dumper(type_name, info, make_sequence)
+        adapters.register_dumper(factory, dumper)
+
+        # Default to the text dumper because it is more flexible
+        dumper = _make_dumper(type_name, info, make_sequence)
+        adapters.register_dumper(factory, dumper)
+
+        info.python_type = factory
+    else:
+        if make_sequence:
+            raise TypeError(
+                f"the factory {factory.__name__!r} is not a type: you cannot"
+                " create a dumper by specifying `make_sequence`."
+            )
+
+
+def register_default_adapters(context):
+    adapters = context.adapters
+    adapters.register_dumper(tuple, TupleDumper)
+    adapters.register_loader("record", RecordLoader)
+    adapters.register_loader("record", RecordBinaryLoader)
+
+
+@cache
+def _nt_from_info(info):
+    name = _as_python_identifier(info.name)
+    fields = tuple(_as_python_identifier(n) for n in info.field_names)
+    try:
+        return _make_nt(name, fields)
+    except ValueError as ex:
+        raise e.DataError(
+            f"can't create a namedtuple for the composite {info.name!r}: {ex}"
+        ) from None
+
+
+def _double_quote(ad):
+    return ad.replace(b"\\", b"\\\\").replace(b'"', b'""')
+
+
+def _dump_text_sequence(seq, tx):
+    if not seq:
+        return b"()"
+
+    parts = [b"("]
+    for item in seq:
+        if item is None:
+            parts.append(b",")
+            continue
+
+        dumper = tx.get_dumper(item, PyFormat.TEXT)
+        ad = dumper.dump(item)
+        if ad is None:
+            ad = b""
+        elif not ad:
+            ad = b'""'
+        else:
+            if not isinstance(ad, bytes):
+                ad = bytes(ad)
+            if _re_needs_quotes.search(ad):
+                ad = b'"' + _double_quote(ad) + b'"'
+
+        parts.append(ad)
+        parts.append(b",")
+
+    parts[-1] = b")"
+    return b"".join(parts)
+
+
+_re_needs_quotes = re.compile(rb'[",\\\s()]')
+
+
+def _dump_binary_sequence(seq, types, formats, tx):
+    out = bytearray(pack_len(len(seq)))
+    adapted = tx.dump_sequence(seq, formats)
+    for i in range(len(seq)):
+        b = adapted[i]
+        oid = types[i]
+        if b is not None:
+            if not isinstance(b, bytes):
+                b = bytes(b)
+            out += _pack_oidlen(oid, len(b))
+            out += b
+        else:
+            out += _pack_oidlen(oid, -1)
+    return out
+
+
+def _undouble(data):
+    out = bytearray()
+    i = 0
+    n = len(data)
+    while i < n:
+        c = data[i]
+        if c == 34 and i + 1 < n and data[i + 1] == 34:
+            out.append(34)
+            i += 2
+        elif c == 92 and i + 1 < n and data[i + 1] == 92:
+            out.append(92)
+            i += 2
+        else:
+            out.append(c)
+            i += 1
+    return bytes(out)
+
+
+def _parse_text_record(data):
+    """Split a non-empty representation of a composite type into components."""
+    if not isinstance(data, bytes):
+        data = bytes(data)
+    record = []
+    last = None
+    for m in _re_tokenize.finditer(data):
+        last = m
+        if m.group(1):
+            record.append(None)
+        elif m.group(2) is not None:
+            record.append(_undouble(m.group(2)))
+        else:
+            record.append(m.group(3))
+
+    # If the final group ended in `,` there is a final NULL in the record
+    # that the regexp couldn't parse.
+    if last is not None and last.group().endswith(b","):
+        record.append(None)
+
+    return record
+
+
+_re_tokenize = re.compile(rb'(,)|"((?:[^"]|"")*)",?|([^",)]+),?')
+
+
+def _parse_binary_record(data):
+    """Parse the binary representation of a composite type."""
+    if not isinstance(data, bytes):
+        data = bytes(data)
+    nfields = unpack_len(data, 0)[0]
+    offset = 4
+    oids = []
+    record = []
+    for _ in range(nfields):
+        oid, length = _unpack_oidlen(data, offset)
+        offset += 8
+        oids.append(oid)
+        if length >= 0:
+            record.append(data[offset:offset + length])
+            offset += length
+        else:
+            record.append(None)
+    return record, oids
+
+
+# Cache all dynamically-generated types to avoid leaks in case the types
+# cannot be GC'd.
+
+
+@cache
+def _make_nt(name, fields):
+    return namedtuple(name, fields)
+
+
+@cache
+def _make_object_from_factory(factory):
+    def make_object(values, info):
+        return factory(*values)
+
+    return make_object
+
+
+def _make_sequence_from_sequence(obj, info):
+    return obj
+
+
+def _make_sequence_unsupported(obj, info):
+    raise TypeError(
+        f"{type(obj).__name__!r} objects cannot be dumped without"
+        " specifying 'make_sequence' in 'register_composite()'"
+    )
+
+
+@cache
+def _make_loader(info, make_object):
+    d = {"__doc__": f"Text loader for the '{info.name}' composite.",
+         "info": info, "make_object": make_object}
+    return type(f"{info.name.title()}Loader", (_CompositeLoader,), d)
+
+
+@cache
+def _make_binary_loader(info, make_object):
+    d = {"__doc__": f"Binary loader for the '{info.name}' composite.",
+         "info": info, "make_object": make_object}
+    return type(f"{info.name.title()}BinaryLoader", (_CompositeBinaryLoader,), d)
+
+
+@cache
+def _make_dumper(name, info, make_sequence):
+    d = {"__doc__": f"Text dumper for the '{name}' composite.",
+         "oid": info.oid, "info": info, "make_sequence": make_sequence}
+    return type(f"{name}Dumper", (_SequenceDumper,), d)
+
+
+@cache
+def _make_binary_dumper(name, info, make_sequence):
+    d = {"__doc__": f"Binary dumper for the '{name}' composite.",
+         "oid": info.oid, "info": info, "make_sequence": make_sequence}
+    return type(f"{name}BinaryDumper", (_SequenceBinaryDumper,), d)

@@ -1,0 +1,187 @@
+# types.enum — 枚举类型适配（上游 types/enum.py）
+from enum import Enum
+from functools import cache
+
+from .. import errors as e
+from .. import postgres, sql
+from ..pq import Format
+from ..adapt import Dumper, Loader
+from .._typeinfo import TypeInfo
+from .._encodings import conn_encoding
+
+TEXT = Format.TEXT
+BINARY = Format.BINARY
+
+
+class EnumInfo(TypeInfo):
+    """Manage information about an enum type."""
+
+    def __init__(self, name, oid, array_oid, labels, *, regtype=""):
+        super().__init__(name, oid, array_oid, regtype=regtype)
+        self.labels = labels
+        # Will be set by register_enum()
+        self.enum = None
+
+    @classmethod
+    def _get_info_query(cls, conn):
+        return sql.SQL("""\
+SELECT name, oid, array_oid, regtype, array_agg(label) AS labels
+FROM (
+    SELECT
+        t.typname AS name, t.oid AS oid, t.typarray AS array_oid,
+        t.oid::regtype::text AS regtype, e.enumlabel AS label
+    FROM pg_type t
+    LEFT JOIN  pg_enum e
+    ON e.enumtypid = t.oid
+    WHERE t.oid = {regtype}
+    ORDER BY e.enumsortorder
+) x
+GROUP BY name, oid, array_oid, regtype
+""").format(regtype=cls._to_regtype(conn))
+
+
+class _BaseEnumLoader(Loader):
+    """Loader for a specific Enum class."""
+
+    enum = None
+    _load_map = {}
+
+    def load(self, data):
+        if not isinstance(data, bytes):
+            data = bytes(data)
+        try:
+            return self._load_map[data]
+        except KeyError:
+            enc = conn_encoding(self.connection)
+            label = data.decode(enc, "replace")
+            raise e.DataError(
+                f"bad member for enum {self.enum.__qualname__}: {label!r}"
+            )
+
+
+class _BaseEnumDumper(Dumper):
+    """Dumper for a specific Enum class."""
+
+    enum = None
+    _dump_map = {}
+
+    def dump(self, value):
+        return self._dump_map[value]
+
+
+class EnumDumper(Dumper):
+    """Dumper for a generic Enum class."""
+
+    def __init__(self, cls, context=None):
+        super().__init__(cls, context)
+        self._encoding = conn_encoding(self.connection)
+
+    def dump(self, value):
+        return value.name.encode(self._encoding)
+
+
+class EnumBinaryDumper(EnumDumper):
+    format = BINARY
+
+
+def register_enum(info, context=None, enum=None, *, mapping=None):
+    """Register the adapters to load and dump an enum type."""
+    if not info:
+        raise TypeError("no info passed. Is the requested enum available?")
+
+    if enum is None:
+        enum = _make_enum(info.name, tuple(info.labels))
+
+    info.enum = enum
+    adapters = context.adapters if context else postgres.adapters
+    info.register(context)
+
+    load_map = _make_load_map(info, enum, mapping, context)
+
+    loader = _make_loader(info.name, enum, load_map)
+    adapters.register_loader(info.oid, loader)
+
+    loader = _make_binary_loader(info.name, enum, load_map)
+    adapters.register_loader(info.oid, loader)
+
+    dump_map = _make_dump_map(info, enum, mapping, context)
+
+    dumper = _make_dumper(enum, info.oid, dump_map)
+    adapters.register_dumper(enum, dumper)
+
+    dumper = _make_binary_dumper(enum, info.oid, dump_map)
+    adapters.register_dumper(enum, dumper)
+
+
+# Cache all dynamically-generated types to avoid leaks in case the types
+# cannot be GC'd.
+
+
+@cache
+def _make_enum(name, labels):
+    return Enum(name.title(), labels, module=__name__)
+
+
+@cache
+def _make_loader(name, enum, load_map):
+    attribs = {"enum": enum, "_load_map": dict(load_map)}
+    return type(f"{name.title()}Loader", (_BaseEnumLoader,), attribs)
+
+
+@cache
+def _make_binary_loader(name, enum, load_map):
+    attribs = {"enum": enum, "_load_map": dict(load_map), "format": BINARY}
+    return type(f"{name.title()}BinaryLoader", (_BaseEnumLoader,), attribs)
+
+
+@cache
+def _make_dumper(enum, oid, dump_map):
+    attribs = {"enum": enum, "oid": oid, "_dump_map": dict(dump_map)}
+    return type(f"{enum.__name__}Dumper", (_BaseEnumDumper,), attribs)
+
+
+@cache
+def _make_binary_dumper(enum, oid, dump_map):
+    attribs = {"enum": enum, "oid": oid, "_dump_map": dict(dump_map), "format": BINARY}
+    return type(f"{enum.__name__}BinaryDumper", (_BaseEnumDumper,), attribs)
+
+
+def _make_load_map(info, enum, mapping, context):
+    enc = conn_encoding(context.connection if context else None)
+    rv = []
+    for label in info.labels:
+        try:
+            member = enum[label]
+        except KeyError:
+            # tolerate a missing enum, assuming it won't be used.
+            pass
+        else:
+            rv.append((label.encode(enc), member))
+
+    if mapping:
+        if hasattr(mapping, "items"):
+            mapping = list(mapping.items())
+        for member, label in mapping:
+            rv.append((label.encode(enc), member))
+
+    return tuple(rv)
+
+
+def _make_dump_map(info, enum, mapping, context):
+    enc = conn_encoding(context.connection if context else None)
+    rv = []
+    for member in enum:
+        rv.append((member, member.name.encode(enc)))
+
+    if mapping:
+        if hasattr(mapping, "items"):
+            mapping = list(mapping.items())
+        for member, label in mapping:
+            rv.append((member, label.encode(enc)))
+
+    return tuple(rv)
+
+
+def register_default_adapters(context):
+    context.adapters.register_dumper(Enum, EnumBinaryDumper)
+    context.adapters.register_dumper(Enum, EnumDumper)

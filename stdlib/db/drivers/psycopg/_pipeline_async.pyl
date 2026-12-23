@@ -1,0 +1,49 @@
+# _pipeline_async — 异步 AsyncPipeline（上游 _pipeline_async.py）
+import logging
+
+from . import errors as e
+from ._pipeline_base import BasePipeline
+
+logger = logging.getLogger("psycopg")
+
+
+class _DummyLock:
+    async def __aenter__(self):
+        return None
+
+    async def __aexit__(self, exc_type, exc_val, exc_tb):
+        return None
+
+
+class AsyncPipeline(BasePipeline):
+    """Handler for (async) connection in pipeline mode."""
+
+    def __init__(self, conn, _no_lock=False):
+        super().__init__(conn)
+        self._lock = _DummyLock() if _no_lock else conn.lock
+
+    async def sync(self):
+        """Sync the pipeline, send any pending command and process all results."""
+        try:
+            async with self._lock:
+                await self._conn.wait(self._sync_gen())
+        except e._NO_TRACEBACK as ex:
+            raise ex
+
+    async def __aenter__(self):
+        async with self._lock:
+            await self._conn.wait(self._enter_gen())
+        return self
+
+    async def __aexit__(self, exc_type, exc_val, exc_tb):
+        try:
+            async with self._lock:
+                await self._conn.wait(self._exit_gen())
+        except Exception as exc2:
+            # Don't clobber an exception raised in the block with this one
+            if exc_val:
+                logger.warning("error ignored terminating %r: %s", self, exc2)
+            else:
+                raise exc2
+        finally:
+            self._exit(exc_val)

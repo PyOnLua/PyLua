@@ -4,9 +4,13 @@
 # PyFormat 用 Enum（值 "s"/"t"/"b"，上游是 str+Enum；本仓 Enum 不支持 str mixin），
 # 需要字符串时取 .value。PyFormat(x) 反查对字符串可用。
 import enum
-from selectors import EVENT_READ, EVENT_WRITE
 
 from . import pq
+
+# 与 selectors.EVENT_READ/EVENT_WRITE 同值（不顶层导入 selectors/select：后者依赖
+# 外置 _socket.pil，embed/最小部署下无该插件也要能 import psycopg）
+EVENT_READ = 1
+EVENT_WRITE = 2
 
 
 class Wait(enum.IntEnum):

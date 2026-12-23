@@ -22,7 +22,13 @@ from .dbapi20 import DateFromTicks, Time, TimeFromTicks, Timestamp, TimestampFro
 from .version import __version__ as __version__
 from ._pipeline import Pipeline
 from .connection import Connection
-from .transaction import Rollback, Transaction
+from .transaction import AsyncTransaction, Rollback, Transaction
+from .cursor_async import AsyncCursor
+from .connection_async import AsyncConnection
+from .client_cursor import AsyncClientCursor, ClientCursor
+from .raw_cursor import AsyncRawCursor, AsyncRawServerCursor, RawCursor, RawServerCursor
+from ._pipeline_async import AsyncPipeline
+from ._server_cursor_async import AsyncServerCursor
 from ._capabilities import Capabilities, capabilities
 from ._server_cursor import ServerCursor
 from ._connection_base import BaseConnection, Notify
@@ -51,9 +57,19 @@ dbapi20.register_dbapi20_adapters(adapters)
 _array.register_all_arrays(adapters)
 
 __all__ = [
+    "AsyncClientCursor",
+    "AsyncConnection",
+    "AsyncCopy",
+    "AsyncCursor",
+    "AsyncPipeline",
+    "AsyncRawCursor",
+    "AsyncRawServerCursor",
+    "AsyncServerCursor",
+    "AsyncTransaction",
     "BaseConnection",
     "Capabilities",
     "capabilities",
+    "ClientCursor",
     "Column",
     "Connection",
     "ConnectionInfo",
@@ -62,6 +78,8 @@ __all__ = [
     "IsolationLevel",
     "Notify",
     "Pipeline",
+    "RawCursor",
+    "RawServerCursor",
     "Rollback",
     "ServerCursor",
     "Transaction",

@@ -1,0 +1,197 @@
+# types.hstore — dict ↔ hstore 适配（上游 types/hstore.py）
+# 本仓差异：转义/反转义用脚本实现（不用 re.sub 回调）；二进制长度前缀用
+# int.to_bytes（无 == 64 查找表也可）。
+import re
+from struct import Struct
+from functools import cache
+
+from .. import errors as e
+from .. import postgres
+from ..pq import Format
+from .._oids import TEXT_OID
+from ..adapt import PyFormat, RecursiveDumper, RecursiveLoader
+from .._encodings import conn_encoding
+
+_re_hstore = re.compile(
+    r'"((?:[^"\\]|\\.)*)"\s*=>\s*(?:NULL|"((?:[^"\\]|\\.)*)")(?:\s*,\s*|$)'
+)
+
+_U32_STRUCT = Struct("!I")
+
+
+def _escape_hstore(s):
+    return s.replace("\\", "\\\\").replace('"', '\\"')
+
+
+def _unescape_hstore(s):
+    if "\\" not in s:
+        return s
+    out = []
+    i = 0
+    n = len(s)
+    while i < n:
+        if s[i] == "\\" and i + 1 < n:
+            out.append(s[i + 1])
+            i += 2
+        else:
+            out.append(s[i])
+            i += 1
+    return "".join(out)
+
+
+def _len4(n):
+    return n.to_bytes(4, "big")
+
+
+class BaseHstoreDumper(RecursiveDumper):
+    def dump(self, obj):
+        if not obj:
+            return b""
+
+        tokens = []
+
+        def add_token(s):
+            tokens.append('"')
+            tokens.append(_escape_hstore(s))
+            tokens.append('"')
+
+        for k, v in obj.items():
+            if not isinstance(k, str):
+                raise e.DataError("hstore keys can only be strings")
+            add_token(k)
+            tokens.append("=>")
+            if v is None:
+                tokens.append("NULL")
+            elif not isinstance(v, str):
+                raise e.DataError("hstore keys can only be strings")
+            else:
+                add_token(v)
+            tokens.append(",")
+
+        del tokens[-1]
+        data = "".join(tokens)
+        dumper = self._tx.get_dumper(data, PyFormat.TEXT)
+        return dumper.dump(data)
+
+
+class BaseHstoreBinaryDumper(RecursiveDumper):
+    format = Format.BINARY
+
+    def __init__(self, cls, context=None):
+        super().__init__(cls, context)
+        enc = conn_encoding(self.connection)
+        self.encoding = enc if enc != "ascii" else "utf-8"
+
+    def dump(self, obj):
+        if not obj:
+            return b"\x00\x00\x00\x00"
+
+        hstore_null_marker = b"\xff\xff\xff\xff"
+        encoding = self.encoding
+        buffer = [_len4(len(obj))]
+
+        for key, value in obj.items():
+            key_bytes = key.encode(encoding)
+            buffer.append(_len4(len(key_bytes)))
+            buffer.append(key_bytes)
+
+            if value is None:
+                buffer.append(hstore_null_marker)
+            else:
+                value_bytes = value.encode(encoding)
+                buffer.append(_len4(len(value_bytes)))
+                buffer.append(value_bytes)
+
+        return b"".join(buffer)
+
+
+class HstoreLoader(RecursiveLoader):
+    def load(self, data):
+        loader = self._tx.get_loader(TEXT_OID, self.format)
+        s = loader.load(data)
+
+        rv = {}
+        start = 0
+        for m in _re_hstore.finditer(s):
+            if m is None or m.start() != start:
+                raise e.DataError(f"error parsing hstore pair at char {start}")
+            k = _unescape_hstore(m.group(1))
+            v = m.group(2)
+            if v is not None:
+                v = _unescape_hstore(v)
+            rv[k] = v
+            start = m.end()
+
+        if start < len(s):
+            raise e.DataError(f"error parsing hstore: unparsed data after char {start}")
+
+        return rv
+
+
+class HstoreBinaryLoader(RecursiveLoader):
+    format = Format.BINARY
+
+    def __init__(self, oid, context=None):
+        super().__init__(oid, context)
+        enc = conn_encoding(self.connection)
+        self.encoding = enc if enc != "ascii" else "utf-8"
+
+    def load(self, data):
+        if len(data) < 12:  # Fast-path if too small to contain any data.
+            return {}
+
+        hstore_null_marker = 0xFFFFFFFF
+        unpack_from = _U32_STRUCT.unpack_from
+        encoding = self.encoding
+        result = {}
+
+        view = bytes(data)
+        (size,) = unpack_from(view)
+        pos = 4
+
+        for _ in range(size):
+            (key_size,) = unpack_from(view, pos)
+            pos += 4
+            key = view[pos:pos + key_size].decode(encoding)
+            pos += key_size
+
+            (value_size,) = unpack_from(view, pos)
+            pos += 4
+            if value_size == hstore_null_marker:
+                value = None
+            else:
+                value = view[pos:pos + value_size].decode(encoding)
+                pos += value_size
+            result[key] = value
+
+        return result
+
+
+def register_hstore(info, context=None):
+    """Register the adapters to load and dump hstore."""
+    if not info:
+        raise TypeError("no info passed. Is the 'hstore' extension loaded?")
+
+    info.register(context)
+    adapters = context.adapters if context else postgres.adapters
+
+    adapters.register_dumper(dict, _make_hstore_dumper(info.oid))
+    adapters.register_dumper(dict, _make_hstore_binary_dumper(info.oid))
+    adapters.register_loader(info.oid, HstoreLoader)
+    adapters.register_loader(info.oid, HstoreBinaryLoader)
+
+
+@cache
+def _make_hstore_dumper(oid_in):
+    class HstoreDumper(BaseHstoreDumper):
+        oid = oid_in
+
+    return HstoreDumper
+
+
+@cache
+def _make_hstore_binary_dumper(oid_in):
+    class HstoreBinaryDumper(BaseHstoreBinaryDumper):
+        oid = oid_in
+
+    return HstoreBinaryDumper

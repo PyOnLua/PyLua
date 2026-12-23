@@ -1,0 +1,27 @@
+# raw_cursor — 原始查询游标（上游 raw_cursor.py）
+from .cursor import Cursor
+from .cursor_async import AsyncCursor
+from ._server_cursor import ServerCursor
+from ._server_cursor_async import AsyncServerCursor
+from ._queries import PostgresRawQuery
+from ._cursor_base import BaseCursor
+
+
+class RawCursorMixin(BaseCursor):
+    _query_cls = PostgresRawQuery
+
+
+class RawCursor(RawCursorMixin, Cursor):
+    """Cursor sending the query as-is (no %s placeholder processing)."""
+
+
+class AsyncRawCursor(RawCursorMixin, AsyncCursor):
+    """Async raw cursor."""
+
+
+class RawServerCursor(RawCursorMixin, ServerCursor):
+    """Server-side raw cursor."""
+
+
+class AsyncRawServerCursor(RawCursorMixin, AsyncServerCursor):
+    """Async server-side raw cursor."""

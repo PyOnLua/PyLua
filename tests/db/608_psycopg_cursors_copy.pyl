@@ -1,0 +1,179 @@
+# 608_psycopg_cursors_copy — 联机进阶：服务端游标（同步/异步）、pipeline（同步/异步）、
+# COPY（文本/二进制、FROM/TO、同步/异步）、ClientCursor/RawCursor/RawServerCursor、
+# 范围/多范围/record 适配。需要 PYLUA_TEST_POSTGRES；只建 TEMP 表。输出为自录基线。
+import asyncio
+
+import psycopg
+from psycopg import pq, errors
+from psycopg_compliance import URI, connect, need_uri, etype, attempt, section
+
+T = "pylua_psycopg_608"
+
+
+def _rows_str(rows):
+    return [(type(r).__name__, r) for r in rows]
+
+
+section("sync server cursor")
+conn = connect()
+with conn.transaction():
+    cur = conn.cursor()
+    cur.execute("create temp table " + T + " (id int primary key, name text)")
+    cur.executemany("insert into " + T + " values (%s, %s)",
+                    [(1, "a"), (2, "b"), (3, "c"), (4, "d"), (5, "e")])
+
+    with conn.cursor(name="pylua_psycopg_608_sc", scrollable=True) as sc:
+        print("sc-attrs", sc.name, sc.scrollable, sc.withhold, sc.itersize)
+        sc.execute("select id, name from " + T + " order by id")
+        print("sc-desc", [c.name for c in sc.description], sc.rownumber)
+        print("sc-fetch", sc.fetchone(), sc.fetchmany(2), sc.rownumber)
+        print("sc-rest", sc.fetchall(), sc.rownumber)
+        print("sc-end", sc.fetchone())
+        sc.scroll(-2)
+        print("sc-scroll", sc.fetchone())
+        print("sc-execmany", etype(lambda: sc.executemany("select 1", [])))
+    print("sc-closed", sc.closed)
+
+    with conn.cursor(name="pylua_psycopg_608_iter") as ic:
+        ic.itersize = 2
+        ic.execute("select id from " + T + " order by id")
+        print("sc-iter", list(ic))
+    print("sc-iter-closed", ic.closed)
+
+    with conn.cursor(name="pylua_psycopg_608_wh", withhold=True) as wc:
+        wc.execute("select count(*) from " + T)
+        print("sc-withhold", wc.withhold, wc.fetchone())
+print("after-tx", conn.info.transaction_status == pq.TransactionStatus.IDLE)
+
+section("sync pipeline")
+with conn.pipeline() as p:
+    c1 = conn.cursor()
+    c2 = conn.cursor()
+    print("pipe-status", p.status.name, psycopg.Pipeline.is_supported())
+    c1.execute("select %s::int4 as a", (11,))
+    c2.execute("select %s::int4 as a", (22,))
+    p.sync()
+    print("pipe-results", c1.fetchone(), c2.fetchone())
+print("pipe-off", conn.pgconn.pipeline_status == pq.PipelineStatus.OFF)
+
+section("sync copy")
+with conn.transaction():
+    cur = conn.cursor()
+    cur.execute("create temp table " + T + "_c (a int, b text)")
+    with cur.copy("copy " + T + "_c (a, b) from stdin") as cp:
+        cp.write_row((1, "x"))
+        cp.write_row((2, "a\tb"))
+        cp.write_row((3, None))
+    cur.execute("select a, b from " + T + "_c order by a")
+    print("copy-from-text", cur.fetchall())
+    with cur.copy("copy (select a, b from " + T + "_c order by a) to stdout") as cp:
+        cp.set_types([int, str])
+        print("copy-to-text", list(cp.rows()))
+    with cur.copy("copy (select a, b from " + T + "_c order by a) to stdout") as cp:
+        blocks = []
+        for block in cp:
+            blocks.append(bytes(block))
+    print("copy-blocks", b"".join(blocks))
+    with cur.copy("copy " + T + "_c (a, b) from stdin (format binary)") as cp:
+        cp.set_types([int, str])
+        cp.write_row((10, "bin"))
+        cp.write_row((11, None))
+    with cur.copy("copy " + T + "_c (a, b) to stdout (format binary)") as cp:
+        cp.set_types([int, str])
+        print("copy-bin", list(cp.rows()))
+
+section("client and raw cursors")
+cc = psycopg.ClientCursor(conn)
+cc.execute("select %s::int4 as a, %s::text as b", (5, "it's"))
+print("client", cc.fetchone(), cc.mogrify("select %s, %s", (6, "x'y")))
+rc = psycopg.RawCursor(conn)
+rc.execute("select $1::int4 as a", (7,))
+print("raw", rc.fetchone())
+with conn.transaction():
+    with psycopg.RawServerCursor(conn, "pylua_psycopg_608_raw") as rsc:
+        rsc.execute("select 9 as v")
+        print("raw-server", rsc.fetchone())
+
+section("range and multirange")
+cur = conn.cursor()
+cur.execute("select %s::int4range, %s::int4range, %s::int8range",
+            (psycopg.types.range.Int4Range(1, 5, "[)"),
+             psycopg.types.range.Int4Range(empty=True),
+             psycopg.types.range.Range(1, 10, "[)")))
+rrow = cur.fetchone()
+print("range", repr(rrow[0]), rrow[0] == psycopg.types.range.Range(1, 5, "[)"),
+      rrow[1].isempty, rrow[2] == psycopg.types.range.Range(1, 10, "[)"))
+mr = psycopg.types.multirange.Int4Multirange(
+    [psycopg.types.range.Int4Range(1, 5), psycopg.types.range.Int4Range(10, 20)]
+)
+cur.execute("select %s::int4multirange", (mr,))
+mrow = cur.fetchone()[0]
+print("multirange", str(mrow), mrow == mr)
+cur.execute("select (1, 'x')::record")
+print("record", cur.fetchone()[0])
+conn.close()
+
+section("async server cursor and pipeline")
+need_uri()
+
+
+async def amain():
+    aconn = await psycopg.AsyncConnection.connect(URI)
+    async with aconn.transaction():
+        acur = aconn.cursor()
+        await acur.execute("create temp table " + T + "_a (id int primary key, name text)")
+        await acur.executemany("insert into " + T + "_a values (%s, %s)",
+                               [(1, "a"), (2, "b"), (3, "c")])
+        async with aconn.cursor(name="pylua_psycopg_608_asc", scrollable=True) as sc:
+            print("asc-attrs", sc.name, sc.scrollable, sc.withhold)
+            await sc.execute("select id, name from " + T + "_a order by id")
+            print("asc-fetch", await sc.fetchone(), await sc.fetchmany(2),
+                  await sc.fetchall(), await sc.fetchone())
+            await sc.scroll(-1)
+            print("asc-scroll", await sc.fetchone())
+            try:
+                await sc.executemany("select 1", [])
+                print("asc-execmany", "no-error")
+            except Exception as ex:
+                print("asc-execmany", type(ex).__name__)
+        print("asc-closed", sc.closed)
+
+        async with aconn.cursor(name="pylua_psycopg_608_aiter") as ic:
+            ic.itersize = 2
+            await ic.execute("select id from " + T + "_a order by id")
+            got = []
+            async for row in ic:
+                got.append(row)
+            print("asc-iter", got)
+
+    async with aconn.pipeline() as ap:
+        ac1 = aconn.cursor()
+        ac2 = aconn.cursor()
+        print("ap-status", ap.status.name, psycopg.AsyncPipeline.is_supported())
+        await ac1.execute("select %s::int4 as a", (11,))
+        await ac2.execute("select %s::int4 as a", (22,))
+        await ap.sync()
+        print("ap-results", await ac1.fetchone(), await ac2.fetchone())
+    print("ap-off", aconn.pgconn.pipeline_status == pq.PipelineStatus.OFF)
+
+    with_row = []
+    async with aconn.transaction():
+        acur = aconn.cursor()
+        await acur.execute("create temp table " + T + "_ac (a int, b text)")
+        async with acur.copy("copy " + T + "_ac (a, b) from stdin") as cp:
+            await cp.write_row((1, "x"))
+            await cp.write_row((2, "a\tb"))
+            await cp.write_row((3, None))
+        await acur.execute("select a, b from " + T + "_ac order by a")
+        print("acopy-from", await acur.fetchall())
+        async with acur.copy("copy (select a, b from " + T + "_ac order by a) to stdout") as cp:
+            cp.set_types([int, str])
+            got = []
+            async for row in cp.rows():
+                got.append(row)
+            print("acopy-to", got)
+    await aconn.close()
+
+
+asyncio.run(amain())
+print("done")

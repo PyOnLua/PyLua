@@ -1,0 +1,363 @@
+# _copy_base — COPY 协议公共实现（上游 _copy_base.py）
+# 本仓差异：无 C 加速实现（_psycopg 为原生 pq 层、不导出格式函数），
+# 行转义/反转义用纯脚本实现（不用带回调的 re.sub）。
+import re
+import struct
+
+from . import adapt
+from . import errors as e
+from . import pq
+from .pq.misc import connection_summary
+from .generators import copy_from
+
+PY_TEXT = adapt.PyFormat.TEXT
+PY_BINARY = adapt.PyFormat.BINARY
+
+TEXT = pq.Format.TEXT
+BINARY = pq.Format.BINARY
+
+COPY_IN = pq.ExecStatus.COPY_IN
+COPY_OUT = pq.ExecStatus.COPY_OUT
+
+BUFFER_SIZE = 32 * 1024
+MAX_BUFFER_SIZE = 4 * BUFFER_SIZE
+QUEUE_SIZE = 1024
+FLUSH_THRESHOLD = 1024 * 1024
+
+
+class BaseCopy:
+    """Base implementation for the copy user interface."""
+
+    def __init__(self, cursor, *, binary=None):
+        self.cursor = cursor
+        self.connection = cursor.connection
+        self._pgconn = self.connection.pgconn
+
+        result = cursor.pgresult
+        if result:
+            self._direction = result.status
+            if self._direction != COPY_IN and self._direction != COPY_OUT:
+                raise e.ProgrammingError(
+                    "the cursor should have performed a COPY operation;"
+                    f" its status is {pq.ExecStatus(self._direction).name} instead"
+                )
+        else:
+            self._direction = COPY_IN
+
+        if binary is None:
+            binary = bool(result and result.binary_tuples)
+
+        tx = getattr(cursor, "_tx", None) or adapt.Transformer(cursor)
+        if binary:
+            self.formatter = BinaryFormatter(tx)
+        else:
+            self.formatter = TextFormatter(tx, encoding=self._pgconn._encoding)
+
+        self._finished = False
+
+    def __repr__(self):
+        cls = f"{self.__class__.__module__}.{self.__class__.__qualname__}"
+        info = connection_summary(self._pgconn)
+        return f"<{cls} {info} at 0x{id(self):x}>"
+
+    def _enter(self):
+        if self._finished:
+            raise TypeError("copy blocks can be used only once")
+
+    def set_types(self, types):
+        """Set the types expected in a COPY operation (oids or type names)."""
+        registry = self.cursor.adapters.types
+        oids = [t if isinstance(t, int) else registry.get_oid(t) for t in types]
+
+        if self._direction == COPY_IN:
+            self.formatter.transformer.set_dumper_types(oids, self.formatter.format)
+        else:
+            self.formatter.transformer.set_loader_types(oids, self.formatter.format)
+
+    # High level copy protocol generators (state change of the Copy object)
+
+    def _read_gen(self):
+        if self._finished:
+            return memoryview(b"")
+
+        res = yield from copy_from(self._pgconn)
+        if isinstance(res, memoryview):
+            return res
+
+        # res is the final PGresult
+        self._finished = True
+        nrows = res.command_tuples
+        self.cursor._rowcount = nrows if nrows is not None else -1
+        return memoryview(b"")
+
+    def _read_row_gen(self):
+        data = yield from self._read_gen()
+        if not data:
+            return None
+
+        row = self.formatter.parse_row(data)
+        if row is None:
+            # Get the final result to finish the copy operation
+            yield from self._read_gen()
+            self._finished = True
+            return None
+        return row
+
+    def _end_copy_out_gen(self):
+        try:
+            while True:
+                data = yield from self._read_gen()
+                if not data:
+                    break
+        except e.QueryCanceled:
+            pass
+
+
+class Formatter:
+    format = TEXT
+
+    def __init__(self, transformer):
+        self.transformer = transformer
+        self._write_buffer = bytearray()
+        self._row_mode = False
+
+    def parse_row(self, data):
+        raise NotImplementedError
+
+    def write(self, buffer):
+        raise NotImplementedError
+
+    def write_row(self, row):
+        raise NotImplementedError
+
+    def end(self):
+        raise NotImplementedError
+
+
+class TextFormatter(Formatter):
+    format = TEXT
+
+    def __init__(self, transformer, encoding="utf-8"):
+        super().__init__(transformer)
+        self._encoding = encoding
+
+    def parse_row(self, data):
+        rv = None
+        if data:
+            rv = parse_row_text(data, self.transformer)
+        return rv
+
+    def write(self, buffer):
+        data = self._ensure_bytes(buffer)
+        self._signature_sent = True
+        return data
+
+    def write_row(self, row):
+        self._row_mode = True
+        format_row_text(row, self.transformer, self._write_buffer)
+        if len(self._write_buffer) > BUFFER_SIZE:
+            buffer = self._write_buffer
+            self._write_buffer = bytearray()
+            return buffer
+        return b""
+
+    def end(self):
+        buffer = self._write_buffer
+        self._write_buffer = bytearray()
+        return buffer
+
+    def _ensure_bytes(self, data):
+        if isinstance(data, str):
+            return data.encode(self._encoding)
+        return data
+
+
+class BinaryFormatter(Formatter):
+    format = BINARY
+
+    def __init__(self, transformer):
+        super().__init__(transformer)
+        self._signature_sent = False
+
+    def parse_row(self, data):
+        rv = None
+        if not isinstance(data, bytes):
+            data = bytes(data)
+
+        if not self._signature_sent:
+            if data[:len(_binary_signature)] != _binary_signature:
+                raise e.DataError(
+                    "binary copy doesn't start with the expected signature"
+                )
+            self._signature_sent = True
+            data = data[len(_binary_signature):]
+
+        if data != _binary_trailer:
+            rv = parse_row_binary(data, self.transformer)
+
+        return rv
+
+    def write(self, buffer):
+        data = self._ensure_bytes(buffer)
+        self._signature_sent = True
+        return data
+
+    def write_row(self, row):
+        self._row_mode = True
+        if not self._signature_sent:
+            self._write_buffer += _binary_signature
+            self._signature_sent = True
+
+        format_row_binary(row, self.transformer, self._write_buffer)
+        if len(self._write_buffer) > BUFFER_SIZE:
+            buffer = self._write_buffer
+            self._write_buffer = bytearray()
+            return buffer
+        return b""
+
+    def end(self):
+        if not self._signature_sent:
+            self._write_buffer += _binary_signature
+            self._write_buffer += _binary_trailer
+        elif self._row_mode:
+            self._write_buffer += _binary_trailer
+
+        buffer = self._write_buffer
+        self._write_buffer = bytearray()
+        return buffer
+
+    def _ensure_bytes(self, data):
+        if isinstance(data, str):
+            raise TypeError("cannot copy str data in binary mode: use bytes instead")
+        return data
+
+
+def _escape_copy_text(b):
+    # 等价于上游 _dump_re.sub(_dump_sub, b)：先转义反斜杠，再转义控制字符
+    b = b.replace(b"\\", b"\\\\")
+    b = b.replace(b"\b", b"\\b")
+    b = b.replace(b"\t", b"\\t")
+    b = b.replace(b"\n", b"\\n")
+    b = b.replace(b"\v", b"\\v")
+    b = b.replace(b"\f", b"\\f")
+    b = b.replace(b"\r", b"\\r")
+    return b
+
+
+def _unescape_copy_text(f):
+    if b"\\" not in f:
+        return f
+    out = bytearray()
+    i = 0
+    n = len(f)
+    while i < n:
+        c = f[i]
+        if c == 92 and i + 1 < n:
+            nc = f[i + 1]
+            if nc == 98:
+                out.append(8)
+            elif nc == 116:
+                out.append(9)
+            elif nc == 110:
+                out.append(10)
+            elif nc == 118:
+                out.append(11)
+            elif nc == 102:
+                out.append(12)
+            elif nc == 114:
+                out.append(13)
+            elif nc == 92:
+                out.append(92)
+            else:
+                out.append(c)
+                i += 1
+                continue
+            i += 2
+        else:
+            out.append(c)
+            i += 1
+    return bytes(out)
+
+
+def _format_row_text(row, tx, out):
+    """Convert a row of objects to the data to send for copy."""
+    if not row:
+        out += b"\n"
+        return
+
+    adapted = tx.dump_sequence(row, [PY_TEXT] * len(row))
+    cols = []
+    for b in adapted:
+        if b is None:
+            cols.append(b"\\N")
+        else:
+            cols.append(_escape_copy_text(bytes(b)))
+    out += b"\t".join(cols)
+    out += b"\n"
+
+
+def _format_row_binary(row, tx, out):
+    """Convert a row of objects to the data to send for binary copy."""
+    adapted = tx.dump_sequence(row, [PY_BINARY] * len(row))
+    out += _pack_int2(len(row))
+    for b in adapted:
+        if b is not None:
+            b = bytes(b)
+            out += _pack_int4(len(b))
+            out += b
+        else:
+            out += _binary_null
+
+
+def _parse_row_text(data, tx):
+    if not isinstance(data, bytes):
+        data = bytes(data)
+    if not data.endswith(b"\n"):
+        raise e.DataError("bad copy data: field delimiter not found")
+    fields = data.split(b"\t")
+    fields[-1] = fields[-1][:-1]  # drop \n
+    row = [None if f == b"\\N" else _unescape_copy_text(f) for f in fields]
+    return tx.load_sequence(row)
+
+
+def _parse_row_binary(data, tx):
+    row = []
+    len_data = len(data)
+    if len_data < 2:
+        raise e.DataError("bad copy data: fields number truncated")
+    nfields = _unpack_int2(data, 0)[0]
+    pos = 2
+    for i in range(nfields):
+        if pos + 4 > len_data:
+            raise e.DataError("bad copy data: field length truncated")
+        length = _unpack_int4(data, pos)[0]
+        pos += 4
+        if length >= 0:
+            if pos + length > len_data:
+                raise e.DataError("bad copy data: length exceeding data")
+            row.append(data[pos:pos + length])
+            pos += length
+        else:
+            row.append(None)
+
+    return tx.load_sequence(row)
+
+
+_pack_int2 = struct.Struct("!h").pack
+_pack_int4 = struct.Struct("!i").pack
+_unpack_int2 = struct.Struct("!h").unpack_from
+_unpack_int4 = struct.Struct("!i").unpack_from
+
+_binary_signature = (
+    b"PGCOPY\n\xff\r\n\0"  # Signature
+    b"\x00\x00\x00\x00"  # flags
+    b"\x00\x00\x00\x00"  # extra length
+)
+_binary_trailer = b"\xff\xff"
+_binary_null = b"\xff\xff\xff\xff"
+
+# 无 C 加速实现：始终用纯脚本版本
+format_row_text = _format_row_text
+format_row_binary = _format_row_binary
+parse_row_text = _parse_row_text
+parse_row_binary = _parse_row_binary

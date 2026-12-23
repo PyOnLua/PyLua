@@ -6,6 +6,7 @@
 #                    db.drivers.mariadb（MariaDB Connector/Python 接口兼容，
 #                    依赖外置 _mariadb.pil；只复用 db.dbapi 的异常身份）、
 #                    db.drivers.psycopg（psycopg 3 接口兼容，依赖外置 _psycopg.pil，
+#                    含同步/异步核心、pipeline/服务端游标/COPY/进阶类型，
 #                    异常类同时继承 db.dbapi 与 psycopg.errors）
 #
 # 兼容导入：顶层 dbapi / sqlite3 / mariadb / psycopg 为转发 shim，业务代码可继续

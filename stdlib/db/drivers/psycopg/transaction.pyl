@@ -200,3 +200,34 @@ class Transaction(BaseTransaction):
         else:
             self.status = self.Status.FAILED
             return False
+
+
+class AsyncTransaction(BaseTransaction):
+    """Returned by AsyncConnection.transaction() to handle an async transaction block."""
+
+    @property
+    def connection(self):
+        return self._conn
+
+    async def __aenter__(self):
+        async with self._conn.lock:
+            self._check_enter()
+            try:
+                await self._conn.wait(self._enter_gen())
+            except BaseException as ex:
+                # Undo the enter if it was interrupted (e.g. by a cancellation)
+                # as __aexit__ won't be called.
+                if self.pgconn.status == OK:
+                    await self._conn.wait(self._exit_gen(type(ex), ex, None))
+                else:
+                    self.status = self.Status.FAILED
+                raise
+        return self
+
+    async def __aexit__(self, exc_type, exc_val, exc_tb):
+        if self.pgconn.status == OK:
+            async with self._conn.lock:
+                return await self._conn.wait(self._exit_gen(exc_type, exc_val, exc_tb))
+        else:
+            self.status = self.Status.FAILED
+            return False

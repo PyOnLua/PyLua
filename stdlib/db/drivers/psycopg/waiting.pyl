@@ -5,10 +5,9 @@
 # 本仓差异：生成器耗尽时 gen.send() 直接返回生成器的 return 值（不抛 StopIteration，
 # 且 StopIteration 无 .value），所以循环以「yield 出来的是不是 Wait / (fileno, Wait)」
 # 判断是否结束。
-# 异步等待（wait_async / wait_conn_async）在阶段 4 与 asyncio 一起加入。
 import os
-import select
 import logging
+import asyncio
 from time import monotonic
 
 from . import errors as e
@@ -42,6 +41,8 @@ def _wait_time(interval, deadline):
 
 def _ready_select(fileno, s):
     """Return the Ready state of fileno right now, using select()."""
+    import select
+
     sv = int(s)
     rl = [fileno] if sv & WAIT_R else []
     wl = [fileno] if sv & WAIT_W else []
@@ -51,6 +52,8 @@ def _ready_select(fileno, s):
 
 def wait(gen, fileno, interval=0.0, timeout=None):
     """Wait for a PQGen generator on fileno (select-based) and return its value."""
+    import select
+
     if interval is None:
         raise ValueError("indefinite wait not supported anymore")
     deadline = monotonic() + timeout if timeout is not None else None
@@ -80,6 +83,8 @@ def wait(gen, fileno, interval=0.0, timeout=None):
 
 def wait_conn(gen, interval=0.0, timeout=None):
     """Wait for a PQGenConn generator yielding (fileno, Wait) pairs."""
+    import select
+
     if interval is None:
         raise ValueError("indefinite wait not supported anymore")
     deadline = monotonic() + timeout if timeout is not None else None
@@ -110,5 +115,178 @@ def wait_select(gen, fileno, interval=0.0, timeout=None):
     return wait(gen, fileno, interval=interval, timeout=timeout)
 
 
-# 就绪探测（wait_async 在阶段 4 会用到同名入口）
+# ---- 异步等待（asyncio add_reader/add_writer 就绪回调 + 定时器） ----------------
+# How long (in seconds) wait_async() may keep the event loop busy, serving
+# generators which don't block or sockets found ready, before yielding to it,
+# so that a long executemany() or copy() doesn't starve the other tasks.
+MAX_BUSY_TIME = 0.005
+
+# When the event loop last got control from wait_async().
+_last_yield = 0.0
+
+
+def _resolve_future(fut):
+    if not fut.done():
+        fut.set_result(None)
+
+
+async def _yield_loop(loop):
+    """Yield control to the running loop once (works even under run_until_complete)."""
+    fut = loop.create_future()
+    loop.call_soon(_resolve_future, fut)
+    await fut
+
+
+async def wait_async(gen, fileno, interval=0.0, timeout=None):
+    """Same as wait(), but using the asyncio event loop for fd readiness."""
+    if interval is None:
+        raise ValueError("indefinite wait not supported anymore")
+    global _last_yield
+
+    try:
+        s = gen.send(None)
+    except StopIteration as ex:  # 兼容 CPython 语义（本仓 send 耗尽直接返回值）
+        return ex.value
+
+    # 本仓 gen.send() 耗尽时直接返回值（不抛 StopIteration）
+    if not isinstance(s, Wait):
+        loop = asyncio.get_running_loop()
+        if monotonic() - _last_yield >= MAX_BUSY_TIME:
+            await _yield_loop(loop)
+            _last_yield = monotonic()
+        return s
+
+    deadline = monotonic() + timeout if timeout is not None else None
+    loop = asyncio.get_running_loop()
+    ready_box = [0]
+    fut_box = [None]
+
+    def wakeup(state):
+        ready_box[0] = ready_box[0] | int(state)
+        f = fut_box[0]
+        if f is not None and not f.done():
+            f.set_result(None)
+
+    def timedout():
+        f = fut_box[0]
+        if f is not None and not f.done():
+            f.set_result(None)
+
+    try:
+        while True:
+            reader = int(s) & int(WAIT_R)
+            writer = int(s) & int(WAIT_W)
+            if not (reader or writer):
+                raise e.InternalError(f"bad poll status: {s}")
+
+            # 请求写的 socket 几乎总是可写：零超时探测比一次事件循环往返便宜
+            # （pipeline / copy 每轮命令或 flush 都会走这里）。
+            if writer:
+                if monotonic() - _last_yield >= MAX_BUSY_TIME:
+                    await _yield_loop(loop)
+                    _last_yield = monotonic()
+                rdy = _ready_select(fileno, s)
+                if rdy:
+                    s = gen.send(rdy)
+                    if not isinstance(s, Wait):
+                        return s
+                    if deadline is not None and monotonic() >= deadline:
+                        raise e._WaitTimeout("wait timeout expired")
+                    continue
+
+            ready_box[0] = 0
+            if reader:
+                loop.add_reader(fileno, wakeup, READY_R)
+            if writer:
+                loop.add_writer(fileno, wakeup, READY_W)
+            try:
+                t = interval if deadline is None else _wait_time(interval, deadline)
+                fut = loop.create_future()
+                fut_box[0] = fut
+                timer = loop.call_later(t, timedout)
+                try:
+                    await fut
+                finally:
+                    timer.cancel()
+                    fut_box[0] = None
+                    _last_yield = monotonic()
+            finally:
+                if reader:
+                    loop.remove_reader(fileno)
+                if writer:
+                    loop.remove_writer(fileno)
+            s = gen.send(ready_box[0])
+            if not isinstance(s, Wait):
+                return s
+            if deadline is not None and monotonic() >= deadline:
+                raise e._WaitTimeout("wait timeout expired")
+    except OSError as ex:
+        raise e.OperationalError("connection socket closed") from ex
+
+
+async def wait_conn_async(gen, interval=0.0, timeout=None):
+    """Same as wait_conn(), but using the asyncio event loop."""
+    if interval is None:
+        raise ValueError("indefinite wait not supported anymore")
+
+    try:
+        s = gen.send(None)
+    except StopIteration as ex:
+        return ex.value
+    if not isinstance(s, tuple):
+        return s
+
+    deadline = monotonic() + timeout if timeout is not None else None
+    loop = asyncio.get_running_loop()
+    ready_box = [0]
+    fut_box = [None]
+
+    def wakeup(state):
+        ready_box[0] = ready_box[0] | int(state)
+        f = fut_box[0]
+        if f is not None and not f.done():
+            f.set_result(None)
+
+    def timedout():
+        f = fut_box[0]
+        if f is not None and not f.done():
+            f.set_result(None)
+
+    try:
+        while True:
+            fileno, wait_state = s
+            reader = int(wait_state) & int(WAIT_R)
+            writer = int(wait_state) & int(WAIT_W)
+            if not (reader or writer):
+                raise e.InternalError(f"bad poll status: {wait_state}")
+            ready_box[0] = 0
+            if reader:
+                loop.add_reader(fileno, wakeup, READY_R)
+            if writer:
+                loop.add_writer(fileno, wakeup, READY_W)
+            try:
+                t = interval if deadline is None else _wait_time(interval, deadline)
+                fut = loop.create_future()
+                fut_box[0] = fut
+                timer = loop.call_later(t, timedout)
+                try:
+                    await fut
+                finally:
+                    timer.cancel()
+                    fut_box[0] = None
+            finally:
+                if reader:
+                    loop.remove_reader(fileno)
+                if writer:
+                    loop.remove_writer(fileno)
+            s = gen.send(ready_box[0])
+            if not isinstance(s, tuple):
+                return s
+            if deadline is not None and monotonic() >= deadline:
+                raise e._WaitTimeout("wait timeout expired")
+    except OSError as ex:
+        raise e.OperationalError("connection socket closed") from ex
+
+
+# 就绪探测（wait_async 会用到同名入口）
 _ready = _ready_select

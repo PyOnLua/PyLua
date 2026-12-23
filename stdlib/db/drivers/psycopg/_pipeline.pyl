@@ -1,11 +1,49 @@
-# _pipeline — 管道模式（Phase 5 实现；阶段 3 提供占位：不支持）
+# _pipeline — 同步 Pipeline（上游 _pipeline.py）
+import logging
+
 from . import errors as e
+from ._pipeline_base import BasePipeline
+
+logger = logging.getLogger("psycopg")
 
 
-class Pipeline:
-    @staticmethod
-    def is_supported():
-        return False
+class _DummyLock:
+    def __enter__(self):
+        return None
 
-    def __init__(self, *args, **kwargs):
-        raise e.NotSupportedError("pipeline mode is not supported yet")
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        return None
+
+
+class Pipeline(BasePipeline):
+    """Handler for (sync) connection in pipeline mode."""
+
+    def __init__(self, conn, _no_lock=False):
+        super().__init__(conn)
+        self._lock = _DummyLock() if _no_lock else conn.lock
+
+    def sync(self):
+        """Sync the pipeline, send any pending command and process all results."""
+        try:
+            with self._lock:
+                self._conn.wait(self._sync_gen())
+        except e._NO_TRACEBACK as ex:
+            raise ex
+
+    def __enter__(self):
+        with self._lock:
+            self._conn.wait(self._enter_gen())
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        try:
+            with self._lock:
+                self._conn.wait(self._exit_gen())
+        except Exception as exc2:
+            # Don't clobber an exception raised in the block with this one
+            if exc_val:
+                logger.warning("error ignored terminating %r: %s", self, exc2)
+            else:
+                raise exc2
+        finally:
+            self._exit(exc_val)

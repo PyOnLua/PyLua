@@ -13,37 +13,51 @@ from db.drivers.psycopg import __all__ as __all__
 from db.drivers.psycopg import __version__ as __version__
 from db.drivers.psycopg import adapters
 from db.drivers.psycopg import (
-    abc, adapt, conninfo, connection, copy, cursor, dbapi20, errors,
-    generators, postgres, pq, rows, sql, transaction, types, waiting, version,
+    abc, adapt, client_cursor, conninfo, connection, connection_async, copy,
+    cursor, cursor_async, dbapi20, errors, generators, postgres, pq,
+    raw_cursor, rows, sql, transaction, types, waiting, version,
 )
 # 内部子模块也登记别名（`psycopg._enums` 等与 CPython 包布局一致）
 from db.drivers.psycopg import (
     _acompat, _adapters_map, _capabilities, _cmodule, _column, _compat,
-    _connection_base, _connection_info, _conninfo_attempts, _conninfo_utils,
-    _cursor_base, _encodings, _enums, _errors_gen, _oids, _pipeline, _preparing,
-    _queries, _server_cursor, _struct, _tpc, _transformer, _tstrings, _typeinfo,
-    _typemod, _tz, _wrappers,
+    _connection_base, _connection_info, _conninfo_attempts,
+    _conninfo_attempts_async, _conninfo_utils, _copy, _copy_async, _copy_base,
+    _cursor_base, _encodings, _enums, _errors_gen, _oids, _pipeline,
+    _pipeline_async, _pipeline_base, _preparing, _queries, _server_cursor,
+    _server_cursor_async, _server_cursor_base, _struct, _tpc, _transformer,
+    _tstrings, _typeinfo, _typemod, _tz, _wrappers,
+)
+# types 子模块全部导入并挂到 psycopg.types.<name>
+from db.drivers.psycopg.types import (
+    array as _t_array, bool as _t_bool, composite as _t_composite,
+    datetime as _t_datetime, enum as _t_enum, hstore as _t_hstore,
+    json as _t_json, multirange as _t_multirange, net as _t_net,
+    none as _t_none, numeric as _t_numeric, range as _t_range,
+    string as _t_string, uuid as _t_uuid,
 )
 
 # 公开子模块 -> psycopg.<name>（限定名与 db.drivers.psycopg.* 是同一对象）
 for _name in (
-    "abc", "adapt", "conninfo", "connection", "copy", "cursor", "dbapi20",
-    "errors", "generators", "postgres", "pq", "rows", "sql", "transaction",
-    "types", "waiting", "version",
+    "abc", "adapt", "client_cursor", "conninfo", "connection",
+    "connection_async", "copy", "cursor", "cursor_async", "dbapi20",
+    "errors", "generators", "postgres", "pq", "raw_cursor", "rows", "sql",
+    "transaction", "types", "waiting", "version",
     "_acompat", "_adapters_map", "_capabilities", "_cmodule", "_column",
     "_compat", "_connection_base", "_connection_info", "_conninfo_attempts",
-    "_conninfo_utils", "_cursor_base", "_encodings", "_enums", "_errors_gen",
-    "_oids", "_pipeline", "_preparing", "_queries", "_server_cursor", "_struct",
-    "_tpc", "_transformer", "_tstrings", "_typeinfo", "_typemod", "_tz",
-    "_wrappers",
+    "_conninfo_attempts_async", "_conninfo_utils", "_copy", "_copy_async",
+    "_copy_base", "_cursor_base", "_encodings", "_enums", "_errors_gen",
+    "_oids", "_pipeline", "_pipeline_async", "_pipeline_base", "_preparing",
+    "_queries", "_server_cursor", "_server_cursor_async", "_server_cursor_base",
+    "_struct", "_tpc", "_transformer", "_tstrings", "_typeinfo", "_typemod",
+    "_tz", "_wrappers",
 ):
     _sys.modules["psycopg." + _name] = getattr(_impl, _name)
 
 # psycopg.types.<name>
 _types = _impl.types
 for _name in (
-    "array", "bool", "datetime", "json", "net", "none", "numeric", "string",
-    "uuid",
+    "array", "bool", "composite", "datetime", "enum", "hstore", "json",
+    "multirange", "net", "none", "numeric", "range", "string", "uuid",
 ):
     _mod = getattr(_types, _name, None)
     if _mod is not None:

@@ -1,0 +1,254 @@
+# cursor_async — 异步游标（上游 cursor_async.py）
+# ----------------------------------------------------------------------------
+# 本仓无 asynccontextmanager / async generator 依赖：async 上下文管理器与异步迭代
+# 全部用显式 __aenter__/__aexit__/__aiter__/__anext__ 实现（stream/results 返回
+# 异步迭代器对象）。COPY 为阶段 5 占位。
+from . import errors as e
+from . import pq
+from .copy import AsyncCopy, AsyncWriter
+from ._cursor_base import BaseCursor
+from ._pipeline_async import AsyncPipeline
+
+ACTIVE = pq.TransactionStatus.ACTIVE
+
+
+class _AsyncCopyCM:
+    """Async context manager for Cursor.copy() (port of upstream asynccontextmanager)."""
+
+    def __init__(self, cursor, statement, params, writer):
+        self._cur = cursor
+        self._statement = statement
+        self._params = params
+        self._writer = writer
+        self._copy = None
+        self._locked = False
+
+    async def __aenter__(self):
+        lock = self._cur._conn.lock
+        await lock.acquire()
+        try:
+            try:
+                await self._cur._conn.wait(
+                    self._cur._start_copy_gen(self._statement, self._params)
+                )
+                self._copy = AsyncCopy(self._cur, writer=self._writer)
+                await self._copy.__aenter__()
+            except e._NO_TRACEBACK as ex:
+                raise ex
+        except BaseException:
+            lock.release()
+            raise
+        self._locked = True
+        return self._copy
+
+    async def __aexit__(self, exc_type, exc_val, exc_tb):
+        try:
+            await self._copy.__aexit__(exc_type, exc_val, exc_tb)
+        finally:
+            if self._locked:
+                self._cur._conn.lock.release()
+                self._locked = False
+        # If a fresher result has been set on the cursor by the Copy object,
+        # read its properties (especially rowcount).
+        if exc_val is None:
+            self._cur._select_current_result(0)
+        return False
+
+
+class _AsyncStream:
+    """Async iterator over rows of a query (stage 4: materialized result)."""
+
+    def __init__(self, cursor, query, params, binary, size):
+        self._cur = cursor
+        self._query = query
+        self._params = params
+        self._binary = binary
+        self._started = False
+        self._done = False
+
+    def __aiter__(self):
+        return self
+
+    async def __anext__(self):
+        cur = self._cur
+        if not self._started:
+            self._started = True
+            if cur._pgconn.pipeline_status:
+                raise e.ProgrammingError("stream() cannot be used in pipeline mode")
+            await cur.execute(self._query, self._params, binary=self._binary)
+        if self._done:
+            raise StopAsyncIteration
+        row = await cur.fetchone()
+        if row is None:
+            self._done = True
+            raise StopAsyncIteration
+        return row
+
+
+class _AsyncResults:
+    def __init__(self, cursor):
+        self._cur = cursor
+        self._started = False
+        self._done = cursor.pgresult is None
+
+    def __aiter__(self):
+        return self
+
+    async def __anext__(self):
+        cur = self._cur
+        if self._done:
+            raise StopAsyncIteration
+        if not self._started:
+            self._started = True
+            return cur
+        if cur.nextset():
+            return cur
+        self._done = True
+        raise StopAsyncIteration
+
+
+class AsyncCursor(BaseCursor):
+    def __init__(self, connection, *, row_factory=None):
+        super().__init__(connection)
+        self._row_factory = row_factory or connection.row_factory
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, exc_type, exc_val, exc_tb):
+        await self.close()
+
+    async def close(self):
+        """Close the current cursor and free associated resources."""
+        self._close()
+
+    @property
+    def row_factory(self):
+        """Writable attribute to control how result rows are formed."""
+        return self._row_factory
+
+    @row_factory.setter
+    def row_factory(self, row_factory):
+        self._row_factory = row_factory
+        if self.pgresult:
+            self._make_row = row_factory(self)
+
+    def _make_row_maker(self):
+        return self._row_factory(self)
+
+    async def execute(self, query, params=None, *, prepare=None, binary=None):
+        """Execute a query or command to the database."""
+        try:
+            async with self._conn.lock:
+                await self._conn.wait(
+                    self._execute_gen(query, params, prepare=prepare, binary=binary)
+                )
+        except e._NO_TRACEBACK as ex:
+            raise ex
+        return self
+
+    async def executemany(self, query, params_seq, *, returning=False):
+        """Execute the same command with a sequence of input data."""
+        try:
+            async with self._conn.lock:
+                if AsyncPipeline.is_supported():
+                    if self._conn._pipeline:
+                        await self._conn.wait(
+                            self._executemany_gen_pipeline(query, params_seq, returning)
+                        )
+                    else:
+                        async with self._conn._pipeline_nolock():
+                            await self._conn.wait(
+                                self._executemany_gen_pipeline(
+                                    query, params_seq, returning
+                                )
+                            )
+                else:
+                    await self._conn.wait(
+                        self._executemany_gen_no_pipeline(query, params_seq, returning)
+                    )
+        except e._NO_TRACEBACK as ex:
+            raise ex
+
+    def stream(self, query, params=None, *, binary=None, size=1):
+        """Return an async iterator yielding rows one by one."""
+        if self._pgconn.pipeline_status:
+            raise e.ProgrammingError("stream() cannot be used in pipeline mode")
+        if size != 1:
+            raise e.NotSupportedError("stream() with size > 1 is not supported yet")
+        return _AsyncStream(self, query, params, binary, size)
+
+    def results(self):
+        """Async iterator across multiple record sets received by the cursor."""
+        return _AsyncResults(self)
+
+    async def set_result(self, index):
+        """Move to a specific result set."""
+        if not -len(self._results) <= index < len(self._results):
+            raise IndexError(
+                f"index {index} out of range: {len(self._results)} result(s) available"
+            )
+        if index < 0:
+            index = len(self._results) + index
+        self._select_current_result(index)
+        return self
+
+    async def fetchone(self):
+        """Return the next record from the current result set (or None)."""
+        await self._fetch_pipeline()
+        res = self._check_result_for_fetch()
+        if self._pos < res.ntuples:
+            record = self._tx.load_row(self._pos, self._make_row)
+            self._pos += 1
+            return record
+        return None
+
+    async def fetchmany(self, size=0):
+        """Return the next size records from the current result set."""
+        await self._fetch_pipeline()
+        res = self._check_result_for_fetch()
+        if not size:
+            size = self.arraysize
+        records = self._tx.load_rows(
+            self._pos, min(self._pos + size, res.ntuples), self._make_row
+        )
+        self._pos += len(records)
+        return records
+
+    async def fetchall(self):
+        """Return all the remaining records from the current result set."""
+        await self._fetch_pipeline()
+        res = self._check_result_for_fetch()
+        records = self._tx.load_rows(self._pos, res.ntuples, self._make_row)
+        self._pos = res.ntuples
+        return records
+
+    def __aiter__(self):
+        return self
+
+    async def __anext__(self):
+        await self._fetch_pipeline()
+        res = self._check_result_for_fetch()
+        if self._pos < res.ntuples:
+            record = self._tx.load_row(self._pos, self._make_row)
+            self._pos += 1
+            return record
+        raise StopAsyncIteration("no more records to return")
+
+    async def scroll(self, value, mode="relative"):
+        """Move the cursor in the result set to a new position according to mode."""
+        await self._fetch_pipeline()
+        self._scroll(value, mode)
+
+    def copy(self, statement, params=None, *, writer=None):
+        """Initiate a COPY operation and return an async context manager."""
+        return _AsyncCopyCM(self, statement, params, writer)
+
+    async def _fetch_pipeline(self):
+        if (
+            self._execmany_returning is not False
+            and (not self.pgresult)
+            and self._conn._pipeline
+        ):
+            async with self._conn.lock:
+                await self._conn.wait(self._conn._pipeline._fetch_gen(flush=True))

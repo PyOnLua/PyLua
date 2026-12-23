@@ -1,0 +1,157 @@
+# 609_psycopg_async — 联机异步：AsyncConnection 连接/游标/CRUD/executemany/
+# stream/async for、async with 上下文、asyncio.gather 并发连接与同连接锁、
+# 异步事务/保存点/Rollback、属性 setter、错误类诊断、NOTIFY。
+# 需要 PYLUA_TEST_POSTGRES；只建 TEMP 表。输出为自录基线。
+import asyncio
+
+import psycopg
+from psycopg import pq, errors, rows
+from psycopg_compliance import URI, need_uri, etype, section
+
+T = "pylua_psycopg_609"
+
+
+async def main():
+    need_uri()
+    section("connect and basic queries")
+    conn = await psycopg.AsyncConnection.connect(URI, autocommit=False)
+    print(type(conn).__name__, isinstance(conn, psycopg.AsyncConnection), conn.closed,
+          conn.broken, conn.autocommit, conn.prepare_threshold)
+    print(conn.pgconn.status == pq.ConnStatus.OK,
+          conn.pgconn.transaction_status == pq.TransactionStatus.IDLE,
+          conn.fileno() >= 0, conn.info.vendor, conn.info.port > 0,
+          conn.info.encoding == "utf-8")
+    cur = conn.cursor()
+    r = await cur.execute("select %s::int4 as a, %s::text as b", (42, "hi"))
+    print(r is cur, await cur.fetchone(), await cur.fetchone(), cur.rowcount,
+          [c.name for c in cur.description], cur.rownumber)
+    await cur.execute("select g from generate_series(1, 5) as g")
+    print(await cur.fetchone(), await cur.fetchmany(2), await cur.fetchall())
+    await cur.execute("select g from generate_series(1, 3) as g")
+    got = []
+    async for row in cur:
+        got.append(row)
+    print(got)
+    async with conn.cursor(row_factory=rows.dict_row) as dc:
+        await dc.execute("select %s::int4 as a", (5,))
+        print(await dc.fetchone(), dc.closed)
+    print("closed", dc.closed)
+    await cur.execute("select %s::int4 as a", (None,))
+    print(await cur.fetchone())
+
+    section("CRUD executemany and stream")
+    await cur.execute("create temp table " + T + " (id int primary key, name text)")
+    await cur.execute("insert into " + T + " values (%s, %s)", (1, "a"))
+    print(cur.rowcount)
+    await cur.executemany("insert into " + T + " values (%s, %s)",
+                          [(2, "b"), (3, "c"), (4, "d")])
+    print(cur.rowcount)
+    await cur.execute("select id, name from " + T + " order by id")
+    print(await cur.fetchall())
+    await cur.execute("update " + T + " set name = %s where id = %s", ("bb", 2))
+    print(cur.rowcount)
+    await cur.execute("delete from " + T + " where id > %s", (2,))
+    print(cur.rowcount)
+    await conn.commit()
+    c = await conn.execute("select count(*) from " + T)
+    print(await c.fetchone())
+    sr = []
+    async for row in cur.stream("select id, name from " + T + " order by id"):
+        sr.append(row)
+    print(sr)
+    print("stream-many", [x async for x in cur.stream("select id from " + T + " order by id")])
+
+    section("transaction blocks")
+    await conn.rollback()
+    async with conn.transaction() as tx:
+        await conn.execute("insert into " + T + " values (10, 'x')")
+        print(conn.info.transaction_status == pq.TransactionStatus.INTRANS, tx.status.name)
+    print("tx-commit", conn.info.transaction_status == pq.TransactionStatus.IDLE,
+          (await (await conn.execute("select count(*) from " + T)).fetchone())[0] == 3)
+    try:
+        async with conn.transaction():
+            await conn.execute("insert into " + T + " values (11, 'y')")
+            raise ValueError("boom")
+    except ValueError:
+        pass
+    print("tx-rollback", conn.info.transaction_status == pq.TransactionStatus.IDLE,
+          (await (await conn.execute("select count(*) from " + T)).fetchone())[0] == 3)
+    async with conn.transaction():
+        await conn.execute("insert into " + T + " values (12, 'z')")
+        try:
+            async with conn.transaction():
+                await conn.execute("insert into " + T + " values (13, 'w')")
+                raise RuntimeError("inner")
+        except RuntimeError:
+            pass
+    print("savepoint", (await (await conn.execute("select count(*) from " + T)).fetchone())[0] == 4)
+    try:
+        async with conn.transaction() as tx2:
+            await conn.execute("insert into " + T + " values (14, 'v')")
+            raise psycopg.Rollback(tx2)
+    except Exception as ex:
+        print("explicit-rollback", type(ex).__name__)
+    else:
+        print("explicit-rollback", "suppressed")
+    print("after-explicit", (await (await conn.execute("select count(*) from " + T)).fetchone())[0] == 4)
+
+    section("errors and setters")
+    try:
+        await cur.execute("select 1 / 0")
+    except errors.DivisionByZero as ex:
+        print("divzero", ex.sqlstate == "22012", ex.diag.severity == "ERROR",
+              ex.diag.message_primary.startswith("division by zero"),
+              ex.pgresult is not None, isinstance(ex, psycopg.DataError))
+    print("inerror", conn.info.transaction_status == pq.TransactionStatus.INERROR)
+    await conn.rollback()
+    print("recovered", conn.info.transaction_status == pq.TransactionStatus.IDLE)
+    try:
+        conn.autocommit = True
+        print("setter", "no-error")
+    except AttributeError:
+        print("setter", "AttributeError")
+    await conn.set_autocommit(True)
+    print("autocommit", conn.autocommit,
+          conn.info.transaction_status == pq.TransactionStatus.IDLE)
+    await conn.set_autocommit(False)
+    print("autocommit-off", conn.autocommit)
+
+    section("gather and lock")
+    c1 = await psycopg.AsyncConnection.connect(URI, autocommit=True)
+    c2 = await psycopg.AsyncConnection.connect(URI, autocommit=True)
+
+    async def q2(cc, v):
+        qc = cc.cursor()
+        await qc.execute("select %s::int4 as v", (v,))
+        return (await qc.fetchone())[0]
+
+    vals = await asyncio.gather(q2(c1, 1), q2(c2, 2), q2(c1, 3), q2(c2, 4))
+    print("gather", vals)
+    await c1.close()
+    await c2.close()
+
+    section("async with connection")
+    conn2 = await psycopg.AsyncConnection.connect(URI)
+    async with conn2:
+        cc = conn2.cursor()
+        await cc.execute("select 1")
+        print("in-ctx", await cc.fetchone())
+    print("left-ctx", conn2.closed, etype(lambda: conn2.cursor()))
+    await conn.close()
+
+    section("notify")
+    listener = await psycopg.AsyncConnection.connect(URI, autocommit=True)
+    await (await listener.execute("listen " + T)).close()
+    sender = await psycopg.AsyncConnection.connect(URI, autocommit=True)
+    await (await sender.execute("notify " + T + ", 'async-payload'")).close()
+    gotn = []
+    async for n in listener.notifies(timeout=5, stop_after=1):
+        gotn.append((n.channel, n.payload, n.pid > 0))
+    print("notify", gotn)
+    await (await listener.execute("unlisten " + T)).close()
+    await listener.close()
+    await sender.close()
+
+
+asyncio.run(main())
+print("done")

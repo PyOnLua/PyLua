@@ -51,6 +51,8 @@ EAGER = []                                            # bootstrap 急载序（�
 LAZY = [  # 懒加载（首次 import 时；decimal/base64/csv=_decimal/_base64/_csv 原生前端）
     "redis_pubsub_worker",
     "threads", "thread_shared", "threading", "executor", "ctypes", "locale", "setuptools", "decimal", "base64", "cache", "csv",
+    # Fiber 轮新增脚本模块（2026-12-20）：greenthread/green/fiber_local/blocking/contextvars
+    "greenthread", "green", "fiber_local", "blocking", "contextvars",
     "complex", "cmath", "hashlib", "aes_gcm_siv", "hmac", "secrets", "uuid", "struct", "binascii", "quopri", "string", "textwrap", "pprint", "fnmatch", "glob", "shutil", "tempfile", "filecmp", "calendar", "platform", "mimetypes", "numbers", "fractions", "statistics", "reprlib", "difflib", "tomllib", "configparser", "getopt", "optparse", "shlex", "colorsys", "getpass", "sched", "graphlib", "zipapp", "importlib", "pkgutil", "unittest", "doctest",  # 2026-12-03 迁移轮
     "cProfile", "pstats", "re", "os", "ntpath", "posixpath", "random", "time", "json",
     "errno", "stat", "linecache", "traceback", "copy", "copyreg",
@@ -249,8 +251,9 @@ def raw_delim_for(text: bytes) -> str:
 def c_ident(name: str) -> str:
     # 前导下划线保留（_typing → EMB__TYPING_SRC）：剥掉会与同名无下划线模块撞符号
     # （2026-11-28 实锤：_typing/typing 双定义 EMB_TYPING_SRC，embed 构建编不过）
-    # 包条目点分名同样转下划线（db.drivers.sqlite3 → EMB_DB_DRIVERS_SQLITE3）
-    return "EMB_" + name.upper().replace(".", "_")
+    # 包条目点分名用双下划线（db.drivers.sqlite3 → EMB_DB__DRIVERS__SQLITE3）：
+    # 单下划线会与顶层模块撞符号（redis.pubsub_worker vs redis_pubsub_worker）。
+    return "EMB_" + name.upper().replace(".", "__")
 
 
 def iter_package_entries():

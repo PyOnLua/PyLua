@@ -323,7 +323,7 @@ class Connection(BaseConnection):
     @contextmanager
     def _pipeline_nolock(self):
         """like pipeline() but don't acquire a lock."""
-        pipeline = self._pipeline = Pipeline(self)
+        pipeline = self._pipeline = Pipeline(self, _no_lock=True)
         try:
             with pipeline:
                 yield pipeline

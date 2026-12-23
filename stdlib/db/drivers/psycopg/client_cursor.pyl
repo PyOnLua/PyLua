@@ -1,0 +1,59 @@
+# client_cursor — 客户端绑定游标（上游 client_cursor.py）
+from functools import partial
+
+from . import adapt
+from . import errors as e
+from . import pq
+from .cursor import Cursor
+from .cursor_async import AsyncCursor
+from ._queries import PostgresClientQuery, PostgresQuery
+from ._preparing import Prepare
+from ._cursor_base import BaseCursor
+
+TEXT = pq.Format.TEXT
+BINARY = pq.Format.BINARY
+
+
+class ClientCursorMixin(BaseCursor):
+    _query_cls = PostgresClientQuery
+
+    def mogrify(self, query, params=None):
+        """Return the query and parameters merged (client-side)."""
+        self._tx = adapt.Transformer(self)
+        pgq = self._convert_query(query, params)
+        return pgq.query.decode(self._tx.encoding)
+
+    def _execute_send(self, query, *, force_extended=False, binary=None):
+        if binary is None:
+            fmt = self.format
+        else:
+            fmt = BINARY if binary else TEXT
+
+        if fmt == BINARY:
+            raise e.NotSupportedError(
+                "client-side cursors don't support binary results"
+            )
+
+        self._query = query
+
+        if self._conn._pipeline:
+            # In pipeline mode always use PQsendQueryParams.
+            self._conn._pipeline.command_queue.append(
+                partial(self._pgconn.send_query_params, query.query, None)
+            )
+        elif force_extended:
+            self._pgconn.send_query_params(query.query, None)
+        else:
+            # Simple query protocol allows multiple statements in a single query.
+            self._pgconn.send_query(query.query)
+
+    def _get_prepared(self, pgq, prepare=None):
+        return (Prepare.NO, b"")
+
+
+class ClientCursor(ClientCursorMixin, Cursor):
+    """Cursor merging the parameters client-side (text quoting)."""
+
+
+class AsyncClientCursor(ClientCursorMixin, AsyncCursor):
+    """Async cursor merging the parameters client-side."""

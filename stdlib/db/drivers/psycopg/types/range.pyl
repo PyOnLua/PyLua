@@ -1,0 +1,702 @@
+# types.range — 范围类型适配（上游 types/range.py）
+# 本仓差异：去掉 Generic/typing；行内正则改紧凑形式；转义/反转义用脚本。
+import re
+from decimal import Decimal
+from datetime import date, datetime
+from functools import cache
+
+from .. import _oids
+from .. import errors as e
+from .. import postgres, sql
+from ..pq import Format
+from .._tz import get_tzinfo
+from .._oids import INVALID_OID, TEXT_OID
+from ..adapt import PyFormat, RecursiveDumper, RecursiveLoader
+from .._struct import pack_len, unpack_len
+from .._typeinfo import TypeInfo
+
+RANGE_EMPTY = 0x01  # range is empty
+RANGE_LB_INC = 0x02  # lower bound is inclusive
+RANGE_UB_INC = 0x04  # upper bound is inclusive
+RANGE_LB_INF = 0x08  # lower bound is -infinity
+RANGE_UB_INF = 0x10  # upper bound is +infinity
+
+_EMPTY_HEAD = bytes([RANGE_EMPTY])
+
+
+class RangeInfo(TypeInfo):
+    """Manage information about a range type."""
+
+    def __init__(self, name, oid, array_oid, *, regtype="", subtype_oid):
+        super().__init__(name, oid, array_oid, regtype=regtype)
+        self.subtype_oid = subtype_oid
+
+    @classmethod
+    def _get_info_query(cls, conn):
+        return sql.SQL("""\
+SELECT t.typname AS name, t.oid AS oid, t.typarray AS array_oid,
+    t.oid::regtype::text AS regtype,
+    r.rngsubtype AS subtype_oid
+FROM pg_type t
+JOIN pg_range r ON t.oid = r.rngtypid
+WHERE t.oid = {regtype}
+""").format(regtype=cls._to_regtype(conn))
+
+    def _added(self, registry):
+        # Map ranges subtypes to info
+        registry._registry[RangeInfo, self.subtype_oid] = self
+
+
+class Range:
+    """Python representation for a PostgreSQL range type."""
+
+    def __init__(self, lower=None, upper=None, bounds="[)", empty=False):
+        if not empty:
+            if bounds not in ("[)", "(]", "()", "[]"):
+                raise ValueError("bound flags not valid: %r" % bounds)
+
+            self._lower = lower
+            self._upper = upper
+
+            # Make bounds consistent with infs
+            if lower is None and bounds[0] == "[":
+                bounds = "(" + bounds[1]
+            if upper is None and bounds[1] == "]":
+                bounds = bounds[0] + ")"
+
+            self._bounds = bounds
+        else:
+            self._lower = self._upper = None
+            self._bounds = ""
+
+    def __repr__(self):
+        if self._bounds:
+            args = f"{self._lower!r}, {self._upper!r}, {self._bounds!r}"
+        else:
+            args = "empty=True"
+        return f"{self.__class__.__name__}({args})"
+
+    def __str__(self):
+        if not self._bounds:
+            return "empty"
+        items = [
+            self._bounds[0],
+            str(self._lower),
+            ", ",
+            str(self._upper),
+            self._bounds[1],
+        ]
+        return "".join(items)
+
+    @property
+    def lower(self):
+        """The lower bound of the range. None if empty or unbound."""
+        return self._lower
+
+    @property
+    def upper(self):
+        """The upper bound of the range. None if empty or unbound."""
+        return self._upper
+
+    @property
+    def bounds(self):
+        """The bounds string (two characters from '[', '(', ']', ')')."""
+        return self._bounds
+
+    @property
+    def isempty(self):
+        """True if the range is empty."""
+        return not self._bounds
+
+    @property
+    def lower_inf(self):
+        """True if the range doesn't have a lower bound."""
+        if not self._bounds:
+            return False
+        return self._lower is None
+
+    @property
+    def upper_inf(self):
+        """True if the range doesn't have an upper bound."""
+        if not self._bounds:
+            return False
+        return self._upper is None
+
+    @property
+    def lower_inc(self):
+        """True if the lower bound is included in the range."""
+        if not self._bounds or self._lower is None:
+            return False
+        return self._bounds[0] == "["
+
+    @property
+    def upper_inc(self):
+        """True if the upper bound is included in the range."""
+        if not self._bounds or self._upper is None:
+            return False
+        return self._bounds[1] == "]"
+
+    def __contains__(self, x):
+        if not self._bounds:
+            return False
+
+        if self._lower is not None:
+            if self._bounds[0] == "[":
+                if x < self._lower:
+                    return False
+            elif x <= self._lower:
+                return False
+
+        if self._upper is not None:
+            if self._bounds[1] == "]":
+                if x > self._upper:
+                    return False
+            elif x >= self._upper:
+                return False
+
+        return True
+
+    def __bool__(self):
+        return bool(self._bounds)
+
+    def __eq__(self, other):
+        if not isinstance(other, Range):
+            return False
+        return (
+            self._lower == other._lower
+            and self._upper == other._upper
+            and self._bounds == other._bounds
+        )
+
+    def __hash__(self):
+        return hash((self._lower, self._upper, self._bounds))
+
+    def __lt__(self, other):
+        if not isinstance(other, Range):
+            return NotImplemented
+        for attr in ("_lower", "_upper", "_bounds"):
+            self_value = getattr(self, attr)
+            other_value = getattr(other, attr)
+            if self_value == other_value:
+                continue
+            elif self_value is None:
+                return True
+            elif other_value is None:
+                return False
+            else:
+                return self_value < other_value
+        return False
+
+    def __le__(self, other):
+        return self == other or self < other
+
+    def __gt__(self, other):
+        if isinstance(other, Range):
+            return other < self
+        return NotImplemented
+
+    def __ge__(self, other):
+        return self == other or self > other
+
+    def __getstate__(self):
+        return {
+            "_lower": self._lower,
+            "_upper": self._upper,
+            "_bounds": self._bounds,
+        }
+
+    def __setstate__(self, state):
+        self._lower = state["_lower"]
+        self._upper = state["_upper"]
+        self._bounds = state["_bounds"]
+
+
+# Subclasses to specify a specific subtype.
+
+class Int4Range(Range):
+    pass
+
+
+class Int8Range(Range):
+    pass
+
+
+class NumericRange(Range):
+    pass
+
+
+class DateRange(Range):
+    pass
+
+
+class TimestampRange(Range):
+    pass
+
+
+class TimestamptzRange(Range):
+    pass
+
+
+def _double_quote(ad):
+    return ad.replace(b"\\", b"\\\\").replace(b'"', b'""')
+
+
+def _undouble(data):
+    out = bytearray()
+    i = 0
+    n = len(data)
+    while i < n:
+        c = data[i]
+        if c == 34 and i + 1 < n and data[i + 1] == 34:
+            out.append(34)
+            i += 2
+        elif c == 92 and i + 1 < n and data[i + 1] == 92:
+            out.append(92)
+            i += 2
+        else:
+            out.append(c)
+            i += 1
+    return bytes(out)
+
+
+class BaseRangeDumper(RecursiveDumper):
+    subtype_oid = INVALID_OID
+
+    def __init__(self, cls, context=None):
+        super().__init__(cls, context)
+        self.sub_dumper = None
+        self._adapt_format = PyFormat.from_pq(self.format)
+
+        # If the class specifies the subtype, dump the bounds using its dumper.
+        self._dump_bound = None
+        if self.subtype_oid != INVALID_OID:
+            self._dump_bound = make_bound_dump(self._tx, self.subtype_oid, self.format)
+
+    def get_key(self, obj, format):
+        # If we are a subclass whose oid is specified we don't need upgrade
+        if self.cls is not Range:
+            return self.cls
+        item = self._get_item(obj)
+        if item is not None:
+            sd = self._tx.get_dumper(item, self._adapt_format)
+            return (self.cls, sd.get_key(item, format))
+        return (self.cls,)
+
+    def upgrade(self, obj, format):
+        # If we are a subclass whose oid is specified we don't need upgrade
+        if self.cls is not Range:
+            return self
+        item = self._get_item(obj)
+        if item is None:
+            return self
+
+        if type(item) is int:
+            # postgres won't cast int4range -> int8range so we must use
+            # text format and unknown oid here
+            sd = self._tx.get_dumper(item, PyFormat.TEXT)
+            dumper = RangeDumper(self.cls, self._tx)
+            dumper.sub_dumper = sd
+            dumper.oid = INVALID_OID
+            return dumper
+
+        sd = self._tx.get_dumper(item, format)
+        dumper = type(self)(self.cls, self._tx)
+        dumper.sub_dumper = sd
+        if sd.oid == INVALID_OID and isinstance(item, str):
+            # Work around the normal mapping where text is dumped as unknown
+            dumper.oid = self._get_range_oid(TEXT_OID)
+        else:
+            dumper.oid = self._get_range_oid(sd.oid)
+        return dumper
+
+    def _get_dump_bound(self, obj):
+        if self._dump_bound:
+            return self._dump_bound
+        item = self._get_item(obj)
+        if item is not None:
+            return self._tx.get_dumper(item, self._adapt_format).dump
+        return fail_dump
+
+    def _get_item(self, obj):
+        rv = obj.lower
+        return rv if rv is not None else obj.upper
+
+    def _get_range_oid(self, sub_oid):
+        info = self._tx.adapters.types.get_by_subtype(RangeInfo, sub_oid)
+        return info.oid if info else INVALID_OID
+
+
+class RangeDumper(BaseRangeDumper):
+    """Dumper for range types."""
+
+    def dump(self, obj):
+        return dump_range_text(obj, self._get_dump_bound(obj))
+
+
+def dump_range_text(obj, dump):
+    if obj.isempty:
+        return b"empty"
+
+    parts = [b"[" if obj.lower_inc else b"("]
+
+    def dump_item(item):
+        ad = dump(item)
+        if ad is None:
+            return b""
+        if not isinstance(ad, bytes):
+            ad = bytes(ad)
+        if not ad:
+            return b'""'
+        if _re_needs_quotes.search(ad):
+            return b'"' + _double_quote(ad) + b'"'
+        return ad
+
+    if obj.lower is not None:
+        parts.append(dump_item(obj.lower))
+
+    parts.append(b",")
+
+    if obj.upper is not None:
+        parts.append(dump_item(obj.upper))
+
+    parts.append(b"]" if obj.upper_inc else b")")
+    return b"".join(parts)
+
+
+_re_needs_quotes = re.compile(rb'[",\\\s()\[\]]')
+
+
+class RangeBinaryDumper(BaseRangeDumper):
+    format = Format.BINARY
+
+    def dump(self, obj):
+        return dump_range_binary(obj, self._get_dump_bound(obj))
+
+
+def dump_range_binary(obj, dump):
+    if not obj:
+        return _EMPTY_HEAD
+
+    head = 0
+    if obj.lower_inc:
+        head |= RANGE_LB_INC
+    if obj.upper_inc:
+        head |= RANGE_UB_INC
+
+    parts = []
+    if obj.lower is not None:
+        data = dump(obj.lower)
+        if data is not None:
+            data = bytes(data)
+            parts.append(pack_len(len(data)))
+            parts.append(data)
+        else:
+            head |= RANGE_LB_INF
+    else:
+        head |= RANGE_LB_INF
+
+    if obj.upper is not None:
+        data = dump(obj.upper)
+        if data is not None:
+            data = bytes(data)
+            parts.append(pack_len(len(data)))
+            parts.append(data)
+        else:
+            head |= RANGE_UB_INF
+    else:
+        head |= RANGE_UB_INF
+
+    return bytes([head]) + b"".join(parts)
+
+
+def make_bound_dump(tx, subtype_oid, format):
+    """Return the function to dump the bounds of a range with a known subtype."""
+    dcls = tx.adapters.get_dumper_by_oid(subtype_oid, format)
+    dump = dcls(object, tx).dump
+    if format != Format.BINARY:
+        return dump
+
+    # In binary, a datetime can't be dumped as a different type and cast by
+    # the server: convert it as Postgres would do with its text representation.
+    if subtype_oid == _oids.TIMESTAMP_OID:
+
+        def dump_naive(item):
+            if item.tzinfo is not None:
+                item = item.replace(tzinfo=None)
+            return dump(item)
+
+        return dump_naive
+
+    elif subtype_oid == _oids.TIMESTAMPTZ_OID:
+        conn = tx.connection
+
+        def dump_aware(item):
+            if item.tzinfo is None:
+                item = item.replace(tzinfo=get_tzinfo(conn.pgconn if conn else None))
+            return dump(item)
+
+        return dump_aware
+
+    return dump
+
+
+def fail_dump(obj):
+    raise e.InternalError("trying to dump a range element without information")
+
+
+class BaseRangeLoader(RecursiveLoader):
+    """Generic loader for a range."""
+
+    subtype_oid = 0
+
+    def __init__(self, oid, context=None):
+        super().__init__(oid, context)
+        self._load = self._tx.get_loader(self.subtype_oid, format=self.format).load
+
+
+class RangeLoader(BaseRangeLoader):
+    def load(self, data):
+        return load_range_text(data, self._load)[0]
+
+
+def load_range_text(data, load):
+    if not isinstance(data, bytes):
+        data = bytes(data)
+    if data == b"empty":
+        return Range(empty=True), 5
+    m = _re_range.match(data)
+    if m is None:
+        raise e.DataError(
+            f"failed to parse range: '{data.decode('utf8', 'replace')}'"
+        )
+
+    lower = None
+    item = m.group(3)
+    if item is None:
+        item = m.group(2)
+        if item is not None:
+            lower = load(_undouble(item))
+    else:
+        lower = load(item)
+
+    upper = None
+    item = m.group(5)
+    if item is None:
+        item = m.group(4)
+        if item is not None:
+            upper = load(_undouble(item))
+    else:
+        upper = load(item)
+
+    bounds = (m.group(1) + m.group(6)).decode()
+    return Range(lower, upper, bounds), m.end()
+
+
+_re_range = re.compile(
+    rb'(\(|\[)(?:"((?:[^"]|"")*)"|([^",]+))?,(?:"((?:[^"]|"")*)"|([^"\)\]]+))?(\)|\])'
+)
+
+
+class RangeBinaryLoader(BaseRangeLoader):
+    format = Format.BINARY
+
+    def load(self, data):
+        return load_range_binary(data, self._load)
+
+
+def load_range_binary(data, load):
+    if not isinstance(data, bytes):
+        data = bytes(data)
+    head = data[0]
+    if head & RANGE_EMPTY:
+        return Range(empty=True)
+
+    lb = "[" if head & RANGE_LB_INC else "("
+    ub = "]" if head & RANGE_UB_INC else ")"
+
+    pos = 1  # after the head
+    if head & RANGE_LB_INF:
+        minv = None
+    else:
+        length = unpack_len(data, pos)[0]
+        pos += 4
+        minv = load(data[pos:pos + length])
+        pos += length
+
+    if head & RANGE_UB_INF:
+        maxv = None
+    else:
+        length = unpack_len(data, pos)[0]
+        pos += 4
+        maxv = load(data[pos:pos + length])
+        pos += length
+
+    return Range(minv, maxv, lb + ub)
+
+
+def register_range(info, context=None):
+    """Register the adapters to load and dump a range type."""
+    if not info:
+        raise TypeError("no info passed. Is the requested range available?")
+
+    # Register arrays and type info
+    info.register(context)
+    adapters = context.adapters if context else postgres.adapters
+
+    loader = _make_loader(info.name, info.subtype_oid)
+    adapters.register_loader(info.oid, loader)
+
+    loader = _make_binary_loader(info.name, info.subtype_oid)
+    adapters.register_loader(info.oid, loader)
+
+
+# Cache all dynamically-generated types to avoid leaks in case the types
+# cannot be GC'd.
+
+
+@cache
+def _make_loader(name, oid):
+    return type(f"{name.title()}Loader", (RangeLoader,), {"subtype_oid": oid})
+
+
+@cache
+def _make_binary_loader(name, oid):
+    return type(f"{name.title()}BinaryLoader", (RangeBinaryLoader,), {"subtype_oid": oid})
+
+
+class Int4RangeDumper(RangeDumper):
+    oid = _oids.INT4RANGE_OID
+    subtype_oid = _oids.INT4_OID
+
+
+class Int8RangeDumper(RangeDumper):
+    oid = _oids.INT8RANGE_OID
+    subtype_oid = _oids.INT8_OID
+
+
+class NumericRangeDumper(RangeDumper):
+    oid = _oids.NUMRANGE_OID
+    subtype_oid = _oids.NUMERIC_OID
+
+
+class DateRangeDumper(RangeDumper):
+    oid = _oids.DATERANGE_OID
+    subtype_oid = _oids.DATE_OID
+
+
+class TimestampRangeDumper(RangeDumper):
+    oid = _oids.TSRANGE_OID
+    subtype_oid = _oids.TIMESTAMP_OID
+
+
+class TimestamptzRangeDumper(RangeDumper):
+    oid = _oids.TSTZRANGE_OID
+    subtype_oid = _oids.TIMESTAMPTZ_OID
+
+
+class Int4RangeBinaryDumper(RangeBinaryDumper):
+    oid = _oids.INT4RANGE_OID
+    subtype_oid = _oids.INT4_OID
+
+
+class Int8RangeBinaryDumper(RangeBinaryDumper):
+    oid = _oids.INT8RANGE_OID
+    subtype_oid = _oids.INT8_OID
+
+
+class NumericRangeBinaryDumper(RangeBinaryDumper):
+    oid = _oids.NUMRANGE_OID
+    subtype_oid = _oids.NUMERIC_OID
+
+
+class DateRangeBinaryDumper(RangeBinaryDumper):
+    oid = _oids.DATERANGE_OID
+    subtype_oid = _oids.DATE_OID
+
+
+class TimestampRangeBinaryDumper(RangeBinaryDumper):
+    oid = _oids.TSRANGE_OID
+    subtype_oid = _oids.TIMESTAMP_OID
+
+
+class TimestamptzRangeBinaryDumper(RangeBinaryDumper):
+    oid = _oids.TSTZRANGE_OID
+    subtype_oid = _oids.TIMESTAMPTZ_OID
+
+
+class Int4RangeLoader(RangeLoader):
+    subtype_oid = _oids.INT4_OID
+
+
+class Int8RangeLoader(RangeLoader):
+    subtype_oid = _oids.INT8_OID
+
+
+class NumericRangeLoader(RangeLoader):
+    subtype_oid = _oids.NUMERIC_OID
+
+
+class DateRangeLoader(RangeLoader):
+    subtype_oid = _oids.DATE_OID
+
+
+class TimestampRangeLoader(RangeLoader):
+    subtype_oid = _oids.TIMESTAMP_OID
+
+
+class TimestampTZRangeLoader(RangeLoader):
+    subtype_oid = _oids.TIMESTAMPTZ_OID
+
+
+class Int4RangeBinaryLoader(RangeBinaryLoader):
+    subtype_oid = _oids.INT4_OID
+
+
+class Int8RangeBinaryLoader(RangeBinaryLoader):
+    subtype_oid = _oids.INT8_OID
+
+
+class NumericRangeBinaryLoader(RangeBinaryLoader):
+    subtype_oid = _oids.NUMERIC_OID
+
+
+class DateRangeBinaryLoader(RangeBinaryLoader):
+    subtype_oid = _oids.DATE_OID
+
+
+class TimestampRangeBinaryLoader(RangeBinaryLoader):
+    subtype_oid = _oids.TIMESTAMP_OID
+
+
+class TimestampTZRangeBinaryLoader(RangeBinaryLoader):
+    subtype_oid = _oids.TIMESTAMPTZ_OID
+
+
+def register_default_adapters(context):
+    adapters = context.adapters
+    adapters.register_dumper(Range, RangeBinaryDumper)
+    adapters.register_dumper(Range, RangeDumper)
+    adapters.register_dumper(Int4Range, Int4RangeDumper)
+    adapters.register_dumper(Int8Range, Int8RangeDumper)
+    adapters.register_dumper(NumericRange, NumericRangeDumper)
+    adapters.register_dumper(DateRange, DateRangeDumper)
+    adapters.register_dumper(TimestampRange, TimestampRangeDumper)
+    adapters.register_dumper(TimestamptzRange, TimestamptzRangeDumper)
+    adapters.register_dumper(Int4Range, Int4RangeBinaryDumper)
+    adapters.register_dumper(Int8Range, Int8RangeBinaryDumper)
+    adapters.register_dumper(NumericRange, NumericRangeBinaryDumper)
+    adapters.register_dumper(DateRange, DateRangeBinaryDumper)
+    adapters.register_dumper(TimestampRange, TimestampRangeBinaryDumper)
+    adapters.register_dumper(TimestamptzRange, TimestamptzRangeBinaryDumper)
+    adapters.register_loader("int4range", Int4RangeLoader)
+    adapters.register_loader("int8range", Int8RangeLoader)
+    adapters.register_loader("numrange", NumericRangeLoader)
+    adapters.register_loader("daterange", DateRangeLoader)
+    adapters.register_loader("tsrange", TimestampRangeLoader)
+    adapters.register_loader("tstzrange", TimestampTZRangeLoader)
+    adapters.register_loader("int4range", Int4RangeBinaryLoader)
+    adapters.register_loader("int8range", Int8RangeBinaryLoader)
+    adapters.register_loader("numrange", NumericRangeBinaryLoader)
+    adapters.register_loader("daterange", DateRangeBinaryLoader)
+    adapters.register_loader("tsrange", TimestampRangeBinaryLoader)
+    adapters.register_loader("tstzrange", TimestampTZRangeBinaryLoader)

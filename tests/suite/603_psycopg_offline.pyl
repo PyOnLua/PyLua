@@ -5,6 +5,7 @@
 # 数组往返）、查询占位符转换、Xid/typemod/编码/conninfo 纯函数、PrepareManager，
 # 以及用假 PGconn 覆盖的 Connection/Cursor/Transaction 接口。
 # 输出只含与运行环境无关的事实：不含地址、版本号、OID 之外的库/服务器信息。
+import asyncio
 import uuid as uuid_mod
 from datetime import date, datetime, time, timedelta, timezone
 from decimal import Decimal
@@ -16,6 +17,8 @@ from psycopg.types.json import Jsonb
 from psycopg import sql, errors, rows, pq, adapt
 from psycopg import Connection, Cursor, ConnectionInfo, Notify, Capabilities
 from psycopg import capabilities, IsolationLevel, Transaction, Rollback
+from psycopg import AsyncConnection, AsyncCursor, AsyncTransaction
+from psycopg import AsyncPipeline, AsyncServerCursor, AsyncCopy
 from psycopg import BINARY, DATETIME, NUMBER, ROWID, STRING, Binary
 from psycopg import Date, DateFromTicks, Time, TimeFromTicks, Timestamp, TimestampFromTicks
 from psycopg._enums import PyFormat, Wait, Ready
@@ -176,7 +179,8 @@ print("sql-err", [
 
 # ---- 行工厂与 Column（假 PGresult / 假游标） ------------------------------------
 class FakeRes:
-    def __init__(self, names, types, rws, fmt=0, status=pq.ExecStatus.TUPLES_OK, cmdstat=None):
+    def __init__(self, names, types, rws, fmt=0, status=pq.ExecStatus.TUPLES_OK, cmdstat=None,
+                 cmd_tuples=None):
         self._names = names
         self._types = types
         self._rows = rws
@@ -185,6 +189,17 @@ class FakeRes:
         self.ntuples = len(rws)
         self.status = status
         self.command_status = cmdstat
+        self.command_tuples = cmd_tuples
+        self.nparams = 0
+        self.binary_tuples = 0
+        self.oid_value = None
+        self.error_message = b""
+
+    def error_field(self, i):
+        return None
+
+    def param_type(self, i):
+        return 0
 
     def fname(self, i):
         return self._names[i]
@@ -454,6 +469,18 @@ class FakePgconn:
             return b"UTF8"
         return None
 
+    def escape_identifier(self, data):
+        return b'"' + bytes(data) + b'"'
+
+    def escape_literal(self, data):
+        return b"'" + bytes(data).replace(b"'", b"''") + b"'"
+
+    def escape_string(self, data):
+        return bytes(data).replace(b"'", b"''")
+
+    def escape_bytea(self, data):
+        return bytes(data)
+
 
 pgc = FakePgconn()
 conn = Connection(pgc)
@@ -507,7 +534,329 @@ def _stub(fn):
     except Exception as ex:
         return type(ex).__name__
     return "no-error"
-print("stubs", psycopg.Pipeline.is_supported(), _stub(lambda: psycopg.Pipeline(conn)),
-      _stub(lambda: psycopg.ServerCursor(conn, "n")),
-      _stub(lambda: psycopg.Copy(cur)))
+print("advanced-api", psycopg.Pipeline.is_supported() == (pq.version() >= 140000),
+      psycopg.AsyncPipeline.is_supported() == (pq.version() >= 140000),
+      [n for n in ("ClientCursor", "RawCursor", "RawServerCursor", "AsyncClientCursor",
+                   "AsyncRawCursor", "AsyncRawServerCursor") if not hasattr(psycopg, n)])
+
+# ---- 异步核心（阶段 4）：假 PGconn 覆盖 async 连接/游标/事务路径 ---------------
+class AsyncFakePgconn(FakePgconn):
+    def __init__(self):
+        FakePgconn.__init__(self)
+        self.queue = []
+        self.prepared = {}
+
+    def escape_identifier(self, data):
+        return b'"' + bytes(data) + b'"'
+
+    def escape_literal(self, data):
+        return b"'" + bytes(data) + b"'"
+
+    def escape_string(self, data):
+        return bytes(data)
+
+    def escape_bytea(self, data):
+        return bytes(data)
+
+    def parameter_status(self, name):
+        if name == b"client_encoding":
+            return b"UTF8"
+        if name == b"DateStyle":
+            return b"ISO, DMY"
+        if name == b"IntervalStyle":
+            return b"postgres"
+        return None
+
+    def _enqueue(self, cmd, values, types, formats):
+        text = cmd.decode("utf-8") if isinstance(cmd, bytes) else cmd
+        low = text.strip().lower()
+        if low.startswith("select"):
+            ns = []
+            ts = []
+            row = []
+            for i in range(len(values)):
+                t = types[i] if types is not None and i < len(types) and types[i] else 25
+                if t == 0:
+                    t = 25
+                fmt = formats[i] if formats is not None and i < len(formats) else 0
+                ns.append(("c%d" % (i + 1)).encode())
+                ts.append(t)
+                val = values[i]
+                if val is not None and fmt == 1:
+                    if t in (21, 23, 20):
+                        n = 0
+                        for b in bytes(val):
+                            n = (n << 8) | b
+                        if t == 21 and n >= 0x8000:
+                            n -= 0x10000
+                        elif t == 23 and n >= 0x80000000:
+                            n -= 0x100000000
+                        elif t == 20 and n >= 0x8000000000000000:
+                            n -= 0x10000000000000000
+                        val = str(n).encode()
+                    elif t == 16:
+                        val = b"t" if bytes(val) != b"\x00" else b"f"
+                    elif t == 25:
+                        val = bytes(val)
+                row.append(val)
+            self.queue.append(FakeRes(ns, ts, [row]))
+        elif low.startswith("insert") or low.startswith("update"):
+            self.queue.append(FakeRes([], [], [], status=pq.ExecStatus.COMMAND_OK,
+                                      cmdstat=b"INSERT 0 1", cmd_tuples=1))
+        elif low.startswith("prepare"):
+            self.queue.append(FakeRes([], [], [], status=pq.ExecStatus.COMMAND_OK,
+                                      cmdstat=b"PREPARE"))
+        else:
+            self.queue.append(FakeRes([], [], [], status=pq.ExecStatus.COMMAND_OK,
+                                      cmdstat=b"OK"))
+
+    def send_query(self, cmd):
+        text = cmd.decode("utf-8") if isinstance(cmd, bytes) else cmd
+        low = text.strip().lower()
+        if low.startswith("begin"):
+            self.transaction_status = pq.TransactionStatus.INTRANS
+            self.queue.append(FakeRes([], [], [], status=pq.ExecStatus.COMMAND_OK,
+                                      cmdstat=b"BEGIN"))
+        elif low.startswith("commit"):
+            self.transaction_status = pq.TransactionStatus.IDLE
+            self.queue.append(FakeRes([], [], [], status=pq.ExecStatus.COMMAND_OK,
+                                      cmdstat=b"COMMIT"))
+        elif low.startswith("rollback"):
+            self.transaction_status = pq.TransactionStatus.IDLE
+            self.queue.append(FakeRes([], [], [], status=pq.ExecStatus.COMMAND_OK,
+                                      cmdstat=b"ROLLBACK"))
+        elif low.startswith("select"):
+            self.queue.append(FakeRes([b"x"], [23], [[b"1"]]))
+        else:
+            self.queue.append(FakeRes([], [], [], status=pq.ExecStatus.COMMAND_OK,
+                                      cmdstat=b"OK"))
+
+    def send_query_params(self, cmd, param_values=None, param_types=None, param_formats=None,
+                          result_format=0):
+        self._enqueue(cmd, param_values or [], param_types, param_formats)
+
+    def send_prepare(self, name, cmd, param_types=None):
+        self.prepared[name] = (cmd, param_types)
+        self.queue.append(FakeRes([], [], [], status=pq.ExecStatus.COMMAND_OK,
+                                  cmdstat=b"PREPARE"))
+
+    def send_query_prepared(self, name, param_values=None, param_formats=None, result_format=0):
+        cmd, types = self.prepared.get(name, (b"select prepared", None))
+        self._enqueue(cmd, param_values or [], types, param_formats)
+
+    def flush(self):
+        return 0
+
+    def is_busy(self):
+        return 0
+
+    def consume_input(self):
+        return None
+
+    def notifies(self):
+        return None
+
+    def get_result(self):
+        if not self.queue:
+            return None
+        return self.queue.pop(0)
+
+    def finish(self):
+        self.status = pq.ConnStatus.BAD
+
+
+ASYNC_CONN_NAMES = """connect cursor execute commit rollback close transaction notifies cancel
+cancel_safe wait set_autocommit set_isolation_level set_read_only set_deferrable
+tpc_begin tpc_prepare tpc_commit tpc_rollback tpc_recover __aenter__ __aexit__""".split()
+ASYNC_CUR_NAMES = """execute executemany stream results set_result fetchone fetchmany fetchall
+scroll close row_factory copy __aenter__ __aexit__ __aiter__ __anext__""".split()
+print("async-iface",
+      [n for n in ASYNC_CONN_NAMES if not hasattr(AsyncConnection, n)],
+      [n for n in ASYNC_CUR_NAMES if not hasattr(AsyncCursor, n)],
+      [n for n in ("AsyncConnection", "AsyncCursor", "AsyncTransaction", "AsyncPipeline",
+                   "AsyncServerCursor", "AsyncCopy") if not hasattr(psycopg, n)],
+      AsyncConnection is impl.connection_async.AsyncConnection,
+      AsyncCursor is impl.cursor_async.AsyncCursor)
+
+
+async def _async_basic():
+    p = AsyncFakePgconn()
+    aconn = AsyncConnection(p)
+    acur = aconn.cursor()
+    out = [type(aconn).__name__, aconn.closed, aconn.autocommit, aconn.prepare_threshold,
+           type(aconn.lock).__name__]
+    try:
+        aconn.autocommit = True
+        out.append("no-error")
+    except Exception as ex:
+        out.append(type(ex).__name__)
+    r = await acur.execute("select %s::int4 as a", (42,))
+    out.append(r is acur)
+    out.append(await acur.fetchone())
+    out.append(await acur.fetchone())
+    await acur.execute("select %s::text as a", ("hi",))
+    out.append(await acur.fetchall())
+    await acur.execute("select %s::int4 as a", (7,))
+    rows_seen = []
+    async for rrow in acur:
+        rows_seen.append(rrow)
+    out.append(rows_seen)
+    async with aconn.cursor(row_factory=rows.dict_row) as dc:
+        await dc.execute("select %s::int4 as a", (3,))
+        out.append((await dc.fetchone(), dc.closed))
+    await acur.execute("insert into t values (%s)", (1,))
+    out.append(acur.rowcount)
+    # 假 PGconn 无真实 fd 就绪表：暂时关闭 pipeline，走 no-pipeline 分支
+    _orig_ap_supported = AsyncPipeline.is_supported
+    AsyncPipeline.is_supported = staticmethod(lambda: False)
+    try:
+        await acur.executemany("insert into t values (%s)", [(1,), (2,), (3,)])
+    finally:
+        AsyncPipeline.is_supported = staticmethod(_orig_ap_supported)
+    out.append(acur.rowcount)
+    out.append([x async for x in acur.stream("select %s::int4 as a", (12,))])
+    await aconn.commit()
+    async with aconn.transaction() as tx:
+        await aconn.execute("select %s::int4 as a", (1,))
+        out.append((p.transaction_status == pq.TransactionStatus.INTRANS, tx.status.name))
+    out.append(p.transaction_status == pq.TransactionStatus.IDLE)
+    try:
+        async with aconn.transaction():
+            await aconn.execute("select %s::int4 as a", (1,))
+            raise ValueError("boom")
+    except ValueError:
+        pass
+    out.append(p.transaction_status == pq.TransactionStatus.IDLE)
+    await aconn.rollback()
+    out.append(p.transaction_status == pq.TransactionStatus.IDLE)
+    await aconn.close()
+    out.append(aconn.closed)
+    return out
+
+
+print("async-conn", asyncio.run(_async_basic()))
+print("async-advanced", AsyncPipeline.is_supported() == (pq.version() >= 140000))
+
+# ---- 阶段 5 进阶离线：范围/多范围/复合/枚举/hstore、client/raw cursor、COPY 格式 --
+from psycopg import _copy_base
+from psycopg import ClientCursor, RawCursor, AsyncClientCursor, AsyncRawCursor
+from psycopg.types.range import Range, Int4Range, RangeInfo
+from psycopg.types.multirange import Multirange, Int4Multirange, MultirangeInfo
+from psycopg.types.composite import CompositeInfo, register_composite
+from psycopg.types.enum import EnumInfo, register_enum
+from psycopg.types.hstore import register_hstore
+from psycopg._typeinfo import TypeInfo
+from psycopg._queries import PostgresClientQuery, PostgresRawQuery
+
+r = Int4Range(1, 5, "[)")
+print("range", repr(r), str(r), r.lower, r.upper, r.bounds, r.isempty, r.lower_inc,
+      r.upper_inc, r.lower_inf, r.upper_inf, 3 in r, 5 in r,
+      r == Int4Range(1, 5, "[)"), Range(empty=True).isempty, str(Range(empty=True)))
+print("range-cmp", r < Int4Range(2, 5, "[)"), r <= Int4Range(1, 5, "[)"),
+      r > Int4Range(0, 1, "[)"), hash(r) == hash(Int4Range(1, 5, "[)")))
+txr = Transformer(None)
+print("range-dump", txr.dump_sequence([Int4Range(1, 5, "[)"), Range(empty=True)],
+                                      [PyFormat.TEXT, PyFormat.TEXT]),
+      tuple(int(o) for o in txr.types))
+txrb = Transformer(None)
+rawb = txrb.dump_sequence([Int4Range(1, 5, "[)")], [PyFormat.BINARY])
+tload = Transformer(None)
+loaded_r = tload.get_loader(int(txrb.types[0]), pq.Format.BINARY).load(rawb[0])
+print("range-load", tload.get_loader(3904, pq.Format.TEXT).load(b"[1,5)"),
+      loaded_r == Int4Range(1, 5, "[)"), type(loaded_r).__name__)
+
+mr = Int4Multirange([Int4Range(1, 5), Int4Range(10, 20)])
+print("multirange", repr(mr), str(mr), len(mr), mr[0], mr[1:2] == Int4Multirange([Int4Range(10, 20)]),
+      list(mr), mr == Int4Multirange([Int4Range(1, 5), Int4Range(10, 20)]),
+      bool(Multirange()), mr < Int4Multirange([Int4Range(2, 5)]))
+txm = Transformer(None)
+mraw = txm.dump_sequence([mr, Int4Multirange()], [PyFormat.TEXT, PyFormat.TEXT])
+print("multirange-dump", mraw, tuple(int(o) for o in txm.types))
+tmload = Transformer(None)
+print("multirange-load",
+      tmload.get_loader(4451, pq.Format.TEXT).load(b"{[1,5),[10,20)}") == mr,
+      tmload.get_loader(4451, pq.Format.TEXT).load(b"{}") == Multirange())
+txmb = Transformer(None)
+mrawb = txmb.dump_sequence([mr], [PyFormat.BINARY])
+mr_b = Transformer(None).get_loader(4451, pq.Format.BINARY).load(mrawb[0])
+print("multirange-bin", mr_b == mr, len(mr_b))
+
+
+class Pair:
+    def __init__(self, a, b):
+        self.a = a
+        self.b = b
+
+    def __repr__(self):
+        return f"Pair({self.a!r}, {self.b!r})"
+
+    def __eq__(self, other):
+        return isinstance(other, Pair) and self.a == other.a and self.b == other.b
+
+
+ad = adapt.AdaptersMap(psycopg.adapters)
+cctx = FakeCtx(ad)
+cinfo = CompositeInfo("pair", 49999, 0, field_names=["a", "b"], field_types=[23, 25])
+
+
+def pair_seq(obj, info):
+    return (obj.a, obj.b)
+
+
+register_composite(cinfo, cctx, factory=Pair, make_sequence=pair_seq)
+tc = Transformer(cctx)
+ctd = tc.dump_sequence([Pair(1, "x y")], [PyFormat.TEXT])
+print("composite-text", ctd, tuple(int(o) for o in tc.types),
+      tc.get_loader(49999, pq.Format.TEXT).load(b'(1,"x y")'))
+tcb = Transformer(cctx)
+cbraw = tcb.dump_sequence([Pair(1, "x y")], [PyFormat.BINARY])
+print("composite-bin", tcb.get_loader(49999, pq.Format.BINARY).load(cbraw[0]),
+      tcb.get_loader(49999, pq.Format.BINARY).load(cbraw[0]) == Pair(1, "x y"))
+tt = Transformer(None)
+print("tuple-record", tt.dump_sequence([(1, "a b")], [PyFormat.TEXT]),
+      tt.get_loader(2249, pq.Format.TEXT).load(b'(1,"a b")'))
+
+ad2 = adapt.AdaptersMap(psycopg.adapters)
+ectx = FakeCtx(ad2)
+einfo = EnumInfo("mood", 49998, 0, ["sad", "ok"])
+register_enum(einfo, ectx)
+Mood = einfo.enum
+te = Transformer(ectx)
+print("enum", Mood.__name__, [m.name for m in Mood],
+      te.dump_sequence([Mood["ok"]], [PyFormat.TEXT]),
+      te.dump_sequence([Mood["sad"]], [PyFormat.BINARY]),
+      te.get_loader(49998, pq.Format.TEXT).load(b"ok").name,
+      te.get_loader(49998, pq.Format.BINARY).load(b"sad").name)
+
+ad3 = adapt.AdaptersMap(psycopg.adapters)
+hctx = FakeCtx(ad3)
+register_hstore(TypeInfo("hstore", 49997, 0), hctx)
+th = Transformer(hctx)
+hval = {"a": "1", "b": None, "c": 'q"z\\w'}
+htext = th.dump_sequence([hval], [PyFormat.TEXT])
+hbin = th.dump_sequence([hval], [PyFormat.BINARY])
+print("hstore", htext,
+      th.get_loader(49997, pq.Format.TEXT).load(htext[0]) == hval,
+      th.get_loader(49997, pq.Format.BINARY).load(hbin[0]) == hval,
+      th.get_loader(49997, pq.Format.BINARY).load(b"\x00\x00\x00\x00"))
+
+client_cur = ClientCursor(Connection(pgc))
+raw_cur = RawCursor(Connection(pgc))
+print("client-cursor", client_cur.mogrify("select %s, %s", (1, "a'b")),
+      client_cur.mogrify("select %(x)s", {"x": "b"}),
+      client_cur._query_cls is PostgresClientQuery,
+      raw_cur._query_cls is PostgresRawQuery,
+      [issubclass(c, Cursor) for c in (ClientCursor, RawCursor)],
+      [issubclass(c, AsyncCursor) for c in (AsyncClientCursor, AsyncRawCursor)])
+
+txtx = Transformer(None)
+txtx.set_loader_types([23, 25, 25], pq.Format.TEXT)
+buf = bytearray()
+_copy_base.format_row_text([1, "a\tb", None], txtx, buf)
+print("copy-text", bytes(buf), _copy_base.parse_row_text(bytes(buf), txtx))
+bintx = Transformer(None)
+bintx.set_loader_types([21, 25, 25], pq.Format.BINARY)
+buf2 = bytearray()
+_copy_base.format_row_binary([1, "x", None], bintx, buf2)
+print("copy-bin", len(buf2), _copy_base.parse_row_binary(bytes(buf2), bintx))
 print("done")

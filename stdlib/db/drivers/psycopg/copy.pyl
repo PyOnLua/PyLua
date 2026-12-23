@@ -1,20 +1,22 @@
-# copy — COPY 协议对象（Phase 5 实现；阶段 3 提供占位：不支持）
-from . import errors as e
+# copy — COPY 子系统入口（上游 copy.py）
+from . import _copy, _copy_async
+
+AsyncCopy = _copy_async.AsyncCopy
+AsyncWriter = _copy_async.AsyncWriter
+AsyncLibpqWriter = _copy_async.AsyncLibpqWriter
+AsyncQueuedLibpqWriter = _copy_async.AsyncQueuedLibpqWriter
+
+Copy = _copy.Copy
+Writer = _copy.Writer
+LibpqWriter = _copy.LibpqWriter
+QueuedLibpqWriter = _copy.QueuedLibpqWriter
 
 
-class Writer:
-    """Base class for COPY writers (implemented in Phase 5)."""
+class FileWriter(Writer):
+    """A Writer to write copy data to a file-like object."""
 
+    def __init__(self, file):
+        self.file = file
 
-class Copy:
-    def __init__(self, *args, **kwargs):
-        raise e.NotSupportedError("COPY is not supported yet")
-
-
-class AsyncCopy:
-    def __init__(self, *args, **kwargs):
-        raise e.NotSupportedError("COPY is not supported yet")
-
-
-class AsyncWriter(Writer):
-    pass
+    def write(self, data):
+        self.file.write(data)

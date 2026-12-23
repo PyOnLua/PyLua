@@ -1,0 +1,155 @@
+# _copy — 同步 COPY 对象（上游 _copy.py）
+# 本仓差异：QueuedLibpqWriter 退化为 LibpqWriter 别名（不引入线程队列写手）。
+import logging
+
+from . import errors as e
+from . import pq
+from ._copy_base import FLUSH_THRESHOLD, MAX_BUFFER_SIZE, BaseCopy
+from .generators import copy_end, copy_to
+
+COPY_IN = pq.ExecStatus.COPY_IN
+COPY_OUT = pq.ExecStatus.COPY_OUT
+
+ACTIVE = pq.TransactionStatus.ACTIVE
+
+logger = logging.getLogger("psycopg")
+
+
+class Copy(BaseCopy):
+    """Manage a synchronous COPY operation."""
+
+    def __init__(self, cursor, *, binary=None, writer=None):
+        super().__init__(cursor, binary=binary)
+        if not writer:
+            writer = LibpqWriter(cursor)
+
+        self.writer = writer
+        self._write = writer.write
+
+    def __enter__(self):
+        self._enter()
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        self.finish(exc_val)
+
+    def __iter__(self):
+        """Implement block-by-block iteration on COPY TO."""
+        while True:
+            data = self.read()
+            if not data:
+                break
+            yield data
+
+    def read(self):
+        """Read an unparsed row after a COPY TO operation (empty when done)."""
+        return self.connection.wait(self._read_gen())
+
+    def rows(self):
+        """Iterate on the result of a COPY TO operation record by record."""
+        while True:
+            record = self.read_row()
+            if record is None:
+                break
+            yield record
+
+    def read_row(self):
+        """Read a parsed row of data after a COPY TO operation (None when done)."""
+        return self.connection.wait(self._read_row_gen())
+
+    def write(self, buffer):
+        """Write a block of data after a COPY FROM operation."""
+        data = self.formatter.write(buffer)
+        if data:
+            self._write(data)
+
+    def write_row(self, row):
+        """Write a record after a COPY FROM operation."""
+        data = self.formatter.write_row(row)
+        if data:
+            self._write(data)
+
+    def finish(self, exc):
+        """Terminate the copy operation and free the resources allocated."""
+        try:
+            if self._direction == COPY_IN:
+                if not exc:
+                    data = self.formatter.end()
+                    if data:
+                        self._write(data)
+                self.writer.finish(exc)
+                self._finished = True
+            else:
+                if not exc:
+                    return
+                if self._pgconn.transaction_status != ACTIVE:
+                    # The server has already finished to send copy data.
+                    return
+                # Throw a cancel to the server, then consume the rest of the copy
+                # data.
+                self.connection._try_cancel()
+                self.connection.wait(self._end_copy_out_gen())
+        except Exception as exc2:
+            if not exc:
+                raise
+            # Don't clobber the exception that terminated the copy.
+            logger.warning("error ignored terminating %r: %s", self, exc2)
+
+
+class Writer:
+    """A class to write copy data somewhere."""
+
+    def write(self, data):
+        """Write some data to destination."""
+        raise NotImplementedError
+
+    def finish(self, exc=None):
+        """Called when write operations are finished."""
+        pass
+
+
+class LibpqWriter(Writer):
+    """A Writer to write copy data to a Postgres database."""
+
+    def __init__(self, cursor, *, flush_threshold=FLUSH_THRESHOLD):
+        self.cursor = cursor
+        self.connection = cursor.connection
+        self.flush_threshold = flush_threshold
+        self._pgconn = self.connection.pgconn
+        self._unflushed = 0
+
+    def write(self, data):
+        if len(data) <= MAX_BUFFER_SIZE:
+            # Most used path: don't make a copy.
+            self._put(data)
+        else:
+            # Copy a buffer too large in chunks to avoid causing a memory
+            # error in the libpq (#255).
+            for i in range(0, len(data), MAX_BUFFER_SIZE):
+                self._put(data[i:i + MAX_BUFFER_SIZE])
+
+    def _put(self, data):
+        self._unflushed += len(data)
+        flush = self._unflushed >= self.flush_threshold
+        if flush:
+            self._unflushed = 0
+        self.connection.wait(copy_to(self._pgconn, data, flush=flush))
+
+    def finish(self, exc=None):
+        if exc:
+            msg = f"error from Python: {type(exc).__qualname__} - {exc}"
+            bmsg = msg.encode(self._pgconn._encoding, "replace")
+        else:
+            bmsg = None
+
+        try:
+            res = self.connection.wait(copy_end(self._pgconn, bmsg))
+        except e.QueryCanceled:
+            if not bmsg:
+                raise
+        else:
+            self.cursor._results = [res]
+
+
+# 不移植线程队列写手：退化为 LibpqWriter（README/设计文档已记录）
+QueuedLibpqWriter = LibpqWriter

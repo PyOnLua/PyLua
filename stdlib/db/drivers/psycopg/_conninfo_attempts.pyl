@@ -1,5 +1,5 @@
 # _conninfo_attempts — 把连接参数拆成多次尝试（上游 _conninfo_attempts.py）
-import socket
+# 注意：socket 延迟导入（仅解析主机名时用；embed/最小部署无 _socket.pil 也能 import psycopg）
 import logging
 from random import shuffle
 
@@ -44,6 +44,8 @@ def conninfo_attempts(params):
 
 def _resolve_hostnames(params):
     """Perform DNS lookup of the host and return a list of connection attempts."""
+    import socket
+
     host = get_param(params, "host")
     if not host or host.startswith("/") or host[1:2] == ":":
         # Local path, or no host to resolve

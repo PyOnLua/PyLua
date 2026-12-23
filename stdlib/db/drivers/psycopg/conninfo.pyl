@@ -1,11 +1,13 @@
 # conninfo — conninfo 连接串工具（上游 conninfo.py）
 import re
 
-from . import _conninfo_attempts, _conninfo_utils
+from . import _conninfo_attempts, _conninfo_attempts_async, _conninfo_utils
 from . import errors as e
 from . import pq
 
+# re-exports
 conninfo_attempts = _conninfo_attempts.conninfo_attempts
+conninfo_attempts_async = _conninfo_attempts_async.conninfo_attempts_async
 
 # Default timeout for a connection attempt.
 _DEFAULT_CONNECT_TIMEOUT = 130
@@ -51,6 +53,10 @@ def _parse_conninfo(conninfo):
     try:
         return pq.Conninfo.parse(conninfo.encode())
     except e.OperationalError as ex:
+        # 缺 libpq（原生层加载失败）时保留 OperationalError，便于与坏连接串区分；
+        # libpq 已加载而解析失败时按上游转成 ProgrammingError。
+        if pq.version() == 0:
+            raise
         raise e.ProgrammingError(str(ex)) from None
 
 

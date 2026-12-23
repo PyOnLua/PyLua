@@ -1,4 +1,7 @@
-# _acompat — 同步侧兼容件：本仓 VM 单线程协作，Lock 为空实现（保留 with 形状）
+# _acompat — 同步/异步兼容件（上游 _acompat.py）
+# 同步侧：本仓 VM 单线程协作，Lock 为空实现（保留 with 形状）；线程等待用 spawn/gather。
+# 异步侧：ALock 为 asyncio.Lock 同义实现（显式用 get_running_loop()，兼容
+# loop.run_until_complete 与 asyncio.run 两种驱动方式）。
 from . import errors as e
 
 
@@ -16,8 +19,56 @@ class Lock:
         pass
 
 
+class ALock:
+    """Async lock (same semantics as asyncio.Lock, bound to the running loop)."""
+
+    def __init__(self):
+        self._locked = False
+        self._waiters = []
+
+    def locked(self):
+        return self._locked
+
+    async def acquire(self):
+        import asyncio
+
+        if not self._locked:
+            self._locked = True
+            return True
+        loop = asyncio.get_running_loop()
+        fut = loop.create_future()
+        self._waiters.append(fut)
+        try:
+            await fut
+        except asyncio.CancelledError:
+            # release() 已把所有权交接给本 fut：取消也要把锁交出去
+            if getattr(fut, "_lock_granted", False):
+                self.release()
+            raise
+        return True
+
+    def release(self):
+        if not self._locked:
+            raise RuntimeError("Lock is not acquired.")
+        while self._waiters:
+            fut = self._waiters.pop(0)
+            if not fut.done():
+                fut._lock_granted = True
+                fut.set_result(True)  # 所有权直接交接，_locked 保持 True
+                return
+        self._locked = False
+
+    async def __aenter__(self):
+        await self.acquire()
+        return self
+
+    async def __aexit__(self, *exc):
+        self.release()
+        return False
+
+
 def spawn(f, args=(), name=None):
-    """Run f(*args) in a daemon thread (used by cancel_safe)."""
+    """Run f(*args) in a daemon thread."""
     try:
         from threading import Thread
     except Exception:
@@ -31,8 +82,29 @@ def spawn(f, args=(), name=None):
     return t
 
 
+def aspawn(f, args=(), name=None):
+    """Equivalent to asyncio.create_task(f(*args), name=name)."""
+    import asyncio
+
+    return asyncio.create_task(f(*args), name=name)
+
+
 def gather(*tasks, timeout=None):
     for t in tasks:
         if not t.is_alive():
             continue
         t.join(timeout)
+
+
+async def agather(*tasks, timeout=None):
+    """Await several tasks; swallow TimeoutError like upstream."""
+    import asyncio
+
+    wait = asyncio.gather(*tasks)
+    try:
+        if timeout is not None:
+            await asyncio.wait_for(asyncio.shield(wait), timeout=timeout)
+        else:
+            await wait
+    except asyncio.TimeoutError:
+        pass

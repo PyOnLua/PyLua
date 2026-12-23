@@ -1,0 +1,173 @@
+# _copy_async — 异步 COPY 对象（上游 _copy_async.py）
+# 本仓差异：异步迭代用显式迭代器类（避免 async generator 清理面）；线程队列写手
+# AsyncQueuedLibpqWriter 退化为 AsyncLibpqWriter 别名。
+import logging
+
+from . import errors as e
+from . import pq
+from ._copy_base import FLUSH_THRESHOLD, MAX_BUFFER_SIZE, BaseCopy
+from .generators import copy_end, copy_to
+
+COPY_IN = pq.ExecStatus.COPY_IN
+COPY_OUT = pq.ExecStatus.COPY_OUT
+
+ACTIVE = pq.TransactionStatus.ACTIVE
+
+logger = logging.getLogger("psycopg")
+
+
+class _AsyncCopyBlocks:
+    """Async iterator over copy data blocks (for `async with cur.copy() as cp`)."""
+
+    def __init__(self, copy):
+        self._copy = copy
+
+    def __aiter__(self):
+        return self
+
+    async def __anext__(self):
+        data = await self._copy.read()
+        if not data:
+            raise StopAsyncIteration
+        return data
+
+
+class _AsyncCopyRows:
+    """Async iterator over parsed copy rows."""
+
+    def __init__(self, copy):
+        self._copy = copy
+
+    def __aiter__(self):
+        return self
+
+    async def __anext__(self):
+        record = await self._copy.read_row()
+        if record is None:
+            raise StopAsyncIteration
+        return record
+
+
+class AsyncCopy(BaseCopy):
+    """Manage an asynchronous COPY operation."""
+
+    def __init__(self, cursor, *, binary=None, writer=None):
+        super().__init__(cursor, binary=binary)
+        if not writer:
+            writer = AsyncLibpqWriter(cursor)
+
+        self.writer = writer
+        self._write = writer.write
+
+    async def __aenter__(self):
+        self._enter()
+        return self
+
+    async def __aexit__(self, exc_type, exc_val, exc_tb):
+        await self.finish(exc_val)
+
+    def __aiter__(self):
+        """Implement block-by-block iteration on COPY TO."""
+        return _AsyncCopyBlocks(self)
+
+    async def read(self):
+        """Read an unparsed row after a COPY TO operation (empty when done)."""
+        return await self.connection.wait(self._read_gen())
+
+    def rows(self):
+        """Iterate on the result of a COPY TO operation record by record."""
+        return _AsyncCopyRows(self)
+
+    async def read_row(self):
+        """Read a parsed row of data after a COPY TO operation (None when done)."""
+        return await self.connection.wait(self._read_row_gen())
+
+    async def write(self, buffer):
+        """Write a block of data after a COPY FROM operation."""
+        data = self.formatter.write(buffer)
+        if data:
+            await self._write(data)
+
+    async def write_row(self, row):
+        """Write a record after a COPY FROM operation."""
+        data = self.formatter.write_row(row)
+        if data:
+            await self._write(data)
+
+    async def finish(self, exc):
+        """Terminate the copy operation and free the resources allocated."""
+        try:
+            if self._direction == COPY_IN:
+                if not exc:
+                    data = self.formatter.end()
+                    if data:
+                        await self._write(data)
+                await self.writer.finish(exc)
+                self._finished = True
+            else:
+                if not exc:
+                    return
+                if self._pgconn.transaction_status != ACTIVE:
+                    # The server has already finished to send copy data.
+                    return
+                await self.connection._try_cancel()
+                await self.connection.wait(self._end_copy_out_gen())
+        except Exception as exc2:
+            if not exc:
+                raise
+            logger.warning("error ignored terminating %r: %s", self, exc2)
+
+
+class AsyncWriter:
+    """A class to write copy data somewhere (async)."""
+
+    async def write(self, data):
+        """Write some data to destination."""
+        raise NotImplementedError
+
+    async def finish(self, exc=None):
+        """Called when write operations are finished."""
+        pass
+
+
+class AsyncLibpqWriter(AsyncWriter):
+    """An AsyncWriter to write copy data to a Postgres database."""
+
+    def __init__(self, cursor, *, flush_threshold=FLUSH_THRESHOLD):
+        self.cursor = cursor
+        self.connection = cursor.connection
+        self.flush_threshold = flush_threshold
+        self._pgconn = self.connection.pgconn
+        self._unflushed = 0
+
+    async def write(self, data):
+        if len(data) <= MAX_BUFFER_SIZE:
+            await self._put(data)
+        else:
+            for i in range(0, len(data), MAX_BUFFER_SIZE):
+                await self._put(data[i:i + MAX_BUFFER_SIZE])
+
+    async def _put(self, data):
+        self._unflushed += len(data)
+        flush = self._unflushed >= self.flush_threshold
+        if flush:
+            self._unflushed = 0
+        await self.connection.wait(copy_to(self._pgconn, data, flush=flush))
+
+    async def finish(self, exc=None):
+        if exc:
+            msg = f"error from Python: {type(exc).__qualname__} - {exc}"
+            bmsg = msg.encode(self._pgconn._encoding, "replace")
+        else:
+            bmsg = None
+
+        try:
+            res = await self.connection.wait(copy_end(self._pgconn, bmsg))
+        except e.QueryCanceled:
+            if not bmsg:
+                raise
+        else:
+            self.cursor._results = [res]
+
+
+AsyncQueuedLibpqWriter = AsyncLibpqWriter
