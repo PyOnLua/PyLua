@@ -840,12 +840,17 @@ static bool lazy_name_eq(Str *name, const char *s) {
 
 // 惰性原生模块注册：bootstrap 只建核心模块（sys/os 前端等按需经 import 触发），
 // 子线程 VM（每次 spawn 新建）与主 VM 启动都免去未用原生模块的构造开销。
+struct LazyNativeModEnt {
+    const char *mod;
+    void (*fn)(VM &);
+};
+struct LazyNativeFreezeGuard {
+    VM &vm;
+    explicit LazyNativeFreezeGuard(VM &v) : vm(v) { vm.gc.freeze++; }
+    ~LazyNativeFreezeGuard() { vm.gc.freeze--; }
+};
 bool rt_lazy_register_native_module(VM &vm, Str *name) {
-    struct Ent {
-        const char *mod;
-        void (*fn)(VM &);
-    };
-    static const Ent TABLE[] = {
+    static const LazyNativeModEnt TABLE[] = {
         {"_bisect", rt_register_perf_kernels},        {"_heapq", rt_register_perf_kernels},
         {"_struct", rt_register_perf_kernels},        {"_itertools", rt_register_itertools_kernels},
         {"_datetime", rt_register_datetime_kernel},   {"_re", rt_register_re},
@@ -858,14 +863,10 @@ bool rt_lazy_register_native_module(VM &vm, Str *name) {
         {"_time", stdlib_reg_time},                   {"math", stdlib_reg_math_random},
         {"_random", stdlib_reg_math_random},
     };
-    for (const Ent &e : TABLE)
+    for (const LazyNativeModEnt &e : TABLE)
         if (lazy_name_eq(name, e.mod)) {
             // 各原生注册函数按 bootstrap 冻结窗编写（构造窗内不得 GC/搬迁）：惰性注册同样在冻结下执行
-            struct FreezeGuard {
-                VM &vm;
-                explicit FreezeGuard(VM &v) : vm(v) { vm.gc.freeze++; }
-                ~FreezeGuard() { vm.gc.freeze--; }
-            } fg(vm);
+            LazyNativeFreezeGuard fg(vm);
             e.fn(vm);
             return true;
         }

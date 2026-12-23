@@ -89,6 +89,8 @@ TAG_STRUCT = {
     "T_ARRAY": "Array",  # 2026-11-28 批次3b：数据面 raw 字节（uint8_t* 非托管）——trav_none 同 ByteArray,
     "T_LRU": "LruCache",  # 2026-11-28 批次5B-B8：fn/map/槽位 key·val（gc_trav_lru）
     "T_SHARED": "SharedObj",  # thread_shared 轮：region 数据在 GC 堆外，句柄无 GC 子引用（trav_none）
+    "T_TIMEDELTA": "TimeDelta",  # datetime 原生值对象：__int128 标量（trav_none）
+    "T_DATETIME": "DateTime",    # datetime 原生值对象：tzinfo（gc_trav_datetime）
 }
 
 # 有意不 traverse 的 (结构体, 字段) → 理由。新增豁免必须写理由（复核用）。

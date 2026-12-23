@@ -1239,7 +1239,7 @@ int precall(VM &vm, uint32_t func_idx, uint32_t nargs, Handle<Dict> kw, uint32_t
                 iret = pyl_call(vm, init, co->vs.slots + func_idx + 1, nargs + 1);
             if (iret != VAL_NONE) {
                 // t 由 Root<Value> 钉住（非搬运），名称指针在 pyl_error 的 vsnprintf 阶段即被消费
-                pyl_error(vm, EXC_TYPE, "%s() should return None, not '%s'", t->name ? t->name->data : "?",
+                pyl_error(vm, EXC_TYPE, "%s() should return None, not '%s'", t->name ? t->name->data : "?", // nonmoving
                           pyl_type_name(vm, iret));
             }
         } else if ((nargs > 0 || (kw && kw->elive)) && !(t->vm_flags & TF_HAS_NEW)) {
