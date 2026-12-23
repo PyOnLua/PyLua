@@ -7,7 +7,9 @@
 #include <cstring>
 #include <errno.h>
 #include <filesystem>
+#include <mutex>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace fs = std::filesystem;
@@ -82,6 +84,13 @@ static void stdlib_roots(VM &vm, std::vector<std::string> &roots) {
     }
 }
 
+struct CachedStdPlc {
+    fs::file_time_type mtime{};
+    std::vector<uint8_t> bytes;
+};
+static std::mutex g_std_plc_mu;
+static std::unordered_map<std::string, CachedStdPlc> g_std_plc_cache;
+
 // 文件探测：各 root 下优先新鲜 <stem>.plc（mtime >= .pyl 或仅有 .plc）→ 反序列化，
 // 否则/失败回落 <stem>.pyl 编译（坏/陈旧 .plc 自愈）；命中时 *file = 命中路径（模块 __file__ 用）
 static Proto *probe_stdlib_file(VM &vm, const char *stem, const char *chunk, const char *modname, std::string *file) {
@@ -125,20 +134,44 @@ static Proto *probe_stdlib_file(VM &vm, const char *stem, const char *chunk, con
             ec.clear();
             bool have_plc = fs::is_regular_file(fs_path_of(r + "/" + plc_ent), ec);
             if (have_plc) {
-                bool fresh = true;
-                if (have_pyl) {
-                    std::error_code ec1, ec2;
-                    auto tp = fs::last_write_time(fs_path_of(r + "/" + plc_ent), ec1);
+                std::error_code ec1;
+                auto tp = fs::last_write_time(fs_path_of(r + "/" + plc_ent), ec1);
+                bool fresh = !ec1;
+                if (fresh && have_pyl) {
+                    std::error_code ec2;
                     auto ty = fs::last_write_time(fs_path_of(r + "/" + pyl_ent), ec2);
-                    fresh = !ec1 && !ec2 && tp >= ty;
+                    fresh = !ec2 && tp >= ty;
                 }
                 if (fresh) {
-                    uint32_t len = 0;
-                    char *buf = pyl_read_file(&vm, (r + "/" + plc_ent).c_str(), &len);
-                    if (buf) {
-                        Proto *p = load_buf(buf, len, false, plc_ent, r);
-                        if (p)
+                    const std::string full_plc = r + "/" + plc_ent;
+                    std::vector<uint8_t> cached_bytes;
+                    {
+                        std::lock_guard<std::mutex> lk(g_std_plc_mu);
+                        auto it = g_std_plc_cache.find(full_plc);
+                        if (it != g_std_plc_cache.end() && it->second.mtime == tp)
+                            cached_bytes = it->second.bytes;
+                    }
+                    if (!cached_bytes.empty()) {
+                        Proto *p = pyl_deserialize_buf(vm, cached_bytes.data(), (uint32_t)cached_bytes.size(),
+                                                       plc_ent.c_str());
+                        if (p) {
+                            p->module_name = pyl_str_c(vm, modname);
+                            gc_barrier(vm, (GCObject *)p, v_ptrv(p->module_name));
+                            if (file)
+                                *file = full_plc;
                             return p;
+                        }
+                    }
+                    uint32_t len = 0;
+                    char *buf = pyl_read_file(&vm, full_plc.c_str(), &len);
+                    if (buf) {
+                        std::vector<uint8_t> raw_copy((const uint8_t *)buf, (const uint8_t *)buf + len);
+                        Proto *p = load_buf(buf, len, false, plc_ent, r);
+                        if (p) {
+                            std::lock_guard<std::mutex> lk(g_std_plc_mu);
+                            g_std_plc_cache[full_plc] = CachedStdPlc{tp, std::move(raw_copy)};
+                            return p;
+                        }
                     }
                 }
             }

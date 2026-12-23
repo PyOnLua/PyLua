@@ -376,7 +376,7 @@ OldSpace::OldPage *OldSpace::alloc_small_page(uint32_t cid, bool is_raw) {
     try {
         pages_.push_back(pg);
     } catch (...) {
-        if (track_page_map_)
+        if (need_map)
             map_erase_page(pg->first_bucket, pg);
         alloc_->free(pg, sizeof(OldPage));
         pg = nullptr;
@@ -440,6 +440,7 @@ OldSpace::OldPage *OldSpace::alloc_large_page(size_t size) {
             pg = nullptr;
             return nullptr;
         }
+        pg->mapped = 1;
     }
     try {
         pages_.push_back(pg);
@@ -609,6 +610,8 @@ bool OldSpace::free_block(void *p, size_t size) noexcept {
         pg->next_free = free_page_head_;
         free_page_head_ = pg;
         erase_page_map(pg);
+    } else if (!pg->in_free_list) {
+        link_raw_list(pg);
     }
     return true;
 }

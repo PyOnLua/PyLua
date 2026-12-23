@@ -1450,6 +1450,7 @@ struct GC {
     size_t live_payload_last_major;
     size_t minor_threshold; // minor 触发线（Heap young_used 比较）
     size_t young_trigger;   // Immix 填充触发线
+    size_t young_fast_limit; // 回边快路径上界 = min(minor_threshold, young_trigger)
     size_t young_target;    // 配置目标预算
     size_t live_bytes_last_major;
     size_t old_limit_bytes; // 0=自动（max(8MiB, 2*live_old)）

@@ -326,8 +326,8 @@ static int run_suite(const char* dir) {
     }
     free(src);
     free(expect);
+    pyl_threads_shutdown(true);  // threads（v0.10）：先 join 未收尾线程再销毁主 VM，防跨堆/输出串扰
     vm_destroy(vm);
-    pyl_threads_shutdown(true);  // threads（v0.10）：join 未收尾线程，防输出串扰后续用例
     if (!cwd_ec) {  // 恢复用例前的 CWD（476 等 chdir 用例）
       std::error_code rec;
       fs::current_path(cwd0, rec);

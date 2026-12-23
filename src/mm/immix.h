@@ -40,6 +40,8 @@ enum : uint32_t {
     kBlockCollect = 1u << 4,    // 在本轮收集集合内
 };
 
+inline constexpr uint32_t kBlockMagic = 0x494D5842u; // "IMXB"
+
 struct ImmixBlock {
     ImmixBlock *all_next;  // 全部 Block 链
     ImmixBlock *list_next; // free / recyclable 链
@@ -77,7 +79,8 @@ class BlockArena {
     [[nodiscard]] uint32_t chunk_blocks() const noexcept { return static_cast<uint32_t>(chunk_bytes_ / kBlockBytes); }
     [[nodiscard]] size_t chunk_bytes() const noexcept { return chunk_bytes_; }
     // 回收整块全部为空闲 Block 的 Chunk（至少保留 1 个 Chunk）。
-    void reclaim_empty_chunks(ImmixBlock *&all_head, ImmixBlock *&free_head, uint32_t &total_blocks) noexcept;
+    void reclaim_empty_chunks(ImmixBlock *&all_head, ImmixBlock *&free_head, uint32_t &total_blocks,
+                              uint32_t &blocks_free) noexcept;
 
   private:
     struct Chunk {

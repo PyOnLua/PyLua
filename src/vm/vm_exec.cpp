@@ -4,7 +4,7 @@
 
 namespace pyl {
 
-static inline bool gc_backedge_due(VM &vm) {
+static PYL_MM_NOINLINE bool gc_backedge_due_slow(VM &vm) {
     // GreenThread 安全点抢占/预算/deadline tick（仅 green_mode 生效）：到期置 green_due，
     // 由回边/指令边界分支调用 pyl_green_preempt_take；预算与 deadline 在安全点抛 TimeoutError。
     if (__builtin_expect(vm.co && vm.co->green_mode, 0)) {
@@ -41,6 +41,29 @@ static inline bool gc_backedge_due(VM &vm) {
     if (g.major_trigger_bytes && (yu + old_real + g.payload_bytes) >= g.major_trigger_bytes)
         return true;
     return false;
+}
+
+static inline bool gc_backedge_due(VM &vm) {
+    if (__builtin_expect(vm.co && vm.co->green_mode, 0))
+        return gc_backedge_due_slow(vm);
+    GC &g = vm.gc;
+    if (__builtin_expect(g.heap ? g.heap->peek_interrupt() : mm::InterruptSource::peek(), 0))
+        return true;
+    if (__builtin_expect(g.freeze || g.user_pause || !g.heap, 0))
+        return false;
+    mm::Heap &h = *g.heap;
+    const size_t yu = h.young_used();
+    const size_t old_real = h.old_bytes();
+    if (__builtin_expect(!h.major_active() && !g.oom_pending && !g.stress && yu < g.young_fast_limit &&
+                             !h.can_drain_finalizers() && !vm.weak_pending_n && !g.old_limit_bytes &&
+                             (g.payload_bytes <= g.payload_trigger || !g.payload_trigger) &&
+                             (g.major_trigger_bytes ? (yu + old_real + g.payload_bytes < g.major_trigger_bytes)
+                                                    : (yu + old_real < 4u * 1024u * 1024u)) &&
+                             !(g.major_min_minors && g.minor_since_major >= g.major_min_minors),
+                         1)) {
+        return false;
+    }
+    return gc_backedge_due_slow(vm);
 }
 
 // ---- 指令名（反汇编用） ----
@@ -3048,12 +3071,37 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                     }
                     uint32_t fi = (uint32_t)(base - vm.co->vs.slots) + i_a(inst); // 相对→绝对
                     uint32_t nargs = (uint32_t)i_b(inst) - 1;
-                    if (nargs > 0 && i_k(inst) && vm.co->vs.slots[fi + 1] == VAL_NOSELF) {
+                    bool noself_skip = (nargs > 0 && i_k(inst) && vm.co->vs.slots[fi + 1] == VAL_NOSELF);
+                    Value callee = vm.co->vs.slots[fi];
+                    chk_def(vm, callee);
+                    if (v_is_ptr(callee) && !mon_c_events_active_fast(vm) && v_ptr(callee)->tt == T_NATIVE) {
+                        GCObject *co_ = v_ptr(callee);
+                        uint32_t arg_off = noself_skip ? 2 : 1;
+                        uint32_t eff_nargs = noself_skip ? (nargs - 1) : nargs;
+                        stack_grow(vm, vm.co, fi + nargs + 2 + 64);
+                        if (vm.co->vs.top < fi + nargs + 2)
+                            stack_raise_top(vm.co, fi + nargs + 2, fi + 1 + nargs);
+                        if (noself_skip)
+                            vm.co->vs.slots[fi + 1] = vm.co->vs.slots[fi]; // NativeFn 约定：slots[args_base - 1] == callee
+                        co_ = v_ptr(vm.co->vs.slots[fi]);
+                        uint32_t roots0 = vm.co->roots_n;
+                        Value r = pyl_native_fast_invoke(vm, (Native *)co_, fi + arg_off, (int)eff_nargs,
+                                                         Handle<Dict>());
+                        vm.co->roots_n = roots0;
+                        vm.co->vs.slots[fi] = r;
+                        if (vm.co->vs.top > vm.co->ci->frame_top)
+                            stack_shrink_top(vm.co, vm.co->ci->frame_top);
+                        gc_safepoint_blocked(vm);
+                        if (__builtin_expect(vm.co->green_mode && vm.co->green_due, 0)) {
+                            if (pyl_green_preempt_take(vm, pc, ci))
+                                return ExecOutcome{VAL_NONE, 1};
+                        }
+                        VM_BREAK();
+                    }
+                    if (noself_skip) {
                         memmove(vm.co->vs.slots + fi + 1, vm.co->vs.slots + fi + 2, (size_t)(nargs - 1) * sizeof(Value));
                         nargs -= 1;
                     }
-                    Value callee = vm.co->vs.slots[fi];
-                    chk_def(vm, callee);
                     if (v_is_ptr(callee) && !mon_c_events_active_fast(vm)) {
                         GCObject *co_ = v_ptr(callee);
                         if (co_->tt == T_FUNCTION) {
@@ -3191,6 +3239,92 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                                     vm.co->vs.slots[fi] = b->func;
                                     uint32_t roots0 = vm.co->roots_n;
                                     Value r = pyl_native_fast_invoke(vm, (Native *)f2, fi + 1, (int)nargs + 1,
+                                                                     Handle<Dict>());
+                                    vm.co->roots_n = roots0;
+                                    vm.co->vs.slots[fi] = r;
+                                    if (vm.co->vs.top > vm.co->ci->frame_top)
+                                        stack_shrink_top(vm.co, vm.co->ci->frame_top);
+                                    gc_safepoint_blocked(vm);
+                                    if (__builtin_expect(vm.co->green_mode && vm.co->green_due, 0)) {
+                                        if (pyl_green_preempt_take(vm, pc, ci))
+                                            return ExecOutcome{VAL_NONE, 1};
+                                    }
+                                    VM_BREAK();
+                                }
+                            }
+                        } else if (co_->tt == T_PARTIAL && !vm.mon_any) {
+                            Partial *pt = (Partial *)co_;
+                            if (pt->kw == VAL_NONE && v_is_ptr(pt->fn)) {
+                                GCObject *f2 = v_ptr(pt->fn);
+                                uint32_t nbound = (v_is_ptr(pt->args) && v_ptr(pt->args)->tt == T_TUPLE)
+                                                      ? ((Tuple *)v_ptr(pt->args))->len
+                                                      : 0;
+                                uint32_t total = nargs + nbound;
+                                if (f2->tt == T_FUNCTION && !(((Function *)f2)->p->flags & PF_GENERATOR)) {
+                                    Function *fn2 = (Function *)f2;
+                                    Proto *p2 = fn2->p;
+                                    Coroutine *co2 = vm.co;
+                                    if (total == p2->numparams && !p2->is_vararg && !p2->has_kwargs &&
+                                        p2->nkwonly == 0 && co2->active_frames < PYL_MAX_FRAME_DEPTH &&
+                                        fi + 1 + nbound + p2->maxstack <= co2->vs.size) {
+                                        if (nbound) {
+                                            if (nargs)
+                                                memmove(co2->vs.slots + fi + 1 + nbound, co2->vs.slots + fi + 1,
+                                                        nargs * sizeof(Value));
+                                            Tuple *t = (Tuple *)v_ptr(pt->args);
+                                            for (uint32_t i = 0; i < nbound; i++)
+                                                co2->vs.slots[fi + 1 + i] = t->items[i];
+                                        }
+                                        co2->vs.slots[fi] = pt->fn;
+                                        Frame *nci = frame_stack_push(vm, co2->fs);
+                                        nci->func = co2->vs.slots + fi;
+                                        nci->base = co2->vs.slots + fi + 1;
+                                        nci->func_slot = fi;
+                                        nci->base_slot = fi + 1;
+                                        nci->proto = p2;
+                                        nci->saved_pc = p2->code;
+                                        nci->next = nullptr;
+                                        nci->prev = co2->ci;
+                                        co2->ci->next = nci;
+                                        co2->ci = nci;
+                                        co2->active_frames++;
+                                        nci->frame_top = fi + 1 + p2->maxstack;
+                                        nci->entry_top = co2->vs.top;
+                                        {
+                                            uint64_t dbg0 = 0;
+                                            memcpy(&nci->last_line, &dbg0, sizeof dbg0);
+                                        }
+                                        nci->init_self = VAL_NONE;
+                                        for (uint32_t i = fi + 1 + total; i < nci->frame_top; i++)
+                                            co2->vs.slots[i] = VAL_UNDEF;
+                                        if (nci->frame_top > co2->vs.top) {
+                                            co2->vs.top = nci->frame_top;
+                                            if (nci->frame_top > co2->vs.dead_wm)
+                                                co2->vs.dead_wm = nci->frame_top;
+                                        }
+                                        ci = nci;
+                                        base = nci->base;
+                                        proto = p2;
+                                        pc = p2->code;
+                                        DISPATCH_NEXT();
+                                    }
+                                } else if (f2->tt == T_NATIVE) {
+                                    stack_grow(vm, vm.co, fi + total + 2 + 64);
+                                    if (vm.co->vs.top < fi + total + 2)
+                                        stack_raise_top(vm.co, fi + total + 2, fi + 1 + nargs);
+                                    pt = (Partial *)v_ptr(vm.co->vs.slots[fi]);
+                                    f2 = v_ptr(pt->fn);
+                                    if (nbound) {
+                                        if (nargs)
+                                            memmove(vm.co->vs.slots + fi + 1 + nbound, vm.co->vs.slots + fi + 1,
+                                                    nargs * sizeof(Value));
+                                        Tuple *t = (Tuple *)v_ptr(pt->args);
+                                        for (uint32_t i = 0; i < nbound; i++)
+                                            vm.co->vs.slots[fi + 1 + i] = t->items[i];
+                                    }
+                                    vm.co->vs.slots[fi] = pt->fn;
+                                    uint32_t roots0 = vm.co->roots_n;
+                                    Value r = pyl_native_fast_invoke(vm, (Native *)f2, fi + 1, (int)total,
                                                                      Handle<Dict>());
                                     vm.co->roots_n = roots0;
                                     vm.co->vs.slots[fi] = r;

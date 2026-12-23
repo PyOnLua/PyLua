@@ -84,18 +84,41 @@ uint32_t utf8_decode(const char *p, const char *end, uint32_t *adv) { return pyl
 static uint32_t str_cplen_slow(Str *s) {
     if (s->h.marked & GC_ASCII)
         return s->len; // 建串时已判位：全 ASCII → 字节数==码点数
-    // ASCII 快路径：无高位字节时字节数即码点数（常见热点）
+    // ASCII 快路径：8 字节 SWAR 并行检测高位字节（常见热点）
     uint32_t n = s->len;
     const char *p = s->data;
-    for (uint32_t i = 0; i < n; i++)
+    uint32_t i = 0;
+    while (i + 8 <= n) {
+        uint64_t w;
+        memcpy(&w, p + i, 8);
+        if (w & 0x8080808080808080ull)
+            goto slow;
+        i += 8;
+    }
+    for (; i < n; i++)
         if ((unsigned char)p[i] >= 0x80)
             goto slow;
     return n;
 slow:
     {
-        uint32_t cnt = 0;
-        const char *q = s->data, *e = s->data + s->len;
+        uint32_t cnt = i;
+        const char *q = s->data + i, *e = s->data + n;
         while (q < e) {
+            if ((unsigned char)*q < 0x80) {
+                while (q + 8 <= e) {
+                    uint64_t w;
+                    memcpy(&w, q, 8);
+                    if (w & 0x8080808080808080ull)
+                        break;
+                    q += 8;
+                    cnt += 8;
+                }
+                while (q < e && (unsigned char)*q < 0x80) {
+                    q++;
+                    cnt++;
+                }
+                continue;
+            }
             uint32_t adv;
             utf8_decode(q, e, &adv);
             q += adv;

@@ -1933,6 +1933,9 @@ void gc_update_thresholds(VM &vm) {
     g.young_trigger = hs.young_capacity ? (hs.young_capacity * (g.young_fill_pct ? g.young_fill_pct : 90u)) / 100u : 0;
     if (g.young_trigger < g.minor_threshold)
         g.young_trigger = g.minor_threshold;
+    g.young_fast_limit = g.minor_threshold;
+    if (g.young_trigger && g.young_trigger < g.young_fast_limit)
+        g.young_fast_limit = g.young_trigger;
     // payload 触发线（旧口径）：以外置载荷当前量为基（+pct%），随每次阈值重算滚动；
     // 固定 1 MiB 会让大载荷程序每个安全点都判定到期。
     {

@@ -1,6 +1,10 @@
 #include "immix.h"
 
 #include <cstring>
+#ifdef PYLUA_APICHECK
+#include <cstdio>
+#include <cstdlib>
+#endif
 
 #include "gc.h"
 #include "old_space.h"
@@ -105,7 +109,8 @@ uint8_t *BlockArena::new_chunk(size_t want_bytes) {
     return base;
 }
 
-void BlockArena::reclaim_empty_chunks(ImmixBlock *&all_head, ImmixBlock *&free_head, uint32_t &total_blocks) noexcept {
+void BlockArena::reclaim_empty_chunks(ImmixBlock *&all_head, ImmixBlock *&free_head, uint32_t &total_blocks,
+                                      uint32_t &blocks_free) noexcept {
     if (!alloc_ || !chunks_ || !chunks_->next)
         return;
     auto chunk_all_free = [](const Chunk *c) noexcept -> bool {
@@ -173,6 +178,12 @@ void BlockArena::reclaim_empty_chunks(ImmixBlock *&all_head, ImmixBlock *&free_h
             reclaim_list = c->next;
             const uint32_t nb = static_cast<uint32_t>(c->bytes / kBlockBytes);
             total_blocks = (total_blocks >= nb) ? (total_blocks - nb) : 0;
+            blocks_free = (blocks_free >= nb) ? (blocks_free - nb) : 0;
+#ifdef PYLUA_APICHECK
+            for (size_t off = 0; off < c->bytes; off += kBlockBytes) {
+                std::memset(c->base + off, 0xDD, sizeof(ImmixBlock));
+            }
+#endif
             alloc_->free(c->raw, c->bytes + kBlockBytes);
             alloc_->free(c, sizeof(Chunk));
         }
@@ -285,6 +296,7 @@ void ImmixSpace::block_init(ImmixBlock *b, uint32_t index) noexcept {
     b->cursor = static_cast<uint32_t>(kFirstObjectOffset);
     b->limit = static_cast<uint32_t>(kBlockBytes);
     b->search_line = static_cast<uint32_t>(kFirstUsableLine);
+    b->reserved = kBlockMagic;
     for (size_t i = 0; i < kFirstUsableLine; ++i)
         b->line_mark[i] = kLineLive;
 }
@@ -297,6 +309,7 @@ void ImmixSpace::block_reset_free(ImmixBlock *b) noexcept {
     b->cursor = static_cast<uint32_t>(kFirstObjectOffset);
     b->limit = static_cast<uint32_t>(kBlockBytes);
     b->search_line = static_cast<uint32_t>(kFirstUsableLine);
+    b->reserved = kBlockMagic;
 }
 
 void ImmixSpace::block_set_alloc_bit(ImmixBlock *b, uint32_t offset) noexcept {
@@ -757,7 +770,19 @@ void ImmixSpace::begin_collection() {
     recyclable_head_ = nullptr;
     evac_free_head_ = nullptr;
 
+#ifdef PYLUA_APICHECK
+    ImmixBlock *prev_b = nullptr;
+#endif
     for (ImmixBlock *b = all_head_; b; b = b->all_next) {
+#ifdef PYLUA_APICHECK
+        if (!addr_is_aligned(b, kBlockBytes) || !arena_.owns(b) || b->reserved != kBlockMagic) {
+            std::fprintf(stderr,
+                         "[pyl::mm] FATAL: corrupt ImmixBlock in begin_collection: b=%p prev=%p reserved=0x%x flags=0x%x\n",
+                         (const void *)b, (const void *)prev_b, b ? b->reserved : 0u, b ? b->flags : 0u);
+            std::abort();
+        }
+        prev_b = b;
+#endif
         if (b->flags & kBlockFree) {
             const uint32_t old = b->flags;
             b->flags = kBlockFree | kBlockCollect;
@@ -793,7 +818,19 @@ void ImmixSpace::sweep(Heap &heap) {
     const TypeDescriptor *types = heap.type_table();
     evac_free_head_ = nullptr;
 
+#ifdef PYLUA_APICHECK
+    ImmixBlock *prev_b = nullptr;
+#endif
     for (ImmixBlock *b = all_head_; b; b = b->all_next) {
+#ifdef PYLUA_APICHECK
+        if (!addr_is_aligned(b, kBlockBytes) || !arena_.owns(b) || b->reserved != kBlockMagic) {
+            std::fprintf(stderr,
+                         "[pyl::mm] FATAL: corrupt ImmixBlock in sweep: b=%p prev=%p reserved=0x%x flags=0x%x\n",
+                         (const void *)b, (const void *)prev_b, b ? b->reserved : 0u, b ? b->flags : 0u);
+            std::abort();
+        }
+        prev_b = b;
+#endif
         if (b->flags & kBlockFree) {
             push_free(b);
             continue;
@@ -914,7 +951,7 @@ void ImmixSpace::sweep(Heap &heap) {
             }
         }
     }
-    arena_.reclaim_empty_chunks(all_head_, free_head_, block_count_);
+    arena_.reclaim_empty_chunks(all_head_, free_head_, block_count_, blocks_free_);
 }
 
 void ImmixSpace::finish_collection() {
@@ -923,7 +960,19 @@ void ImmixSpace::finish_collection() {
     evac_current_ = nullptr;
     evac_free_head_ = nullptr;
     collecting_ = false;
+#ifdef PYLUA_APICHECK
+    ImmixBlock *prev_b = nullptr;
+#endif
     for (ImmixBlock *b = all_head_; b; b = b->all_next) {
+#ifdef PYLUA_APICHECK
+        if (!addr_is_aligned(b, kBlockBytes) || !arena_.owns(b) || b->reserved != kBlockMagic) {
+            std::fprintf(stderr,
+                         "[pyl::mm] FATAL: corrupt ImmixBlock in finish_collection: b=%p prev=%p reserved=0x%x flags=0x%x\n",
+                         (const void *)b, (const void *)prev_b, b ? b->reserved : 0u, b ? b->flags : 0u);
+            std::abort();
+        }
+        prev_b = b;
+#endif
         const uint32_t old = b->flags;
         b->flags &= ~kBlockCollect;
         update_block_class(b, old);
