@@ -1994,6 +1994,7 @@ void pyl_jit_free_proto(VM &vm, Proto *p) {
     if (pj->code)
         free_exec(pj->code, pj->code_size);
     vm.alloc_fn(vm.alloc_ud, pj, 0, 0);
+    pj = nullptr;
     p->jit_data = nullptr;
 }
 
