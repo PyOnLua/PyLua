@@ -4,6 +4,8 @@ from _collections import _count_elements  # 批次5E-#2：原生计数内核（C
 abc = _collections_abc
 sys.modules['collections.abc'] = _collections_abc  # collections.abc 是 _collections_abc 的别名（CPython 3.15 同）
 
+_MISS = object()
+
 class Counter:
     def __init__(self, it=None, **kwds):
         self._d = {}
@@ -145,15 +147,20 @@ class defaultdict:
         if mapping is not None:
             self.update(mapping)
     def __getitem__(self, k):
-        if k not in self._d:
-            missing = getattr(type(self), '__missing__', None)
-            if missing is not None:
-                # CPython：子类 __missing__ 优先于 default_factory，且不自动插入。
-                return missing(self, k)
-            if self.default_factory is None:
-                raise KeyError(k)
-            self._d[k] = self.default_factory()
-        return self._d[k]
+        d = self._d
+        v = d.get(k, _MISS)
+        if v is not _MISS:
+            return v
+        missing = getattr(type(self), '__missing__', None)
+        if missing is not None:
+            # CPython：子类 __missing__ 优先于 default_factory，且不自动插入。
+            return missing(self, k)
+        f = self.default_factory
+        if f is None:
+            raise KeyError(k)
+        v = f()
+        d[k] = v
+        return v
     def __setitem__(self, k, v):
         self._d[k] = v
     def __len__(self):
@@ -228,16 +235,22 @@ class deque:
             self._q = self._q[self._h:]
             self._h = 0
     def append(self, x):
-        if self.maxlen is not None and self.maxlen == 0:
-            return  # maxlen=0：丢弃所有入队元素
-        if self.maxlen is not None and len(self) >= self.maxlen:
-            self.popleft()
+        ml = self.maxlen
+        if ml is not None:
+            if ml == 0:
+                return  # maxlen=0：丢弃所有入队元素
+            q = self._q
+            if len(q) - self._h >= ml:
+                self.popleft()
         self._q.append(x)
     def appendleft(self, x):
-        if self.maxlen is not None and self.maxlen == 0:
-            return
-        if self.maxlen is not None and len(self) >= self.maxlen:
-            self.pop()
+        ml = self.maxlen
+        if ml is not None:
+            if ml == 0:
+                return
+            q = self._q
+            if len(q) - self._h >= ml:
+                self.pop()
         if self._h == 0:
             k = len(self._q) // 2
             if k < 8:
@@ -247,16 +260,25 @@ class deque:
         self._h = self._h - 1
         self._q[self._h] = x
     def pop(self):
-        if self._h >= len(self._q):
+        q = self._q
+        if self._h >= len(q):
             raise IndexError('pop from an empty deque')
-        return self._q.pop()
+        return q.pop()
     def popleft(self):
-        if self._h >= len(self._q):
+        q = self._q
+        h = self._h
+        if h >= len(q):
             raise IndexError('pop from an empty deque')
-        v = self._q[self._h]
-        self._h = self._h + 1
-        if self._h * 2 >= len(self._q):
-            self._live()
+        v = q[h]
+        h = h + 1
+        if h == len(q):
+            self._q = []
+            self._h = 0
+        elif h * 2 >= len(q):
+            self._q = q[h:]
+            self._h = 0
+        else:
+            self._h = h
         return v
     def extend(self, it):
         if self.maxlen is None:
@@ -408,7 +430,7 @@ def namedtuple(name, fields, *, rename=False, defaults=None, module=None):
         return out
 
     def __init__(self, *vals, **kw):
-        _gather(vals, kw)  # 校验参数；字段值存于 tuple 载荷
+        pass  # 校验与字段落位在 __new__；这里避免二次 _gather
     def __setattr__(self, name, value):
         cls = type(self)
         if name in cls._fields or cls.__dict__.get('_namedtuple_strict', False):
@@ -455,14 +477,48 @@ def namedtuple(name, fields, *, rename=False, defaults=None, module=None):
     def __new__(_cls, *args, **kwargs):
         # Python 函数形态的 __new__（CPython namedtuple 的 __new__ 同样是脚本函数）——typing 的
         # _make_nmtuple 要在 `nm_tpl.__new__.__annotate__` 上挂字段注解，内建 __new__ 不支持设属性。
-        # tuple 子类：载荷 = 位置/关键字/defaults 合并后的完整字段值（旧版只装 args → 关键字与缺省值丢失）
-        return tuple.__new__(_cls, tuple(_gather(args, kwargs)))
+        # tuple 子类：载荷 = 位置/关键字/defaults 合并后的完整字段值；字段名同时写入实例属性，
+        # 读字段走普通属性快路径（免 property 回调）。
+        if not kwargs and len(args) == len(fl):
+            vals = args
+        else:
+            vals = tuple(_gather(args, kwargs))
+        obj = tuple.__new__(_cls, vals)
+        for i in range(len(fl)):
+            object.__setattr__(obj, fl[i], vals[i])
+        return obj
     def __getnewargs__(self):
         return tuple(self)
     field_defaults = {}
     for i in range(len(fl) - ndef, len(fl)):
         field_defaults[fl[i]] = defaults[i - (len(fl) - ndef)]
-    ns = {'__init__': __init__, '__new__': __new__, '__repr__': __repr__, '__eq__': __eq__,
+    # 生成定参 __new__：位置/关键字/defaults 由函数签名直接处理，字段同时写实例属性
+    _gen_ns = {'__pyl_tnew': tuple.__new__, '__pyl_setattr': object.__setattr__}
+    _params = []
+    for i in range(len(fl)):
+        f = fl[i]
+        if i >= len(fl) - ndef:
+            j = i - (len(fl) - ndef)
+            key = '__pyl_def_%d' % j
+            _gen_ns[key] = defaults[j]
+            _params.append(f + '=' + key)
+        else:
+            _params.append(f)
+    _sig = '_cls' + (', ' + ', '.join(_params) if _params else '')
+    if len(fl) == 0:
+        _tup = '()'
+    elif len(fl) == 1:
+        _tup = '(' + fl[0] + ',)'
+    else:
+        _tup = '(' + ', '.join(fl) + ')'
+    _src = 'def __new__(' + _sig + '):\n'
+    _src = _src + '    __pyl_obj = __pyl_tnew(_cls, ' + _tup + ')\n'
+    for f in fl:
+        _src = _src + '    __pyl_setattr(__pyl_obj, ' + repr(f) + ', ' + f + ')\n'
+    _src = _src + '    return __pyl_obj\n'
+    exec(_src, _gen_ns)
+    __new__ = _gen_ns['__new__']
+    ns = {'__new__': __new__, '__repr__': __repr__, '__eq__': __eq__,
           '__hash__': tuple.__hash__, '__setattr__': __setattr__, '__delattr__': __delattr__,
           '__slots__': (), '_namedtuple_strict': True,
           '_fields': tuple(fl), '_asdict': _asdict,
@@ -473,8 +529,6 @@ def namedtuple(name, fields, *, rename=False, defaults=None, module=None):
           '_replace': _replace,
           '__replace__': _replace,
           '_make': classmethod(lambda cls, it: cls(*list(it)))}
-    for _i, _f in enumerate(fl):
-        ns[_f] = property((lambda idx: (lambda self: tuple.__getitem__(self, idx)))(_i))
     if module is not None:
         ns['__module__'] = module
     return __create_class__(name, (tuple,), ns)

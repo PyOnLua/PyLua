@@ -1,0 +1,57 @@
+# 892_collections_fastpath — deque / defaultdict / namedtuple 快速路径回归
+from collections import deque, defaultdict, namedtuple
+
+d = deque()
+print('dq0', len(d), list(d))
+d.append(1)
+d.append(2)
+d.appendleft(0)
+print('dq1', list(d), d[0], d[-1], len(d))
+print('dq2', d.pop(), d.popleft(), list(d))
+d.extend([3, 4])
+d.extendleft([5, 6])
+print('dq3', list(d))
+d.rotate(2)
+print('dq4', list(d))
+d.rotate(-1)
+print('dq5', list(d))
+d[0] = 9
+print('dq6', list(d), d.count(9), d.index(9))
+d.remove(9)
+print('dq7', list(d))
+dm = deque([1, 2, 3, 4], maxlen=3)
+print('dqmax', list(dm), dm.maxlen)
+dm.appendleft(0)
+print('dqmax2', list(dm))
+dm.append(9)
+print('dqmax3', list(dm))
+try:
+    deque().popleft()
+except IndexError:
+    print('dqerr', 'IndexError')
+
+dd = defaultdict(list)
+dd['a'].append(1)
+dd['a'].append(2)
+dd['b']
+print('dd', list(dd.items()), dd.default_factory is list, len(dd), 'a' in dd, 'c' in dd)
+dd2 = defaultdict(int, {'x': 5})
+print('dd2', dd2['x'], dd2['y'], dd2.get('z', 7))
+
+P = namedtuple('P', 'x y z', defaults=[3])
+p = P(1, 2)
+q = P(1, 2, 3)
+r = P(x=1, y=2, z=3)
+print('nt', p, q, r, p == q, p == r, hash(p) == hash((1, 2, 3)))
+print('nt2', p.x, p.y, p.z, p[0], p[-1], tuple(p), len(p))
+print('nt3', P._fields, P._field_defaults, P.__match_args__, p._asdict())
+print('nt4', p._replace(y=8), P._make([4, 5, 6]), p.__getnewargs__())
+try:
+    p.x = 9
+except AttributeError:
+    print('nt-immut', 'AttributeError')
+try:
+    P(1)
+except TypeError:
+    print('nt-missing', 'TypeError')
+print('892 ok')

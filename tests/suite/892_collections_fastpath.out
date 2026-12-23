@@ -1,0 +1,21 @@
+dq0 0 []
+dq1 [0, 1, 2] 0 2 3
+dq2 2 0 [1]
+dq3 [6, 5, 1, 3, 4]
+dq4 [3, 4, 6, 5, 1]
+dq5 [4, 6, 5, 1, 3]
+dq6 [9, 6, 5, 1, 3] 1 0
+dq7 [6, 5, 1, 3]
+dqmax [2, 3, 4] 3
+dqmax2 [0, 2, 3]
+dqmax3 [2, 3, 9]
+dqerr IndexError
+dd [('a', [1, 2]), ('b', [])] True 2 True False
+dd2 5 0 7
+nt P(x=1, y=2, z=3) P(x=1, y=2, z=3) P(x=1, y=2, z=3) True True True
+nt2 1 2 3 1 3 (1, 2, 3) 3
+nt3 ('x', 'y', 'z') {'z': 3} ('x', 'y', 'z') {'x': 1, 'y': 2, 'z': 3}
+nt4 P(x=1, y=8, z=3) P(x=4, y=5, z=6) (1, 2, 3)
+nt-immut AttributeError
+nt-missing TypeError
+892 ok
