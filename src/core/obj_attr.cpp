@@ -728,7 +728,23 @@ static int descr_instance_get(VM &vm, Value obj, Str *name, Value cv, Value *out
         return 0; // 不可达（pyl_throw 不返回），仅为编译器的返回路径完整性
     };
     if (dk & (TF_HAS_SET | TF_HAS_DELETE)) { // 数据描述符
-        if (!(dk & TF_HAS_GET)) {            // 只有 __set__/__delete__：返回描述符对象本身（同文档口径）
+        if (v_is_ptr(pcv.get()) && v_ptr(pcv.get())->tt == T_WRAPPER) {
+            Wrapper *w = (Wrapper *)v_ptr(pcv.get());
+            if (w->kind == W_PROPERTY && w->a != VAL_NONE) { // 原生 property 直调 getter（免 __get__ 分派）
+                Root<Value> pget(vm, w->a);
+                Value self = pobj.get();
+                Value r;
+                int rc = pyl_pcall(vm, pget.get(), &self, 1, &r);
+                if (rc == 0) {
+                    *out = r;
+                    return 1;
+                }
+                if (!exc_is(vm, r, EXC_ATTRIBUTE))
+                    pyl_throw(vm, r);
+                return attr_fallback(&r, out);
+            }
+        }
+        if (!(dk & TF_HAS_GET)) { // 只有 __set__/__delete__：返回描述符对象本身（同文档口径）
             *out = pcv.get();
             return 1;
         }
@@ -745,6 +761,18 @@ static int descr_instance_get(VM &vm, Value obj, Str *name, Value cv, Value *out
     if (inst_attr_get(vm, ::pyl::root_arg(vm, IN()), NAME(), &iv)) { // 非数据描述符：实例字典优先
         *out = iv;
         return 1;
+    }
+    if (v_is_ptr(pcv.get()) && v_ptr(pcv.get())->tt == T_WRAPPER) {
+        Wrapper *w = (Wrapper *)v_ptr(pcv.get());
+        if (w->kind == W_STATICMETHOD) {
+            *out = w->a;
+            return 1;
+        }
+        if (w->kind == W_CLASSMETHOD) {
+            Root<Value> pfn(vm, w->a);
+            *out = bind_method(vm, v_ptrv(IN()->type), pfn.get());
+            return 1;
+        }
     }
     Value exc;
     int rc = descr_get_call(vm, pcv.get(), pobj.get(), v_ptrv(IN()->type), out, &exc);
@@ -769,6 +797,28 @@ static bool descr_class_get(VM &vm, Value cv, Value obj, Value objtype, Value *o
     if (!(dk & TF_HAS_GET)) { // 数据描述符无 __get__：类访问返回描述符对象本身
         *out = pcv.get();
         return true;
+    }
+    if (v_is_ptr(pcv.get()) && v_ptr(pcv.get())->tt == T_WRAPPER) {
+        Wrapper *w = (Wrapper *)v_ptr(pcv.get());
+        if (w->kind == W_STATICMETHOD) {
+            *out = w->a;
+            return true;
+        }
+        if (w->kind == W_CLASSMETHOD) {
+            Value owner = objtype;
+            if (v_is_none(owner)) {
+                if (v_is_none(obj))
+                    pyl_error(vm, EXC_TYPE, "__get__(None, None) is invalid");
+                owner = pyl_type_of(vm, obj);
+            }
+            Root<Value> pfn(vm, w->a);
+            *out = bind_method(vm, owner, pfn.get());
+            return true;
+        }
+        if (w->kind == W_PROPERTY && v_is_none(obj)) {
+            *out = pcv.get();
+            return true;
+        }
     }
     Value exc;
     int rc = descr_get_call(vm, pcv.get(), obj, objtype, out, &exc);
@@ -2809,6 +2859,17 @@ void pyl_inst_setattr_generic(VM &vm, Value obj, Str *name, Value v) {
         if (pyl_descr_cache_get(vm, in->type, name, &descr, &gfn, &sfn, &dfn, &dk)) {
             if (dk & (TF_HAS_SET | TF_HAS_DELETE)) {
                 if (dk & TF_HAS_SET) {
+                    if (v_is_ptr(descr) && v_ptr(descr)->tt == T_WRAPPER &&
+                        ((Wrapper *)v_ptr(descr))->kind == W_PROPERTY) {
+                        Root<Value> pd(vm, descr);
+                        Wrapper *w = (Wrapper *)v_ptr(pd.get());
+                        if (w->b != VAL_NONE) { // 原生 property setter 直调
+                            Root<Value> pset(vm, w->b);
+                            Value args[2] = {robj.value(), lpv.get()};
+                            pyl_call(vm, pset.get(), args, 2);
+                            return;
+                        }
+                    }
                     if (sfn == VAL_UNDEF)
                         descr_set_call(vm, descr, robj.value(), lpv.get());
                     else

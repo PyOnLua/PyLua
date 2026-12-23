@@ -1910,13 +1910,34 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                                         bool data12 = (ce->kind & (TF_HAS_SET | TF_HAS_DELETE)) != 0;
                                         if (data12 || inst_attrs_miss_str(vm, obj, name)) {
                                             vm.ic_hits++;
-                                            Value args[3] = {ce->descr, obj, v_ptrv(t12)};
-                                            Value r = pyl_call(vm, ce->get_fn, args, 3);
+                                            Value r;
+                                            if (v_is_ptr(ce->descr) && v_ptr(ce->descr)->tt == T_WRAPPER &&
+                                                ((Wrapper *)v_ptr(ce->descr))->kind == W_PROPERTY &&
+                                                ((Wrapper *)v_ptr(ce->descr))->a != VAL_NONE) {
+                                                Value self = obj;
+                                                r = pyl_call(vm, ((Wrapper *)v_ptr(ce->descr))->a, &self, 1);
+                                            } else {
+                                                Value args[3] = {ce->descr, obj, v_ptrv(t12)};
+                                                r = pyl_call(vm, ce->get_fn, args, 3);
+                                            }
                                             base = vm.co->ci->base;
                                             vm.co->ci->base[i_a(inst)] = r;
                                             continue;
                                         }
                                     }
+                                }
+                            }
+                            break;
+                        }
+                        case 13: {
+                            if (v_is_ptr(obj) && v_ptr(obj)->tt == T_MODULE) {
+                                Module *m13 = (Module *)v_ptr(obj);
+                                Dict *g13 = m13->globals;
+                                if (g13 && !g13->generic && ic->key1 == ic_ptr_key((const GCObject *)m13) &&
+                                    ic->key2 == (uintptr_t)name && ic->ver1 == g13->version) {
+                                    vm.ic_hits++;
+                                    R(i_a(inst)) = ic->val;
+                                    DISPATCH_NEXT();
                                 }
                             }
                             break;
@@ -2113,6 +2134,31 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                         ic_fill(vm, ic);
                         gc_barrier(vm, (GCObject *)proto, raw);
                     } else {
+                        // 模块属性快路径：普通名字直接在模块 globals 里取（kind13 缓存值 + 版本校验），
+                        // 免去 pyl_getattr 的完整分派；特殊名/未命中/__getattr__ 仍走慢路径保持语义。
+                        if (v_is_ptr(obj) && v_ptr(obj)->tt == T_MODULE) {
+                            Module *mm = (Module *)v_ptr(obj);
+                            Dict *mg = mm->globals;
+                            bool m_special = (name->len == 8 && memcmp(name->data, "__dict__", 8) == 0) ||
+                                             (name->len == 15 && memcmp(name->data, "__annotations__", 15) == 0);
+                            if (mg && !mg->generic && !m_special) {
+                                int32_t mei = dict_find_index_str(vm, ::pyl::root_arg(vm, mg), name);
+                                if (mei >= 0 && mg->entries && (uint32_t)mei < mg->esize) {
+                                    Value mv = mg->entries[mei].v;
+                                    base = vm.co->ci->base;
+                                    R(i_a(inst)) = mv;
+                                    ic->key1 = ic_ptr_key((const GCObject *)mm);
+                                    ic->key2 = (uintptr_t)name;
+                                    ic->ver1 = mg->version;
+                                    ic->ver2 = 0;
+                                    ic->val = mv;
+                                    ic->kind = 13;
+                                    ic_fill(vm, ic);
+                                    gc_barrier(vm, (GCObject *)proto, mv);
+                                    continue;
+                                }
+                            }
+                        }
                         // 首次慢路径：脚本描述符直接调用并回填 kind12（省去 pyl_getattr 的完整分派）。
                         // 类 MRO 有 __getattr__ 时不缓存——描述符抛 AttributeError 需要走 __getattr__ 回落。
                         bool filled = false;
@@ -2511,8 +2557,14 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                         if (!d->generic) {
                             Value outv;
                             if (dict_get_str(vm, ::pyl::root_arg(vm, d), key, &outv)) {
-                                R(i_a(inst)) = outv;
+                                // 非 generic 的 dict_get_str 是纯 memcmp 快路径（无重入），但按统一纪律
+                                // 从寄存器槽重取 d/key 再回填 IC，避免裸指针跨调用使用的静态误报/隐患。
+                                // 注意必须先重取再写目标槽：目标寄存器 A 可能复用 B/C，先写会把字典/键覆盖掉。
+                                base = vm.co->ci->base;
+                                d = (Dict *)v_ptr(base[i_b(inst)]);
+                                key = (Str *)v_ptr(base[i_c(inst)]);
                                 int32_t ei = dict_find_index_str(vm, ::pyl::root_arg(vm, d), key);
+                                R(i_a(inst)) = outv;
                                 if (ei >= 0) {
                                     ic->key1 = ic_ptr_key((GCObject *)d);
                                     ic->key2 = (uintptr_t)key;

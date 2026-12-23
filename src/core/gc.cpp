@@ -355,14 +355,14 @@ static void gc_trav_proto(mm::Heap &heap, GCObject *o, mm::SlotVisitor &v) {
     if (p->varnames)
         for (uint32_t i = 0; i < p->nvarnames; i++)
             gc_mark_obj(v, &p->varnames[i]);
-    if (p->ics) { // 内联缓存槽：只有 1/2/3/7/14 持 GC 引用；aux 与 val 共用 union，须按 kind 区分。
+    if (p->ics) { // 内联缓存槽：只有 1/2/3/7/13/14 持 GC 引用；aux 与 val 共用 union，须按 kind 区分。
         // 有效性与执行侧同口径（合并代际戳校验）。
         for (uint32_t i = 0; i < p->ic_n; i++) {
             ICSlot &ic = p->ics[i];
             if (!ic_slot_live(vm, ic))
                 continue;
             const uint8_t k = ic.kind;
-            if (k == 1 || k == 2 || k == 3 || k == 7 || k == 14)
+            if (k == 1 || k == 2 || k == 3 || k == 7 || k == 13 || k == 14)
                 gc_mark_value(v, &ic.val);
         }
     }

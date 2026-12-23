@@ -77,6 +77,8 @@ WHITELIST_FUNCS = {
     "dict_find_index_plain",
     "dict_del_plain",
     "dict_del_int_no_rehash",
+    # dict_key_copyable(k) 限定为 hash_plain/pyl_eq 不分配不跑用户代码的键类型（非 ptr/str/bytes/int/bigint/range/memview）
+    "dict_merge_plain",
 }
 
 

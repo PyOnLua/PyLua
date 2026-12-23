@@ -1,0 +1,17 @@
+prop 0
+prop-set 10 10
+prop-direct 7
+cm Base Child Child
+sm 2 3 4
+cls-prop property property
+ro AttributeError
+fallback fallback:q
+over 99
+noget AttributeError
+meta Meta meta-sm
+direct Child 3
+mod True 2.0
+mod-set 3
+mod-restore True
+mod-dict dict True
+885 ok

@@ -1,0 +1,89 @@
+# 885_descr_fastpath — 描述符/模块属性快路径回归
+# 覆盖 property get/set 直调、classmethod/staticmethod 类/实例/元类访问、
+# 只读 property、getter 抛 AttributeError 回落 __getattr__、继承覆盖、模块属性 IC 与版本失效。
+
+import math
+
+class Base:
+    def __init__(self):
+        self._v = 0
+    @property
+    def p(self):
+        return self._v
+    @p.setter
+    def p(self, v):
+        self._v = v * 2
+    @classmethod
+    def cm(cls):
+        return cls.__name__
+    @staticmethod
+    def sm(x):
+        return x + 1
+
+class Child(Base):
+    pass
+
+b = Base()
+print('prop', b.p)
+b.p = 5
+print('prop-set', b.p, b._v)
+b._v = 7
+print('prop-direct', b.p)
+c = Child()
+print('cm', Base.cm(), Child.cm(), c.cm())
+print('sm', Base.sm(1), Child.sm(2), c.sm(3))
+print('cls-prop', type(Base.p).__name__, type(Child.p).__name__)
+
+class RO:
+    @property
+    def x(self):
+        return 9
+try:
+    RO().x = 1
+except AttributeError as e:
+    print('ro', type(e).__name__)
+
+class FB:
+    @property
+    def q(self):
+        raise AttributeError('nope')
+    def __getattr__(self, name):
+        return 'fallback:' + name
+print('fallback', FB().q)
+
+class Over(Base):
+    @property
+    def p(self):
+        return 99
+print('over', Over().p)
+
+class NoGet:
+    x = property()
+try:
+    NoGet().x
+except AttributeError as e:
+    print('noget', type(e).__name__)
+
+class Meta(type):
+    @classmethod
+    def mcm(cls):
+        return cls.__name__
+    @staticmethod
+    def msm():
+        return 'meta-sm'
+class WithMeta(metaclass=Meta):
+    pass
+print('meta', WithMeta.mcm(), WithMeta.msm())
+
+d = Base.__dict__
+print('direct', d['cm'].__get__(None, Child)(), d['sm'].__get__(None, Child)(2))
+
+m = math
+print('mod', m.pi > 3.0, m.sqrt(4.0))
+old = math.pi
+math.pi = 3
+print('mod-set', math.pi)
+math.pi = old
+print('mod-restore', math.pi > 3.0)
+print('mod-dict', type(math.__dict__).__name__, math.__dict__['pi'] == math.pi)
+print('885 ok')
