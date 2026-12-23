@@ -111,6 +111,11 @@ int pyl_inst_reg_hi(Instruction inst) {
     case OP_NEWDICT:
         return a + 2 * b + 1;
     case OP_CALL:
+    case OP_CALL_PY_EXACT:
+    case OP_CALL_NATIVE_FAST: {
+        int minb = i_k(inst) ? 2 : 1;
+        return a + (b > minb ? b : minb); // C 为调用点 IC 槽下标（非寄存器）
+    }
     case OP_TAILCALL: {
         int minb = i_k(inst) ? 2 : 1;
         return mx(a + (b > minb ? b : minb), c);

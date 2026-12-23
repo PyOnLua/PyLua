@@ -233,6 +233,15 @@ static void ser_proto(Writer &w, Proto *p, bool strip) {
             else
                 ci = (Instruction)((ci & ~0x7Fu) | OP_FORITER);
             break;
+        case OP_CALL_PY_EXACT:
+        case OP_CALL_NATIVE_FAST:
+            // 运行时调用点特化：落盘还原 OP_CALL 并清调用点 IC 槽下标（C 域）
+            ci = (Instruction)((ci & ~(0x7Fu | (0xFFu << 16))) | OP_CALL);
+            break;
+        case OP_CALL:
+            // C 域在运行期缓存调用点 IC 槽下标；序列化前清零保持纯泛型字节码
+            ci = (Instruction)(ci & ~(0xFFu << 16));
+            break;
         default:
             break;
         }
@@ -765,6 +774,8 @@ static Proto *deser_proto(VM &vm, Reader &r, int depth) {
         Op iop = (Op)i_op(inst);
         if (iop >= OP_FORLOOP_II && iop < OP_ADDK && iop != OP_SLICE_GET && iop != OP_CALL_KW)
             return nullptr; // 禁止 .plc 注入运行时 quickened 特化指令（SLICE_GET/CALL_KW 是编译器发射的正常指令）
+        if (iop == OP_CALL_PY_EXACT || iop == OP_CALL_NATIVE_FAST)
+            return nullptr; // 运行时调用点特化产物不落盘
         // 寄存器域：任何指令触及的最高寄存器必须落在帧内（畸形 .plc 的 A/B/C 可指向帧外，
         // VM 不做逐指令寄存器校验——越界写会污染相邻帧）。
         if (pyl_inst_reg_hi(inst) > (int)maxstack)
@@ -787,8 +798,8 @@ static Proto *deser_proto(VM &vm, Reader &r, int depth) {
             break;
         case OP_CALL:
             // B = 实参个数 + 1（至少 1；k=1 含 self/哨兵槽，至少 2）。B == 0 会让 VM 的 nargs = B - 1 下溢成
-            // 0xFFFFFFFF。
-            if (i_b(inst) == 0 || (i_k(inst) && i_b(inst) < 2))
+            // 0xFFFFFFFF。C 域为运行期调用点 IC 槽缓存，.plc 中必须为 0。
+            if (i_b(inst) == 0 || (i_k(inst) && i_b(inst) < 2) || i_c(inst) != 0)
                 return nullptr;
             break;
         case OP_CALL_KW:

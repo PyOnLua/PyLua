@@ -185,6 +185,8 @@ static const char *opnames[OP_COUNT] = {
     "ISGTK",
     "ISGEK",
     "CALL_GLOBAL",
+    "CALL_PY_EXACT",
+    "CALL_NATIVE_FAST",
 };
 const char *op_name(Op op) { return op < OP_COUNT ? opnames[op] : "?"; }
 
@@ -270,6 +272,7 @@ static inline bool ic_opcode(Op op) {
     case OP_SETTABLE:
     case OP_SELF:
     case OP_CALL_GLOBAL: // GETGLOBAL+CALL 融合点仍复用全局读 IC 槽（kind 5/3/14）
+    case OP_CALL:        // 调用点 IC（kind 8）：缓存被调者身份 + 调用形状 + 特化元数据
         return true;
     default:
         return false;
@@ -432,6 +435,91 @@ static inline Value kconst_at_save(VM &vm, Frame *ci, Instruction *pc, Proto *p,
         pyl_error(vm, EXC_RUNTIME, "invalid bytecode: constant index out of range");
     }
     return p->k[idx];
+}
+
+// ---- 调用点 IC（kind 8）与 OP_CALL 特化 ----
+// key1=callee 裸地址（带 bit63 标签，仅用于代际校验与指针比对，不挂 GC 根——避免延长闭包/绑定
+// 插件方法生命周期）；key2=Proto*（native 为 0）；ver2=subtype | nargs<<2 | noself<<12。
+// C 域缓存槽下标（0=未缓存；1..254=槽下标+1；0xFE=无槽；0xFF=CALL_GLOBAL 不参与），
+// 热路径直接由 C 取槽，避免 ic_map 二次查表。
+static inline uint32_t call_ic_shape(uint8_t subtype, uint32_t nargs, bool noself) {
+    return (uint32_t)subtype | (nargs << 2) | ((uint32_t)noself << 12);
+}
+static inline bool call_ic_enabled() {
+    static int v = -1;
+    if (v < 0) {
+        const char *e = getenv("PYLUA_CALL_IC");
+        v = (e && e[0] == '0') ? 0 : 1;
+    }
+    return v != 0;
+}
+static inline void call_ic_note(VM &vm, Proto *proto, uint32_t pcidx, Instruction inst, Value callee, uint8_t subtype,
+                                void *key2, uint32_t nargs, bool noself) {
+    if (!call_ic_enabled() || vm.mon_any != 0)
+        return;
+    uint8_t cf = (uint8_t)i_c(inst);
+    if (cf == 0xFE || cf == 0xFF)
+        return;
+    ICSlot *ic = nullptr;
+    if (cf != 0) {
+        uint32_t s = (uint32_t)cf - 1;
+        if (proto->ics && s < proto->ic_n)
+            ic = &proto->ics[s];
+    } else {
+        ic = ics_at(vm, proto, pcidx);
+        if (!ic || !proto->ics || ic < proto->ics || ic >= proto->ics + proto->ic_n)
+            return;
+        uint32_t s = (uint32_t)(ic - proto->ics);
+        if (s >= 254) {
+            proto->code[pcidx] = (Instruction)((proto->code[pcidx] & ~(0xFFu << 16)) | (0xFEu << 16));
+            return;
+        }
+        cf = (uint8_t)(s + 1);
+        proto->code[pcidx] = (Instruction)((proto->code[pcidx] & ~(0xFFu << 16)) | ((uint32_t)cf << 16));
+    }
+    if (!ic)
+        return;
+    uint32_t shape = call_ic_shape(subtype, nargs, noself);
+    uintptr_t ckey = v_is_ptr(callee) ? ic_ptr_key((GCObject *)v_ptr(callee)) : 0;
+    bool same = ic_slot_live(vm, *ic) && ic->kind == 8 && ic->ver2 == shape && ckey != 0 && ic->key1 == ckey &&
+                ic->key2 == (uintptr_t)key2;
+    if (!same) {
+        ic->val = 0;
+        ic->key1 = ckey;
+        ic->key2 = (uintptr_t)key2;
+        ic->ver2 = shape;
+        ic->kind = 8;
+        ic_fill(vm, ic);
+        return; // 首次填充不计命中；连续同 callee 命中后才特化
+    }
+    Instruction cur = proto->code[pcidx];
+    if (i_op(cur) != OP_CALL)
+        return;
+    if (subtype == 1)
+        quicken_try(vm, proto, pcidx, cur, OP_CALL_PY_EXACT, 0);
+    else if (subtype == 2)
+        quicken_try(vm, proto, pcidx, cur, OP_CALL_NATIVE_FAST, 1);
+}
+static inline ICSlot *call_ic_get(Proto *proto, Instruction inst) {
+    uint8_t cf = (uint8_t)i_c(inst);
+    if (cf == 0 || cf == 0xFE || cf == 0xFF || !proto->ics)
+        return nullptr;
+    uint32_t s = (uint32_t)cf - 1;
+    return s < proto->ic_n ? &proto->ics[s] : nullptr;
+}
+static inline bool call_ic_match(VM &vm, ICSlot *ic, uint8_t subtype, Value callee, uint32_t nargs, bool noself) {
+    if (!ic || !ic_slot_live(vm, *ic) || ic->kind != 8 || ic->ver2 != call_ic_shape(subtype, nargs, noself) ||
+        !v_is_ptr(callee))
+        return false;
+    return ic->key1 == ic_ptr_key((GCObject *)v_ptr(callee));
+}
+// 特化 Native 调用结果直接写回（与通用 native 快路径同型）。
+static inline void vm_call_native_fast_store(VM &vm, Native *n, uint32_t fi, uint32_t arg_off,
+                                             uint32_t eff_nargs) {
+    uint32_t roots0 = vm.co->roots_n;
+    Value r = pyl_native_fast_invoke(vm, n, fi + arg_off, (int)eff_nargs, Handle<Dict>());
+    vm.co->roots_n = roots0;
+    vm.co->vs.slots[fi] = r;
 }
 
 // GETGLOBAL 慢路径（IC 未命中）：供 OP_CALL_GLOBAL 复用，行为与 GETGLOBAL 慢路径逐行对齐。
@@ -1507,7 +1595,7 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
 #endif
 
 #ifdef PYL_COMPUTED_GOTO
-    static_assert(OP_COUNT == 121, "sync disp[] and 128-slot padding");
+    static_assert(OP_COUNT == 123, "sync disp[] and 128-slot padding");
 #define BAD8                                                                                                           \
     &&bad_opcode, &&bad_opcode, &&bad_opcode, &&bad_opcode, &&bad_opcode, &&bad_opcode, &&bad_opcode, &&bad_opcode
     static void *disp[128] = {
@@ -1632,7 +1720,9 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
         &&L_ISGTK,
         &&L_ISGEK,
         &&L_CALL_GLOBAL,
-        &&bad_opcode, &&bad_opcode, &&bad_opcode, &&bad_opcode, &&bad_opcode, &&bad_opcode, &&bad_opcode,
+        &&L_CALL_PY_EXACT,
+        &&L_CALL_NATIVE_FAST,
+        &&bad_opcode, &&bad_opcode, &&bad_opcode, &&bad_opcode, &&bad_opcode,
     };
 #undef BAD8
 #ifndef PYL_VM_TRACE
@@ -1976,7 +2066,7 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                     base = ci->base;
                     base[_a] = out;
                     SAVE_PC();
-                    inst = mk_iABC(OP_CALL, (int)_a, (int)_b, 0);
+                    inst = mk_iABC(OP_CALL, (int)_a, (int)_b, 0xFF); // 0xFF：复用全局 IC 槽，不参与调用点 IC
                     goto L_CALL;
                 }
                 VM_CASE(SETGLOBAL) {
@@ -3289,6 +3379,91 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                     gc_safepoint_blocked(vm);
                     VM_BREAK();
                 }
+                VM_CASE(CALL_PY_EXACT) {
+                    SAVE_PC();
+                    uint32_t fi = (uint32_t)(base - vm.co->vs.slots) + i_a(inst);
+                    uint32_t nargs = (uint32_t)i_b(inst) - 1;
+                    bool noself_skip = (nargs > 0 && i_k(inst) && vm.co->vs.slots[fi + 1] == VAL_NOSELF);
+                    Value callee = vm.co->vs.slots[fi];
+                    ICSlot *ic = call_ic_get(proto, inst);
+                    if (__builtin_expect(!call_ic_match(vm, ic, 1, callee, nargs, noself_skip) || ic->key2 == 0, 0)) {
+                        quicken_deopt(vm, proto, (uint32_t)(pc - 1 - proto->code), inst, OP_CALL);
+                        goto L_CALL;
+                    }
+                    Proto *p = (Proto *)ic->key2;
+                    Coroutine *co = vm.co;
+                    if (__builtin_expect(vm.mon_any != 0 || co->active_frames >= PYL_MAX_FRAME_DEPTH ||
+                                             fi + 1 + p->maxstack > co->vs.size,
+                                         0))
+                        goto L_CALL; // 运行时条件暂不满足：直接走通用路径（保留特化）
+                    if (noself_skip) {
+                        memmove(vm.co->vs.slots + fi + 1, vm.co->vs.slots + fi + 2, (size_t)(nargs - 1) * sizeof(Value));
+                        nargs -= 1;
+                    }
+                    Frame *nci = frame_stack_push_fast(vm, co->fs);
+                    nci->func = co->vs.slots + fi;
+                    nci->base = co->vs.slots + fi + 1;
+                    nci->func_slot = fi;
+                    nci->base_slot = fi + 1;
+                    nci->proto = p;
+                    nci->saved_pc = p->code;
+                    nci->next = nullptr;
+                    nci->prev = co->ci;
+                    co->ci->next = nci;
+                    co->ci = nci;
+                    co->active_frames++;
+                    nci->frame_top = fi + 1 + p->maxstack;
+                    nci->entry_top = co->vs.top;
+                    {
+                        uint64_t dbg0 = 0;
+                        memcpy(&nci->last_line, &dbg0, sizeof dbg0);
+                    }
+                    nci->init_self = VAL_NONE;
+                    for (uint32_t i = fi + 1 + nargs; i < nci->frame_top; i++)
+                        co->vs.slots[i] = VAL_UNDEF;
+                    if (nci->frame_top > co->vs.top) {
+                        co->vs.top = nci->frame_top;
+                        if (nci->frame_top > co->vs.dead_wm)
+                            co->vs.dead_wm = nci->frame_top;
+                    }
+                    ci = nci;
+                    base = nci->base;
+                    proto = p;
+                    pc = p->code;
+                    DISPATCH_NEXT();
+                }
+                VM_CASE(CALL_NATIVE_FAST) {
+                    SAVE_PC();
+                    uint32_t fi = (uint32_t)(base - vm.co->vs.slots) + i_a(inst);
+                    uint32_t nargs = (uint32_t)i_b(inst) - 1;
+                    bool noself_skip = (nargs > 0 && i_k(inst) && vm.co->vs.slots[fi + 1] == VAL_NOSELF);
+                    Value callee = vm.co->vs.slots[fi];
+                    ICSlot *ic = call_ic_get(proto, inst);
+                    if (__builtin_expect(!call_ic_match(vm, ic, 2, callee, nargs, noself_skip), 0)) {
+                        quicken_deopt(vm, proto, (uint32_t)(pc - 1 - proto->code), inst, OP_CALL);
+                        goto L_CALL;
+                    }
+                    if (__builtin_expect(vm.mon_any != 0, 0))
+                        goto L_CALL;
+                    GCObject *co_ = v_ptr(callee);
+                    uint32_t arg_off = noself_skip ? 2 : 1;
+                    uint32_t eff_nargs = noself_skip ? (nargs - 1) : nargs;
+                    stack_grow(vm, vm.co, fi + nargs + 2 + 64);
+                    if (vm.co->vs.top < fi + nargs + 2)
+                        stack_raise_top(vm.co, fi + nargs + 2, fi + 1 + nargs);
+                    if (noself_skip)
+                        vm.co->vs.slots[fi + 1] = vm.co->vs.slots[fi];
+                    co_ = v_ptr(vm.co->vs.slots[fi]);
+                    vm_call_native_fast_store(vm, (Native *)co_, fi, arg_off, eff_nargs);
+                    if (vm.co->vs.top > vm.co->ci->frame_top)
+                        stack_shrink_top(vm.co, vm.co->ci->frame_top);
+                    gc_safepoint_blocked(vm);
+                    if (__builtin_expect(vm.co->green_mode && vm.co->green_due, 0)) {
+                        if (pyl_green_preempt_take(vm, pc, ci))
+                            return ExecOutcome{VAL_NONE, 1};
+                    }
+                    VM_BREAK();
+                }
                 VM_CASE(CALL) {
                     SAVE_PC();
                     // 畸形字节码：B=0 会让 nargs-1 无符号下溢（审计-11 L2）
@@ -3314,9 +3489,14 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                     uint32_t fi = (uint32_t)(base - vm.co->vs.slots) + i_a(inst); // 相对→绝对
                     uint32_t nargs = (uint32_t)i_b(inst) - 1;
                     bool noself_skip = (nargs > 0 && i_k(inst) && vm.co->vs.slots[fi + 1] == VAL_NOSELF);
+                    const uint32_t ic_nargs = nargs;
+                    const bool ic_noself = noself_skip;
                     Value callee = vm.co->vs.slots[fi];
                     chk_def(vm, callee);
                     if (v_is_ptr(callee) && !mon_c_events_active_fast(vm) && v_ptr(callee)->tt == T_NATIVE) {
+                        if (__builtin_expect((uint8_t)i_c(inst) < 0xFE, 1))
+                            call_ic_note(vm, proto, (uint32_t)(pc - 1 - proto->code), inst, callee, 2, nullptr,
+                                         ic_nargs, ic_noself);
                         GCObject *co_ = v_ptr(callee);
                         uint32_t arg_off = noself_skip ? 2 : 1;
                         uint32_t eff_nargs = noself_skip ? (nargs - 1) : nargs;
@@ -3354,6 +3534,9 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                                 if (!vm.mon_any && nargs == p->numparams && !p->is_vararg && !p->has_kwargs &&
                                     p->nkwonly == 0 && co->active_frames < PYL_MAX_FRAME_DEPTH &&
                                     fi + 1 + p->maxstack <= co->vs.size) {
+                                    if (__builtin_expect((uint8_t)i_c(inst) < 0xFE, 1))
+                                        call_ic_note(vm, proto, (uint32_t)(pc - 1 - proto->code), inst, callee, 1, p,
+                                                     ic_nargs, ic_noself);
                                     Frame *nci = frame_stack_push_fast(vm, co->fs);
                                     nci->func = co->vs.slots + fi;
                                     nci->base = co->vs.slots + fi + 1;

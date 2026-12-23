@@ -202,6 +202,9 @@ enum Op : uint8_t {
     OP_ISGEK,
     // GETGLOBAL + CALL 融合：A=callee 基址，B=实参数+1，C|(k<<8)=全局名常量池下标（0..511）
     OP_CALL_GLOBAL,
+    // 运行时 quickening 产物（不序列化）：单态调用点特化。编码同 OP_CALL，C=调用点 IC 槽下标+1。
+    OP_CALL_PY_EXACT,    // 单态 Python 函数精确参数快路径（跳过类型分发/参数形态检查）
+    OP_CALL_NATIVE_FAST, // 单态 Native 快路径
     OP_COUNT
 };
 
