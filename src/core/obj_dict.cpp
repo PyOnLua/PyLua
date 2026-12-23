@@ -1123,6 +1123,168 @@ bool dict_del_int_no_rehash(VM &vm, Handle<Dict> hd, int64_t k) {
     }
     return false;
 }
+// ---- 批量 plain 字典复制/合并（dict(d) / update / | / {**} 快路径） ----
+// 限制到 hash_plain 不分配、不跑用户代码的键类型；其余（函数/模块/自定义等）回退逐项路径。
+static inline bool dict_key_copyable(Value k) {
+    if (!v_is_ptr(k))
+        return true;
+    switch (v_ptr(k)->tt) {
+    case T_STR:
+    case T_BYTES:
+    case T_INT64:
+    case T_BIGINT:
+    case T_RANGE:
+    case T_MEMVIEW:
+        return true;
+    default:
+        return false;
+    }
+}
+bool dict_clone_plain(VM &vm, Value dst, Value src) {
+    if (!v_is_ptr(dst) || !v_is_ptr(src) || v_ptr(dst)->tt != T_DICT || v_ptr(src)->tt != T_DICT)
+        return false;
+    Root<Value> pd(vm, dst), ps(vm, src);
+    {
+        Dict *dp = (Dict *)v_ptr(pd.get());
+        Dict *sp = (Dict *)v_ptr(ps.get());
+        if (dp == sp || dp->generic || sp->generic || dp->elive != 0 || dp->esize != 0)
+            return false;
+        if (sp->elive == 0)
+            return true;
+        for (uint32_t i = 0; i < sp->esize; i++) {
+            Value k = sp->entries[i].k;
+            if (k == VAL_UNDEF)
+                continue;
+            if (!dict_key_copyable(k))
+                return false;
+        }
+    }
+    uint32_t live = ((Dict *)v_ptr(ps.get()))->elive;
+    dict_reserve(vm, ::pyl::root_arg<Dict>(vm, (Dict *)v_ptr(pd.get())), live);
+    NoGCGuard ng(vm);
+    Dict *dp = (Dict *)v_ptr(pd.get());
+    Dict *sp = (Dict *)v_ptr(ps.get());
+    if (dp->ecap == 0 || dp->icap == 0)
+        return false;
+    uint32_t n = 0;
+    uint64_t kb = 0;
+    for (uint32_t i = 0; i < sp->esize; i++) {
+        Value k = sp->entries[i].k;
+        if (k == VAL_UNDEF)
+            continue;
+        Value v = sp->entries[i].v;
+        uint64_t h = hash_plain(vm, k);
+        uint32_t mask = dp->icap - 1;
+        uint32_t j = (uint32_t)h & mask;
+        while (dp->index[j])
+            j = (j + 1) & mask;
+        dp->entries[n] = Entry{k, v};
+        dp->index[j] = n + 1;
+        kb |= dict_key_bloom_bit((uint32_t)h);
+        gc_barrier_chunk(vm, (GCObject *)dp, n >> 6, k);
+        gc_barrier_chunk(vm, (GCObject *)dp, n >> 6, v);
+        n++;
+    }
+    dp->esize = n;
+    dp->elive = n;
+    dp->dead = 0;
+    dp->head = 0;
+    dp->key_bloom = kb;
+    dp->gen++;
+    dp->version++;
+    return true;
+}
+bool dict_merge_plain(VM &vm, Value dst, Value src) {
+    if (!v_is_ptr(dst) || !v_is_ptr(src) || v_ptr(dst)->tt != T_DICT || v_ptr(src)->tt != T_DICT)
+        return false;
+    Root<Value> pd(vm, dst), ps(vm, src);
+    {
+        Dict *dp = (Dict *)v_ptr(pd.get());
+        Dict *sp = (Dict *)v_ptr(ps.get());
+        if (dp == sp)
+            return true;
+        if (dp->generic || sp->generic)
+            return false;
+        if (sp->elive == 0)
+            return true;
+        for (uint32_t i = 0; i < sp->esize; i++) {
+            Value k = sp->entries[i].k;
+            if (k == VAL_UNDEF)
+                continue;
+            if (!dict_key_copyable(k))
+                return false;
+        }
+        for (uint32_t i = 0; i < dp->esize; i++) {
+            Value k = dp->entries[i].k;
+            if (k == VAL_UNDEF)
+                continue;
+            if (!dict_key_copyable(k))
+                return false;
+        }
+        if (dp->elive == 0 && dp->esize == 0)
+            return dict_clone_plain(vm, dst, src);
+    }
+    uint32_t live_s = ((Dict *)v_ptr(ps.get()))->elive;
+    uint32_t needed = ((Dict *)v_ptr(pd.get()))->elive + live_s;
+    dict_reserve(vm, ::pyl::root_arg<Dict>(vm, (Dict *)v_ptr(pd.get())), needed);
+    NoGCGuard ng(vm);
+    Dict *dp = (Dict *)v_ptr(pd.get());
+    Dict *sp = (Dict *)v_ptr(ps.get());
+    if (dp->dead || dp->esize + live_s > dp->ecap) {
+        uint32_t cap = dp->ecap ? dp->ecap : DICT_INLINE_ECAP;
+        while (cap < needed && cap < DICT_MAX_ECAP)
+            cap *= 2;
+        if (cap < needed)
+            cap = needed;
+        dict_rehash(vm, dp, cap);
+    }
+    for (uint32_t i = 0; i < sp->esize; i++) {
+        Value k = sp->entries[i].k;
+        if (k == VAL_UNDEF)
+            continue;
+        Value v = sp->entries[i].v;
+        uint64_t h = hash_plain(vm, k);
+        uint32_t mask = dp->icap - 1;
+        uint32_t j = (uint32_t)h & mask;
+        bool found = false;
+        while (dp->index[j]) {
+            uint32_t slot = dp->index[j];
+            if (slot != DICT_TOMB) {
+                uint32_t ei = slot - 1;
+                Value ek = dp->entries[ei].k;
+                if (ek != VAL_UNDEF && (ek == k || pyl_eq(vm, ek, k))) {
+                    dp->entries[ei].v = v;
+                    dp->version++;
+                    gc_barrier_chunk(vm, (GCObject *)dp, ei >> 6, v);
+                    found = true;
+                    break;
+                }
+            }
+            j = (j + 1) & mask;
+        }
+        if (found)
+            continue;
+        if (dp->esize >= dp->ecap) { // 正常不会触发（已预留）；OOM/异常后保守重建
+            uint32_t cap = dp->ecap ? dp->ecap * 2 : DICT_INLINE_ECAP;
+            dict_rehash(vm, dp, cap);
+            mask = dp->icap - 1;
+            j = (uint32_t)h & mask;
+            while (dp->index[j])
+                j = (j + 1) & mask;
+        }
+        uint32_t ei = dp->esize;
+        dp->entries[ei] = Entry{k, v};
+        dp->index[j] = ei + 1;
+        dp->esize++;
+        dp->elive++;
+        dp->key_bloom |= dict_key_bloom_bit((uint32_t)h);
+        dp->gen++;
+        dp->version++;
+        gc_barrier_chunk(vm, (GCObject *)dp, ei >> 6, k);
+        gc_barrier_chunk(vm, (GCObject *)dp, ei >> 6, v);
+    }
+    return true;
+}
 bool set_add_str(VM &vm, Handle<Set> hs, Str *k) {
     Root<Set> s(vm, hs.value());
     if (s->frozen)

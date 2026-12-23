@@ -696,6 +696,50 @@ static Value prim_type_call(VM &vm, Type *t, uint32_t args_base, int nargs, Hand
     case PK_LIST: {
         if (nargs == 0)
             return v_ptrv(pyl_new_list(vm));
+        if (v_is_ptr(a0) && (v_ptr(a0)->tt == T_LIST || v_ptr(a0)->tt == T_TUPLE)) {
+            Root<Value> ps(vm, a0);
+            GCObject *so = v_ptr(ps.get());
+            uint32_t n = so->tt == T_LIST ? ((List *)so)->size : ((Tuple *)so)->len;
+            List *nl = pyl_new_list_n(vm, n);
+            so = v_ptr(ps.get());
+            const Value *items = so->tt == T_LIST ? ((List *)so)->items : ((Tuple *)so)->items;
+            if (n) {
+                memcpy(nl->items, items, (size_t)n * sizeof(Value));
+                if (!gc_is_young_object(vm, (GCObject *)nl))
+                    for (uint32_t i = 0; i < n; i++)
+                        gc_barrier_chunk(vm, (GCObject *)nl, i >> 6, nl->items[i]);
+            }
+            nl->size = n;
+            return v_ptrv(nl);
+        }
+        if (v_is_ptr(a0) && v_ptr(a0)->tt == T_DICTVIEW) {
+            Root<Value> ps(vm, a0);
+            Dict *d0 = ((DictView *)v_ptr(ps.get()))->d;
+            Root<List> out(vm, pyl_new_list_n(vm, d0->elive));
+            DictView *dv = (DictView *)v_ptr(ps.get());
+            Dict *d = dv->d;
+            uint8_t kind = dv->kind;
+            for (uint32_t i = 0; i < d->esize; i++) {
+                dv = (DictView *)v_ptr(ps.get());
+                d = dv->d;
+                if (i >= d->esize)
+                    break;
+                Value k = d->entries[i].k;
+                if (k == VAL_UNDEF)
+                    continue;
+                Value val;
+                if (kind == 0)
+                    val = k;
+                else if (kind == 1)
+                    val = d->entries[i].v;
+                else {
+                    Value kv[2] = {k, d->entries[i].v};
+                    val = v_ptrv(pyl_new_tuple(vm, kv, 2));
+                }
+                list_push(vm, out, val);
+            }
+            return out.value();
+        }
         Root<List> l(vm, pyl_new_list(vm)); // 迭代源可为生成器/实例：跨 resume 必须挂根
         IterGuard ig(vm, a0);               // L3：迭代器挂根（循环体现无重入，纵深防御+范式统一）
         Value out;
@@ -716,7 +760,9 @@ static Value prim_type_call(VM &vm, Type *t, uint32_t args_base, int nargs, Hand
             if (v_is_ptr(a0) && v_ptr(a0)->tt == T_MAPPINGPROXY)
                 a0 = v_ptrv(((MappingProxy *)v_ptr(a0))->d);
             a0 = pyl_payload(vm, a0, PK_DICT); // dict 子类实例：按载荷（实例留在实参槽上保活）
-            if (v_is_ptr(a0) && v_ptr(a0)->tt == T_DICT) {
+            if (v_is_ptr(a0) && v_ptr(a0)->tt == T_DICT && dict_clone_plain(vm, d.value(), a0)) {
+                // plain 键批量拷贝快路径（int/str 等无重入键）
+            } else if (v_is_ptr(a0) && v_ptr(a0)->tt == T_DICT) {
                 Root<Value> ps(RootLocalTag{}, vm,
                                a0); // 键可能是实例：dict_set 跑 __hash__ / __eq__，期间源字典保活并随搬迁更新
                 for (uint32_t i = 0; i < ((Dict *)v_ptr(a0))->esize;
@@ -772,6 +818,22 @@ static Value prim_type_call(VM &vm, Type *t, uint32_t args_base, int nargs, Hand
     case PK_TUPLE: {
         if (nargs == 0)
             return v_ptrv(pyl_new_tuple(vm, nullptr, 0));
+        if (v_is_ptr(a0) && (v_ptr(a0)->tt == T_LIST || v_ptr(a0)->tt == T_TUPLE)) {
+            Root<Value> ps(vm, a0);
+            GCObject *so = v_ptr(ps.get());
+            uint32_t n = so->tt == T_LIST ? ((List *)so)->size : ((Tuple *)so)->len;
+            if (n == 0)
+                return v_ptrv(pyl_new_tuple(vm, nullptr, 0));
+            Tuple *t = pyl_new_tuple_n(vm, n);
+            so = v_ptr(ps.get());
+            const Value *items = so->tt == T_LIST ? ((List *)so)->items : ((Tuple *)so)->items;
+            memcpy(t->items, items, (size_t)n * sizeof(Value));
+            t->len = n;
+            if (!gc_is_young_object(vm, (GCObject *)t))
+                for (uint32_t i = 0; i < n; i++)
+                    gc_barrier_chunk(vm, (GCObject *)t, i >> 6, t->items[i]);
+            return v_ptrv(t);
+        }
         Root<List> l(vm, pyl_new_list(vm));
         IterGuard ig(vm, a0); // L3：同 PK_LIST
         Value out;

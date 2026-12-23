@@ -57,14 +57,16 @@ static Value m_dict_update(VM &vm, uint32_t args_base, int nargs, Handle<Dict> k
         src_v = pyl_payload(vm, src_v, PK_DICT); // dict 子类实例：按载荷（实例留在实参槽上保活）
         if (v_is_ptr(src_v) && v_ptr(src_v)->tt == T_DICT) {
             Root<Value> lps(RootLocalTag{}, vm, src_v); // 源字典跨键 __hash__ 重入：每轮重取
-            for (uint32_t i = 0; i < ((Dict *)v_ptr(src_v))->esize; i++) {
-                Dict *src = (Dict *)v_ptr(src_v);
-                if (src->entries[i].k == VAL_UNDEF)
-                    continue;
-                Value k = src->entries[i].k, v = src->entries[i].v;
-                Root<Value> pk(vm, k); // 只作 dict_set 调用窗的存活根：同行实参，调用后不再读
-                Root<Value> pv(vm, v);
-                dict_set(vm, ::pyl::root_arg(vm, D()), k, v);
+            if (!dict_merge_plain(vm, pd.get(), src_v)) {
+                for (uint32_t i = 0; i < ((Dict *)v_ptr(src_v))->esize; i++) {
+                    Dict *src = (Dict *)v_ptr(src_v);
+                    if (src->entries[i].k == VAL_UNDEF)
+                        continue;
+                    Value k = src->entries[i].k, v = src->entries[i].v;
+                    Root<Value> pk(vm, k); // 只作 dict_set 调用窗的存活根：同行实参，调用后不再读
+                    Root<Value> pv(vm, v);
+                    dict_set(vm, ::pyl::root_arg(vm, D()), k, v);
+                }
             }
         } else {
             IterGuard ig(vm, MARG(1)); // L3：fresh T_ITER/当前对跨 dict_set 重入双根
@@ -159,6 +161,8 @@ static Value m_dict_copy(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
     methods_as_dict(vm, sv, "copy");         // 类型校验
     Root<Value> lps(RootLocalTag{}, vm, sv); // 源字典跨键 __hash__ 重入：每轮重取
     Root<Dict> out(vm, pyl_new_dict(vm));    // L3：构造窗挂根（实例键 __hash__/__eq__ 重入）
+    if (dict_clone_plain(vm, out.value(), sv))
+        return out.value();
     for (uint32_t i = 0; i < ((Dict *)v_ptr(sv))->esize; i++) {
         Dict *d = (Dict *)v_ptr(sv);
         if (d->entries[i].k == VAL_UNDEF)

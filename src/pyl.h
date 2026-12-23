@@ -2155,6 +2155,10 @@ bool dict_get_str_join_view(VM &vm, Handle<Dict> d, const char *a, uint32_t an, 
 bool dict_get_str_view(VM &vm, Handle<Dict> d, const char *p, uint32_t n, Value *out); // 无临时 Str 查找 p
 void dict_set_str(VM &vm, Handle<Dict> d, Str *k, Value v);
 bool dict_del_str(VM &vm, Handle<Dict> d, Str *k);
+// 批量快路径：仅收非 generic 且键全为可无重入复制的 plain 类型（int/float/bool/None/str/bytes/...）；
+// 不满足返回 false 且目标未改动（调用方回退逐项 dict_set）。dst 须为空 / 可追加。
+bool dict_clone_plain(VM &vm, Value dst, Value src);
+bool dict_merge_plain(VM &vm, Value dst, Value src);
 // 清扫/析构路径专用：删 int 键且不做删除后整理（不 rehash、不分配、不抛错）。
 bool dict_del_int_no_rehash(VM &vm, Handle<Dict> d, int64_t k);
 int32_t dict_find_index_str(VM &vm, Handle<Dict> d, Str *k);

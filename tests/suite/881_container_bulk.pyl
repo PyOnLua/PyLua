@@ -1,0 +1,95 @@
+# 881_container_bulk — 容器批量构造/合并快路径回归
+# 覆盖 dict(d)/update/|/{**}/dict.copy/list(dictview)/list(list)/tuple(list)、
+# 自定义 hash/eq 回退、重入、墓碑、子类载荷、插入序与独立性。
+
+# dict 拷贝：独立、保序、覆盖更新保位置
+a = {1: 10, 2: 20, 3: 30}
+b = dict(a)
+print('copy', b, b is a, b == a)
+b[2] = 99
+b[4] = 40
+print('copy-indep', a, b)
+b.update({1: 11, 5: 50})
+print('update', list(b.items()))
+
+# 自更新 / 重叠 / 墓碑
+c = {1: 'a', 2: 'b', 3: 'c'}
+c.update(c)
+print('self-update', list(c.items()))
+del c[2]
+c.update({3: 'C', 4: 'd'})
+print('tombstone-update', list(c.items()))
+
+# 并集与 ** 展开（右覆盖，保左位置）
+l = {1: 'l1', 2: 'l2'}
+r = {2: 'r2', 3: 'r3'}
+print('or', list((l | r).items()))
+print('merge', list({**l, **r}.items()))
+print('copy-method', list(l.copy().items()))
+
+# 自定义 __hash__/__eq__：必须回退逐项路径且语义正确
+class K:
+    def __init__(self, v):
+        self.v = v
+    def __hash__(self):
+        return hash(self.v)
+    def __eq__(self, o):
+        return isinstance(o, K) and self.v == o.v
+
+kd = {K(1): 'x', K(2): 'y'}
+kc = dict(kd)
+ku = {}
+ku.update(kd)
+print('custom', len(kc), kc[K(1)], len(ku), ku[K(2)], kd | kc == kd)
+
+# 重入：键 __hash__ 在 update 时改写目标字典（走慢路径）
+class Evil:
+    def __init__(self, v, target):
+        self.v = v
+        self.target = target
+    def __hash__(self):
+        self.target['mark'] = 1
+        return hash(self.v)
+    def __eq__(self, o):
+        return isinstance(o, Evil) and self.v == o.v
+
+tgt = {}
+ev = Evil(7, tgt)
+tgt.update({ev: 'ok'})
+print('reentry', tgt.get('mark'), len(tgt))
+
+# dict 子类 / mappingproxy 作为源
+class MyDict(dict):
+    pass
+md = MyDict({1: 1, 2: 2})
+md_copy = dict(md)
+print('subclass', md_copy == {1: 1, 2: 2}, type(md_copy).__name__)
+class Holder:
+    x = 1
+    y = 2
+mp = dict(Holder.__dict__)
+print('mappingproxy', mp.get('x'), mp.get('y'))
+
+# list/tuple 构造快路径：独立拷贝
+lst = [1, 2, 3]
+l2 = list(lst)
+t2 = tuple(lst)
+print('list-copy', l2, l2 is lst, tuple(t2))
+lst.append(4)
+print('list-indep', l2, t2)
+tup = (5, 6)
+print('tuple-copy', list(tuple(tup)), list(tup), tuple(tup) is tup)
+
+# list(dict views) 快路径：keys / values / items
+dv = {'a': 1, 'b': 2, 'c': 3}
+print('keys-list', list(dv.keys()))
+print('vals-list', list(dv.values()))
+its = list(dv.items())
+print('items-list', its, len(its))
+
+# 死条目后视图/拷贝仍按存活序
+dd = {'a': 1, 'b': 2, 'c': 3}
+del dd['b']
+print('dead-copy', list(dict(dd).items()), list(dd.items()))
+
+print('881 ok')

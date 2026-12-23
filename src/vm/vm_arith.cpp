@@ -963,23 +963,25 @@ Value pyl_arith(VM &vm, Op op, Value a, Value b) {
         auto X = [&]() -> Dict * { return (Dict *)v_ptr(pa.get()); };
         auto Y = [&]() -> Dict * { return (Dict *)v_ptr(pb.get()); };
         Root<Dict> out(vm, pyl_new_dict(vm));
-        for (uint32_t i = 0; i < X()->esize; i++) { // 源字典可被键 __hash__ 重入搬迁：每轮重取
-            Dict *xs = X();
-            if (xs->entries[i].k == VAL_UNDEF)
-                continue;
-            Value k = xs->entries[i].k, v = xs->entries[i].v; // 键、值钉住再进 dict_set（同上）
-            Root<Value> pk(vm, k);
-            Root<Value> pv(vm, v);
-            dict_set(vm, ::pyl::root_arg(vm, out), k, v);
-        }
-        for (uint32_t i = 0; i < Y()->esize; i++) { // 同上
-            Dict *ys = Y();
-            if (ys->entries[i].k == VAL_UNDEF)
-                continue;
-            Value k = ys->entries[i].k, v = ys->entries[i].v;
-            Root<Value> pk(vm, k);
-            Root<Value> pv(vm, v);
-            dict_set(vm, ::pyl::root_arg(vm, out), k, v);
+        if (!dict_clone_plain(vm, out.value(), a) || !dict_merge_plain(vm, out.value(), b)) {
+            for (uint32_t i = 0; i < X()->esize; i++) { // 源字典可被键 __hash__ 重入搬迁：每轮重取
+                Dict *xs = X();
+                if (xs->entries[i].k == VAL_UNDEF)
+                    continue;
+                Value k = xs->entries[i].k, v = xs->entries[i].v; // 键、值钉住再进 dict_set（同上）
+                Root<Value> pk(vm, k);
+                Root<Value> pv(vm, v);
+                dict_set(vm, ::pyl::root_arg(vm, out), k, v);
+            }
+            for (uint32_t i = 0; i < Y()->esize; i++) { // 同上
+                Dict *ys = Y();
+                if (ys->entries[i].k == VAL_UNDEF)
+                    continue;
+                Value k = ys->entries[i].k, v = ys->entries[i].v;
+                Root<Value> pk(vm, k);
+                Root<Value> pv(vm, v);
+                dict_set(vm, ::pyl::root_arg(vm, out), k, v);
+            }
         }
         return v_ptrv(out);
     }

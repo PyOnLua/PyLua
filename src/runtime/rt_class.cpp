@@ -1281,6 +1281,8 @@ static Value n_merge(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
     if (!(v_is_ptr(dst_v) && v_ptr(dst_v)->tt == T_DICT) || !(v_is_ptr(src_v) && v_ptr(src_v)->tt == T_DICT))
         pyl_error(vm, EXC_TYPE, "__merge expects dicts");
     Root<Value> lps(RootLocalTag{}, vm, src_v);
+    if (dict_merge_plain(vm, dst_v, src_v))
+        return VAL_NONE;
     for (uint32_t i = 0; i < ((Dict *)v_ptr(src_v))->esize; i++) {
         Dict *src = (Dict *)v_ptr(src_v);
         if (src->entries[i].k == VAL_UNDEF)
