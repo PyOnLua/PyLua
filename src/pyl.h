@@ -645,6 +645,7 @@ struct InstanceExt {
     uint32_t tb_n;
     uint8_t tb_lazy;
     Value tb_prefix; // 重抛前已物化的 __traceback__ 文本（惰性帧追加在其后）
+    TbFrame tb_inline[4]; // 常见单帧/短 traceback 内联存储（tb_frames==tb_inline 时免块分配/免释放）
 };
 // slot_cap bit31 = 带 InstanceExt（低 31 位为 slot 容量）。
 constexpr uint32_t INST_EXT_BIT = 0x80000000u;

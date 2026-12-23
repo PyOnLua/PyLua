@@ -1,0 +1,18 @@
+('raise', 'MyErr', 'boom', ('boom',))
+('class', 'ValueError', ())
+('div', 'ZeroDivisionError', 'integer division or modulo by zero', ('integer division or modulo by zero',))
+('mod', 'ZeroDivisionError', 'integer division or modulo by zero')
+('tdiv', 'ZeroDivisionError', 'division by zero')
+('key', 'KeyError', '"\'missing\'"', ("'missing'",))
+('idx-list', 'IndexError', 'list index out of range')
+('idx-tuple', 'IndexError', 'tuple index out of range')
+('type-add', 'TypeError', "unsupported operand type(s) for +: 'int' and 'str'")
+('type-add2', 'TypeError', "unsupported operand type(s) for +: 'str' and 'int'")
+flow ['finally', 'caught', 'type']
+cross cross
+chain ('ZeroDivisionError', 'str', True)
+custom ((1, 2), '(1, 2)')
+nested ('KeyError', 'i')
+in-handler unsupported operand type(s) for +: 'int' and 'str'
+attrs (True, 7, 'x')
+884 ok

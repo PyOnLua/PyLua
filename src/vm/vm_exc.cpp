@@ -374,11 +374,18 @@ bool tb_attach_frames(VM &vm, const TbFrame *frames, uint32_t n) {
     // 重抛：既有未物化惰性帧与新的展开帧拼接（旧在前、新在后），不覆盖丢帧。
     const uint32_t old_n = (ex->tb_lazy && ex->tb_frames) ? ex->tb_n : 0;
     const uint32_t total = old_n + n;
-    TbFrame *arr = (TbFrame *)gc_block_alloc(vm, (size_t)total * sizeof(TbFrame));
-    if (!arr)
-        return false;
+    TbFrame *old_frames = ex->tb_frames;
+    const bool old_inline = old_frames == ex->tb_inline;
+    TbFrame *arr = nullptr;
+    if (total <= 4) {
+        arr = ex->tb_inline; // 常见短 traceback：免一次块分配
+    } else {
+        arr = (TbFrame *)gc_block_alloc(vm, (size_t)total * sizeof(TbFrame));
+        if (!arr)
+            return false;
+    }
     if (old_n)
-        memcpy(arr, ex->tb_frames, (size_t)old_n * sizeof(TbFrame));
+        memcpy(arr, old_frames, (size_t)old_n * sizeof(TbFrame));
     memcpy(arr + old_n, frames, (size_t)n * sizeof(TbFrame));
     // 重抛：已物化的 __traceback__ 文本保存在 prefix，物化时前置拼接。
     if (!old_n && ex->tb_prefix == VAL_NONE && in->attrs) {
@@ -389,9 +396,8 @@ bool tb_attach_frames(VM &vm, const TbFrame *frames, uint32_t n) {
             gc_barrier(vm, (GCObject *)in, tv);
         }
     }
-    if (ex->tb_frames) {
-        gc_block_free(vm, ex->tb_frames, (size_t)ex->tb_n * sizeof(TbFrame));
-    }
+    if (old_frames && !old_inline)
+        gc_block_free(vm, old_frames, (size_t)ex->tb_n * sizeof(TbFrame));
     ex->tb_frames = arr;
     ex->tb_n = total;
     ex->tb_lazy = 1;

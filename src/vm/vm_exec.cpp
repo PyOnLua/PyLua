@@ -569,6 +569,93 @@ vm_handle_exception_landing(VM &vm, Frame *entry_ci, Coroutine *entry_co, uint32
     return true;
 }
 
+static bool vm_local_handler_covers(Proto *p, uint32_t fault) {
+    if (!p || fault >= p->ncode)
+        return false;
+    for (int t = (int)p->ntry - 1; t >= 0; t--) {
+        TryBlock *q = &p->tryb[t];
+        if (fault >= q->start && fault < q->end)
+            return true;
+    }
+    return false;
+}
+
+// 同帧 RAISE 快路径：当前帧有覆盖 fault 的 try 块时，直接在 VM 内完成落点状态迁移，
+// 避免一次 C++ PylThrown 抛出/捕获展开（语义与 unwind_find 命中当前帧分支一致）。
+static bool vm_try_land_same_frame(VM &vm, Coroutine *entry_co, uint32_t roots_n0, uint32_t addr_root_n0,
+                                   uint32_t mon_cb0, Value exc, uint32_t fault, Frame *&ci, Value *&base,
+                                   Proto *&proto, Instruction *&pc) {
+    Proto *p = ci->proto;
+    if (!p || fault >= p->ncode)
+        return false;
+    TryBlock *tb = nullptr;
+    for (int t = (int)p->ntry - 1; t >= 0; t--) {
+        TryBlock *q = &p->tryb[t];
+        if (fault >= q->start && fault < q->end) {
+            tb = q;
+            break;
+        }
+    }
+    if (!tb)
+        return false;
+    const uint32_t handler = tb->handler;
+    const uint8_t depth = tb->depth;
+    vm.throw_count++;
+    pyl_prepare_throw(vm, exc);
+    pyl_addr_root_land(vm, addr_root_n0);
+    if (vm.mon)
+        vm.mon->in_cb_mask = mon_cb0;
+    if (vm.co == entry_co)
+        vm.co->roots_n = roots_n0;
+    if (vm.gc.heap)
+        vm.gc.heap->errors().clear();
+    close_upvals_from(vm, base + depth);
+    stack_shrink_top(vm.co, ci->frame_top);
+    for (uint32_t i = depth; i < p->maxstack; i++)
+        base[i] = VAL_UNDEF;
+    base[depth] = vm.err;
+    if (vm.err != vm.mem_err)
+        vm.last_exc = vm.err;
+    if (p->lines && fault < p->ncode)
+        tb_pending_push(vm, p, fault, true);
+    if (v_is_ptr(vm.err) && v_ptr(vm.err)->tt == T_INSTANCE && vm.tb_frames_n > 0 && vm.err != vm.mem_err)
+        tb_attach_frames(vm, vm.tb_frames, vm.tb_frames_n);
+    tb_pending_clear(vm);
+    vm.tb.len = 0;
+    vm_clear_err_pending(vm);
+    mon_exception_handled(vm, ci, handler);
+    pc = p->code + handler;
+    (void)proto;
+    return true;
+}
+
+// VM 内建错误同帧快路径：仅在当前帧确有 try handler 时才构造异常，否则返回 false 走原 pyl_error 抛点。
+static bool vm_local_raise_msg(VM &vm, Coroutine *entry_co, uint32_t roots_n0, uint32_t addr_root_n0,
+                               uint32_t mon_cb0, ExcKind kind, const char *msg, uint32_t fault, Frame *&ci,
+                               Value *&base, Proto *&proto, Instruction *&pc) {
+    if (!vm_local_handler_covers(ci->proto, fault))
+        return false;
+    Value exc = pyl_make_exc(vm, kind, msg);
+    return vm_try_land_same_frame(vm, entry_co, roots_n0, addr_root_n0, mon_cb0, exc, fault, ci, base, proto, pc);
+}
+static bool vm_local_raise_fmt(VM &vm, Coroutine *entry_co, uint32_t roots_n0, uint32_t addr_root_n0,
+                               uint32_t mon_cb0, ExcKind kind, uint32_t fault, Frame *&ci, Value *&base, Proto *&proto,
+                               Instruction *&pc, const char *fmt, ...) {
+    if (!vm_local_handler_covers(ci->proto, fault))
+        return false;
+    char buf[512];
+    va_list ap;
+    va_start(ap, fmt);
+    int n = vsnprintf(buf, sizeof(buf), fmt, ap);
+    va_end(ap);
+    if (n < 0)
+        n = 0;
+    if (n >= (int)sizeof(buf))
+        n = (int)sizeof(buf) - 1;
+    buf[n] = 0;
+    return vm_local_raise_msg(vm, entry_co, roots_n0, addr_root_n0, mon_cb0, kind, buf, fault, ci, base, proto, pc);
+}
+
 __attribute__((noinline)) static int vm_op_tailcall(VM &vm, Instruction inst, Instruction *pc) {
     // 畸形字节码：B=0 会让 nargs-1 无符号下溢（审计-11 L2）
     if (i_b(inst) == 0)
@@ -2371,8 +2458,17 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                         int64_t idx = v_int(kv);
                         if (idx < 0)
                             idx += l->size;
-                        if (idx < 0 || idx >= (int64_t)l->size)
+                        if (idx < 0 || idx >= (int64_t)l->size) {
+                            if (__builtin_expect(vm.mon_any == 0, 1)) {
+                                uint32_t fault = (uint32_t)(pc - 1 - proto->code);
+                                if (vm_local_raise_msg(vm, entry_co, roots_n0, addr_root_n0, mon_cb0, EXC_INDEX,
+                                                       "list index out of range", fault, ci, base, proto, pc)) {
+                                    ext = 0;
+                                    VM_BREAK();
+                                }
+                            }
                             pyl_error(vm, EXC_INDEX, "list index out of range");
+                        }
                         R(i_a(inst)) = l->items[idx];
                         DISPATCH_NEXT(); // list+int 快路径：纯寄存器/载荷读
                     }
@@ -2381,8 +2477,17 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                         int64_t idx = v_int(kv);
                         if (idx < 0)
                             idx += t->len;
-                        if (idx < 0 || idx >= (int64_t)t->len)
+                        if (idx < 0 || idx >= (int64_t)t->len) {
+                            if (__builtin_expect(vm.mon_any == 0, 1)) {
+                                uint32_t fault = (uint32_t)(pc - 1 - proto->code);
+                                if (vm_local_raise_msg(vm, entry_co, roots_n0, addr_root_n0, mon_cb0, EXC_INDEX,
+                                                       "tuple index out of range", fault, ci, base, proto, pc)) {
+                                    ext = 0;
+                                    VM_BREAK();
+                                }
+                            }
                             pyl_error(vm, EXC_INDEX, "tuple index out of range");
+                        }
                         R(i_a(inst)) = t->items[idx];
                         DISPATCH_NEXT(); // tuple+int 快路径
                     }
@@ -2400,6 +2505,34 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                                 vm.ic_hits++;
                                 R(i_a(inst)) = d->entries[ei].v;
                                 DISPATCH_NEXT(); // 纯寄存器读：无分配/无重入
+                            }
+                        }
+                        // 精确非 generic dict[str]：先走纯探测；未命中且当前帧有 try handler 时直接本地落点 KeyError
+                        if (!d->generic) {
+                            Value outv;
+                            if (dict_get_str(vm, ::pyl::root_arg(vm, d), key, &outv)) {
+                                R(i_a(inst)) = outv;
+                                int32_t ei = dict_find_index_str(vm, ::pyl::root_arg(vm, d), key);
+                                if (ei >= 0) {
+                                    ic->key1 = ic_ptr_key((GCObject *)d);
+                                    ic->key2 = (uintptr_t)key;
+                                    ic->ver1 = d->gen;
+                                    ic->aux = (uint32_t)ei;
+                                    ic->kind = 10;
+                                    ic_fill(vm, ic);
+                                }
+                                DISPATCH_NEXT();
+                            }
+                            if (__builtin_expect(vm.mon_any == 0, 1)) {
+                                uint32_t fault = (uint32_t)(pc - 1 - proto->code);
+                                if (vm_local_handler_covers(proto, fault)) {
+                                    Str *r = pyl_repr(vm, kv);
+                                    if (vm_local_raise_fmt(vm, entry_co, roots_n0, addr_root_n0, mon_cb0, EXC_KEY,
+                                                           fault, ci, base, proto, pc, "%s", r->data)) {
+                                        ext = 0;
+                                        VM_BREAK();
+                                    }
+                                }
                             }
                         }
                         pyl_getitem(vm, ov, kv, i_a(inst)); // 慢路径（含 KeyError 语义）
@@ -3306,6 +3439,22 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                         R(_a) = v_dblv(v_dbl(bv) + v_dbl(cv));
                         DISPATCH_NEXT();
                     }
+                    if (!i_k(inst) && __builtin_expect(vm.mon_any == 0, 1)) {
+                        bool bnum = v_is_int(bv) || v_is_double(bv);
+                        bool cnum = v_is_int(cv) || v_is_double(cv);
+                        bool bstr = v_is_ptr(bv) && v_ptr(bv)->tt == T_STR;
+                        bool cstr = v_is_ptr(cv) && v_ptr(cv)->tt == T_STR;
+                        if ((bnum && cstr) || (cnum && bstr)) {
+                            uint32_t fault = (uint32_t)(pc - 1 - proto->code);
+                            if (vm_local_raise_fmt(vm, entry_co, roots_n0, addr_root_n0, mon_cb0, EXC_TYPE, fault, ci,
+                                                   base, proto, pc,
+                                                   "unsupported operand type(s) for +: '%s' and '%s'",
+                                                   pyl_type_name(vm, bv), pyl_type_name(vm, cv))) {
+                                ext = 0;
+                                VM_BREAK();
+                            }
+                        }
+                    }
                     if (i_k(inst))
                         pyl_arith_inplace(vm, OP_ADD, bv, cv, _a);
                     else
@@ -3359,6 +3508,14 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                         R(_a) = v_dblv((double)v_int(bv) / (double)v_int(cv));
                         DISPATCH_NEXT();
                     }
+                    if (v_is_int(bv) && v_is_int(cv) && v_int(cv) == 0 && __builtin_expect(vm.mon_any == 0, 1)) {
+                        uint32_t fault = (uint32_t)(pc - 1 - proto->code);
+                        if (vm_local_raise_msg(vm, entry_co, roots_n0, addr_root_n0, mon_cb0, EXC_ZERODIV,
+                                               "division by zero", fault, ci, base, proto, pc)) {
+                            ext = 0;
+                            VM_BREAK();
+                        }
+                    }
                     if (i_k(inst))
                         pyl_arith_inplace(vm, OP_DIV, bv, cv, _a);
                     else
@@ -3378,6 +3535,14 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                             DISPATCH_NEXT();
                         }
                     }
+                    if (v_is_int(bv) && v_is_int(cv) && v_int(cv) == 0 && __builtin_expect(vm.mon_any == 0, 1)) {
+                        uint32_t fault = (uint32_t)(pc - 1 - proto->code);
+                        if (vm_local_raise_msg(vm, entry_co, roots_n0, addr_root_n0, mon_cb0, EXC_ZERODIV,
+                                               "integer division or modulo by zero", fault, ci, base, proto, pc)) {
+                            ext = 0;
+                            VM_BREAK();
+                        }
+                    }
                     if (i_k(inst))
                         pyl_arith_inplace(vm, OP_IDIV, bv, cv, _a);
                     else
@@ -3394,6 +3559,14 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                             r += y;
                         R(_a) = v_int48(r);
                         DISPATCH_NEXT();
+                    }
+                    if (v_is_int(bv) && v_is_int(cv) && v_int(cv) == 0 && __builtin_expect(vm.mon_any == 0, 1)) {
+                        uint32_t fault = (uint32_t)(pc - 1 - proto->code);
+                        if (vm_local_raise_msg(vm, entry_co, roots_n0, addr_root_n0, mon_cb0, EXC_ZERODIV,
+                                               "integer division or modulo by zero", fault, ci, base, proto, pc)) {
+                            ext = 0;
+                            VM_BREAK();
+                        }
                     }
                     if (i_k(inst))
                         pyl_arith_inplace(vm, OP_MOD, bv, cv, _a);
@@ -4488,7 +4661,21 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                     FORITER_DEOPT();
                 }
 
-                VM_CASE(RAISE) { vm_op_raise(vm, inst); }
+                VM_CASE(RAISE) {
+                    if (!i_k(inst) && __builtin_expect(vm.mon_any == 0, 1)) {
+                        Value v = base[i_a(inst)];
+                        chk_def(vm, v);
+                        if (v_is_ptr(v) && v_ptr(v)->tt == T_INSTANCE && exc_is(vm, v, EXC_BASE)) {
+                            uint32_t fault = (uint32_t)(pc - 1 - proto->code);
+                            if (vm_try_land_same_frame(vm, entry_co, roots_n0, addr_root_n0, mon_cb0, v, fault,
+                                                       ci, base, proto, pc)) {
+                                ext = 0;
+                                VM_BREAK();
+                            }
+                        }
+                    }
+                    vm_op_raise(vm, inst);
+                }
                 VM_CASE(RERAISE) {
                     vm.mon_reraise = 1; // 调试：落点按 RERAISE 事件分发（而非 RAISE）
                     Value ev;

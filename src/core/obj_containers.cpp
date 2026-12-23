@@ -93,7 +93,8 @@ void pyl_discard_lazy_traceback(VM &vm, Instance *in) {
         return;
     InstanceExt *e = in->ext;
     if (e->tb_frames) {
-        gc_block_free(vm, e->tb_frames, (size_t)e->tb_n * sizeof(TbFrame));
+        if (e->tb_frames != e->tb_inline)
+            gc_block_free(vm, e->tb_frames, (size_t)e->tb_n * sizeof(TbFrame));
         e->tb_frames = nullptr;
     }
     e->tb_n = 0;

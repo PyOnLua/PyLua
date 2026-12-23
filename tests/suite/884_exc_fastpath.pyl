@@ -1,0 +1,138 @@
+# 884_exc_fastpath — 同帧异常落点快路径（RAISE / 内建错误）回归
+# 覆盖同帧 try/except 的 raise 实例、内建错误（零除/键/下标/类型）、finally/else、
+# 跨帧传播、traceback/context、异常参数与消息、异常子类、重抛。
+
+class MyErr(Exception):
+    pass
+
+def same_frame_raise():
+    out = []
+    try:
+        raise MyErr('boom')
+    except MyErr as e:
+        out.append(('raise', type(e).__name__, str(e), e.args))
+    try:
+        raise ValueError
+    except ValueError as e:
+        out.append(('class', type(e).__name__, e.args))
+    try:
+        x = 1 // 0
+    except ZeroDivisionError as e:
+        out.append(('div', type(e).__name__, str(e), e.args))
+    try:
+        x = 1 % 0
+    except ZeroDivisionError as e:
+        out.append(('mod', type(e).__name__, str(e)))
+    try:
+        x = 1 / 0
+    except ZeroDivisionError as e:
+        out.append(('tdiv', type(e).__name__, str(e)))
+    d = {'a': 1}
+    try:
+        x = d['missing']
+    except KeyError as e:
+        out.append(('key', type(e).__name__, str(e), e.args))
+    l = [1, 2]
+    t = (3,)
+    try:
+        x = l[5]
+    except IndexError as e:
+        out.append(('idx-list', type(e).__name__, str(e)))
+    try:
+        x = t[3]
+    except IndexError as e:
+        out.append(('idx-tuple', type(e).__name__, str(e)))
+    try:
+        x = 1 + 'a'
+    except TypeError as e:
+        out.append(('type-add', type(e).__name__, str(e)))
+    try:
+        x = 'a' + 1
+    except TypeError as e:
+        out.append(('type-add2', type(e).__name__, str(e)))
+    return out
+
+for row in same_frame_raise():
+    print(row)
+
+# finally / else / 嵌套
+def flow():
+    log = []
+    try:
+        try:
+            x = 1 // 0
+        finally:
+            log.append('finally')
+    except ZeroDivisionError:
+        log.append('caught')
+    try:
+        x = 1 + 'a'
+    except TypeError:
+        log.append('type')
+    else:
+        log.append('BAD-else')
+    return log
+print('flow', flow())
+
+# 跨帧：内层无 handler，外层捕获（慢路径仍工作）
+def inner_raise():
+    raise ValueError('cross')
+def outer_catch():
+    try:
+        inner_raise()
+    except ValueError as e:
+        return str(e)
+print('cross', outer_catch())
+
+# 异常链与 traceback 惰性物化
+def chain():
+    try:
+        try:
+            x = 1 // 0
+        except ZeroDivisionError:
+            raise ValueError('wrap')
+    except ValueError as e:
+        return (type(e.__context__).__name__, type(e.__traceback__).__name__, 'File' in e.__traceback__)
+print('chain', chain())
+
+# 内建错误与自定义 __str__ / args / 继承
+def custom():
+    try:
+        raise MyErr(1, 2)
+    except MyErr as e:
+        return (e.args, str(e))
+print('custom', custom())
+
+# 异常不能逃出同帧 handler 覆盖范围时继续传播
+def nested():
+    try:
+        try:
+            raise KeyError('k')
+        except KeyError:
+            raise IndexError('i')
+    except IndexError as e:
+        return (type(e.__context__).__name__, str(e))
+print('nested', nested())
+
+# try/except 处理器内部再抛异常
+def in_handler():
+    try:
+        try:
+            1 // 0
+        except ZeroDivisionError:
+            1 + 'a'
+    except TypeError as e:
+        return str(e)
+print('in-handler', in_handler())
+
+# 异常实例 attr 修改与自定义消息
+def attrs():
+    e = ValueError('x')
+    e.code = 7
+    try:
+        raise e
+    except ValueError as c:
+        return (c is e, c.code, str(c))
+print('attrs', attrs())
+
+print('884 ok')
