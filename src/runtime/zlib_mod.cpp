@@ -15,6 +15,7 @@ namespace pyl {
 namespace {
 
 constexpr uint64_t Z_OUT_MAX = 256ull * 1024 * 1024; // 单次解压输出上限（防线）
+static uint32_t crc32_slice8(uint32_t crc, const uint8_t *p, size_t n);
 
 // 抛 zlib.error 实例（公共实身 pyl_throw_module_exc；printf 包装留本地）
 [[noreturn]] static void zthrow(VM &vm, const char *fmt, ...) {
@@ -189,7 +190,7 @@ static void z_gzip_decompress(VM &vm, const uint8_t *src, size_t n, std::string 
                        ((uint32_t)src[t + 3] << 24);
         uint32_t isize = (uint32_t)src[t + 4] | ((uint32_t)src[t + 5] << 8) | ((uint32_t)src[t + 6] << 16) |
                          ((uint32_t)src[t + 7] << 24);
-        if (crc != (uint32_t)mz_crc32(0, (const mz_uint8 *)body.data(), body.size()))
+        if (crc != crc32_slice8(0, (const uint8_t *)body.data(), body.size()))
             fail("CRC check failed");
         if (isize != (uint32_t)body.size())
             fail("length check failed");
@@ -282,7 +283,7 @@ static Value zn_compress(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw)
     mz_uint flags = tdefl_create_comp_flags_from_zip_params(lvl, win, 0);
     z_raw_deflate_f(vm, d, dn, flags, out);
     if (gz) { // gzip 容器（RFC 1952；FLG=0、mtime=0、OS=255）
-        uint32_t crc = (uint32_t)mz_crc32(0, d, dn);
+        uint32_t crc = crc32_slice8(0, d, dn);
         std::string gz;
         gz.push_back((char)0x1f);
         gz.push_back((char)0x8b);
@@ -340,6 +341,45 @@ static Value zn_decompress(VM &vm, uint32_t args_base, int nargs, Handle<Dict> k
     return v_ptrv(pyl_new_bytes(vm, out.data(), (uint32_t)out.size()));
 }
 
+// slice-by-8 CRC32（标准 IEEE 多项式 0xEDB88320；数值与 CPython zlib.crc32 恒等）
+struct Crc32Tab {
+    uint32_t t[8][256];
+    Crc32Tab() {
+        for (uint32_t i = 0; i < 256; i++) {
+            uint32_t c = i;
+            for (int k = 0; k < 8; k++)
+                c = (c & 1) ? (0xEDB88320u ^ (c >> 1)) : (c >> 1);
+            t[0][i] = c;
+        }
+        for (int k = 1; k < 8; k++)
+            for (uint32_t i = 0; i < 256; i++) {
+                uint32_t c = t[k - 1][i];
+                t[k][i] = (c >> 8) ^ t[0][c & 0xff];
+            }
+    }
+};
+static inline const Crc32Tab &crc32_tab() {
+    static const Crc32Tab tab;
+    return tab;
+}
+static uint32_t crc32_slice8(uint32_t crc, const uint8_t *p, size_t n) {
+    const uint32_t(*T)[256] = crc32_tab().t;
+    uint32_t c = crc ^ 0xffffffffu;
+    while (n >= 8) {
+        uint32_t lo = (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+        uint32_t hi = (uint32_t)p[4] | ((uint32_t)p[5] << 8) | ((uint32_t)p[6] << 16) | ((uint32_t)p[7] << 24);
+        c ^= lo;
+        c = T[7][c & 0xff] ^ T[6][(c >> 8) & 0xff] ^ T[5][(c >> 16) & 0xff] ^ T[4][(c >> 24) & 0xff] ^
+            T[3][hi & 0xff] ^ T[2][(hi >> 8) & 0xff] ^ T[1][(hi >> 16) & 0xff] ^ T[0][(hi >> 24) & 0xff];
+        p += 8;
+        n -= 8;
+    }
+    while (n--) {
+        c = T[0][(c ^ *p++) & 0xff] ^ (c >> 8);
+    }
+    return c ^ 0xffffffffu;
+}
+
 // crc32(data, value=0) / adler32(data, value=1)——数值与 CPython 恒等
 static Value zn_crc32(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
     if (nargs < 1)
@@ -351,7 +391,7 @@ static Value zn_crc32(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
     const uint8_t *d = nullptr; // R12：规范 §8 创建即 nullptr
     uint32_t dn;
     z_arg_bytes(vm, ARG(0), &d, &dn, "zlib.crc32");
-    return pyl_int(vm, (int64_t)(uint32_t)mz_crc32((mz_ulong)(uint32_t)v, d, dn));
+    return pyl_int(vm, (int64_t)crc32_slice8((uint32_t)v, d, dn));
 }
 
 static Value zn_adler32(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw) {

@@ -1,0 +1,49 @@
+# 894_p2_sort_crc32 — list.sort 同质快路径 + zlib.crc32 slice-by-8 回归
+import zlib
+
+print('crc', zlib.crc32(b''), zlib.crc32(b'123456789'),
+      zlib.crc32(b'123456789', 123), zlib.crc32(bytes(range(256))),
+      zlib.crc32(b'a' * 1000, -1))
+d = b'abc' * 100
+print('crc2', zlib.crc32(d), zlib.crc32(d[10:], zlib.crc32(d[:10])))
+
+print('int', sorted([5, 1, 3, 2, 4]), sorted([5, 1, 3, 2, 4], reverse=True))
+print('dup', sorted([3, 1, 2, 1, 3]), sorted([3, 1, 2, 1, 3], reverse=True))
+print('desc', sorted([9, 8, 7, 6, 5]), sorted([1, 2, 3, 4, 5], reverse=True))
+items = [('b', 1), ('a', 2), ('c', 1), ('d', 2), ('e', 1)]
+print('stable', sorted(items, key=lambda t: t[1]))
+print('stable-rev', sorted(items, key=lambda t: t[1], reverse=True))
+print('by-name', sorted(items, key=lambda t: t[0]))
+s = ['pear', 'apple', 'banana', 'apple', 'cherry']
+print('str', sorted(s), sorted(s, reverse=True))
+print('float', sorted([3.5, -1.25, 2.0, 0.0, 2.0]))
+print('mixed', sorted([3, 1.5, 2, 0.5]))
+print('bool', sorted([True, False, 2, -1]))
+print('big', sorted([2 ** 70, 1, 2 ** 70 + 1, -5]))
+
+l = [4, 2, 5, 1, 3]
+r = l.sort()
+print('inplace', r, l)
+l2 = [('x', 1), ('y', 1), ('z', 0)]
+l2.sort(key=lambda t: t[1], reverse=True)
+print('inplace-stable-rev', l2)
+
+class V:
+    def __init__(self, x):
+        self.x = x
+    def __lt__(self, o):
+        return self.x < o.x
+    def __repr__(self):
+        return 'V(%d)' % self.x
+print('custom', sorted([V(3), V(1), V(2)]))
+
+try:
+    l3 = [3, 1, 2]
+    def k(x):
+        l3.append(9)
+        return x
+    l3.sort(key=k)
+    print('mod', 'NOERR')
+except ValueError:
+    print('mod', 'ValueError')
+print('894 ok')

@@ -170,6 +170,145 @@ static Value m_list_reverse(VM &vm, uint32_t args_base, int nargs, Handle<Dict>)
     }
     return VAL_NONE;
 }
+// ---- 同质内建类型排序快路径（无用户代码：不触发 GC/回调，免 MoveFreeze 与通用 pyl_cmp） ----
+struct SortEnt {
+    Value v;
+    Value k;
+    union {
+        int64_t ik;
+        double dk;
+        const Str *sk;
+    };
+};
+static inline int64_t sort_int_of(Value v) {
+    if (v_is_int(v))
+        return v_int(v);
+    if (v == VAL_TRUE)
+        return 1;
+    if (v == VAL_FALSE)
+        return 0;
+    return ((Int64 *)v_ptr(v))->v;
+}
+// 1=全 int（含 bool/Int64）2=全 float（无 NaN）3=全 str；0=异质/不支持
+static int sort_homog_kind(const Value *arr, uint32_t n) {
+    bool all_i = true, all_f = true, all_s = true;
+    for (uint32_t i = 0; i < n && (all_i || all_f || all_s); i++) {
+        Value v = arr[i];
+        if (all_i && !(v_is_int(v) || v_is_bool(v) || (v_is_ptr(v) && v_ptr(v)->tt == T_INT64)))
+            all_i = false;
+        if (all_f) {
+            if (!v_is_double(v) || std::isnan(v_dbl(v)))
+                all_f = false;
+        }
+        if (all_s && !(v_is_ptr(v) && v_ptr(v)->tt == T_STR))
+            all_s = false;
+    }
+    return all_i ? 1 : all_f ? 2 : all_s ? 3 : 0;
+}
+static inline int sort_str_cmp(const Str *a, const Str *b) {
+    uint32_t mn = a->len < b->len ? a->len : b->len;
+    int c = mn ? memcmp(a->data, b->data, mn) : 0;
+    if (c)
+        return c < 0 ? -1 : 1;
+    return a->len < b->len ? -1 : a->len > b->len ? 1 : 0;
+}
+static inline int sort_val_cmp(Value a, Value b, int kind) {
+    if (kind == 1) {
+        int64_t x = sort_int_of(a), y = sort_int_of(b);
+        return x < y ? -1 : x > y ? 1 : 0;
+    }
+    if (kind == 2) {
+        double x = v_dbl(a), y = v_dbl(b);
+        return x < y ? -1 : x > y ? 1 : 0;
+    }
+    return sort_str_cmp((const Str *)v_ptr(a), (const Str *)v_ptr(b));
+}
+static inline int sort_ent_cmp(const SortEnt &a, const SortEnt &b, int kind) {
+    if (kind == 1)
+        return a.ik < b.ik ? -1 : a.ik > b.ik ? 1 : 0;
+    if (kind == 2)
+        return a.dk < b.dk ? -1 : a.dk > b.dk ? 1 : 0;
+    return sort_str_cmp(a.sk, b.sk);
+}
+// 对 vec 按 kind 排序（含 reverse 稳定性）；返回 false 表示无需改动（已按目标顺序）
+static bool sort_ent_run(std::vector<SortEnt> &vec, int kind, bool reverse) {
+    uint32_t n = (uint32_t)vec.size();
+    if (n < 2)
+        return false;
+    // 预检：已有序（稳定不动）/ 严格逆序（可直接反转，无相等元素故稳定）
+    bool asc = true, desc_strict = true;
+    for (uint32_t i = 1; i < n; i++) {
+        int c = sort_ent_cmp(vec[i - 1], vec[i], kind);
+        if (reverse)
+            c = -c;
+        if (c > 0)
+            asc = false;
+        if (c <= 0)
+            desc_strict = false;
+        if (!asc && !desc_strict)
+            break;
+    }
+    if (asc)
+        return false;
+    if (desc_strict) {
+        for (uint32_t a = 0, b = n - 1; a < b; a++, b--)
+            std::swap(vec[a], vec[b]);
+        return true;
+    }
+    std::stable_sort(vec.begin(), vec.end(), [&](const SortEnt &a, const SortEnt &b) {
+        int c = sort_ent_cmp(a, b, kind);
+        return reverse ? c > 0 : c < 0;
+    });
+    return true;
+}
+static void sort_fill_ent(SortEnt &e, Value v, Value k, int kind) {
+    e.v = v;
+    e.k = k;
+    e.ik = 0;
+    e.dk = 0.0;
+    e.sk = nullptr;
+    if (kind == 1)
+        e.ik = sort_int_of(k);
+    else if (kind == 2)
+        e.dk = v_dbl(k);
+    else
+        e.sk = (const Str *)v_ptr(k);
+}
+static bool m_list_sort_fast_plain(VM &vm, List *l, bool reverse) {
+    uint32_t sz = l->size;
+    int kind = sort_homog_kind(l->items, sz);
+    if (!kind)
+        return false;
+    bool asc = true, desc_strict = true;
+    for (uint32_t i = 1; i < sz; i++) {
+        int c = sort_val_cmp(l->items[i - 1], l->items[i], kind);
+        if (reverse)
+            c = -c;
+        if (c > 0)
+            asc = false;
+        if (c <= 0)
+            desc_strict = false;
+        if (!asc && !desc_strict)
+            break;
+    }
+    if (asc)
+        return true;
+    if (desc_strict) {
+        for (uint32_t a = 0, b = sz - 1; a < b; a++, b--)
+            std::swap(l->items[a], l->items[b]);
+        gc_barrier_holder(vm, (GCObject *)l);
+        return true;
+    }
+    std::vector<Value> vec(l->items, l->items + sz);
+    std::stable_sort(vec.begin(), vec.end(), [&](Value a, Value b) {
+        int c = sort_val_cmp(a, b, kind);
+        return reverse ? c > 0 : c < 0;
+    });
+    for (uint32_t i = 0; i < sz; i++)
+        l->items[i] = vec[i];
+    gc_barrier_holder(vm, (GCObject *)l);
+    return true;
+}
 static Value m_list_sort(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
     if (nargs > 1)
         pyl_error(vm, EXC_TYPE, "sort() takes no positional arguments");
@@ -206,6 +345,8 @@ static Value m_list_sort(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw)
     }
     uint32_t sz = l->size;
     if (sz < 2)
+        return VAL_NONE;
+    if (keyf == VAL_NONE && m_list_sort_fast_plain(vm, l, reverse))
         return VAL_NONE;
     uint32_t pf = gc_pin_frame(vm);
     gc_pin(vm, keyf); // 跨 key / __lt__ 回调保活 key 函数
@@ -252,6 +393,43 @@ static Value m_list_sort(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw)
             if (l->size != sz) // nonmoving: 本段 MoveFreeze 窗内 l 不搬
                 pyl_error(vm, EXC_VALUE, "list modified during sort");
         }
+        bool fast_done = false;
+        {
+            int kk = sort_homog_kind(keys, sz);
+            if (kk) {
+                bool asc = true, desc_strict = true;
+                for (uint32_t i = 1; i < sz; i++) {
+                    int c = sort_val_cmp(keys[i - 1], keys[i], kk);
+                    if (reverse)
+                        c = -c;
+                    if (c > 0)
+                        asc = false;
+                    if (c <= 0)
+                        desc_strict = false;
+                    if (!asc && !desc_strict)
+                        break;
+                }
+                if (asc) {
+                    fast_done = true;
+                } else if (desc_strict) {
+                    for (uint32_t a = 0, b = sz - 1; a < b; a++, b--)
+                        std::swap(items[a], items[b]);
+                    fast_done = true;
+                } else {
+                    std::vector<SortEnt> fvec(sz);
+                    for (uint32_t i = 0; i < sz; i++)
+                        sort_fill_ent(fvec[i], items[i], keys[i], kk);
+                    std::stable_sort(fvec.begin(), fvec.end(), [&](const SortEnt &a, const SortEnt &b) {
+                        int c = sort_ent_cmp(a, b, kk);
+                        return reverse ? c > 0 : c < 0;
+                    });
+                    for (uint32_t i = 0; i < sz; i++)
+                        items[i] = fvec[i].v;
+                    fast_done = true;
+                }
+            }
+        }
+        if (!fast_done) {
         // ---- Timsort 主干：run 检测 + minrun + 二分插入扩展 + run 栈自然归并 ----
         // 。稳定/key 缓存/改动检测协议全保留：dcmp 每次比较后照查尺寸哨兵；等值恒取左（含 NaN c==2 按 0 处理）
         auto dcmp = [&](Value a, Value b) -> int {
@@ -426,6 +604,7 @@ static Value m_list_sort(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw)
             merge_runs(n);
             nruns--;
         }
+        } // !fast_done
         if (l->size != sz)
             pyl_error(vm, EXC_VALUE, "list modified during sort");
         memcpy(l->items, items, sz * sizeof(Value)); // 写回（l->items 现取：全程未跨用户代码缓存）
