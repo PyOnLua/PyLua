@@ -169,6 +169,15 @@ enum Op : uint8_t {
     OP_FORITER_BYTES,
     OP_FORITER_BYTEARRAY,
     OP_SLICE_GET, // 编译器发射：obj[a:b:c] 一步切片（A=结果及 A+1..A+3 起止步、B=obj）
+    // 运行时 quickening 产物（不序列化）：字典视图/枚举/zip/reversed/range 的 FORITER 特化。
+    OP_FORITER_DICT,
+    OP_FORITER_DICT_KEYS,
+    OP_FORITER_DICT_VALUES,
+    OP_FORITER_DICT_ITEMS,
+    OP_FORITER_RANGE,
+    OP_FORITER_ENUM,
+    OP_FORITER_ZIP,
+    OP_FORITER_REVERSED,
     OP_COUNT
 };
 

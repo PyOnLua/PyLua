@@ -1,0 +1,107 @@
+# 882_iter_quickening — FORLOOP 特化（字典视图 / enumerate / zip / reversed / range）与 deopt 回归
+# 同一循环点切换不同迭代器类型（触发 quickened 失配回退），以及字典迭代中修改报错。
+
+def consume(it):
+    out = []
+    for x in it:
+        out.append(x)
+    return out
+
+# 同一 FORLOOP 点多次运行，先触发特化，再切换类型触发 deopt
+print('list', consume([1, 2, 3]))
+print('tuple', consume((4, 5)))
+print('range', consume(range(3)))
+print('dict', consume({1: 'a', 2: 'b'}))
+print('keys', consume({'a': 1, 'b': 2}.keys()))
+print('vals', consume({'a': 1, 'b': 2}.values()))
+print('items', consume({'a': 1, 'b': 2}.items()))
+print('enum', consume(enumerate('xy', 5)))
+print('zip', consume(zip([1, 2, 3], [4, 5, 6])))
+print('rev', consume(reversed([7, 8, 9])))
+print('rev-range', consume(reversed(range(4))))
+print('rev-bytes', consume(reversed(b'ab')))
+print('rev-ba', consume(reversed(bytearray(b'cd'))))
+print('gen', consume(x * 2 for x in range(3)))
+
+# 字典视图迭代中改尺寸：必须 RuntimeError（特化路径同样校验 gen）
+def mutate_items():
+    d = {i: i for i in range(20)}
+    for k, v in d.items():
+        if k == 10:
+            d[99] = 1
+    return 'bad'
+try:
+    mutate_items()
+    print('mutate-items BAD')
+except RuntimeError as e:
+    print('mutate-items', str(e))
+
+def mutate_keys():
+    d = {i: i for i in range(20)}
+    for k in d.keys():
+        if k == 10:
+            del d[0]
+    return 'bad'
+try:
+    mutate_keys()
+    print('mutate-keys BAD')
+except RuntimeError as e:
+    print('mutate-keys', str(e))
+
+# 长循环确认特化稳定 + 字典视图值正确
+d = {i: i * 3 for i in range(100)}
+s = 0
+for k, v in d.items():
+    s += k + v
+print('long-items', s, len(d))
+s = 0
+for v in d.values():
+    s += v
+print('long-vals', s)
+s = 0
+for k in d:
+    s += k
+print('long-keys', s)
+
+# enumerate / zip 长循环
+s = 0
+for i, x in enumerate(range(100)):
+    s += i * x
+print('long-enum', s)
+s = 0
+for a, b in zip(range(100), range(100, 200)):
+    s += a + b
+print('long-zip', s)
+s = 0
+for x in reversed(range(100)):
+    s += x
+print('long-rev', s)
+
+# zip strict / 短侧
+try:
+    for a, b in zip([1, 2], [3], strict=True):
+        pass
+except ValueError as e:
+    print('zip-strict', str(e))
+
+# range 大值（不装 int48 → deopt 回通用路径）
+base = 1 << 50
+print('big-range', consume(range(base, base + 3)))
+print('big-rev', consume(reversed(range(base, base + 3))))
+
+# 生成器作为 enumerate 内层（快速路径不支持 → deopt）
+def g():
+    yield 'p'
+    yield 'q'
+print('enum-gen', consume(enumerate(g())))
+
+# 循环中途替换迭代器变量（同一 FORLOOP 点）与 break
+seq = [1, 2, 3]
+out = []
+for x in seq:
+    out.append(x)
+    if x == 2:
+        seq = [9, 9, 9]
+print('swap', out)
+
+print('882 ok')

@@ -219,6 +219,20 @@ static void ser_proto(Writer &w, Proto *p, bool strip) {
         case OP_FORITER_BYTEARRAY:
             ci = (Instruction)((ci & ~0x7Fu) | OP_FORITER);
             break;
+        case OP_FORITER_DICT:
+        case OP_FORITER_DICT_KEYS:
+        case OP_FORITER_DICT_VALUES:
+        case OP_FORITER_DICT_ITEMS:
+        case OP_FORITER_RANGE:
+        case OP_FORITER_ENUM:
+        case OP_FORITER_ZIP:
+        case OP_FORITER_REVERSED:
+            // k=1 标记来自 FORLOOP 特化；落盘还原为对应泛型并清 k（k 不属于 FORITER/FORLOOP 编码语义）
+            if (i_k(ci))
+                ci = (Instruction)((ci & ~(0x7Fu | (1u << 15))) | OP_FORLOOP);
+            else
+                ci = (Instruction)((ci & ~0x7Fu) | OP_FORITER);
+            break;
         default:
             break;
         }

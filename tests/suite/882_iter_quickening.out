@@ -1,0 +1,28 @@
+list [1, 2, 3]
+tuple [4, 5]
+range [0, 1, 2]
+dict [1, 2]
+keys ['a', 'b']
+vals [1, 2]
+items [('a', 1), ('b', 2)]
+enum [(5, 'x'), (6, 'y')]
+zip [(1, 4), (2, 5), (3, 6)]
+rev [9, 8, 7]
+rev-range [3, 2, 1, 0]
+rev-bytes [98, 97]
+rev-ba [100, 99]
+gen [0, 2, 4]
+mutate-items dictionary changed size during iteration
+mutate-keys dictionary changed size during iteration
+long-items 19800 100
+long-vals 14850
+long-keys 4950
+long-enum 328350
+long-zip 19900
+long-rev 4950
+zip-strict zip() argument 2 is shorter than argument 1
+big-range [1125899906842624, 1125899906842625, 1125899906842626]
+big-rev [1125899906842626, 1125899906842625, 1125899906842624]
+enum-gen [(0, 'p'), (1, 'q')]
+swap [1, 2, 3]
+882 ok

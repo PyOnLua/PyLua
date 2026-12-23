@@ -139,6 +139,14 @@ static const char *opnames[OP_COUNT] = {
     "FORITER_BYTES",
     "FORITER_BYTEARRAY",
     "SLICE_GET",
+    "FORITER_DICT",
+    "FORITER_DICT_KEYS",
+    "FORITER_DICT_VALUES",
+    "FORITER_DICT_ITEMS",
+    "FORITER_RANGE",
+    "FORITER_ENUM",
+    "FORITER_ZIP",
+    "FORITER_REVERSED",
 };
 const char *op_name(Op op) { return op < OP_COUNT ? opnames[op] : "?"; }
 
@@ -849,6 +857,117 @@ static void vm_unpack_ex(VM &vm, Value src, uint32_t before, uint32_t after, uin
     }
 }
 
+// 快速内层迭代：支持 list/tuple/bytes/bytearray/range（range 仅当下一值可装 int48）。
+// 返回 1=产出、0=耗尽、-1=需回退通用 pyl_iternext（不改变迭代器状态）。
+static inline int vm_fast_iter_next(Value itv, Value *out) {
+    if (!v_is_ptr(itv) || v_ptr(itv)->tt != T_ITER)
+        return -1;
+    Iter *it = (Iter *)v_ptr(itv);
+    if (!v_is_ptr(it->src))
+        return -1;
+    GCObject *src = v_ptr(it->src);
+    switch (src->tt) {
+    case T_LIST: {
+        List *l = (List *)src;
+        if (it->pos >= (int64_t)l->size)
+            return 0;
+        *out = l->items[it->pos++];
+        return 1;
+    }
+    case T_TUPLE: {
+        Tuple *t = (Tuple *)src;
+        if (it->pos >= (int64_t)t->len)
+            return 0;
+        *out = t->items[it->pos++];
+        return 1;
+    }
+    case T_BYTES: {
+        Bytes *b = (Bytes *)src;
+        if (it->pos >= (int64_t)b->len)
+            return 0;
+        *out = v_int48((uint8_t)b->data[it->pos++]);
+        return 1;
+    }
+    case T_BYTEARRAY: {
+        ByteArray *ba = (ByteArray *)src;
+        if (it->pos >= (int64_t)ba->size || !ba->data)
+            return 0;
+        *out = v_int48(ba->data[it->pos++]);
+        return 1;
+    }
+    case T_RANGE: {
+        Range *r = (Range *)src;
+        __int128 v = (__int128)r->start + (__int128)it->pos * (__int128)r->step;
+        bool done = r->step > 0 ? v >= (__int128)r->stop : v <= (__int128)r->stop;
+        if (done)
+            return 0;
+        int64_t iv = (int64_t)v;
+        if (!i_fits48(iv))
+            return -1;
+        it->pos += 1;
+        *out = v_int48(iv);
+        return 1;
+    }
+    default:
+        return -1;
+    }
+}
+static inline bool vm_iter_fast_supported(Value itv) {
+    if (!v_is_ptr(itv) || v_ptr(itv)->tt != T_ITER)
+        return false;
+    Iter *it = (Iter *)v_ptr(itv);
+    if (!v_is_ptr(it->src))
+        return false;
+    GCObject *src = v_ptr(it->src);
+    switch (src->tt) {
+    case T_LIST:
+    case T_TUPLE:
+    case T_BYTES:
+    case T_BYTEARRAY:
+        return true;
+    case T_RANGE: {
+        Range *r = (Range *)src;
+        __int128 v = (__int128)r->start + (__int128)it->pos * (__int128)r->step;
+        bool done = r->step > 0 ? v >= (__int128)r->stop : v <= (__int128)r->stop;
+        return done || i_fits48((int64_t)v);
+    }
+    default:
+        return false;
+    }
+}
+
+// 迭代器类型 → 可特化 FORITER/FORLOOP 变体（OP_COUNT=不特化）。
+static inline Op vm_iter_spec_op(Value itv) {
+    if (!v_is_ptr(itv))
+        return OP_COUNT;
+    GCObject *io = v_ptr(itv);
+    if (io->tt == T_ITER) {
+        Iter *ii = (Iter *)io;
+        if (!v_is_ptr(ii->src))
+            return OP_COUNT;
+        GCObject *so = v_ptr(ii->src);
+        if (so->tt == T_DICT)
+            return OP_FORITER_DICT;
+        if (so->tt == T_DICTVIEW) {
+            uint8_t vk = ((DictView *)so)->kind;
+            return vk == 0 ? OP_FORITER_DICT_KEYS : vk == 1 ? OP_FORITER_DICT_VALUES : OP_FORITER_DICT_ITEMS;
+        }
+        if (so->tt == T_RANGE)
+            return OP_FORITER_RANGE;
+        return OP_COUNT;
+    }
+    if (io->tt == T_NATITER) {
+        NatIter *ni = (NatIter *)io;
+        if (ni->kind == 5 && ni->n == 1)
+            return OP_FORITER_ENUM;
+        if (ni->kind == 3 && ni->strict == 0 && ni->n >= 1 && ni->n <= 8)
+            return OP_FORITER_ZIP;
+        if (ni->kind == 6)
+            return OP_FORITER_REVERSED;
+    }
+    return OP_COUNT;
+}
+
 // FORITER/FORLOOP 泛型步进（quickened 变体失配时的共享回落；allow_quicken=false 防止回落中再次特化）。
 // 返回 1 = green 抢占需返回 ExecOutcome{VAL_NONE,1}；0 = 调用方 VM_BREAK() 分派当前 pc。
 static int vm_foriter_step_generic(VM &vm, Proto *proto, Instruction inst, Instruction *&pc, Value *&base,
@@ -872,6 +991,8 @@ static int vm_foriter_step_generic(VM &vm, Proto *proto, Instruction inst, Instr
                         vm.co->ci->base[_b] = pyl_int(vm, iv);
                     }
                     it->pos += 1;
+                    if (allow_quicken)
+                        quicken_try(vm, proto, (uint32_t)(pc - 1 - proto->code), inst, OP_FORITER_RANGE, 0);
                     if (__builtin_expect(vm.mon_active != 0, 0)) {
                         mon_branch_event(vm, proto, (uint32_t)(pc - 1 - proto->code),
                                          (uint32_t)(pc + 1 - proto->code), false);
@@ -949,6 +1070,12 @@ static int vm_foriter_step_generic(VM &vm, Proto *proto, Instruction inst, Instr
         }
     }
     if (pyl_iternext(vm, base[i_a(inst)], &out, _b)) {
+        if (allow_quicken) {
+            Value *nb = vm.co->ci->base;
+            Op qop = vm_iter_spec_op(nb[i_a(inst)]);
+            if (qop != OP_COUNT)
+                quicken_try(vm, proto, (uint32_t)(pc - 1 - proto->code), inst, qop, 0);
+        }
         if (__builtin_expect(vm.mon_active != 0, 0))
             mon_branch_event(vm, proto, (uint32_t)(pc - 1 - proto->code),
                              (uint32_t)(pc + 1 - proto->code), false);
@@ -1081,6 +1208,13 @@ static int vm_forloop_step_generic(VM &vm, Proto *proto, Instruction inst, Instr
     }
     Value out = VAL_NONE;
     if (pyl_iternext(vm, itv, &out, _b)) {
+        if (allow_quicken) {
+            Value *nb = vm.co->ci->base;
+            Op qop = vm_iter_spec_op(nb[i_a(inst)]);
+            if (qop != OP_COUNT)
+                quicken_try(vm, proto, (uint32_t)(pc - 1 - proto->code),
+                            (Instruction)(inst | (1u << 15)), qop, 0); // k=1：FORLOOP 特化（deopt 回 FORLOOP）
+        }
         if (__builtin_expect(vm.mon_active != 0, 0))
             mon_branch_event(vm, proto, (uint32_t)(pc - 1 - proto->code),
                              (uint32_t)(pc + 1 - proto->code), false);
@@ -1149,7 +1283,7 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
 #endif
 
 #ifdef PYL_COMPUTED_GOTO
-    static_assert(OP_COUNT == 94, "sync disp[] and 128-slot padding");
+    static_assert(OP_COUNT == 102, "sync disp[] and 128-slot padding");
 #define BAD8                                                                                                           \
     &&bad_opcode, &&bad_opcode, &&bad_opcode, &&bad_opcode, &&bad_opcode, &&bad_opcode, &&bad_opcode, &&bad_opcode
     static void *disp[128] = {
@@ -1247,7 +1381,15 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
         &&L_FORITER_BYTES,
         &&L_FORITER_BYTEARRAY,
         &&L_SLICE_GET,
-        BAD8, BAD8, BAD8, BAD8,
+        &&L_FORITER_DICT,
+        &&L_FORITER_DICT_KEYS,
+        &&L_FORITER_DICT_VALUES,
+        &&L_FORITER_DICT_ITEMS,
+        &&L_FORITER_RANGE,
+        &&L_FORITER_ENUM,
+        &&L_FORITER_ZIP,
+        &&L_FORITER_REVERSED,
+        BAD8, BAD8, BAD8,
         &&bad_opcode, &&bad_opcode,
     };
 #undef BAD8
@@ -1262,6 +1404,47 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
     void **cur_disp = vm.mon_active ? disp_mon : disp_fast;
 #endif
 #endif
+
+// FORITER quickened 公共收尾（逐字对齐既有 FORITER_LIST 路径：监控事件 + 回边 GC/green 抢占）。
+#define FORITER_YIELD_TAIL()                                                                                           \
+    do {                                                                                                               \
+        bool reentered_ = false;                                                                                       \
+        if (__builtin_expect(vm.mon_active != 0, 0)) {                                                                 \
+            mon_branch_event(vm, proto, (uint32_t)(pc - 1 - proto->code),                                              \
+                             (uint32_t)(pc + 1 - proto->code), false);                                                 \
+            reentered_ = true;                                                                                         \
+        }                                                                                                              \
+        pc += 1;                                                                                                       \
+        if (__builtin_expect(gc_backedge_due(vm), 0)) {                                                                \
+            gc_safepoint_blocked(vm);                                                                                  \
+            if (pyl_green_preempt_take(vm, pc, ci))                                                                    \
+                return ExecOutcome{VAL_NONE, 1};                                                                       \
+            reentered_ = true;                                                                                         \
+        }                                                                                                              \
+        if (reentered_) {                                                                                              \
+            VM_BREAK();                                                                                                \
+        }                                                                                                              \
+        DISPATCH_NEXT();                                                                                               \
+    } while (0)
+#define FORITER_STOP_TAIL()                                                                                            \
+    do {                                                                                                               \
+        if (__builtin_expect(vm.mon_active != 0, 0))                                                                   \
+            mon_stop_iteration(vm, proto, (uint32_t)(pc - 1 - proto->code), VAL_NONE);                                 \
+        VM_BREAK();                                                                                                    \
+    } while (0)
+#define FORITER_DEOPT()                                                                                                \
+    do {                                                                                                               \
+        if (i_k(inst)) { /* k=1：原指令是 FORLOOP（含数值循环状态），回退 FORLOOP 通用步进 */                          \
+            quicken_deopt(vm, proto, (uint32_t)(pc - 1 - proto->code), (Instruction)(inst & ~(1u << 15)), OP_FORLOOP); \
+            if (vm_forloop_step_generic(vm, proto, inst, pc, base, false) != 0)                                        \
+                return ExecOutcome{VAL_NONE, 1};                                                                       \
+        } else {                                                                                                       \
+            quicken_deopt(vm, proto, (uint32_t)(pc - 1 - proto->code), inst, OP_FORITER);                              \
+            if (vm_foriter_step_generic(vm, proto, inst, pc, base, false) != 0)                                        \
+                return ExecOutcome{VAL_NONE, 1};                                                                       \
+        }                                                                                                              \
+        VM_BREAK();                                                                                                    \
+    } while (0)
 
 #define R(i) base[i]
 #if defined(PYL_COMPUTED_GOTO) && !defined(PYL_VM_TRACE)
@@ -3937,6 +4120,286 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                     chk_def(vm, src);
                     vm_unpack_ex(vm, src, packed & 0x0F, (packed >> 4) & 0x0F, dst);
                     VM_BREAK();
+                }
+
+                VM_CASE(FORITER_DICT) {
+                    if (vm.prof)
+                        prof_sample(vm);
+                    uint32_t _b = i_b(inst);
+                    Value itv = base[i_a(inst)];
+                    if (v_is_ptr(itv) && v_ptr(itv)->tt == T_ITER) {
+                        Iter *it = (Iter *)v_ptr(itv);
+                        if (v_is_ptr(it->src) && v_ptr(it->src)->tt == T_DICT) {
+                            Dict *d = (Dict *)v_ptr(it->src);
+                            if (d->gen != it->gen)
+                                pyl_error(vm, EXC_RUNTIME, "dictionary changed size during iteration");
+                            while (it->pos < (int64_t)d->esize) {
+                                Entry &e = d->entries[it->pos++];
+                                if (e.k != VAL_UNDEF) {
+                                    base[_b] = e.k;
+                                    FORITER_YIELD_TAIL();
+                                }
+                            }
+                            FORITER_STOP_TAIL();
+                        }
+                    }
+                    FORITER_DEOPT();
+                }
+                VM_CASE(FORITER_DICT_KEYS) {
+                    if (vm.prof)
+                        prof_sample(vm);
+                    uint32_t _b = i_b(inst);
+                    Value itv = base[i_a(inst)];
+                    if (v_is_ptr(itv) && v_ptr(itv)->tt == T_ITER) {
+                        Iter *it = (Iter *)v_ptr(itv);
+                        if (v_is_ptr(it->src) && v_ptr(it->src)->tt == T_DICTVIEW &&
+                            ((DictView *)v_ptr(it->src))->kind == 0) {
+                            Dict *d = ((DictView *)v_ptr(it->src))->d;
+                            if (d->gen != it->gen)
+                                pyl_error(vm, EXC_RUNTIME, "dictionary changed size during iteration");
+                            while (it->pos < (int64_t)d->esize) {
+                                Entry &e = d->entries[it->pos++];
+                                if (e.k != VAL_UNDEF) {
+                                    base[_b] = e.k;
+                                    FORITER_YIELD_TAIL();
+                                }
+                            }
+                            FORITER_STOP_TAIL();
+                        }
+                    }
+                    FORITER_DEOPT();
+                }
+                VM_CASE(FORITER_DICT_VALUES) {
+                    if (vm.prof)
+                        prof_sample(vm);
+                    uint32_t _b = i_b(inst);
+                    Value itv = base[i_a(inst)];
+                    if (v_is_ptr(itv) && v_ptr(itv)->tt == T_ITER) {
+                        Iter *it = (Iter *)v_ptr(itv);
+                        if (v_is_ptr(it->src) && v_ptr(it->src)->tt == T_DICTVIEW &&
+                            ((DictView *)v_ptr(it->src))->kind == 1) {
+                            Dict *d = ((DictView *)v_ptr(it->src))->d;
+                            if (d->gen != it->gen)
+                                pyl_error(vm, EXC_RUNTIME, "dictionary changed size during iteration");
+                            while (it->pos < (int64_t)d->esize) {
+                                Entry &e = d->entries[it->pos++];
+                                if (e.k != VAL_UNDEF) {
+                                    base[_b] = e.v;
+                                    FORITER_YIELD_TAIL();
+                                }
+                            }
+                            FORITER_STOP_TAIL();
+                        }
+                    }
+                    FORITER_DEOPT();
+                }
+                VM_CASE(FORITER_DICT_ITEMS) {
+                    if (vm.prof)
+                        prof_sample(vm);
+                    uint32_t _b = i_b(inst);
+                    Value itv = base[i_a(inst)];
+                    if (v_is_ptr(itv) && v_ptr(itv)->tt == T_ITER) {
+                        Iter *it = (Iter *)v_ptr(itv);
+                        if (v_is_ptr(it->src) && v_ptr(it->src)->tt == T_DICTVIEW &&
+                            ((DictView *)v_ptr(it->src))->kind == 2) {
+                            Dict *d = ((DictView *)v_ptr(it->src))->d;
+                            if (d->gen != it->gen)
+                                pyl_error(vm, EXC_RUNTIME, "dictionary changed size during iteration");
+                            int64_t p = it->pos;
+                            while (p < (int64_t)d->esize && d->entries[p].k == VAL_UNDEF)
+                                p++;
+                            if (p >= (int64_t)d->esize) {
+                                it->pos = p;
+                                FORITER_STOP_TAIL();
+                            }
+                            Tuple *t = pyl_new_tuple_n(vm, 2);
+                            Value *nb = vm.co->ci->base;
+                            Value itv2 = nb[i_a(inst)];
+                            if (!(v_is_ptr(itv2) && v_ptr(itv2)->tt == T_ITER)) {
+                                FORITER_DEOPT();
+                            }
+                            Iter *it2 = (Iter *)v_ptr(itv2);
+                            Dict *d2 = ((DictView *)v_ptr(it2->src))->d;
+                            if (d2->gen != it2->gen)
+                                pyl_error(vm, EXC_RUNTIME, "dictionary changed size during iteration");
+                            Entry e = d2->entries[p];
+                            it2->pos = p + 1;
+                            t->items[0] = e.k;
+                            t->items[1] = e.v;
+                            t->len = 2;
+                            nb[_b] = v_ptrv(t);
+                            FORITER_YIELD_TAIL();
+                        }
+                    }
+                    FORITER_DEOPT();
+                }
+                VM_CASE(FORITER_RANGE) {
+                    if (vm.prof)
+                        prof_sample(vm);
+                    uint32_t _b = i_b(inst);
+                    Value itv = base[i_a(inst)];
+                    if (v_is_ptr(itv) && v_ptr(itv)->tt == T_ITER) {
+                        Iter *it = (Iter *)v_ptr(itv);
+                        if (v_is_ptr(it->src) && v_ptr(it->src)->tt == T_RANGE) {
+                            Range *r = (Range *)v_ptr(it->src);
+                            __int128 v = (__int128)r->start + (__int128)it->pos * (__int128)r->step;
+                            bool done = r->step > 0 ? v >= (__int128)r->stop : v <= (__int128)r->stop;
+                            if (!done) {
+                                int64_t iv = (int64_t)v;
+                                if (i_fits48(iv)) {
+                                    it->pos += 1;
+                                    base[_b] = v_int48(iv);
+                                } else {
+                                    vm.co->ci->base[_b] = pyl_int(vm, iv);
+                                    Value *nb = vm.co->ci->base;
+                                    Value itv2 = nb[i_a(inst)];
+                                    if (v_is_ptr(itv2) && v_ptr(itv2)->tt == T_ITER)
+                                        ((Iter *)v_ptr(itv2))->pos += 1;
+                                }
+                                FORITER_YIELD_TAIL();
+                            }
+                            FORITER_STOP_TAIL();
+                        }
+                    }
+                    FORITER_DEOPT();
+                }
+                VM_CASE(FORITER_ENUM) {
+                    if (vm.prof)
+                        prof_sample(vm);
+                    uint32_t _b = i_b(inst);
+                    Value itv = base[i_a(inst)];
+                    if (v_is_ptr(itv) && v_ptr(itv)->tt == T_NATITER) {
+                        NatIter *ni = (NatIter *)v_ptr(itv);
+                        if (ni->kind == 5 && ni->n == 1) {
+                            Value inner = ni_its(ni)[0];
+                            int64_t idx = ni->aux;
+                            if (idx == INT64_MAX)
+                                pyl_error(vm, EXC_OVERFLOW, "enumerate counter overflow");
+                            if (i_fits48(idx) && vm_iter_fast_supported(inner)) {
+                                Tuple *t = pyl_new_tuple_n(vm, 2);
+                                Value *nb = vm.co->ci->base;
+                                Value itv2 = nb[i_a(inst)];
+                                if (!(v_is_ptr(itv2) && v_ptr(itv2)->tt == T_NATITER))
+                                    FORITER_DEOPT();
+                                NatIter *ni2 = (NatIter *)v_ptr(itv2);
+                                Value a;
+                                int r = vm_fast_iter_next(ni_its(ni2)[0], &a);
+                                if (r < 0)
+                                    FORITER_DEOPT();
+                                if (r == 0)
+                                    FORITER_STOP_TAIL();
+                                ni2->aux = idx + 1;
+                                t->items[0] = v_int48(idx);
+                                t->items[1] = a;
+                                t->len = 2;
+                                nb[_b] = v_ptrv(t);
+                                FORITER_YIELD_TAIL();
+                            }
+                        }
+                    }
+                    FORITER_DEOPT();
+                }
+                VM_CASE(FORITER_ZIP) {
+                    if (vm.prof)
+                        prof_sample(vm);
+                    uint32_t _b = i_b(inst);
+                    Value itv = base[i_a(inst)];
+                    if (v_is_ptr(itv) && v_ptr(itv)->tt == T_NATITER) {
+                        NatIter *ni = (NatIter *)v_ptr(itv);
+                        if (ni->kind == 3 && ni->strict == 0 && ni->n >= 1 && ni->n <= 8) {
+                            bool ok = true;
+                            for (int32_t j = 0; j < ni->n && ok; j++)
+                                ok = vm_iter_fast_supported(ni_its(ni)[j]);
+                            if (ok) {
+                                int32_t n = ni->n;
+                                Tuple *t = pyl_new_tuple_n(vm, (uint32_t)n);
+                                Value *nb = vm.co->ci->base;
+                                Value itv2 = nb[i_a(inst)];
+                                if (!(v_is_ptr(itv2) && v_ptr(itv2)->tt == T_NATITER))
+                                    FORITER_DEOPT();
+                                NatIter *ni2 = (NatIter *)v_ptr(itv2);
+                                Value vals[8];
+                                bool stop = false;
+                                for (int32_t j = 0; j < n; j++) {
+                                    int r = vm_fast_iter_next(ni_its(ni2)[j], &vals[j]);
+                                    if (r <= 0) {
+                                        stop = true;
+                                        break;
+                                    }
+                                }
+                                if (!stop) {
+                                    for (int32_t j = 0; j < n; j++)
+                                        t->items[j] = vals[j];
+                                    t->len = (uint32_t)n;
+                                    nb[_b] = v_ptrv(t);
+                                    FORITER_YIELD_TAIL();
+                                }
+                                FORITER_STOP_TAIL();
+                            }
+                        }
+                    }
+                    FORITER_DEOPT();
+                }
+                VM_CASE(FORITER_REVERSED) {
+                    if (vm.prof)
+                        prof_sample(vm);
+                    uint32_t _b = i_b(inst);
+                    Value itv = base[i_a(inst)];
+                    if (v_is_ptr(itv) && v_ptr(itv)->tt == T_NATITER) {
+                        NatIter *ni = (NatIter *)v_ptr(itv);
+                        if (ni->kind == 6) {
+                            int64_t idx = ni->aux;
+                            if (idx >= 0) {
+                                Value seq = ni_its(ni)[0];
+                                if (v_is_ptr(seq)) {
+                                    GCObject *so = v_ptr(seq);
+                                    if (so->tt == T_LIST) {
+                                        List *l = (List *)so;
+                                        ni->aux = idx - 1;
+                                        if (idx < (int64_t)l->size) {
+                                            base[_b] = l->items[idx];
+                                            FORITER_YIELD_TAIL();
+                                        }
+                                        FORITER_STOP_TAIL();
+                                    } else if (so->tt == T_TUPLE) {
+                                        Tuple *tp = (Tuple *)so;
+                                        ni->aux = idx - 1;
+                                        if (idx < (int64_t)tp->len) {
+                                            base[_b] = tp->items[idx];
+                                            FORITER_YIELD_TAIL();
+                                        }
+                                        FORITER_STOP_TAIL();
+                                    } else if (so->tt == T_BYTES) {
+                                        Bytes *b = (Bytes *)so;
+                                        ni->aux = idx - 1;
+                                        if (idx < (int64_t)b->len) {
+                                            base[_b] = v_int48((uint8_t)b->data[idx]);
+                                            FORITER_YIELD_TAIL();
+                                        }
+                                        FORITER_STOP_TAIL();
+                                    } else if (so->tt == T_BYTEARRAY) {
+                                        ByteArray *ba = (ByteArray *)so;
+                                        ni->aux = idx - 1;
+                                        if (idx < (int64_t)ba->size && ba->data) {
+                                            base[_b] = v_int48(ba->data[idx]);
+                                            FORITER_YIELD_TAIL();
+                                        }
+                                        FORITER_STOP_TAIL();
+                                    } else if (so->tt == T_RANGE) {
+                                        Range *r = (Range *)so;
+                                        int64_t iv = (int64_t)((__int128)r->start + (__int128)r->step * idx);
+                                        if (!i_fits48(iv))
+                                            FORITER_DEOPT();
+                                        ni->aux = idx - 1;
+                                        base[_b] = v_int48(iv);
+                                        FORITER_YIELD_TAIL();
+                                    }
+                                }
+                            }
+                            FORITER_STOP_TAIL();
+                        }
+                    }
+                    FORITER_DEOPT();
                 }
 
                 VM_CASE(RAISE) { vm_op_raise(vm, inst); }
