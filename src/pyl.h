@@ -516,6 +516,9 @@ struct Proto {
     // 自适应特化计数/饱和侧表（懒建；1B/指令；运行时状态不进 .plc）
     uint8_t *quick_state;
     uint32_t quick_cap;
+    // 轻量模板 JIT（运行时状态不进 .plc；懒编译单循环，Proto 释放时回收）
+    void *jit_data;
+    uint32_t jit_hot; // 回边热度计数；bit31=永久放弃编译
 };
 enum ProtoFlags : uint32_t { PF_GENERATOR = 1, PF_CLASSBODY = 2, PF_VARARGS = 4, PF_ASYNC = 8, PF_ASYNCGEN = 16 };
 // attrs：函数属性字典=__dict__（惰性建；nullptr=从未挂过属性）
@@ -2710,6 +2713,11 @@ void rt_register_monitoring(VM &vm);                                     // sys.
 MonitorState *mon_state(VM &vm);                                         // 懒建 vm.mon
 void mon_destroy(VM &vm);                                                // vm_destroy：丢弃监控状态
 void mon_proto_free(VM &vm, Proto *p);                                   // gc_free_proto：释放 ProtoMon/dis 位图（块分配器）
+// 轻量模板 JIT（src/vm/vm_jit.cpp）：编译/运行/释放。失败/不支持时返回 false，由解释器继续执行。
+bool pyl_jit_try_compile(VM &vm, Proto *p, uint32_t entry_pc, uint32_t backedge_pc);
+uint32_t pyl_jit_run(VM &vm, Frame *ci, Proto *p);
+bool pyl_jit_try_run(VM &vm, Frame *ci, Proto *p, uint32_t entry_pc, uint32_t backedge_pc, uint32_t *next_pc);
+void pyl_jit_free_proto(VM &vm, Proto *p);
 bool mon_instruction_head(VM &vm, Proto *p, Frame *ci, uint32_t off); // LINE/INSTRUCTION
 void mon_py_start(VM &vm, Frame *ci, bool resume);                    // PY_START/PY_RESUME
 bool mon_call_event(VM &vm, Proto *p, uint32_t off, Value callable, Value arg0);

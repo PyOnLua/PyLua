@@ -1009,6 +1009,7 @@ static void gc_free_proto(VM &vm, GCObject *o) {
         gc_block_free(vm, p->ic_map, (size_t)p->ncode * sizeof(uint16_t));
     if (p->quick_state)
         gc_block_free(vm, p->quick_state, (size_t)p->quick_cap);
+    pyl_jit_free_proto(vm, p);
     mon_proto_free(vm, p);
 }
 // 监控状态回收：清 vm.mon（vm_destroy 路径；子缓存 Dict 由通用回收负责）

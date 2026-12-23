@@ -58,6 +58,10 @@ static inline bool gc_backedge_due(VM &vm) {
     return false;
 }
 
+// 供轻量模板 JIT 在循环回边周期调用：只做“是否到期”判定（不跑 GC/不抛异常），
+// 到期时 JIT 直接退回解释器在循环头按原语义处理 safepoint / green 抢占。
+extern "C" int pyl_jit_backedge_due(VM *vm) { return gc_backedge_due(*vm) ? 1 : 0; }
+
 // ---- 指令名（反汇编用） ----
 static const char *opnames[OP_COUNT] = {
     "MOVE",
@@ -4583,6 +4587,23 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                     if (mon_ran) {
                         VM_BREAK();
                     } // 回调可触发 stack_grow：须经 SYNC 重取 ci/base/proto
+                    if (off < 0) {
+                        // 轻量模板 JIT：回边处按热度编译/进入循环区域；监控/剖析/green 模式保持解释执行。
+                        uint32_t tgt = (uint32_t)(pc - proto->code);
+                        uint32_t jmp_idx = (uint32_t)((int64_t)tgt - (int64_t)off - 1);
+                        if (__builtin_expect(vm.mon_any == 0 && vm.mon_active == 0 && vm.prof == 0 &&
+                                                 !(vm.co && vm.co->green_mode) && vm.err_pending == 0,
+                                             1)) {
+                            uint32_t next_pc = 0;
+                            if (pyl_jit_try_run(vm, ci, proto, tgt, jmp_idx, &next_pc)) {
+                                ci = vm.co->ci;
+                                base = ci->base;
+                                proto = ci->proto;
+                                pc = proto->code + next_pc;
+                                VM_BREAK();
+                            }
+                        }
+                    }
                     DISPATCH_NEXT();
                 }
                 VM_CASE(JMPF) { // iAsBx：A=条件寄存器，sBx=偏移
