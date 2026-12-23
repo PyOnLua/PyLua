@@ -1,82 +1,30 @@
 import weakref
 
-def count(start=0, step=1):
-    """等差无限序列：start 起、步长 step。"""
-    while True:
-        yield start
-        start = start + step
+import _itertools as _it
+
+from _itertools import (count, islice, repeat, accumulate, permutations,
+                        combinations, combinations_with_replacement, product)
+
+
 class chain:
     """串联多个可迭代对象；chain.from_iterable(seq) 展平一层。"""
     def __init__(self, *its):
         self._its = its
-        self._gen = None
+        self._it = None
+    def _native(self):
+        if self._it is None:
+            self._it = _it.chain_new(self._its)
+        return self._it
     def __iter__(self):
-        return self
+        return self._native()
     def __next__(self):
-        if self._gen is None:
-            self._gen = self._walk()
-        return next(self._gen)
-    def _walk(self):
-        for it in self._its:
-            for x in it:
-                yield x
+        return next(self._native())
     @classmethod
     def from_iterable(cls, it):
         obj = cls()
-        obj._gen = (x for seq in it for x in seq)
+        obj._it = _it.chain_from_iterable(it)
         return obj
-def islice(it, *args):
-    """迭代器切片：islice(it, stop) / (it, start, stop[, step])。"""
-    n = len(args)
-    if n == 1:
-        start, stop, step = 0, args[0], 1
-    elif n == 2:
-        start, stop, step = args[0], args[1], 1
-    elif n == 3:
-        start, stop, step = args[0], args[1], args[2]
-    else:
-        raise TypeError('islice expects 1-3 range args')
-    # P1（2026-11-28 全量审查）：三处对齐 CPython——①原 `for x in it` 先拉元素再判 stop，
-    # list(islice(it,1)) 后 next(it) 得 3（应 2，多消费底层一个元素）；②负 start/stop 原被
-    # 静默吞；③stop=None（3 参形态的"迭代到耗尽"）原在 i>=stop 处 TypeError
-    if step is None:
-        step = 1
-    if not isinstance(step, int) or step <= 0:
-        raise ValueError('Step for islice() must be a positive integer or None.')
-    for v in (start, stop):
-        if v is not None and (not isinstance(v, int) or v < 0):
-            raise ValueError('Indices for islice() must be None or an integer: 0 <= x <= sys.maxsize.')
-    it = iter(it)
-    start_n = 0 if start is None else start
-    skipped = 0
-    # CPython 同型（islice_next 的 skip 循环不看 stop）：无条件跳过 start 个——start > stop 时也
-    # 消费 start 个元素后才判界，底层迭代器的消耗量必须与 CPython 一致
-    while skipped < start_n:
-        try:
-            next(it)
-        except StopIteration:
-            return
-        skipped = skipped + 1
-    if stop is not None and start_n >= stop:
-        return
-    i = 0
-    limit = None if stop is None else stop - start_n  # 游标从 start_n 起算：剩余可消费数（此处恒 > 0）
-    while limit is None or i < limit:  # 先判界再拉取：达 stop 即停，不预取下一个
-        try:
-            x = next(it)
-        except StopIteration:
-            return
-        if i % step == 0:
-            yield x
-        i = i + 1
-def repeat(obj, times=None):
-    """重复产出 obj（times=None 无限）。"""
-    if times is None:
-        while True:
-            yield obj
-    else:
-        for _ in range(times):
-            yield obj
+
 def cycle(it):
     """无限循环迭代（首遍惰性收存元素）。"""
     saved = []  # C8：惰性收存（CPython 同型）——cycle(count()) 不再全量物化挂死
@@ -124,119 +72,10 @@ def zip_longest(*its, fillvalue=None):
         if not active:
             return
         yield tuple(vals)
-def accumulate(it, func=None, *, initial=None):
-    """累计序列（func=None 用加法；可给 initial 作为首个产出）。"""
-    _unset = ('__acc__',)  # C8：哨兵初值——首元素为 None 不再被吞
-    if initial is not None:
-        total = initial
-        yield total
-    else:
-        total = _unset
-    for x in it:
-        if total is _unset:
-            total = x
-        elif func is None:
-            total = total + x
-        else:
-            total = func(total, x)
-        yield total
 def starmap(func, it):
     """解包映射：对每个 args 产出 func(*args)。"""
     for args in it:
         yield func(*args)
-def product(*its, repeat=1):
-    """笛卡尔积（各输入物化为池，迭代里程表展开——不递归，任意因子数安全）。"""
-    if repeat < 0:
-        raise ValueError('repeat argument cannot be negative')
-    if repeat != 1:
-        its = its * repeat
-    pools = [list(p) for p in its]
-    n = len(pools)
-    if n == 0:
-        yield ()
-        return
-    if any(len(p) == 0 for p in pools):
-        return
-    idx = [0] * n
-    while True:
-        yield tuple([pools[i][idx[i]] for i in range(n)])
-        i = n - 1
-        while i >= 0:
-            idx[i] += 1
-            if idx[i] < len(pools[i]):
-                break
-            idx[i] = 0
-            i -= 1
-        if i < 0:
-            return
-
-# ---- 2026-11-22 借鉴轮 B 补件 ----
-def permutations(it, r=None):
-    """排列 P(n, r)（r=None 即全排列；CPython cycles 算法同型）。"""
-    pool = list(it)
-    n = len(pool)
-    if r is None:
-        r = n
-    if r < 0:
-        raise ValueError('r must be non-negative')
-    if r > n:
-        return
-    idx = list(range(n))
-    cycles = list(range(n, n - r, -1))
-    yield tuple(pool[i] for i in idx[:r])
-    while n:
-        for i in range(r - 1, -1, -1):
-            cycles[i] -= 1
-            if cycles[i] == 0:
-                idx[i:] = idx[i+1:] + idx[i:i+1]
-                cycles[i] = n - i
-            else:
-                j = cycles[i]
-                idx[i], idx[-j] = idx[-j], idx[i]
-                yield tuple(pool[i] for i in idx[:r])
-                break
-        else:
-            return
-
-def combinations(it, r):
-    """组合 C(n, r)（字典序产出）。"""
-    if r < 0:
-        raise ValueError('r must be non-negative')
-    pool = list(it)
-    n = len(pool)
-    if r > n:
-        return
-    idx = list(range(r))
-    yield tuple(pool[i] for i in idx)
-    while True:
-        for i in range(r - 1, -1, -1):
-            if idx[i] != i + n - r:
-                break
-        else:
-            return
-        idx[i] += 1
-        for j in range(i + 1, r):
-            idx[j] = idx[j-1] + 1
-        yield tuple(pool[i] for i in idx)
-
-def combinations_with_replacement(it, r):
-    """可重组合 C(n+r-1, r)（元素可重复选）。"""
-    if r < 0:
-        raise ValueError('r must be non-negative')
-    pool = list(it)
-    n = len(pool)
-    if not n and r:
-        return
-    idx = [0] * r
-    yield tuple(pool[i] for i in idx)
-    while True:
-        for i in range(r - 1, -1, -1):
-            if idx[i] != n - 1:
-                break
-        else:
-            return
-        idx[i:] = [idx[i] + 1] * (r - i)
-        yield tuple(pool[i] for i in idx)
 
 def groupby(it, key=None):
     """分组（急切物化实现——与 CPython 惰性组的差异：组可重复访问、

@@ -814,12 +814,14 @@ void rt_register_import(VM &vm);       // import.cpp
 void rt_run_script_modules(VM &vm);    // prelude.cpp：collections/itertools/functools
 void rt_register_fiber(VM &vm);        // fiber_mod.cpp：fiber 模块
 void rt_register_blocking(VM &vm);     // blocking_mod.cpp：_blocking Worker 模块
-void rt_register_perf_kernels(VM &vm); // perf_kernels.cpp：_bisect/_heapq 原生内核
+void rt_register_perf_kernels(VM &vm); // perf_kernels.cpp：_bisect/_heapq/_struct 原生内核
+void rt_register_itertools_kernels(VM &vm); // itertools_mod.cpp：_itertools 原生内核
 
 void vm_bootstrap(VM &vm) {
     rt_register_methods(vm);
     rt_register_stdlib(vm);
     rt_register_perf_kernels(vm);
+    rt_register_itertools_kernels(vm);
     rt_register_import(vm);
     rt_register_loadlib(vm);
     rt_run_prelude(vm); // 异常类层级（re.error 的基类在此建立）

@@ -479,18 +479,29 @@ static Value nat_make(VM &vm, uint8_t kind, uint8_t strict, Value fn, Value sent
     it->fn = fn;
     it->sentinel = sentinel;
     it->aux = aux;
+    it->aux2 = 0;
+    it->aux3 = 0;
+    it->aux4 = 0;
+    it->extra = VAL_NONE;
+    it->state = nullptr;
     it->n = n;
     Value *p = ni_its(it);
     for (int32_t i = 0; i < n; i++)
         p[i] = its[i];
-    // NatIter 可能以 OLD 出生（GCS_SWEEP/禁搬窗）：fn/sentinel/its 可为幼年引用（审计-11 C2）
+    // NatIter 可能以 OLD 出生（GCS_SWEEP/禁搬窗）：fn/sentinel/extra/its 可为幼年引用（审计-11 C2）
     if (!gc_is_young_object(vm, (GCObject *)it)) {
         gc_barrier(vm, (GCObject *)it, it->fn);
         gc_barrier(vm, (GCObject *)it, it->sentinel);
+        gc_barrier(vm, (GCObject *)it, it->extra);
         for (int32_t i = 0; i < n; i++)
             gc_barrier(vm, (GCObject *)it, p[i]);
     }
     return v_ptrv(it);
+}
+
+Value pyl_natiter_new(VM &vm, uint8_t kind, uint8_t strict, Value fn, Value sentinel, int32_t n, const Value *its,
+                      int64_t aux) {
+    return nat_make(vm, kind, strict, fn, sentinel, n, its, aux);
 }
 
 // 单步推进。self 由调用方（pyl_iternext）Root<Value> 钉住
@@ -688,6 +699,8 @@ bool natiter_next(VM &vm, Value self, Value *out) {
       *out = pyl_int(vm, cur);
       return true;
     }
+    case 8: case 9: case 10: case 11: case 12: case 13: case 14: case 15: case 16: case 17:
+        return itertools_natiter_next(vm, self, out);
     default: { // callable iterator：fn == sentinel 即停（== 走 pyl_eq 全语义）
         Value d0 = VAL_NONE;
         Value r;

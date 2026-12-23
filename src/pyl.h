@@ -724,12 +724,17 @@ struct Iter {
 };
 struct NatIter {
     GCObject h;
-    uint8_t kind;   // 1=map 2=filter 3=zip 4=callable 5=enumerate 6=reversed
-    uint8_t strict; // zip strict=（关键字实参，CPython 位置传 True 走可迭代检查报错）
-    Value fn;       // map 变换 / filter 谓词（VAL_NONE=真值过滤）/ callable
-    Value sentinel; // callable 形的停止值（== 比较）
+    uint8_t kind;   // 1=map 2=filter 3=zip 4=callable 5=enumerate 6=reversed；8+ = _itertools 内核
+    uint8_t strict; // zip strict / 各内核的相位标志
+    Value fn;       // map 变换 / filter 谓词（VAL_NONE=真值过滤）/ callable / count 当前值 / accumulate 函数
+    Value sentinel; // callable 形的停止值（== 比较）/ count 步长
     int64_t aux;
-    int32_t n; // 子迭代器个数
+    int64_t aux2;
+    int64_t aux3;
+    int64_t aux4;
+    Value extra;    // 各内核的额外脚本值（accumulate total / chain 当前迭代器 / product 等）
+    void *state;    // 各内核的 C++ 状态（malloc；GC 回收时 free，不含 GC 引用）
+    int32_t n; // 子迭代器/池个数
     Value its[];
 };
 inline Value *ni_its(NatIter *it) { return (Value *)((char *)it + sizeof(NatIter)); }
@@ -2418,6 +2423,10 @@ Value pyl_getiter(VM &vm, Value v);                // 迭代器/可迭代对象
 bool pyl_iternext(VM &vm, Value iter, Value *out); // false=耗尽；实例 __next__ 经此调用
 // 惰性原生迭代器单步推进——定义在 runtime.cpp（用ScratchMem/pyl_pcall）。
 bool natiter_next(VM &vm, Value self, Value *out);
+// 原生迭代器构造（NatIter；_itertools 内核共用）与 kind>=8 的步进分派。
+Value pyl_natiter_new(VM &vm, uint8_t kind, uint8_t strict, Value fn, Value sentinel, int32_t n, const Value *its,
+                      int64_t aux = 0);
+bool itertools_natiter_next(VM &vm, Value self, Value *out);
 Value pyl_getiter(VM &vm, Value v, uint32_t dst);                // B 轨
 bool pyl_iternext(VM &vm, Value iter, Value *out, uint32_t dst); // B 轨：命中写 out
 

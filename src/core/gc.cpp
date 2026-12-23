@@ -680,14 +680,22 @@ static void gc_shrink_suspended_stacks(VM &vm) {
     }
 }
 static void gc_trav_iter(mm::Heap &heap, GCObject *o, mm::SlotVisitor &v) { gc_mark_value(v, &((Iter *)o)->src); }
-// 惰性原生迭代器：fn/sentinel/its[] 全是 Value——逐个挂根
+// 惰性原生迭代器：fn/sentinel/extra/its[] 全是 Value——逐个挂根
 static void gc_trav_natiter(mm::Heap &heap, GCObject *o, mm::SlotVisitor &v) {
     NatIter *it = (NatIter *)o;
     gc_mark_value(v, &it->fn);
     gc_mark_value(v, &it->sentinel);
+    gc_mark_value(v, &it->extra);
     Value *its = ni_its(it);
     for (int32_t i = 0; i < it->n; i++)
         gc_mark_value(v, &its[i]);
+}
+static void gc_free_natiter(VM &, GCObject *o) {
+    NatIter *it = (NatIter *)o;
+    if (it->state) {
+        free(it->state);
+        it->state = nullptr;
+    }
 }
 static void gc_trav_set(mm::Heap &heap, GCObject *o, mm::SlotVisitor &v) {
     // 判空化：pyl_new_set 先清 items 再建内层 dict——半建 Set（items==nullptr、内层 dict
@@ -1468,7 +1476,7 @@ static void gc_register_builtins_static() {
     gc_register_type(T_MODULE, "module", gc_trav_module, gc_free_none);
     gc_register_type(T_COROUTINE, "coroutine", gc_trav_coroutine, gc_free_coroutine);
     gc_register_type(T_ITER, "iter", gc_trav_iter, gc_free_none);
-    gc_register_type(T_NATITER, "natiter", gc_trav_natiter, gc_free_none);
+    gc_register_type(T_NATITER, "natiter", gc_trav_natiter, gc_free_natiter);
     gc_register_type(T_SUPER, "super", gc_trav_super, gc_free_none);
     gc_register_type(T_SET, "set", gc_trav_set, gc_free_none);
     gc_register_type(T_FILE, "file", gc_trav_file, gc_free_file);

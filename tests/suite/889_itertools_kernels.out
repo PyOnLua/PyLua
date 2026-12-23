@@ -1,0 +1,21 @@
+count [0, 1, 2, 3, 4] [10, 8, 6, 4]
+repeat ['x', 'x', 'x'] [] [9, 9, 9]
+chain [1, 2, 3, 4, 5] [1, 2, 3]
+chain-type True [4, 5] 8
+islice [0, 1, 2] [1, 3] [1, 4, 7]
+islice-consume [0, 1, 2] 3
+accumulate [1, 3, 6, 10] [10, 11, 13, 16] [1, 2, 6]
+perm [(1, 2, 3), (1, 3, 2), (2, 1, 3), (2, 3, 1), (3, 1, 2), (3, 2, 1)] [(1, 2), (1, 3), (2, 1), (2, 3), (3, 1), (3, 2)] [()]
+comb [(1, 2), (1, 3), (1, 4), (2, 3), (2, 4), (3, 4)] [()]
+combr [(1, 1), (1, 2), (1, 3), (2, 2), (2, 3), (3, 3)]
+product [(1, 3), (1, 4), (2, 3), (2, 4)] [(0, 0), (0, 1), (1, 0), (1, 1)] [()] [()]
+product-empty []
+perm-big 720
+comb-big 495
+prod-big 216
+err ValueError
+err ValueError
+err ValueError
+err ValueError
+err ValueError
+889 ok

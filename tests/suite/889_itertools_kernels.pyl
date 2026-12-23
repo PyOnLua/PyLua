@@ -1,0 +1,44 @@
+# 889_itertools_kernels — 原生 _itertools 内核回归
+import itertools
+
+print('count', list(itertools.islice(itertools.count(), 5)),
+      list(itertools.islice(itertools.count(10, -2), 4)))
+print('repeat', list(itertools.repeat('x', 3)), list(itertools.repeat(7, 0)),
+      list(itertools.islice(itertools.repeat(9), 3)))
+print('chain', list(itertools.chain([1, 2], (3,), range(4, 6))),
+      list(itertools.chain.from_iterable([[1, 2], [], [3]])))
+ci = itertools.chain.from_iterable([[4, 5]])
+print('chain-type', isinstance(ci, itertools.chain), list(ci), next(itertools.chain([8, 9])))
+print('islice', list(itertools.islice([0, 1, 2, 3, 4, 5], 3)),
+      list(itertools.islice([0, 1, 2, 3, 4, 5], 1, 5, 2)),
+      list(itertools.islice(itertools.count(), 1, 10, 3)))
+src = iter(range(10))
+print('islice-consume', list(itertools.islice(src, 3)), next(src))
+print('accumulate', list(itertools.accumulate([1, 2, 3, 4])),
+      list(itertools.accumulate([1, 2, 3], initial=10)),
+      list(itertools.accumulate([1, 2, 3], lambda a, b: a * b)))
+print('perm', list(itertools.permutations([1, 2, 3])),
+      list(itertools.permutations([1, 2, 3], 2)),
+      list(itertools.permutations([1, 2], 0)))
+print('comb', list(itertools.combinations([1, 2, 3, 4], 2)),
+      list(itertools.combinations([1, 2], 0)))
+print('combr', list(itertools.combinations_with_replacement([1, 2, 3], 2)))
+print('product', list(itertools.product([1, 2], [3, 4])),
+      list(itertools.product([0, 1], repeat=2)),
+      list(itertools.product()), list(itertools.product([1, 2], repeat=0)))
+print('product-empty', list(itertools.product([1], [])))
+print('perm-big', len(list(itertools.permutations(range(6)))))
+print('comb-big', len(list(itertools.combinations(range(12), 4))))
+print('prod-big', len(list(itertools.product(range(6), repeat=3))))
+
+for fn in (lambda: list(itertools.islice([1, 2], -1)),
+           lambda: list(itertools.islice([1, 2], 1, 2, 0)),
+           lambda: list(itertools.permutations([1], -1)),
+           lambda: list(itertools.combinations([1], -1)),
+           lambda: list(itertools.product([1], repeat=-1))):
+    try:
+        fn()
+        print('err', 'NONE')
+    except ValueError:
+        print('err', 'ValueError')
+print('889 ok')
