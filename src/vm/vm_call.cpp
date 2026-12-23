@@ -21,13 +21,27 @@ static void missing_names(char *buf, size_t cap, const char *const *names, uint3
     }
 }
 
-void bind_args(VM &vm, uint32_t func_idx, Function *fn, uint32_t nargs, Handle<Dict> kw) {
+static void bind_args_impl(VM &vm, uint32_t func_idx, Function *fn, uint32_t nargs, Handle<Dict> kw,
+                           const Value *kwpairs, uint32_t nkwp) {
     Coroutine *co = vm.co;
     Proto *p = fn->p;
     const uint32_t fb = func_idx + 1;
     uint32_t params = p->numparams;
     // 函数对象可搬：fn 形参只在无 GC 点的取用中经 FN() 从被调槽重取，不跨重入调用缓存
     auto FN = [&]() -> Function * { return (Function *)v_ptr(co->vs.slots[func_idx]); };
+    auto kw_count = [&]() -> uint32_t { return nkwp ? nkwp : (kw && kw->elive ? kw->esize : 0); };
+    auto kw_at = [&](uint32_t i, Value *kk, Value *vv) -> bool {
+        if (kwpairs) {
+            *kk = kwpairs[2 * i];
+            *vv = kwpairs[2 * i + 1];
+            return true;
+        }
+        if (!kw || kw->entries[i].k == VAL_UNDEF)
+            return false;
+        *kk = kw->entries[i].k;
+        *vv = kw->entries[i].v;
+        return true;
+    };
 
     if (nargs > params && !p->is_vararg)
         pyl_error(vm, EXC_TYPE, "%s() takes %u positional argument%s but %u %s given",
@@ -37,7 +51,7 @@ void bind_args(VM &vm, uint32_t func_idx, Function *fn, uint32_t nargs, Handle<D
     uint32_t np = nargs < params ? nargs : params;
     // 快路径：实参恰等于位置形参，无关键字/可变/仅关键字——实参已在槽位，零拷贝。
     // 有默认值也不影响：位置实参已给全，默认值本就不会被取用（旧版在此多退一次慢路径）。
-    if (nargs == params && !kw && !p->is_vararg && !p->has_kwargs && p->nkwonly == 0) {
+    if (nargs == params && !kw && nkwp == 0 && !p->is_vararg && !p->has_kwargs && p->nkwonly == 0) {
         for (uint32_t i = params; i < p->maxstack; i++)
             co->vs.slots[fb + i] = VAL_UNDEF;
         return;
@@ -76,16 +90,17 @@ void bind_args(VM &vm, uint32_t func_idx, Function *fn, uint32_t nargs, Handle<D
     uint32_t nkw = p->nkwonly;
     for (uint32_t j = 0; j < nkw; j++)
         co->vs.slots[fb + firstfree + j] = VAL_UNDEF;
-    if (kw && kw->elive) {
+    if (kw || nkwp) {
         // 仅位置形参（`/` 之前，PEP 570）不按名匹配关键字实参：没有 **kw 时报错（命中名排序后列全，CPython 同文案 "'a,
         // b'"）
         if (p->nposonly && !p->has_kwargs) {
             const char *hits[256] = {};
             uint32_t nhits = 0;
-            for (uint32_t i = 0; i < kw->esize && nhits < 256; i++) {
-                if (kw->entries[i].k == VAL_UNDEF)
+            const uint32_t kcnt = kw_count();
+            for (uint32_t i = 0; i < kcnt && nhits < 256; i++) {
+                Value kk, vv;
+                if (!kw_at(i, &kk, &vv))
                     continue;
-                Value kk = kw->entries[i].k;
                 if (!(v_is_ptr(kk) && v_ptr(kk)->tt == T_STR))
                     continue; // 非串键交给下方循环报错
                 for (uint32_t j = 0; j < p->nposonly && j < p->nparam_names; j++)
@@ -122,10 +137,11 @@ void bind_args(VM &vm, uint32_t func_idx, Function *fn, uint32_t nargs, Handle<D
                           p->qualname ? p->qualname->data : (p->name ? p->name->data : "<function>"), joined);
             }
         }
-        for (uint32_t i = 0; i < kw->esize; i++) { // nogc: 每轮只调 dict_set，本轮不产出对象
-            if (kw->entries[i].k == VAL_UNDEF)
+        const uint32_t kcnt = kw_count();
+        for (uint32_t i = 0; i < kcnt; i++) { // nogc: 每轮只调 dict_set，本轮不产出对象
+            Value kk, vv;
+            if (!kw_at(i, &kk, &vv))
                 continue;
-            Value kk = kw->entries[i].k, vv = kw->entries[i].v;
             if (!(v_is_ptr(kk) && v_ptr(kk)->tt == T_STR))
                 pyl_error(vm, EXC_TYPE, "keywords must be strings");
             Str *name = (Str *)v_ptr(kk);
@@ -290,7 +306,12 @@ void bind_args(VM &vm, uint32_t func_idx, Function *fn, uint32_t nargs, Handle<D
         co->vs.slots[fb + i] = VAL_UNDEF;
 }
 
-int push_pyframe(VM &vm, uint32_t func_idx, Function *fn, uint32_t nargs, Handle<Dict> kw, bool init_ret) {
+void bind_args(VM &vm, uint32_t func_idx, Function *fn, uint32_t nargs, Handle<Dict> kw) {
+    bind_args_impl(vm, func_idx, fn, nargs, kw, nullptr, 0);
+}
+
+static int push_pyframe_impl(VM &vm, uint32_t func_idx, Function *fn, uint32_t nargs, Handle<Dict> kw,
+                             const Value *kwpairs, uint32_t nkwp, bool init_ret) {
     Coroutine *co = vm.co;
     Proto *p = fn->p;
     check_frame_push_depth(vm, co, "push_pyframe");
@@ -323,7 +344,7 @@ int push_pyframe(VM &vm, uint32_t func_idx, Function *fn, uint32_t nargs, Handle
         ci->flags |= 0x01;
     }
     // 快路径：定参无关键字无变参——直接单趟写 VAL_UNDEF 并抬升 stack_top，跳过 VAL_NONE 预清和 bind_args。
-    if (nargs == p->numparams && !kw && !p->is_vararg && !p->has_kwargs && p->nkwonly == 0) {
+    if (nargs == p->numparams && !kw && nkwp == 0 && !p->is_vararg && !p->has_kwargs && p->nkwonly == 0) {
         const uint32_t from = func_idx + 1 + nargs;
         for (uint32_t i = from; i < ci->frame_top; i++)
             co->vs.slots[i] = VAL_UNDEF;
@@ -337,8 +358,16 @@ int push_pyframe(VM &vm, uint32_t func_idx, Function *fn, uint32_t nargs, Handle
     // P0 抬升契约：帧窗 [args_end, frame_top) 即刻清窗——默认值 thunk 嵌套 pyl_call（含 gc_check 安全点）发生在
     // bind_args 尾清之前，未写区曾以旧帧残留充当活根
     stack_raise_top(co, ci->frame_top, func_idx + 1 + nargs);
-    bind_args(vm, func_idx, fn, nargs, kw);
+    bind_args_impl(vm, func_idx, fn, nargs, kw, kwpairs, nkwp);
     return PRE_PY_FRAME;
+}
+
+int push_pyframe(VM &vm, uint32_t func_idx, Function *fn, uint32_t nargs, Handle<Dict> kw, bool init_ret) {
+    return push_pyframe_impl(vm, func_idx, fn, nargs, kw, nullptr, 0, init_ret);
+}
+int push_pyframe_kwvec(VM &vm, uint32_t func_idx, Function *fn, uint32_t nargs, const Value *kwpairs, uint32_t nkwp,
+                       bool init_ret) {
+    return push_pyframe_impl(vm, func_idx, fn, nargs, Handle<Dict>(), kwpairs, nkwp, init_ret);
 }
 
 // bytes/bytearray 共体

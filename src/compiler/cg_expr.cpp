@@ -1541,6 +1541,55 @@ int Codegen::gen_args_slow(FnState *fs, Node *args, int lreg) {
 
 // ============ 调用 ============
 int Codegen::gen_call(FnState *fs, Node *e) {
+    // 纯关键字调用快路径：布局 [callee (+self 槽)] [位置实参] [(name,value)...] → OP_CALL_KW。
+    // 调用前已确认无 * / **；寄存器不足/结构异常返回 false（不发射任何指令，调用方回退慢路径）。
+    auto emit_call_kw = [&](int base, bool self_mode, Node *at, int npos, int nkw) -> bool {
+        int C = npos + (self_mode ? 1 : 0);
+        int B = C + 2 * nkw;
+        if (B > 255 || C > 255 || base + B + 1 > 249)
+            return false;
+        if (self_mode) {
+            fs->nregs = base + 2;
+            fs->kname_op(OP_SELF, base, base, at->str);
+        }
+        int pi = 0, ki = 0;
+        for (Node *kid : e->kids) {
+            if (kid->kwarg) {
+                int name_off = base + C + 1 + 2 * ki;
+                int val_off = name_off + 1;
+                fs->nregs = val_off + 1;
+                fs->emit(mk_iABx(OP_LOADK, name_off, fs->kstr(e->names[(size_t)ki])));
+                exp_to(fs, kid, val_off);
+                if (err.msg.size())
+                    return false;
+                ki++;
+            } else {
+                int off = base + (self_mode ? 2 : 1) + pi;
+                fs->nregs = off + 1;
+                exp_to(fs, kid, off);
+                if (err.msg.size())
+                    return false;
+                pi++;
+            }
+        }
+        fs->nregs = base + B + 1;
+        fs->emit(mk_iABCk(OP_CALL_KW, base, B, C, self_mode ? 1 : 0));
+        fs->nregs = base + 1;
+        return true;
+    };
+    auto count_call_kw = [&](int &npos, int &nkw) -> bool {
+        npos = 0;
+        nkw = 0;
+        for (Node *a : e->kids) {
+            if (a->unpack || a->dstar)
+                return false;
+            if (a->kwarg)
+                nkw++;
+            else
+                npos++;
+        }
+        return (int)e->names.size() == nkw;
+    };
     // a?.m(args) / a??.m(args)：receiver 为 None（及 ??. 的方法缺失）→ 整体 None 且不求值实参
     if (e->a->kind == NK_OptAttr) {
         Node *oa = e->a;
@@ -1603,11 +1652,34 @@ int Codegen::gen_call(FnState *fs, Node *e) {
             has_dstar = true;
     }
     bool has_kw = !e->names.empty() || has_dstar;
-    if (e->a->kind == NK_Attribute && !has_kw && !has_star) {
+    if (e->a->kind == NK_Attribute && !has_star && !has_dstar) {
         Node *at = e->a;
         int obj = exp(fs, at->a); // 只求值一次（旧版超界回退到通用路径会二次求值接收者）
         if (err.msg.size())
             return 0;
+        if (!e->names.empty()) { // 纯关键字方法调用：SELF + CALL_KW
+            int npos = 0, nkw = 0;
+            if (count_call_kw(npos, nkw) && emit_call_kw(obj, true, at, npos, nkw))
+                return obj;
+            if (err.msg.size())
+                return 0;
+            // 寄存器不足/结构异常：复用已求值的接收者走 GETFIELD + CALL_LIST 慢路径
+            fs->nregs = obj + 1;
+            int f = fs->reg();
+            if (err.msg.size())
+                return 0;
+            fs->kname_op(OP_GETFIELD, f, obj, at->str);
+            int lreg = fs->reg();
+            if (err.msg.size())
+                return 0;
+            fs->emit(mk_iABC(OP_NEWLIST, lreg, 0, 0));
+            int c_op = gen_args_slow(fs, e, lreg);
+            if (err.msg.size())
+                return 0;
+            fs->emit(mk_iABC(OP_CALL_LIST, f, lreg, c_op));
+            fs->nregs = f + 1;
+            return f;
+        }
         if (obj + 2 + (int)e->kids.size() <= 249) { // 末个实参的求值临时槽 = obj+k+2，须 ≤ 249
             fs->nregs = obj + 2;                    // obj+1 预留 self
             fs->kname_op(OP_SELF, obj, obj, at->str);
@@ -1642,6 +1714,13 @@ int Codegen::gen_call(FnState *fs, Node *e) {
     int callee = exp(fs, e->a);
     if (err.msg.size())
         return 0;
+    if (!has_star && !has_dstar && !e->names.empty()) { // 纯关键字调用：CALL_KW 直写布局
+        int npos = 0, nkw = 0;
+        if (count_call_kw(npos, nkw) && emit_call_kw(callee, false, nullptr, npos, nkw))
+            return callee;
+        if (err.msg.size())
+            return 0;
+    }
     if (!has_kw && !has_star && callee + 1 + (int)e->kids.size() <= 249) { // 末个实参求值临时槽 = callee+k+1，须 ≤ 249
         // 快路径：参数直写到 callee+1..（省去临时寄存器中转）
         for (size_t i = 0; i < e->kids.size(); i++) {

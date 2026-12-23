@@ -763,8 +763,8 @@ static Proto *deser_proto(VM &vm, Reader &r, int depth) {
     for (uint32_t i = 0; i < ncode; i++) {
         Instruction inst = code_at(i);
         Op iop = (Op)i_op(inst);
-        if (iop >= OP_FORLOOP_II && iop != OP_SLICE_GET)
-            return nullptr; // 禁止 .plc 注入运行时 quickened 特化指令（OP_SLICE_GET 是编译器发射的正常指令）
+        if (iop >= OP_FORLOOP_II && iop != OP_SLICE_GET && iop != OP_CALL_KW)
+            return nullptr; // 禁止 .plc 注入运行时 quickened 特化指令（SLICE_GET/CALL_KW 是编译器发射的正常指令）
         // 寄存器域：任何指令触及的最高寄存器必须落在帧内（畸形 .plc 的 A/B/C 可指向帧外，
         // VM 不做逐指令寄存器校验——越界写会污染相邻帧）。
         if (pyl_inst_reg_hi(inst) > (int)maxstack)
@@ -789,6 +789,10 @@ static Proto *deser_proto(VM &vm, Reader &r, int depth) {
             // B = 实参个数 + 1（至少 1；k=1 含 self/哨兵槽，至少 2）。B == 0 会让 VM 的 nargs = B - 1 下溢成
             // 0xFFFFFFFF。
             if (i_b(inst) == 0 || (i_k(inst) && i_b(inst) < 2))
+                return nullptr;
+            break;
+        case OP_CALL_KW:
+            if (i_b(inst) < i_c(inst) || ((i_b(inst) - i_c(inst)) & 1))
                 return nullptr;
             break;
         case OP_TAILCALL:

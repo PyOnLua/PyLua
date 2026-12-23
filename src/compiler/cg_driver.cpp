@@ -79,6 +79,8 @@ int pyl_inst_reg_hi(Instruction inst) {
         return mx(a + 1, b) + 1;
     case OP_SLICE_GET:
         return mx(a + 3, b) + 1;
+    case OP_CALL_KW:
+        return a + b + 1; // A=callee 基址，B=callee 后总槽数
     case OP_RAISE:
         return (i_k(inst) ? mx(a, b) : a) + 1;
     case OP_NEWLIST:

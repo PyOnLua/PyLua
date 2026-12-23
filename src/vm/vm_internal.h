@@ -123,6 +123,8 @@ int system_exit_status(VM& vm, Value exc);
 void bind_args(VM& vm, uint32_t func_idx, Function* fn, uint32_t nargs, Handle<Dict> kw);
 int push_pyframe(VM& vm, uint32_t func_idx, Function* fn, uint32_t nargs, Handle<Dict> kw,
                  bool init_ret = false);
+int push_pyframe_kwvec(VM& vm, uint32_t func_idx, Function* fn, uint32_t nargs, const Value* kwpairs,
+                       uint32_t nkwp, bool init_ret = false);
 int precall(VM& vm, uint32_t func_idx, uint32_t nargs, Handle<Dict> kw, uint32_t hops = 0);
 int pyl_call_status(VM& vm, Value f, Value* args, uint32_t nargs, Handle<Dict> kw, Value* out);
 void pyl_land_recover(VM& vm, Coroutine* entry_co, Frame* entry_ci,

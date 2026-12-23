@@ -1,0 +1,123 @@
+# 883_call_kw — OP_CALL_KW 纯关键字调用快路径回归
+# 覆盖位置/关键字/默认值/仅关键字/仅位置/**kwargs、方法 SELF 布局、类/实例调用、生成器、
+# 内建函数关键字、错误文案、求值顺序、与 * / ** 慢路径共存。
+
+def f(a, b=2, c=3, *, d=4):
+    return (a, b, c, d)
+
+print('basic', f(1), f(1, c=9), f(1, b=8, c=7, d=6))
+print('allkw', f(a=10, b=20, c=30, d=40))
+
+def g(a, /, b=1, *, c=2):
+    return (a, b, c)
+
+print('posonly-ok', g(5, c=9), g(5, b=8, c=7))
+
+def vk(a=0, **kw):
+    return (a, sorted(kw.items()))
+
+print('kwargs', vk(), vk(a=1), vk(x=2, y=3), vk(a=4, z=5))
+
+def va(a, *args, **kw):
+    return (a, args, sorted(kw.items()))
+
+print('varargs', va(1, 2, 3, k=4), va(1, k=5, m=6))
+
+def gen(x=1, y=2):
+    yield x
+    yield y
+
+print('gen', list(gen(y=9)))
+
+class C:
+    def __init__(self, a, b=2):
+        self.a = a
+        self.b = b
+    def m(self, x, y=1):
+        return self.a + x * y
+    @classmethod
+    def cm(cls, p, q=2):
+        return p + q
+    @staticmethod
+    def sm(p, q=3):
+        return p - q
+
+c = C(10, b=20)
+print('class', c.a, c.b, C(a=1, b=5).b)
+print('method', c.m(3), c.m(x=3, y=4), C.m(c, x=2, y=5))
+print('classmethod', C.cm(1), C.cm(p=1, q=10))
+print('staticmethod', C.sm(5), C.sm(p=5, q=10))
+
+class Callable:
+    def __call__(self, a, b=2, *, c=3):
+        return a + b + c
+
+print('callable', Callable()(1, c=10), Callable()(a=1, b=5, c=7))
+
+# 内建函数 / 原生方法关键字调用
+print('builtin', sorted([3, 1, 2], reverse=True), round(3.14159, ndigits=2))
+d = dict(a=1, b=2)
+print('dictkw', sorted(d.items()))
+
+# lambda / 闭包 / 递归
+lam = lambda x, y=1: x - y
+print('lambda', lam(5), lam(x=5, y=3))
+def outer():
+    z = 100
+    def inner(x, y=1):
+        return x + y + z
+    return inner
+print('closure', outer()(x=2, y=3))
+def rec(n, acc=0):
+    if n <= 0:
+        return acc
+    return rec(n - 1, acc=acc + n)
+print('rec', rec(5))
+
+# 求值顺序：callee → 位置参数 → 关键字参数（按源码顺序）
+log = []
+def mk(tag):
+    log.append(('mk', tag))
+    return lambda *a, **kw: (a, sorted(kw.items()))
+def ev(tag):
+    log.append(('ev', tag))
+    return tag
+mk('callee')(ev('p1'), k=ev('k1'), j=ev('k2'))
+print('order', log)
+
+# 错误：缺失 / 重复 / 未知 / 仅位置传名 / 非字符串名（慢路径 ** 中）
+def err1(a, b):
+    return a + b
+try:
+    err1(a=1)
+except TypeError as e:
+    print('err-missing', str(e))
+try:
+    err1(1, a=2, b=3)
+except TypeError as e:
+    print('err-multi', str(e))
+try:
+    err1(a=1, b=2, c=3)
+except TypeError as e:
+    print('err-unexpected', str(e))
+try:
+    g(a=1)
+except TypeError as e:
+    print('err-posonly', str(e))
+
+# 关键字参数名不在调用点求值；带 * / ** 的慢路径仍正确
+def mix(a, b, c=3, **kw):
+    return (a, b, c, sorted(kw.items()))
+args = [1, 2]
+extra = {'x': 9, 'y': 10}
+print('slowpath', mix(*args, c=7, **extra))
+print('mix-kw', mix(1, b=2, c=4, z=8))
+
+# 深递归 + 关键字（栈增长/根保护）
+def deep(n, acc=0):
+    if n <= 0:
+        return acc
+    return deep(n - 1, acc=acc + 1)
+print('deep', deep(300))
+
+print('883 ok')

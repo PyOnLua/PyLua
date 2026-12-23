@@ -139,6 +139,7 @@ static const char *opnames[OP_COUNT] = {
     "FORITER_BYTES",
     "FORITER_BYTEARRAY",
     "SLICE_GET",
+    "CALL_KW",
     "FORITER_DICT",
     "FORITER_DICT_KEYS",
     "FORITER_DICT_VALUES",
@@ -1283,7 +1284,7 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
 #endif
 
 #ifdef PYL_COMPUTED_GOTO
-    static_assert(OP_COUNT == 102, "sync disp[] and 128-slot padding");
+    static_assert(OP_COUNT == 103, "sync disp[] and 128-slot padding");
 #define BAD8                                                                                                           \
     &&bad_opcode, &&bad_opcode, &&bad_opcode, &&bad_opcode, &&bad_opcode, &&bad_opcode, &&bad_opcode, &&bad_opcode
     static void *disp[128] = {
@@ -1381,6 +1382,7 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
         &&L_FORITER_BYTES,
         &&L_FORITER_BYTEARRAY,
         &&L_SLICE_GET,
+        &&L_CALL_KW,
         &&L_FORITER_DICT,
         &&L_FORITER_DICT_KEYS,
         &&L_FORITER_DICT_VALUES,
@@ -1390,7 +1392,7 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
         &&L_FORITER_ZIP,
         &&L_FORITER_REVERSED,
         BAD8, BAD8, BAD8,
-        &&bad_opcode, &&bad_opcode,
+        &&bad_opcode,
     };
 #undef BAD8
 #ifndef PYL_VM_TRACE
@@ -2986,6 +2988,90 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                     if (vm.co->vs.top > vm.co->ci->frame_top)
                         stack_shrink_top(vm.co, vm.co->ci->frame_top);
                     gc_safepoint_blocked(vm);
+                    VM_BREAK();
+                }
+                VM_CASE(CALL_KW) {
+                    uint32_t fi = (uint32_t)(base - vm.co->vs.slots) + i_a(inst);
+                    uint32_t B = i_b(inst), C = i_c(inst);
+                    if (B < C || ((B - C) & 1))
+                        pyl_error(vm, EXC_RUNTIME, "invalid bytecode: CALL_KW layout");
+                    uint32_t nkwp = (B - C) / 2;
+                    if (__builtin_expect(vm.mon_any != 0, 0)) {
+                        uint32_t start = 1;
+                        if (i_k(inst) && vm.co->vs.slots[fi + 1] == VAL_NOSELF)
+                            start = 2;
+                        Value arg0 = C >= start ? vm.co->vs.slots[fi + start] : vm.mon->missing;
+                        uint32_t off0 = (uint32_t)(pc - 1 - proto->code);
+                        if (mon_call_event(vm, proto, off0, vm.co->vs.slots[fi], arg0)) {
+                            ci = vm.co->ci;
+                            base = ci->base;
+                            proto = ci->proto;
+                            fi = (uint32_t)(base - vm.co->vs.slots) + i_a(inst);
+                        }
+                    }
+                    Value callee = vm.co->vs.slots[fi];
+                    chk_def(vm, callee);
+                    uint32_t npos = C;
+                    if (i_k(inst) && npos > 0 && vm.co->vs.slots[fi + 1] == VAL_NOSELF) {
+                        if (npos > 1)
+                            memmove(vm.co->vs.slots + fi + 1, vm.co->vs.slots + fi + 2,
+                                    (size_t)(npos - 1) * sizeof(Value));
+                        npos -= 1;
+                    }
+                    if (v_is_ptr(callee) && !mon_c_events_active_fast(vm) && v_ptr(callee)->tt == T_FUNCTION) {
+                        Function *fn = (Function *)v_ptr(callee);
+                        if (!(fn->p->flags & PF_GENERATOR)) {
+                            Proto *p = fn->p;
+                            Coroutine *co = vm.co;
+                            // 预扩容：push_pyframe 内不再 stack_grow；kw 对另挂根槽（帧窗会被清空且与形参槽重叠）
+                            stack_grow(vm, co, fi + 1 + p->maxstack + 4);
+                            base = co->ci->base;
+                            callee = vm.co->vs.slots[fi];
+                            fn = (Function *)v_ptr(callee);
+                            RootScope kwscope(vm);
+                            for (uint32_t i = 0; i < nkwp; i++) {
+                                kwscope.pin(vm.co->vs.slots[fi + 1 + C + 2 * i]);
+                                kwscope.pin(vm.co->vs.slots[fi + 2 + C + 2 * i]);
+                            }
+                            const Value *kwpairs = nkwp ? kwscope.co->roots + kwscope.wm : nullptr;
+                            if (push_pyframe_kwvec(vm, fi, fn, npos, kwpairs, nkwp, false) == PRE_PY_FRAME) {
+                                ci = vm.co->ci;
+                                base = ci->base;
+                                proto = ci->proto;
+                                pc = proto->code;
+                                continue;
+                            }
+                            gc_safepoint_blocked(vm);
+                            VM_BREAK();
+                        }
+                    }
+                    Root<Dict> kwr(vm, VAL_NONE);
+                    if (nkwp) {
+                        Root<Dict> dk(vm, pyl_new_dict(vm));
+                        for (uint32_t i = 0; i < nkwp; i++) {
+                            Value kk = vm.co->vs.slots[fi + 1 + C + 2 * i];
+                            Value vv = vm.co->vs.slots[fi + 2 + C + 2 * i];
+                            if (!(v_is_ptr(kk) && v_ptr(kk)->tt == T_STR))
+                                pyl_error(vm, EXC_TYPE, "keywords must be strings");
+                            dict_set(vm, ::pyl::root_arg(vm, dk), kk, vv);
+                        }
+                        kwr.set(dk.value());
+                    }
+                    int pre_rc = precall(vm, fi, npos, kwr.handle());
+                    if (pre_rc == PRE_PY_FRAME) {
+                        ci = vm.co->ci;
+                        base = ci->base;
+                        proto = ci->proto;
+                        pc = proto->code;
+                        continue;
+                    }
+                    if (vm.co->vs.top > vm.co->ci->frame_top)
+                        stack_shrink_top(vm.co, vm.co->ci->frame_top);
+                    gc_safepoint_blocked(vm);
+                    if (__builtin_expect(vm.co->green_mode && vm.co->green_due, 0)) {
+                        if (pyl_green_preempt_take(vm, pc, ci))
+                            return ExecOutcome{VAL_NONE, 1};
+                    }
                     VM_BREAK();
                 }
                 VM_CASE(TAILCALL) {

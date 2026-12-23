@@ -169,6 +169,9 @@ enum Op : uint8_t {
     OP_FORITER_BYTES,
     OP_FORITER_BYTEARRAY,
     OP_SLICE_GET, // 编译器发射：obj[a:b:c] 一步切片（A=结果及 A+1..A+3 起止步、B=obj）
+    // 编译器发射：纯关键字调用（无 * / **）。A=callee 基址；B=callee 后总槽数（C+2*nkw）；C=前缀槽数
+    // （位置实参 + k=1 时的 self 槽）；k=1 表示 SELF 方法布局（A+1=self/哨兵）；kw 对为 (name,value)。
+    OP_CALL_KW,
     // 运行时 quickening 产物（不序列化）：字典视图/枚举/zip/reversed/range 的 FORITER 特化。
     OP_FORITER_DICT,
     OP_FORITER_DICT_KEYS,
@@ -2596,8 +2599,8 @@ int pyl_code_reg_bound(const Instruction *code, uint32_t n);
 
 // .plc 序列化（compiler/serial.cpp）
 #define PYL_PLC_VER_PLAIN                                                                                              \
-    21 // v21：追加编译器指令 OP_UNPACK_SEQUENCE / OP_UNPACK_EX（解包专用）；只接受当前版本（明文 v21 / 加密 v22）
-#define PYL_PLC_VER_CRYPT 22 // 同步 bump（避免旧版 VM 读取新指令/新段）
+    22 // v22：追加编译器指令 OP_CALL_KW（纯关键字调用快路径）；只接受当前版本（明文 v22 / 加密 v23）
+#define PYL_PLC_VER_CRYPT 23 // 同步 bump（避免旧版 VM 读取新指令/新段）
 bool pyl_serialize(VM &vm, Proto *p, const char *path, bool plain = false, bool strip = false);
 Proto *pyl_deserialize(VM &vm, const char *path);
 Proto *pyl_deserialize_buf(VM &vm, const uint8_t *data, size_t sz, const char *origin);

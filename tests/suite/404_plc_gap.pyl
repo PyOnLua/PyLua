@@ -1,5 +1,5 @@
 # 405_plc_gap — 审核报告中低危·serial.cpp 的加密容器校验（PyOnLua 特有口径，期望手工核验冻结）。
-# 加密 .plc（v22；v21 起追加 OP_UNPACK_SEQUENCE/OP_UNPACK_EX；v20 起追加 OP_SLICE_GET；v18 起每 Proto 尾部含局部变量调试段）：
+# 加密 .plc（v23；v22 起追加 OP_CALL_KW；v21 起追加 OP_UNPACK_SEQUENCE/OP_UNPACK_EX；v20 起追加 OP_SLICE_GET；v18 起每 Proto 尾部含局部变量调试段）：
 # magic|版本|明文长|盐|XTEA(密文，补到 8 字节倍数)|tag(4)。原先只拦"放不下"——
 # 密文与尾 tag 之间多出来的字节不在认证范围内却被接受；现在要求长度精确相等。
 # 顺带核对新盐：两次编译的盐不同且非零（盐不再混入栈地址）。
@@ -22,7 +22,7 @@ def compile_to(name):
 rc1, d1 = compile_to('_g_ok.plc')
 rc2, d2 = compile_to('_g_ok2.plc')
 print('pyluac rc:', rc1, rc2)
-print(d1[:4] == b'PyL\x00', d1[4], (len(d1) - 24) % 8)  # .plc v21/22 同步 bump（期望同步改 22）
+print(d1[:4] == b'PyL\x00', d1[4], (len(d1) - 24) % 8)  # .plc v22/23 同步 bump（期望同步改 23）
 print('salts differ:', d1[12:20] != d2[12:20], d1[12:20] != b'\x00' * 8)
 r = subprocess.run(sys.executable + ' ' + BASE + os.sep + '_g_ok.plc', capture_output=True)
 out = r.stdout.decode() if isinstance(r.stdout, bytes) else r.stdout
