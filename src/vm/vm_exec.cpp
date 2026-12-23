@@ -872,6 +872,27 @@ static bool vm_local_raise_fmt(VM &vm, Coroutine *entry_co, uint32_t roots_n0, u
     return vm_local_raise_msg(vm, entry_co, roots_n0, addr_root_n0, mon_cb0, kind, buf, fault, ci, base, proto, pc);
 }
 
+// VM 内建异常完整帧内展开：构造/准备异常后直接在 Coroutine::fs 帧链上查找落点，不经过 C++ throw。
+// 返回 true 表示已落到某帧 handler（pc/ci/base/proto 已更新）；false 表示越过本 execute 边界，
+// 调用方返回 ExecOutcome 错误态（由外层 pyl_call/pyl_call_status 决定是否跨 native 边界重抛）。
+static bool vm_raise_in_vm_exc(VM &vm, Value exc, Frame *&ci, Value *&base, Proto *&proto, Instruction *&pc,
+                               Frame *entry_ci, Coroutine *entry_co, uint32_t roots_n0, uint32_t addr_root_n0,
+                               uint32_t mon_cb0, uint32_t pause_depth0) {
+    ci->saved_pc = pc;
+    vm.throw_count++;
+    pyl_prepare_throw(vm, exc);
+    return vm_handle_exception_landing(vm, entry_ci, entry_co, roots_n0, addr_root_n0, mon_cb0, pause_depth0, true,
+                                       ci, base, proto, pc);
+}
+static bool vm_raise_in_vm_msg(VM &vm, ExcKind kind, const char *msg, Frame *&ci, Value *&base, Proto *&proto,
+                               Instruction *&pc, Frame *entry_ci, Coroutine *entry_co, uint32_t roots_n0,
+                               uint32_t addr_root_n0, uint32_t mon_cb0, uint32_t pause_depth0) {
+    ci->saved_pc = pc;
+    Value exc = pyl_make_exc(vm, kind, msg);
+    return vm_raise_in_vm_exc(vm, exc, ci, base, proto, pc, entry_ci, entry_co, roots_n0, addr_root_n0, mon_cb0,
+                              pause_depth0);
+}
+
 __attribute__((noinline)) static int vm_op_tailcall(VM &vm, Instruction inst, Instruction *pc) {
     // 畸形字节码：B=0 会让 nargs-1 无符号下溢（审计-11 L2）
     if (i_b(inst) == 0)
@@ -1811,6 +1832,36 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
         VM_BREAK();                                                                                                    \
     }                                                                                                                  \
     DISPATCH_NEXT()
+
+    // 内建异常帧内展开：命中落点则从 handler 继续；越过本 execute 边界则返回错误态（不 throw）。
+#define VM_RAISE_IN_VM_EXC(exc)                                                                                        \
+    do {                                                                                                               \
+        if (vm_raise_in_vm_exc(vm, (exc), ci, base, proto, pc, entry_ci, entry_co, roots_n0, addr_root_n0, mon_cb0,    \
+                               pause_depth0)) {                                                                        \
+            ext = 0;                                                                                                   \
+            VM_BREAK();                                                                                                \
+        }                                                                                                              \
+        return ExecOutcome{vm.err, 0};                                                                                 \
+    } while (0)
+#define VM_RAISE_IN_VM(kind, msg)                                                                                      \
+    do {                                                                                                               \
+        if (vm_raise_in_vm_msg(vm, (kind), (msg), ci, base, proto, pc, entry_ci, entry_co, roots_n0, addr_root_n0,     \
+                               mon_cb0, pause_depth0)) {                                                               \
+            ext = 0;                                                                                                   \
+            VM_BREAK();                                                                                                \
+        }                                                                                                              \
+        return ExecOutcome{vm.err, 0};                                                                                 \
+    } while (0)
+#define VM_RAISE_IN_VM_FMT(kind, ...)                                                                                  \
+    do {                                                                                                               \
+        char _rbuf[512];                                                                                               \
+        int _rn = snprintf(_rbuf, sizeof(_rbuf), __VA_ARGS__);                                                         \
+        if (_rn < 0)                                                                                                   \
+            _rbuf[0] = 0;                                                                                              \
+        else if (_rn >= (int)sizeof(_rbuf))                                                                            \
+            _rbuf[sizeof(_rbuf) - 1] = 0;                                                                              \
+        VM_RAISE_IN_VM((kind), _rbuf);                                                                                 \
+    } while (0)
 
     for (;;) { // 外层重入环：异常展开后回到循环头部重新进入内层 dispatch
         try {
@@ -2842,7 +2893,7 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                                     VM_BREAK();
                                 }
                             }
-                            pyl_error(vm, EXC_INDEX, "list index out of range");
+                            VM_RAISE_IN_VM(EXC_INDEX, "list index out of range");
                         }
                         R(i_a(inst)) = l->items[idx];
                         DISPATCH_NEXT(); // list+int 快路径：纯寄存器/载荷读
@@ -2861,7 +2912,7 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                                     VM_BREAK();
                                 }
                             }
-                            pyl_error(vm, EXC_INDEX, "tuple index out of range");
+                            VM_RAISE_IN_VM(EXC_INDEX, "tuple index out of range");
                         }
                         R(i_a(inst)) = t->items[idx];
                         DISPATCH_NEXT(); // tuple+int 快路径
@@ -2915,6 +2966,10 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                                         VM_BREAK();
                                     }
                                 }
+                                // 当前帧无 handler：继续沿帧链展开，避免抛 C++ 异常
+                                SAVE_PC();
+                                Str *r = pyl_repr(vm, kv);
+                                VM_RAISE_IN_VM_FMT(EXC_KEY, "%s", r->data);
                             }
                         }
                         SAVE_PC();
@@ -2984,8 +3039,7 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                         if (idx < 0)
                             idx += l->size;
                         if (idx < 0 || idx >= (int64_t)l->size) {
-                            SAVE_PC();
-                            pyl_error(vm, EXC_INDEX, "list assignment index out of range");
+                            VM_RAISE_IN_VM(EXC_INDEX, "list assignment index out of range");
                         }
                         l->items[idx] = vv;
                         gc_barrier_chunk(vm, (GCObject *)l, (uint32_t)(idx >> 6), vv);
@@ -4205,6 +4259,8 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                             VM_BREAK();
                         }
                     }
+                    if (v_is_int(bv) && v_is_int(cv) && v_int(cv) == 0)
+                        VM_RAISE_IN_VM(EXC_ZERODIV, "division by zero");
                     SAVE_PC();
                     if (i_k(inst))
                         pyl_arith_inplace(vm, OP_DIV, bv, cv, _a);
@@ -4233,6 +4289,8 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                             VM_BREAK();
                         }
                     }
+                    if (v_is_int(bv) && v_is_int(cv) && v_int(cv) == 0)
+                        VM_RAISE_IN_VM(EXC_ZERODIV, "integer division or modulo by zero");
                     SAVE_PC();
                     if (i_k(inst))
                         pyl_arith_inplace(vm, OP_IDIV, bv, cv, _a);
@@ -4259,6 +4317,8 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                             VM_BREAK();
                         }
                     }
+                    if (v_is_int(bv) && v_is_int(cv) && v_int(cv) == 0)
+                        VM_RAISE_IN_VM(EXC_ZERODIV, "integer division or modulo by zero");
                     SAVE_PC();
                     if (i_k(inst))
                         pyl_arith_inplace(vm, OP_MOD, bv, cv, _a);
@@ -4431,6 +4491,8 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                         R(_a) = v_dblv((double)v_int(bv) / (double)v_int(cv));
                         DISPATCH_NEXT();
                     }
+                    if (v_is_int(bv) && v_is_int(cv) && v_int(cv) == 0)
+                        VM_RAISE_IN_VM(EXC_ZERODIV, "division by zero");
                     SAVE_PC();
                     pyl_arith(vm, OP_DIV, bv, cv, _a);
                     VM_BREAK();
@@ -4449,6 +4511,8 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                             DISPATCH_NEXT();
                         }
                     }
+                    if (v_is_int(bv) && v_is_int(cv) && v_int(cv) == 0)
+                        VM_RAISE_IN_VM(EXC_ZERODIV, "integer division or modulo by zero");
                     SAVE_PC();
                     pyl_arith(vm, OP_IDIV, bv, cv, _a);
                     VM_BREAK();
@@ -4465,6 +4529,8 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                         R(_a) = v_int48(r);
                         DISPATCH_NEXT();
                     }
+                    if (v_is_int(bv) && v_is_int(cv) && v_int(cv) == 0)
+                        VM_RAISE_IN_VM(EXC_ZERODIV, "integer division or modulo by zero");
                     SAVE_PC();
                     pyl_arith(vm, OP_MOD, bv, cv, _a);
                     VM_BREAK();
@@ -5718,16 +5784,19 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
 
                 VM_CASE(RAISE) {
                     SAVE_PC();
-                    if (!i_k(inst) && __builtin_expect(vm.mon_any == 0, 1)) {
+                    if (!i_k(inst)) {
                         Value v = base[i_a(inst)];
                         chk_def(vm, v);
                         if (v_is_ptr(v) && v_ptr(v)->tt == T_INSTANCE && exc_is(vm, v, EXC_BASE)) {
-                            uint32_t fault = (uint32_t)(pc - 1 - proto->code);
-                            if (vm_try_land_same_frame(vm, entry_co, roots_n0, addr_root_n0, mon_cb0, v, fault,
-                                                       ci, base, proto, pc)) {
-                                ext = 0;
-                                VM_BREAK();
+                            if (__builtin_expect(vm.mon_any == 0, 1)) {
+                                uint32_t fault = (uint32_t)(pc - 1 - proto->code);
+                                if (vm_try_land_same_frame(vm, entry_co, roots_n0, addr_root_n0, mon_cb0, v, fault,
+                                                           ci, base, proto, pc)) {
+                                    ext = 0;
+                                    VM_BREAK();
+                                }
                             }
+                            VM_RAISE_IN_VM_EXC(v);
                         }
                     }
                     vm_op_raise(vm, inst);
@@ -5740,12 +5809,12 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                         // 裸 raise：运行期取当前活跃异常（当前帧或调用链上 except/finally 处理中的异常）
                         ev = find_active_exc(vm);
                         if (ev == VAL_NONE)
-                            pyl_error(vm, EXC_RUNTIME, "No active exception to reraise");
+                            VM_RAISE_IN_VM(EXC_RUNTIME, "No active exception to reraise");
                     } else {
                         ev = R(i_a(inst));
                         chk_def(vm, ev); // 异常寄存器可能未初始化
                     }
-                    pyl_throw(vm, ev);
+                    VM_RAISE_IN_VM_EXC(ev);
                 }
 
                 VM_CASE(YIELD) {
