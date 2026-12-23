@@ -1617,6 +1617,26 @@ struct JitCompiler {
                 ok = i_k(inst) && i_b(inst) <= i_c(inst) && i_c(inst) < 250;
                 break;
             }
+            case OP_JMP: {
+                int64_t t = (int64_t)pc + 1 + i_sj(inst);
+                ok = (t >= 0 && t < (int64_t)p->ncode) && (t == (int64_t)H || t > (int64_t)pc);
+                break;
+            }
+            case OP_JMPF:
+            case OP_JMPT: {
+                int64_t t = (int64_t)pc + 1 + i_sbx(inst);
+                ok = (t >= 0 && t < (int64_t)p->ncode) && (t == (int64_t)H || t > (int64_t)pc);
+                break;
+            }
+            case OP_FCMPLT:
+            case OP_FCMPLE:
+            case OP_FCMPGT:
+            case OP_FCMPGE:
+            case OP_FCMPEQ:
+            case OP_FCMPNE: {
+                ok = (pc + 1 < B);
+                break;
+            }
             default:
                 ok = false;
                 break;
@@ -1692,44 +1712,127 @@ struct JitCompiler {
         static const int pool[8] = {RBX, RBP, RDI, R11, R12, R13, R14, R15};
         for (int i = 0; i < cache_n; i++)
             cache_mregs[i] = pool[i];
-        // 需要入口检查的寄存器（首轮读先于写）
-        uint64_t valid = 0, need = 0;
-        for (uint32_t pc = H; pc < B; pc++) {
-            if (!c_transfer(p->code[pc], valid, need, false))
-                return nullptr;
-        }
-        if (need & ~valid)
-            return nullptr; // 读先于写但随后被清空的寄存器：入口无法安全初始化
-        // 入口/退出统一使用“回边时仍有效”的寄存器集合：JIT 在回边触发时进入，此时这些值
-        // 在 base[] 中已是上一轮迭代的结果（整型检查在入口做）；退出时全部写回，保证局部变量可见。
-        uint64_t entry_valid = valid;
-        // 计算每个 pc 的进入/离开有效掩码（含头部分支）
+        // 前向数据流计算每个 pc 的有效寄存器掩码与 entry_valid
         end_pc = B + 1;
         std::vector<uint64_t> vb((size_t)(end_pc - H + 1), 0);
-        vb[0] = entry_valid;
-        uint64_t run_mask = entry_valid;
-        if (head_for) {
-            int A = i_a(hi), Bv = i_b(hi);
-            uint64_t bitA = 1ull << cidx(A), bitB = 1ull << cidx(Bv);
-            run_mask = entry_valid | bitA | bitB;
-            vb[1] = entry_valid; // 耗尽：落入 H+1 JMP exit
-            vb[2] = run_mask;
-        } else {
-            vb[1] = entry_valid;
-            vb[2] = entry_valid;
-        }
-        uint64_t cur = vb[2];
-        for (uint32_t pc = H + 2; pc < B; pc++) {
-            if (!c_transfer(p->code[pc], cur, cur, true))
+        uint64_t entry_valid = 0;
+        auto run_dataflow = [&](uint64_t init_mask, uint64_t *missing_out, bool *ok_out) -> bool {
+            uint64_t missing = 0;
+            std::vector<uint8_t> reach((size_t)(end_pc - H + 1), 0);
+            std::fill(vb.begin(), vb.end(), ~0ull);
+            vb[0] = init_mask;
+            reach[0] = 1;
+            if (head_for) {
+                int fA = i_a(hi), fB = i_b(hi);
+                for (int r = fA; r <= fA + 2; r++) {
+                    int idx = cidx(r);
+                    if (idx < 0)
+                        return false;
+                    if (!((vb[0] >> idx) & 1u))
+                        missing |= 1ull << idx;
+                }
+                uint64_t run_m = vb[0] | (1ull << cidx(fA)) | (1ull << cidx(fB));
+                vb[1] = vb[0];
+                vb[2] = run_m;
+                reach[2] = 1;
+            } else {
+                int fA = i_a(hi), fB = i_b(hi);
+                for (int r : {fA, fB}) {
+                    int idx = cidx(r);
+                    if (idx < 0)
+                        return false;
+                    if (!((vb[0] >> idx) & 1u))
+                        missing |= 1ull << idx;
+                }
+                vb[1] = vb[0];
+                vb[2] = vb[0];
+                reach[2] = 1;
+            }
+            for (uint32_t pc = H + 2; pc < B; pc++) {
+                if (!reach[pc - H])
+                    return false;
+                uint64_t cur_m = vb[pc - H];
+                uint64_t dummy_need = 0;
+                uint64_t out_m = cur_m;
+                if (!c_transfer(p->code[pc], out_m, dummy_need, true)) {
+                    // 检查是否因缺少入口寄存器导致失败
+                    uint64_t tmp_v = cur_m, tmp_n = 0;
+                    if (!c_transfer(p->code[pc], tmp_v, tmp_n, false))
+                        return false;
+                    if (tmp_n & ~cur_m) {
+                        missing |= (tmp_n & ~cur_m);
+                        out_m = tmp_v;
+                    } else {
+                        return false;
+                    }
+                }
+                Instruction inst = p->code[pc];
+                Op op = (Op)i_op(inst);
+                if (op == OP_JMP) {
+                    int64_t t = (int64_t)pc + 1 + i_sj(inst);
+                    if (t == (int64_t)H) {
+                        if (init_mask & ~out_m)
+                            return false;
+                    } else if (t <= (int64_t)B) {
+                        vb[(size_t)(t - H)] &= out_m;
+                        reach[(size_t)(t - H)] = 1;
+                    }
+                } else if (op == OP_JMPF || op == OP_JMPT) {
+                    int64_t t = (int64_t)pc + 1 + i_sbx(inst);
+                    vb[pc + 1 - H] &= out_m;
+                    reach[pc + 1 - H] = 1;
+                    if (t == (int64_t)H) {
+                        if (init_mask & ~out_m)
+                            return false;
+                    } else if (t <= (int64_t)B) {
+                        vb[(size_t)(t - H)] &= out_m;
+                        reach[(size_t)(t - H)] = 1;
+                    }
+                } else if (c_fcmp(op)) {
+                    vb[pc + 1 - H] &= out_m;
+                    reach[pc + 1 - H] = 1;
+                    vb[pc + 2 - H] &= out_m;
+                    reach[pc + 2 - H] = 1;
+                } else {
+                    vb[pc + 1 - H] &= out_m;
+                    reach[pc + 1 - H] = 1;
+                }
+            }
+            if (!reach[B - H])
+                return false;
+            if (init_mask & ~vb[B - H])
+                return false;
+            *missing_out = missing;
+            *ok_out = (missing == 0);
+            return true;
+        };
+        bool df_ok = false;
+        for (int iter = 0; iter <= cache_n; iter++) {
+            uint64_t missing = 0;
+            if (!run_dataflow(entry_valid, &missing, &df_ok))
                 return nullptr;
-            vb[pc + 1 - H] = cur;
+            if (df_ok)
+                break;
+            if ((entry_valid | missing) == entry_valid)
+                return nullptr;
+            entry_valid |= missing;
         }
-        if (B == H + 2) {
-            // 空 body：vb[B] 已是 run_mask
-            cur = run_mask;
-        }
-        if (entry_valid & ~cur)
+        if (!df_ok)
             return nullptr;
+        // 尽量将回边时所有路径均有效的寄存器也纳入 entry_valid，保证退出时局部整型变量完整写回
+        if ((vb[B - H] & ~entry_valid) != 0) {
+            uint64_t expanded = vb[B - H];
+            uint64_t missing2 = 0;
+            bool ok2 = false;
+            if (run_dataflow(expanded, &missing2, &ok2) && ok2) {
+                entry_valid = expanded;
+            } else {
+                uint64_t missing3 = 0;
+                bool ok3 = false;
+                if (!run_dataflow(entry_valid, &missing3, &ok3) || !ok3)
+                    return nullptr;
+            }
+        }
         // 检查 FORLOOP_II 状态寄存器是否在循环体内被修改（未修改则可外提 fits48）
         bool forloop_invariant = head_for;
         if (head_for) {
