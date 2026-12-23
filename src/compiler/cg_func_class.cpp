@@ -93,6 +93,7 @@ void Codegen::thread_jumps(std::vector<Instruction> &code) {
 Proto *Codegen::finish_proto(FnState *fs, const char *name_c, int npos, Node *vararg, Node *kwarg,
                              std::vector<Str *> &param_names, std::vector<Str *> &kwonly_names, int nposonly) {
     // nposonly：param_names 里开头几个是仅位置的（`/` 之前；PEP 570）
+    peephole(fs);
     thread_jumps(fs->code);
     Str *qual = nullptr;
     if (fs->name && fs->prev)

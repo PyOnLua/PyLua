@@ -697,12 +697,22 @@ void Codegen::stmt_core(FnState *fs, Node *n) {
         if (err.msg.size())
             return;
         fs->nregs = src + 3;
-        int val = fs->reg();                                     // = src+3
+        int val_alloc = fs->reg(); // = src+3（状态块之后的临时槽）
+        int val = val_alloc;
+        bool direct_local = false;
+        if (n->a && n->a->kind == NK_Name && !n->a->star && !n->a->unpack && !fs->is_class_body) {
+            Res tr = resolve(fs, n->a->str, true);
+            if (tr.k == Res::LOCAL && tr.idx < src) {
+                val = tr.idx;
+                direct_local = true; // FORLOOP 直接写局部变量槽，省掉逐次 MOVE 搬运
+            }
+        }
         uint32_t jprep = fs->emit(mk_iAsBx(OP_FORPREP, src, 0)); // sBx 占位（空循环/出口偏移）
         uint32_t head = fs->here();
         fs->emit(mk_iABC(OP_FORLOOP, src, val, 0));
         uint32_t jexit = fs->emit(mk_iJ(OP_JMP, 0));
-        store_target(fs, n->a, val);
+        if (!direct_local)
+            store_target(fs, n->a, val);
         if (err.msg.size())
             return;
         fs->loops.push_back({head, {}});
@@ -710,7 +720,7 @@ void Codegen::stmt_core(FnState *fs, Node *n) {
             stmt(fs, s);
             if (err.msg.size())
                 return;
-            fs->nregs = val + 1;
+            fs->nregs = val_alloc + 1;
         }
         fs->emit(mk_iJ(OP_JMP, (int32_t)(head - fs->here() - 1)));
         fs->code[jexit] = mk_iJ(OP_JMP, (int32_t)(fs->here() - jexit - 1));
@@ -719,12 +729,12 @@ void Codegen::stmt_core(FnState *fs, Node *n) {
             // else 不在循环体内：先弹本循环上下文（break/continue 绑定外层；审计-11 H14a）
             LoopCtx lp = fs->loops.back();
             fs->loops.pop_back();
-            for (Node *s : n->c->kids) {
-                stmt(fs, s);
-                if (err.msg.size())
-                    return;
-                fs->nregs = val + 1;
-            }
+                for (Node *s : n->c->kids) {
+                    stmt(fs, s);
+                    if (err.msg.size())
+                        return;
+                    fs->nregs = val_alloc + 1;
+                }
             for (uint32_t pc : lp.break_pcs)
                 fs->code[pc] = mk_iJ(OP_JMP, (int32_t)(fs->here() - pc - 1));
             fs->nregs = base_nregs;

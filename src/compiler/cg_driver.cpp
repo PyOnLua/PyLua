@@ -81,6 +81,28 @@ int pyl_inst_reg_hi(Instruction inst) {
         return mx(a + 3, b) + 1;
     case OP_CALL_KW:
         return a + b + 1; // A=callee 基址，B=callee 后总槽数
+    case OP_ADDK:
+    case OP_SUBK:
+    case OP_MULK:
+    case OP_DIVK:
+    case OP_IDIVK:
+    case OP_MODK:
+    case OP_BANDK:
+    case OP_BORK:
+    case OP_BXORK:
+    case OP_SHLK:
+    case OP_SHRK:
+    case OP_ISEQK:
+    case OP_ISNEK:
+    case OP_ISLTK:
+    case OP_ISLEK:
+    case OP_ISGTK:
+    case OP_ISGEK:
+        return mx(a, b) + 1; // C|k<<8 是常量池下标，不是寄存器
+    case OP_CALL_GLOBAL: {
+        int minb = 1;
+        return mx(a + (b > minb ? b : minb), 0);
+    }
     case OP_RAISE:
         return (i_k(inst) ? mx(a, b) : a) + 1;
     case OP_NEWLIST:

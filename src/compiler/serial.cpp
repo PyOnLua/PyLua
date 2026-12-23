@@ -763,7 +763,7 @@ static Proto *deser_proto(VM &vm, Reader &r, int depth) {
     for (uint32_t i = 0; i < ncode; i++) {
         Instruction inst = code_at(i);
         Op iop = (Op)i_op(inst);
-        if (iop >= OP_FORLOOP_II && iop != OP_SLICE_GET && iop != OP_CALL_KW)
+        if (iop >= OP_FORLOOP_II && iop < OP_ADDK && iop != OP_SLICE_GET && iop != OP_CALL_KW)
             return nullptr; // 禁止 .plc 注入运行时 quickened 特化指令（SLICE_GET/CALL_KW 是编译器发射的正常指令）
         // 寄存器域：任何指令触及的最高寄存器必须落在帧内（畸形 .plc 的 A/B/C 可指向帧外，
         // VM 不做逐指令寄存器校验——越界写会污染相邻帧）。
@@ -793,6 +793,30 @@ static Proto *deser_proto(VM &vm, Reader &r, int depth) {
             break;
         case OP_CALL_KW:
             if (i_b(inst) < i_c(inst) || ((i_b(inst) - i_c(inst)) & 1))
+                return nullptr;
+            break;
+        case OP_ADDK:
+        case OP_SUBK:
+        case OP_MULK:
+        case OP_DIVK:
+        case OP_IDIVK:
+        case OP_MODK:
+        case OP_BANDK:
+        case OP_BORK:
+        case OP_BXORK:
+        case OP_SHLK:
+        case OP_SHRK:
+        case OP_ISEQK:
+        case OP_ISNEK:
+        case OP_ISLTK:
+        case OP_ISLEK:
+        case OP_ISGTK:
+        case OP_ISGEK:
+            if (((uint32_t)i_c(inst) | ((uint32_t)i_k(inst) << 8)) >= nk)
+                return nullptr;
+            break;
+        case OP_CALL_GLOBAL:
+            if (i_b(inst) == 0 || ((uint32_t)i_c(inst) | ((uint32_t)i_k(inst) << 8)) >= nk)
                 return nullptr;
             break;
         case OP_TAILCALL:

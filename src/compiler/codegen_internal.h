@@ -222,6 +222,8 @@ struct FnState {
     Str *intern_c(const char *s) { return pyl_str_c(vm, s); }
 };
 
+void peephole(FnState *fs);
+
 struct Codegen {
     VM &vm;
     NodeArena &arena;

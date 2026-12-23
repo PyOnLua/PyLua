@@ -181,6 +181,27 @@ enum Op : uint8_t {
     OP_FORITER_ENUM,
     OP_FORITER_ZIP,
     OP_FORITER_REVERSED,
+    // 编译器窥孔优化产物（参与 .plc 序列化；编码与泛型同型）。
+    // 常量运算变体：A=dst，B=左操作数寄存器，C|(k<<8)=常量池下标（0..511）。
+    OP_ADDK,
+    OP_SUBK,
+    OP_MULK,
+    OP_DIVK,
+    OP_IDIVK,
+    OP_MODK,
+    OP_BANDK,
+    OP_BORK,
+    OP_BXORK,
+    OP_SHLK,
+    OP_SHRK,
+    OP_ISEQK,
+    OP_ISNEK,
+    OP_ISLTK,
+    OP_ISLEK,
+    OP_ISGTK,
+    OP_ISGEK,
+    // GETGLOBAL + CALL 融合：A=callee 基址，B=实参数+1，C|(k<<8)=全局名常量池下标（0..511）
+    OP_CALL_GLOBAL,
     OP_COUNT
 };
 
@@ -2621,8 +2642,8 @@ int pyl_code_reg_bound(const Instruction *code, uint32_t n);
 
 // .plc 序列化（compiler/serial.cpp）
 #define PYL_PLC_VER_PLAIN                                                                                              \
-    22 // v22：追加编译器指令 OP_CALL_KW（纯关键字调用快路径）；只接受当前版本（明文 v22 / 加密 v23）
-#define PYL_PLC_VER_CRYPT 23 // 同步 bump（避免旧版 VM 读取新指令/新段）
+    24 // v24：追加编译器窥孔产物（OP_*K 常量运算 / OP_CALL_GLOBAL）；只接受当前版本（明文 v24 / 加密 v25）
+#define PYL_PLC_VER_CRYPT 25 // 同步 bump（避免旧版 VM 读取新指令/新段）
 bool pyl_serialize(VM &vm, Proto *p, const char *path, bool plain = false, bool strip = false);
 Proto *pyl_deserialize(VM &vm, const char *path);
 Proto *pyl_deserialize_buf(VM &vm, const uint8_t *data, size_t sz, const char *origin);

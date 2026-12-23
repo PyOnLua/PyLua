@@ -163,6 +163,24 @@ static const char *opnames[OP_COUNT] = {
     "FORITER_ENUM",
     "FORITER_ZIP",
     "FORITER_REVERSED",
+    "ADDK",
+    "SUBK",
+    "MULK",
+    "DIVK",
+    "IDIVK",
+    "MODK",
+    "BANDK",
+    "BORK",
+    "BXORK",
+    "SHLK",
+    "SHRK",
+    "ISEQK",
+    "ISNEK",
+    "ISLTK",
+    "ISLEK",
+    "ISGTK",
+    "ISGEK",
+    "CALL_GLOBAL",
 };
 const char *op_name(Op op) { return op < OP_COUNT ? opnames[op] : "?"; }
 
@@ -247,6 +265,7 @@ static inline bool ic_opcode(Op op) {
     case OP_GETTABLE:
     case OP_SETTABLE:
     case OP_SELF:
+    case OP_CALL_GLOBAL: // GETGLOBAL+CALL 融合点仍复用全局读 IC 槽（kind 5/3/14）
         return true;
     default:
         return false;
@@ -379,6 +398,69 @@ static inline Str *kname(VM &vm, Proto *p, uint32_t idx) {
     if (!v_is_ptr(kv) || v_ptr(kv)->tt != T_STR)
         pyl_error(vm, EXC_RUNTIME, "invalid bytecode: attribute name is not a string");
     return (Str *)v_ptr(kv);
+}
+static inline Value kconst_at(VM &vm, Proto *p, uint32_t idx) {
+    if (__builtin_expect(idx >= p->nk, 0))
+        pyl_error(vm, EXC_RUNTIME, "invalid bytecode: constant index out of range");
+    return p->k[idx];
+}
+
+// GETGLOBAL 慢路径（IC 未命中）：供 OP_CALL_GLOBAL 复用，行为与 GETGLOBAL 慢路径逐行对齐。
+static PYL_MM_NOINLINE Value vm_get_global_slow(VM &vm, Frame *&ci, Value *&base, Proto *&proto, uint32_t pcidx,
+                                                uint32_t bx) {
+    Function *fn = (Function *)v_ptr(*ci->func);
+    Dict *env = (Dict *)v_ptr(*fn->upvals[0]->slot);
+    Str *name = kname(vm, proto, bx);
+    ICSlot *ic = ics_at(vm, proto, pcidx);
+    Value out = VAL_NONE;
+    bool env_generic = env && env->generic;
+    int32_t ei = -1;
+    if (env_generic) {
+        bool got = dict_get_str(vm, ::pyl::root_arg(vm, env), name, &out);
+        base = ci->base;
+        if (got)
+            return out;
+    } else if (env) {
+        ei = dict_find_index_str(vm, ::pyl::root_arg(vm, env), name);
+    }
+    base = ci->base;
+    env = (Dict *)v_ptr(*((Function *)v_ptr(*ci->func))->upvals[0]->slot);
+    if (!env_generic && ei >= 0 && env && env->entries && (uint32_t)ei < env->esize) {
+        out = env->entries[ei].v;
+        if (env->esize <= 0xFFFF) {
+            ic->key1 = ic_ptr_key((GCObject *)env);
+            ic->aux = (uint32_t)ei;
+            ic->key2 = (uintptr_t)name;
+            ic->ver1 = env->gen;
+            ic->kind = 5;
+            ic_fill(vm, ic);
+        } else {
+            ic->key1 = ic_ptr_key((GCObject *)env);
+            ic->key2 = (uintptr_t)name;
+            ic->ver1 = env->version;
+            ic->ver2 = vm.builtins->version;
+            ic->val = out;
+            ic->kind = 14;
+            ic_fill(vm, ic);
+            gc_barrier(vm, (GCObject *)proto, out);
+        }
+    } else if (dict_get_str(vm, ::pyl::root_arg(vm, vm.builtins), name, &out)) {
+        base = vm.co->ci->base;
+        env = (Dict *)v_ptr(*((Function *)v_ptr(*ci->func))->upvals[0]->slot);
+        if (env) {
+            ic->key1 = ic_ptr_key((GCObject *)env);
+            ic->key2 = (uintptr_t)name;
+            ic->ver1 = env->gen;
+            ic->ver2 = vm.builtins->version;
+            ic->val = out;
+            ic->kind = 3;
+            ic_fill(vm, ic);
+            gc_barrier(vm, (GCObject *)proto, out);
+        }
+    } else {
+        pyl_error(vm, EXC_NAME, "name '%s' is not defined", name->data);
+    }
+    return out;
 }
 
 // ---- OP_CONCAT 冷路径拆出，避免 SbGuard RAII 污染 pylV_execute 主循环 ----
@@ -1375,7 +1457,7 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
 #endif
 #else
 #define VM_DISPATCH(op) goto switch_dispatch
-#define VM_CASE(name) case OP_##name:
+#define VM_CASE(name) case OP_##name: L_##name:
 #define VM_BREAK()                                                                                                     \
     {                                                                                                                  \
         ci = vm.co->ci;                                                                                                \
@@ -1387,7 +1469,7 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
 #endif
 
 #ifdef PYL_COMPUTED_GOTO
-    static_assert(OP_COUNT == 103, "sync disp[] and 128-slot padding");
+    static_assert(OP_COUNT == 121, "sync disp[] and 128-slot padding");
 #define BAD8                                                                                                           \
     &&bad_opcode, &&bad_opcode, &&bad_opcode, &&bad_opcode, &&bad_opcode, &&bad_opcode, &&bad_opcode, &&bad_opcode
     static void *disp[128] = {
@@ -1494,8 +1576,25 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
         &&L_FORITER_ENUM,
         &&L_FORITER_ZIP,
         &&L_FORITER_REVERSED,
-        BAD8, BAD8, BAD8,
-        &&bad_opcode,
+        &&L_ADDK,
+        &&L_SUBK,
+        &&L_MULK,
+        &&L_DIVK,
+        &&L_IDIVK,
+        &&L_MODK,
+        &&L_BANDK,
+        &&L_BORK,
+        &&L_BXORK,
+        &&L_SHLK,
+        &&L_SHRK,
+        &&L_ISEQK,
+        &&L_ISNEK,
+        &&L_ISLTK,
+        &&L_ISLEK,
+        &&L_ISGTK,
+        &&L_ISGEK,
+        &&L_CALL_GLOBAL,
+        &&bad_opcode, &&bad_opcode, &&bad_opcode, &&bad_opcode, &&bad_opcode, &&bad_opcode, &&bad_opcode,
     };
 #undef BAD8
 #ifndef PYL_VM_TRACE
@@ -1798,6 +1897,41 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                         pyl_error(vm, EXC_NAME, "name '%s' is not defined", name->data);
                     }
                     continue;
+                }
+                VM_CASE(CALL_GLOBAL) {
+                    uint32_t _a = i_a(inst), _b = i_b(inst);
+                    uint32_t c9 = (uint32_t)i_c(inst) | ((uint32_t)i_k(inst) << 8);
+                    uint32_t pcidx = (uint32_t)(pc - 1 - proto->code);
+                    Value out = VAL_NONE;
+                    bool got = false;
+                    Function *fn = (Function *)v_ptr(*ci->func);
+                    Dict *env = (Dict *)v_ptr(*fn->upvals[0]->slot);
+                    Str *name = kname(vm, proto, c9);
+                    ICSlot *ic = ics_at(vm, proto, pcidx);
+                    if (env && ic_slot_live(vm, *ic) && ic->kind == 5 && ic->ver1 == env->gen &&
+                        ic->key1 == ic_ptr_key((GCObject *)env) && ic->key2 == (uintptr_t)name) {
+                        uint32_t ei = ic->aux;
+                        if (env->entries && ei < env->esize && env->entries[ei].k == v_ptrv(name)) {
+                            vm.ic_hits++;
+                            out = env->entries[ei].v;
+                            got = true;
+                        }
+                    }
+                    if (!got && env && ic_slot_live(vm, *ic) && (ic->kind == 3 || ic->kind == 14) &&
+                        ic->key1 == ic_ptr_key((GCObject *)env) && ic->key2 == (uintptr_t)name &&
+                        ic->ver1 == (ic->kind == 14 ? env->version : env->gen) &&
+                        ic->ver2 == vm.builtins->version) {
+                        vm.ic_hits++;
+                        out = ic->val;
+                        got = true;
+                    }
+                    if (!got)
+                        out = vm_get_global_slow(vm, ci, base, proto, pcidx, c9);
+                    ci = vm.co->ci;
+                    base = ci->base;
+                    base[_a] = out;
+                    inst = mk_iABC(OP_CALL, (int)_a, (int)_b, 0);
+                    goto L_CALL;
                 }
                 VM_CASE(SETGLOBAL) {
                     Value val = R(i_a(inst));
@@ -3909,6 +4043,265 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                         pyl_arith_inplace(vm, OP_SHR, bv, cv, _a);
                     else
                         pyl_arith(vm, OP_SHR, bv, cv, _a);
+                    VM_BREAK();
+                }
+                // ---- 窥孔优化常量运算变体：C|(k<<8)=常量池下标 ----
+                VM_CASE(ADDK) {
+                    uint32_t _a = i_a(inst);
+                    uint32_t _k = (uint32_t)i_c(inst) | ((uint32_t)i_k(inst) << 8);
+                    Value bv = base[i_b(inst)], cv = kconst_at(vm, proto, _k);
+                    if (v_is_int(bv) && v_is_int(cv) && i_fits48(v_int(bv) + v_int(cv))) {
+                        R(_a) = v_int48(v_int(bv) + v_int(cv));
+                        DISPATCH_NEXT();
+                    }
+                    if (v_is_double(bv) && v_is_double(cv)) {
+                        R(_a) = v_dblv(v_dbl(bv) + v_dbl(cv));
+                        DISPATCH_NEXT();
+                    }
+                    pyl_arith(vm, OP_ADD, bv, cv, _a);
+                    VM_BREAK();
+                }
+                VM_CASE(SUBK) {
+                    uint32_t _a = i_a(inst);
+                    uint32_t _k = (uint32_t)i_c(inst) | ((uint32_t)i_k(inst) << 8);
+                    Value bv = base[i_b(inst)], cv = kconst_at(vm, proto, _k);
+                    if (v_is_int(bv) && v_is_int(cv) && i_fits48(v_int(bv) - v_int(cv))) {
+                        R(_a) = v_int48(v_int(bv) - v_int(cv));
+                        DISPATCH_NEXT();
+                    }
+                    if (v_is_double(bv) && v_is_double(cv)) {
+                        R(_a) = v_dblv(v_dbl(bv) - v_dbl(cv));
+                        DISPATCH_NEXT();
+                    }
+                    pyl_arith(vm, OP_SUB, bv, cv, _a);
+                    VM_BREAK();
+                }
+                VM_CASE(MULK) {
+                    uint32_t _a = i_a(inst);
+                    uint32_t _k = (uint32_t)i_c(inst) | ((uint32_t)i_k(inst) << 8);
+                    Value bv = base[i_b(inst)], cv = kconst_at(vm, proto, _k);
+                    if (v_is_int(bv) && v_is_int(cv)) {
+                        __int128 r = (__int128)v_int(bv) * v_int(cv);
+                        if (r >= -(__int128)(1ll << 47) && r < (__int128)(1ll << 47)) {
+                            R(_a) = v_int48((int64_t)r);
+                            DISPATCH_NEXT();
+                        }
+                    } else if (v_is_double(bv) && v_is_double(cv)) {
+                        R(_a) = v_dblv(v_dbl(bv) * v_dbl(cv));
+                        DISPATCH_NEXT();
+                    }
+                    pyl_arith(vm, OP_MUL, bv, cv, _a);
+                    VM_BREAK();
+                }
+                VM_CASE(DIVK) {
+                    uint32_t _a = i_a(inst);
+                    uint32_t _k = (uint32_t)i_c(inst) | ((uint32_t)i_k(inst) << 8);
+                    Value bv = base[i_b(inst)], cv = kconst_at(vm, proto, _k);
+                    if (v_is_double(bv) && v_is_double(cv) && v_dbl(cv) != 0.0) {
+                        R(_a) = v_dblv(v_dbl(bv) / v_dbl(cv));
+                        DISPATCH_NEXT();
+                    }
+                    if (v_is_int(bv) && v_is_int(cv) && v_int(cv) != 0) {
+                        R(_a) = v_dblv((double)v_int(bv) / (double)v_int(cv));
+                        DISPATCH_NEXT();
+                    }
+                    pyl_arith(vm, OP_DIV, bv, cv, _a);
+                    VM_BREAK();
+                }
+                VM_CASE(IDIVK) {
+                    uint32_t _a = i_a(inst);
+                    uint32_t _k = (uint32_t)i_c(inst) | ((uint32_t)i_k(inst) << 8);
+                    Value bv = base[i_b(inst)], cv = kconst_at(vm, proto, _k);
+                    if (v_is_int(bv) && v_is_int(cv) && v_int(cv) != 0) {
+                        int64_t x = v_int(bv), y = v_int(cv);
+                        int64_t q = x / y, r = x % y;
+                        if (r != 0 && ((r < 0) != (y < 0)))
+                            q--;
+                        if (i_fits48(q)) {
+                            R(_a) = v_int48(q);
+                            DISPATCH_NEXT();
+                        }
+                    }
+                    pyl_arith(vm, OP_IDIV, bv, cv, _a);
+                    VM_BREAK();
+                }
+                VM_CASE(MODK) {
+                    uint32_t _a = i_a(inst);
+                    uint32_t _k = (uint32_t)i_c(inst) | ((uint32_t)i_k(inst) << 8);
+                    Value bv = base[i_b(inst)], cv = kconst_at(vm, proto, _k);
+                    if (v_is_int(bv) && v_is_int(cv) && v_int(cv) != 0) {
+                        int64_t x = v_int(bv), y = v_int(cv);
+                        int64_t r = x % y;
+                        if (r != 0 && ((r < 0) != (y < 0)))
+                            r += y;
+                        R(_a) = v_int48(r);
+                        DISPATCH_NEXT();
+                    }
+                    pyl_arith(vm, OP_MOD, bv, cv, _a);
+                    VM_BREAK();
+                }
+                VM_CASE(BANDK) {
+                    uint32_t _a = i_a(inst);
+                    uint32_t _k = (uint32_t)i_c(inst) | ((uint32_t)i_k(inst) << 8);
+                    Value bv = base[i_b(inst)], cv = kconst_at(vm, proto, _k);
+                    if (v_is_int(bv) && v_is_int(cv)) {
+                        R(_a) = v_int48(v_int(bv) & v_int(cv));
+                        DISPATCH_NEXT();
+                    }
+                    pyl_arith(vm, OP_BAND, bv, cv, _a);
+                    VM_BREAK();
+                }
+                VM_CASE(BORK) {
+                    uint32_t _a = i_a(inst);
+                    uint32_t _k = (uint32_t)i_c(inst) | ((uint32_t)i_k(inst) << 8);
+                    Value bv = base[i_b(inst)], cv = kconst_at(vm, proto, _k);
+                    if (v_is_int(bv) && v_is_int(cv)) {
+                        R(_a) = v_int48(v_int(bv) | v_int(cv));
+                        DISPATCH_NEXT();
+                    }
+                    pyl_arith(vm, OP_BOR, bv, cv, _a);
+                    VM_BREAK();
+                }
+                VM_CASE(BXORK) {
+                    uint32_t _a = i_a(inst);
+                    uint32_t _k = (uint32_t)i_c(inst) | ((uint32_t)i_k(inst) << 8);
+                    Value bv = base[i_b(inst)], cv = kconst_at(vm, proto, _k);
+                    if (v_is_int(bv) && v_is_int(cv)) {
+                        R(_a) = v_int48(v_int(bv) ^ v_int(cv));
+                        DISPATCH_NEXT();
+                    }
+                    pyl_arith(vm, OP_BXOR, bv, cv, _a);
+                    VM_BREAK();
+                }
+                VM_CASE(SHLK) {
+                    uint32_t _a = i_a(inst);
+                    uint32_t _k = (uint32_t)i_c(inst) | ((uint32_t)i_k(inst) << 8);
+                    Value bv = base[i_b(inst)], cv = kconst_at(vm, proto, _k);
+                    if (v_is_int(bv) && v_is_int(cv)) {
+                        int64_t x = v_int(bv), y = v_int(cv);
+                        if (x >= 0 && y >= 0 && y < 48) {
+                            __int128 r = (__int128)x << y;
+                            if (r >= -(__int128)(1ll << 47) && r < (__int128)(1ll << 47)) {
+                                R(_a) = v_int48((int64_t)r);
+                                DISPATCH_NEXT();
+                            }
+                        }
+                    }
+                    pyl_arith(vm, OP_SHL, bv, cv, _a);
+                    VM_BREAK();
+                }
+                VM_CASE(SHRK) {
+                    uint32_t _a = i_a(inst);
+                    uint32_t _k = (uint32_t)i_c(inst) | ((uint32_t)i_k(inst) << 8);
+                    Value bv = base[i_b(inst)], cv = kconst_at(vm, proto, _k);
+                    if (v_is_int(bv) && v_is_int(cv) && v_int(cv) >= 0) {
+                        int64_t x = v_int(bv), y = v_int(cv);
+                        R(_a) = v_int48(y >= 48 ? (x < 0 ? -1 : 0) : (x >> y));
+                        DISPATCH_NEXT();
+                    }
+                    pyl_arith(vm, OP_SHR, bv, cv, _a);
+                    VM_BREAK();
+                }
+                VM_CASE(ISEQK) {
+                    uint32_t _a = i_a(inst);
+                    uint32_t _k = (uint32_t)i_c(inst) | ((uint32_t)i_k(inst) << 8);
+                    Value bv = base[i_b(inst)], cv = kconst_at(vm, proto, _k);
+                    if (v_is_int(bv) && v_is_int(cv)) {
+                        R(_a) = v_int(bv) == v_int(cv) ? VAL_TRUE : VAL_FALSE;
+                        DISPATCH_NEXT();
+                    }
+                    if (v_is_double(bv) && v_is_double(cv)) {
+                        R(_a) = v_dbl(bv) == v_dbl(cv) ? VAL_TRUE : VAL_FALSE;
+                        DISPATCH_NEXT();
+                    }
+                    chk_def(vm, bv);
+                    chk_def(vm, cv);
+                    pyl_eq(vm, bv, cv, _a);
+                    VM_BREAK();
+                }
+                VM_CASE(ISNEK) {
+                    uint32_t _a = i_a(inst);
+                    uint32_t _k = (uint32_t)i_c(inst) | ((uint32_t)i_k(inst) << 8);
+                    Value bv = base[i_b(inst)], cv = kconst_at(vm, proto, _k);
+                    if (v_is_int(bv) && v_is_int(cv)) {
+                        R(_a) = v_int(bv) != v_int(cv) ? VAL_TRUE : VAL_FALSE;
+                        DISPATCH_NEXT();
+                    }
+                    if (v_is_double(bv) && v_is_double(cv)) {
+                        R(_a) = v_dbl(bv) != v_dbl(cv) ? VAL_TRUE : VAL_FALSE;
+                        DISPATCH_NEXT();
+                    }
+                    chk_def(vm, bv);
+                    chk_def(vm, cv);
+                    pyl_ne(vm, bv, cv, _a);
+                    VM_BREAK();
+                }
+                VM_CASE(ISLTK) {
+                    uint32_t _a = i_a(inst);
+                    uint32_t _k = (uint32_t)i_c(inst) | ((uint32_t)i_k(inst) << 8);
+                    Value bv = base[i_b(inst)], cv = kconst_at(vm, proto, _k);
+                    if (v_is_int(bv) && v_is_int(cv)) {
+                        R(_a) = v_int(bv) < v_int(cv) ? VAL_TRUE : VAL_FALSE;
+                        DISPATCH_NEXT();
+                    }
+                    if (v_is_double(bv) && v_is_double(cv)) {
+                        R(_a) = v_dbl(bv) < v_dbl(cv) ? VAL_TRUE : VAL_FALSE;
+                        DISPATCH_NEXT();
+                    }
+                    chk_def(vm, bv);
+                    chk_def(vm, cv);
+                    pyl_cmp(vm, bv, cv, _a, 0);
+                    VM_BREAK();
+                }
+                VM_CASE(ISLEK) {
+                    uint32_t _a = i_a(inst);
+                    uint32_t _k = (uint32_t)i_c(inst) | ((uint32_t)i_k(inst) << 8);
+                    Value bv = base[i_b(inst)], cv = kconst_at(vm, proto, _k);
+                    if (v_is_int(bv) && v_is_int(cv)) {
+                        R(_a) = v_int(bv) <= v_int(cv) ? VAL_TRUE : VAL_FALSE;
+                        DISPATCH_NEXT();
+                    }
+                    if (v_is_double(bv) && v_is_double(cv)) {
+                        R(_a) = v_dbl(bv) <= v_dbl(cv) ? VAL_TRUE : VAL_FALSE;
+                        DISPATCH_NEXT();
+                    }
+                    chk_def(vm, bv);
+                    chk_def(vm, cv);
+                    pyl_cmp(vm, bv, cv, _a, 1);
+                    VM_BREAK();
+                }
+                VM_CASE(ISGTK) {
+                    uint32_t _a = i_a(inst);
+                    uint32_t _k = (uint32_t)i_c(inst) | ((uint32_t)i_k(inst) << 8);
+                    Value bv = base[i_b(inst)], cv = kconst_at(vm, proto, _k);
+                    if (v_is_int(bv) && v_is_int(cv)) {
+                        R(_a) = v_int(bv) > v_int(cv) ? VAL_TRUE : VAL_FALSE;
+                        DISPATCH_NEXT();
+                    }
+                    if (v_is_double(bv) && v_is_double(cv)) {
+                        R(_a) = v_dbl(bv) > v_dbl(cv) ? VAL_TRUE : VAL_FALSE;
+                        DISPATCH_NEXT();
+                    }
+                    chk_def(vm, bv);
+                    chk_def(vm, cv);
+                    pyl_cmp(vm, bv, cv, _a, 2);
+                    VM_BREAK();
+                }
+                VM_CASE(ISGEK) {
+                    uint32_t _a = i_a(inst);
+                    uint32_t _k = (uint32_t)i_c(inst) | ((uint32_t)i_k(inst) << 8);
+                    Value bv = base[i_b(inst)], cv = kconst_at(vm, proto, _k);
+                    if (v_is_int(bv) && v_is_int(cv)) {
+                        R(_a) = v_int(bv) >= v_int(cv) ? VAL_TRUE : VAL_FALSE;
+                        DISPATCH_NEXT();
+                    }
+                    if (v_is_double(bv) && v_is_double(cv)) {
+                        R(_a) = v_dbl(bv) >= v_dbl(cv) ? VAL_TRUE : VAL_FALSE;
+                        DISPATCH_NEXT();
+                    }
+                    chk_def(vm, bv);
+                    chk_def(vm, cv);
+                    pyl_cmp(vm, bv, cv, _a, 3);
                     VM_BREAK();
                 }
                 VM_CASE(BNOT) {
