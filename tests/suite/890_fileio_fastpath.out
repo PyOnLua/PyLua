@@ -1,0 +1,10 @@
+read 'a\nb\nc'
+readlines ["'a\\n'", "'b\\n'", "'c'"]
+iter ["'a\\n'", "'b\\n'", "'c'"]
+mix 'a\n' 'b\n' 'c'
+seek 'a\n' True 'a\nb\nc'
+binmix b'0123456789\n' b'abcdef\nxyz'
+binseek b'01234' 21 True
+binlines [b'0123456789\n', b'abcdef\n', b'xyz']
+rplus 'one\n' 'one\nXwo\nthree\n'
+890 ok

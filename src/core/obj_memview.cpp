@@ -733,8 +733,10 @@ static void file_rbuf_fill(VM &vm, File *f) {
 
 // 块读一行：软件缓冲内 memchr 定位'\n'，余量留缓冲由后续 read 族排空——永不 fseek 回退。
 static bool file_readline_block(VM &vm, File *f, StrBuf &sb) {
-    if (!f->binary || f->std)
+    if (f->std)
         return false;
+    if (!f->binary && f->writable)
+        return false; // 文本可写：CRT 文本模式翻译下预读回退字节数不可靠，保留逐字节路径
     f->rbuf_on = 1; // 激活：此后 read/seek/tell 走缓冲协同路径
     while (true) {
         if (f->rbuf_pos < f->rbuf_len) {

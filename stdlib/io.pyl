@@ -141,35 +141,44 @@ class StringIO(_BufferBase):
         self._mat()
         return self._b[a:b]
     def readline(self, size=-1):
-        self._chk()
-        self._mat()
-        if self._p >= self._n:
+        if self._closed:
+            raise ValueError('I/O operation on closed file')
+        if self._c:
+            self._mat()
+        p = self._p
+        n = self._n
+        if p >= n:
             return ''
-        i = self._b.find('\n', self._p)
-        end = i + 1 if i >= 0 else self._n
-        if size is not None and size >= 0 and end - self._p > size:
-            end = self._p + size
-        r = self._b[self._p:end]
+        i = self._b.find('\n', p)
+        end = i + 1 if i >= 0 else n
+        if size is not None and size >= 0 and end - p > size:
+            end = p + size
+        r = self._b[p:end]
         self._p = end
         return r
     def write(self, s):
-        if not isinstance(s, str):
+        if type(s) is not str and not isinstance(s, str):
             raise TypeError('string argument expected, got %r' % (type(s).__name__,))
-        self._chk()
-        if self._p >= self._n:
-            if self._p > self._n:
-                self._c.append('\x00' * (self._p - self._n))
-                self._n = self._p
+        if self._closed:
+            raise ValueError('I/O operation on closed file')
+        p = self._p
+        n = self._n
+        ls = len(s)
+        if p >= n:
+            if p > n:
+                self._c.append('\x00' * (p - n))
+                n = p
             self._c.append(s)
-            self._n = self._n + len(s)
+            self._n = n + ls
         else:
-            self._mat()
-            end = self._p + len(s)
-            self._b = self._b[:self._p] + s + self._b[end:]
+            if self._c:
+                self._mat()
+            end = p + ls
+            self._b = self._b[:p] + s + self._b[end:]
             if end > self._n:
                 self._n = end  # 覆盖写越过原尾部：逻辑长必须随之增长（旧版漏更新 → read 截断）
-        self._p = self._p + len(s)
-        return len(s)
+        self._p = p + ls
+        return ls
     def truncate(self, size=None):
         # 基类返回值按 _len() 计算——截断分支里它取到的是截断前逻辑长（过期），
         # 覆写侧以截断后的 _b 实长回填 _n
@@ -203,22 +212,25 @@ class BytesIO(_BufferBase):
         self._p = end
         return r
     def write(self, s):
-        self._chk()
-        if isinstance(s, memoryview):
+        if self._closed:
+            raise ValueError('I/O operation on closed file')
+        t = type(s)
+        if t is memoryview:
             s = bytes(s)
-        elif not isinstance(s, (bytes, bytearray)):
+        elif t is not bytes and t is not bytearray and not isinstance(s, (bytes, bytearray)):
             raise TypeError('BytesIO.write expects bytes')
         b = self._b
         p = self._p
+        ls = len(s)
         if p >= len(b):
             if p > len(b):
                 b += b'\x00' * (p - len(b))
             b += s                      # bytearray 原生均摊追加
             self._p = len(b)
         else:
-            b[p:p + len(s)] = s         # 原位窗口替换（与原切片拼接同语义）
-            self._p = p + len(s)
-        return len(s)
+            b[p:p + ls] = s             # 原位窗口替换（与原切片拼接同语义）
+            self._p = p + ls
+        return ls
 
 # ---------------- 文本 / 缓冲包装（Phase A io 文本缓冲层） ----------------
 # 纯脚本层：Raw/Buffered/Text 三类包装在既有 File/StringIO/BytesIO 之上，

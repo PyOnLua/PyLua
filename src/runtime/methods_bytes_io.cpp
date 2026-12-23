@@ -473,6 +473,42 @@ static Value m_file_read(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
         if (n >= 0)
             n -= (int64_t)take;
     }
+    // 常规可寻址文件：先探测剩余字节数，二进制全量读直填 Bytes（免 StrBuf 增长与二次拷贝），
+    // 文本读按上界预留 StrBuf 容量（避免多轮 realloc）。
+    long fsize = -1;
+    if (!f->std && n < 0) {
+        long cur = ftell(fp);
+        if (cur >= 0 && fseek(fp, 0, SEEK_END) == 0) {
+            long end = ftell(fp);
+            if (end >= cur && fseek(fp, cur, SEEK_SET) == 0)
+                fsize = end - cur;
+            else
+                clearerr(fp);
+        } else {
+            clearerr(fp);
+        }
+    }
+    if (n < 0 && f->binary && fsize >= 0 && sb.len == 0 && (uint64_t)fsize <= 0x7FFFFFFFull) {
+        uint32_t want = (uint32_t)fsize;
+        Bytes *b = (Bytes *)gc_alloc(vm, T_BYTES, sizeof(Bytes) + want);
+        b->hash = 0;
+        b->len = 0;
+        uint32_t got = 0;
+        while (got < want) {
+            size_t r = fread(b->data + got, 1, want - got, fp);
+            if (r == 0)
+                break;
+            got += (uint32_t)r;
+        }
+        if (ferror(fp)) {
+            clearerr(fp);
+            pyl_error(vm, EXC_IO, "read failed");
+        }
+        b->len = got;
+        return v_ptrv(b);
+    }
+    if (n < 0 && fsize > 0 && (uint64_t)fsize <= 0x7FFFFFFFull)
+        sb.need(vm, (uint32_t)fsize);
     if (n < 0) { // 全量
         size_t r;
         while ((r = fread(buf, 1, sizeof(buf), fp)) > 0)

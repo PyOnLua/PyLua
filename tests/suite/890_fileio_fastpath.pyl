@@ -1,0 +1,55 @@
+# 890_fileio_fastpath — File 读路径（文本块缓冲/二进制直读/预分配）回归
+import os
+
+BASE = 'build/_890_fileio'
+if not os.path.isdir(BASE):
+    os.mkdir(BASE)
+
+p = os.path.join(BASE, 't.txt')
+with open(p, 'w') as f:
+    f.writelines(['a\n', 'b\n', 'c'])
+
+with open(p, 'r') as f:
+    print('read', repr(f.read()))
+with open(p, 'r') as f:
+    print('readlines', [repr(x) for x in f.readlines()])
+with open(p, 'r') as f:
+    print('iter', [repr(x) for x in f])
+with open(p, 'r') as f:
+    l1 = f.readline()
+    l2 = f.readline()
+    rest = f.read()
+    print('mix', repr(l1), repr(l2), repr(rest))
+with open(p, 'r') as f:
+    l1 = f.readline()
+    pos = f.tell()
+    f.seek(0)
+    allv = f.read()
+    print('seek', repr(l1), pos > 0, repr(allv))
+
+pb = os.path.join(BASE, 'b.bin')
+data = b'0123456789\nabcdef\nxyz'
+with open(pb, 'wb') as f:
+    f.write(data)
+with open(pb, 'rb') as f:
+    l1 = f.readline()
+    rest = f.read()
+    print('binmix', l1, rest)
+with open(pb, 'rb') as f:
+    r1 = f.read(5)
+    f.seek(0)
+    r2 = f.read()
+    print('binseek', r1, len(r2), r2 == data)
+with open(pb, 'rb') as f:
+    print('binlines', f.readlines())
+
+pr = os.path.join(BASE, 'r.txt')
+with open(pr, 'w', newline='') as f:
+    f.write('one\ntwo\nthree\n')
+with open(pr, 'r+', newline='') as f:
+    l = f.readline()
+    f.seek(4)
+    f.write('X')
+    f.seek(0)
+    print('rplus', repr(l), repr(f.read()))
+print('890 ok')
