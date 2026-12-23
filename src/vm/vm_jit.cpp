@@ -28,6 +28,7 @@ namespace {
 
 // ---- 寄存器编号（Windows x64 / System V 通用编码） ----
 enum Reg : int { RAX = 0, RCX = 1, RDX = 2, RBX = 3, RSP = 4, RBP = 5, RSI = 6, RDI = 7, R8 = 8, R9 = 9, R10 = 10, R11 = 11, R12 = 12, R13 = 13, R14 = 14, R15 = 15 };
+enum Xmm : int { XMM0 = 0, XMM1 = 1, XMM2 = 2, XMM3 = 3, XMM4 = 4, XMM5 = 5, XMM6 = 6, XMM7 = 7, XMM8 = 8, XMM9 = 9, XMM10 = 10, XMM11 = 11, XMM12 = 12, XMM13 = 13, XMM14 = 14, XMM15 = 15 };
 
 #ifdef _WIN32
 constexpr int ARG0_REG = RCX;
@@ -36,7 +37,7 @@ constexpr int ARG0_REG = RDI;
 #endif
 
 // 条件码（与 x86 0x0F 8x / 0F 9x 一致）
-enum Cond : int { CC_O = 0, CC_NO = 1, CC_B = 2, CC_AE = 3, CC_E = 4, CC_NE = 5, CC_BE = 6, CC_A = 7, CC_S = 8, CC_NS = 9, CC_L = 12, CC_GE = 13, CC_LE = 14, CC_G = 15 };
+enum Cond : int { CC_O = 0, CC_NO = 1, CC_B = 2, CC_AE = 3, CC_E = 4, CC_NE = 5, CC_BE = 6, CC_A = 7, CC_S = 8, CC_NS = 9, CC_P = 10, CC_NP = 11, CC_L = 12, CC_GE = 13, CC_LE = 14, CC_G = 15 };
 
 constexpr uint64_t TAG_INT48 = 0x7FFD000000000000ull;
 constexpr uint64_t TAG_SINGLE = 0x7FFE000000000000ull;
@@ -366,6 +367,56 @@ struct X64 {
         u8(0xD0);
     }
     void ret() { u8(0xC3); }
+    void sse_rr(uint8_t prefix, uint8_t op, int dst, int src) {
+        if (prefix)
+            u8(prefix);
+        rex(0, dst >> 3, 0, src >> 3);
+        u8(0x0F);
+        u8(op);
+        modrm(3, dst, src);
+    }
+    void movq_xmm_r64(int xmm, int r64) {
+        u8(0x66);
+        rex(1, xmm >> 3, 0, r64 >> 3);
+        u8(0x0F);
+        u8(0x6E);
+        modrm(3, xmm, r64);
+    }
+    void movq_r64_xmm(int r64, int xmm) {
+        u8(0x66);
+        rex(1, xmm >> 3, 0, r64 >> 3);
+        u8(0x0F);
+        u8(0x7E);
+        modrm(3, xmm, r64);
+    }
+    void movsd_xx(int dst, int src) { sse_rr(0xF2, 0x10, dst, src); }
+    void addsd(int dst, int src) { sse_rr(0xF2, 0x58, dst, src); }
+    void subsd(int dst, int src) { sse_rr(0xF2, 0x5C, dst, src); }
+    void mulsd(int dst, int src) { sse_rr(0xF2, 0x59, dst, src); }
+    void divsd(int dst, int src) { sse_rr(0xF2, 0x5E, dst, src); }
+    void ucomisd(int a, int b) { sse_rr(0x66, 0x2E, a, b); }
+    void xorpd(int dst, int src) { sse_rr(0x66, 0x57, dst, src); }
+    void cvtsi2sd(int dst_xmm, int src_r64) {
+        u8(0xF2);
+        rex(1, dst_xmm >> 3, 0, src_r64 >> 3);
+        u8(0x0F);
+        u8(0x2A);
+        modrm(3, dst_xmm, src_r64);
+    }
+    void movsd_load(int xmm, int base, int32_t disp) {
+        u8(0xF2);
+        rex(0, xmm >> 3, 0, base >> 3);
+        u8(0x0F);
+        u8(0x10);
+        emit_mem_disp(xmm, base, disp);
+    }
+    void movsd_store(int base, int32_t disp, int xmm) {
+        u8(0xF2);
+        rex(0, xmm >> 3, 0, base >> 3);
+        u8(0x0F);
+        u8(0x11);
+        emit_mem_disp(xmm, base, disp);
+    }
 
     int new_label() {
         labels.push_back(-1);
@@ -571,19 +622,31 @@ static inline bool k_int(Proto *p, uint32_t idx, int64_t *out) {
     return true;
 }
 
+static inline bool k_dbl(Proto *p, uint32_t idx, Value *out_bits) {
+    if (idx >= p->nk)
+        return false;
+    Value v = p->k[idx];
+    if (!v_is_double(v))
+        return false;
+    *out_bits = v;
+    return true;
+}
+
 struct JitCompiler {
     X64 a;
-    Proto *p;
+    Proto *p = nullptr;
+    Value *sample_base = nullptr;
     uint32_t H = 0, B = 0, end_pc = 0;
     bool full = false;
     int epilogue = -1;
     std::vector<int> pc_label;
-    // 缓存寄存器模式（直线数值循环：值常驻机器寄存器，bail/退出时统一写回 base[]）
+    // 缓存寄存器模式（直线/前向分支数值循环：值常驻机器寄存器，bail/退出时统一写回 base[]）
     bool cached_mode = false;
     uint64_t cur_valid = 0;
     int cache_n = 0;
-    int cache_regs[8] = {0};
-    int cache_mregs[8] = {0};
+    int cache_regs[12] = {0};
+    int cache_mregs[12] = {0};
+    uint8_t cache_kind[12] = {0}; // 0=int64(GPR), 1=double(XMM)
     int cache_idx[256];
     struct BailStub {
         int label;
@@ -597,15 +660,30 @@ struct JitCompiler {
     void emit_flush_mask(uint64_t mask) {
         if (!mask)
             return;
-        a.mov_ri64(R10, 0x0000FFFFFFFFFFFFull);
-        a.mov_ri64(R9, TAG_INT48);
+        bool has_int = false;
         for (int i = 0; i < cache_n; i++) {
-            if (!((mask >> i) & 1u))
+            if (((mask >> i) & 1u) && cache_kind[i] == 0) {
+                has_int = true;
+                break;
+            }
+        }
+        if (has_int) {
+            a.mov_ri64(R10, 0x0000FFFFFFFFFFFFull);
+            a.mov_ri64(R9, TAG_INT48);
+            for (int i = 0; i < cache_n; i++) {
+                if (!((mask >> i) & 1u) || cache_kind[i] != 0)
+                    continue;
+                a.mov_rr(RAX, cache_mregs[i]);
+                a.alu_rr(0x21, RAX, R10); // and mask48
+                a.alu_rr(0x09, RAX, R9);  // or TAG_INT48
+                a.store64(RSI, cache_regs[i] * 8, RAX);
+            }
+        }
+        for (int i = 0; i < cache_n; i++) {
+            if (!((mask >> i) & 1u) || cache_kind[i] != 1)
                 continue;
-            a.mov_rr(RAX, cache_mregs[i]);
-            a.alu_rr(0x21, RAX, R10); // and mask48
-            a.alu_rr(0x09, RAX, R9);  // or TAG_INT48
-            a.store64(RSI, cache_regs[i] * 8, RAX);
+            emit_canon_xmm(cache_mregs[i]);
+            a.movsd_store(RSI, cache_regs[i] * 8, cache_mregs[i]);
         }
     }
     int add_bail_stub(uint32_t pc, uint64_t mask, int store_reg = -1, uint64_t store_val = 0) {
@@ -662,6 +740,40 @@ struct JitCompiler {
         emit_return_if(CC_NE, bail_pc);
         a.shl_ri8(reg, 16);
         a.sar_ri8(reg, 16);
+    }
+    void emit_canon_xmm(int xmm) {
+        a.ucomisd(xmm, xmm);
+        int l_ok = a.new_label();
+        a.jcc_label(CC_NP, l_ok);
+        a.mov_ri64(R10, 0x7FF8000000000000ull);
+        a.movq_xmm_r64(xmm, R10);
+        a.bind_label(l_ok);
+    }
+    void emit_store_dbl(int idx, int xmm) {
+        emit_canon_xmm(xmm);
+        a.movsd_store(RSI, idx * 8, xmm);
+    }
+    // 载入数值寄存器：int48 -> gpr + 跳 l_int；double -> xmm + 跳 l_dbl；其余退回 bail_pc
+    void emit_load_num(int gpr, int xmm, int idx, int l_int, int l_dbl, uint32_t bail_pc) {
+        a.load64(gpr, RSI, idx * 8);
+        a.mov_rr(R10, gpr);
+        a.shr_ri8(R10, 48);
+        a.cmp_ri32(R10, 0x7FFD);
+        int l_not_int = a.new_label();
+        a.jcc_label(CC_NE, l_not_int);
+        a.shl_ri8(gpr, 16);
+        a.sar_ri8(gpr, 16);
+        a.jmp_label(l_int);
+        a.bind_label(l_not_int);
+        int l_ok_dbl = a.new_label();
+        a.cmp_ri32(R10, 0x7FF9);
+        a.jcc_label(CC_B, l_ok_dbl);
+        a.cmp_ri32(R10, 0x8000);
+        a.jcc_label(CC_AE, l_ok_dbl);
+        emit_return_pc(bail_pc);
+        a.bind_label(l_ok_dbl);
+        a.movq_xmm_r64(xmm, gpr);
+        a.jmp_label(l_dbl);
     }
     // reg 为 64 位有符号整数；越 48 位则退回 pc（(-2^47..2^47-1) ⇔ (v>>47)+1 ∈ {0,1}）
     void emit_fits48(int reg, uint32_t bail_pc) {
@@ -760,6 +872,7 @@ struct JitCompiler {
         case OP_ADD:
         case OP_SUB:
         case OP_MUL:
+        case OP_DIV:
         case OP_IDIV:
         case OP_MOD:
         case OP_NEG:
@@ -788,24 +901,33 @@ struct JitCompiler {
             break;
         case OP_LOADK: {
             int64_t kv = 0;
-            if (!k_int(p, i_bx(inst), &kv))
+            Value dv = 0;
+            if (!k_int(p, i_bx(inst), &kv) && !k_dbl(p, i_bx(inst), &dv))
                 return false;
             break;
         }
         case OP_ADDK:
         case OP_SUBK:
         case OP_MULK:
-        case OP_BANDK:
-        case OP_BORK:
-        case OP_BXORK:
-        case OP_SHLK:
-        case OP_SHRK:
+        case OP_DIVK:
         case OP_ISEQK:
         case OP_ISNEK:
         case OP_ISLTK:
         case OP_ISLEK:
         case OP_ISGTK:
         case OP_ISGEK: {
+            uint32_t kx = (uint32_t)i_c(inst) | ((uint32_t)i_k(inst) << 8);
+            int64_t kv = 0;
+            Value dv = 0;
+            if (!k_int(p, kx, &kv) && !k_dbl(p, kx, &dv))
+                return false;
+            break;
+        }
+        case OP_BANDK:
+        case OP_BORK:
+        case OP_BXORK:
+        case OP_SHLK:
+        case OP_SHRK: {
             uint32_t kx = (uint32_t)i_c(inst) | ((uint32_t)i_k(inst) << 8);
             int64_t kv = 0;
             if (!k_int(p, kx, &kv))
@@ -876,6 +998,179 @@ struct JitCompiler {
         a.test_rr(RAX, RAX);
         emit_return_if(CC_NE, bail_pc);
         a.bind_label(l_ok);
+    }
+
+    void emit_dbl_cmp_bool(int dst, Op op, int xmmA, int xmmB) {
+        if (op == OP_ISNE || op == OP_ISNEK) {
+            a.mov_al_imm(1);
+            a.ucomisd(xmmA, xmmB);
+            int l_done = a.new_label();
+            a.jcc_label(CC_P, l_done);
+            a.setcc_al(CC_NE);
+            a.bind_label(l_done);
+        } else {
+            a.mov_ri32(RAX, 0);
+            a.ucomisd(xmmA, xmmB);
+            int l_done = a.new_label();
+            a.jcc_label(CC_P, l_done);
+            int ucc = (op == OP_ISEQ || op == OP_ISEQK) ? CC_E
+                      : (op == OP_ISLT || op == OP_ISLTK) ? CC_B
+                      : (op == OP_ISLE || op == OP_ISLEK) ? CC_BE
+                      : (op == OP_ISGT || op == OP_ISGTK) ? CC_A
+                                                          : CC_AE;
+            a.setcc_al(ucc);
+            a.bind_label(l_done);
+        }
+        a.movzx_eax_al();
+        a.mov_rr(R10, R13);
+        a.alu_ri32(1, R10, 2);
+        a.alu_rr(0x29, R10, RAX);
+        a.store64(RSI, dst * 8, R10);
+    }
+
+    void emit_div_op(uint32_t pc, uint32_t dst, uint32_t b, uint32_t c, bool kconst, bool k_is_dbl, uint64_t kval) {
+        int l_b_int = a.new_label(), l_b_dbl = a.new_label(), l_c_load = a.new_label();
+        emit_load_num(RAX, XMM0, (int)b, l_b_int, l_b_dbl, pc);
+        a.bind_label(l_b_int);
+        a.cvtsi2sd(XMM0, RAX);
+        a.bind_label(l_b_dbl);
+        a.bind_label(l_c_load);
+        if (kconst) {
+            if (k_is_dbl) {
+                a.mov_ri64_opt(RAX, kval);
+                a.movq_xmm_r64(XMM1, RAX);
+            } else {
+                a.mov_ri64_opt(RAX, kval);
+                a.cvtsi2sd(XMM1, RAX);
+            }
+        } else {
+            int l_c_int = a.new_label(), l_c_dbl = a.new_label();
+            emit_load_num(RCX, XMM1, (int)c, l_c_int, l_c_dbl, pc);
+            a.bind_label(l_c_int);
+            a.cvtsi2sd(XMM1, RCX);
+            a.bind_label(l_c_dbl);
+        }
+        a.xorpd(XMM2, XMM2);
+        a.ucomisd(XMM1, XMM2);
+        int l_nz = a.new_label();
+        a.jcc_label(CC_P, l_nz);
+        emit_return_if(CC_E, pc);
+        a.bind_label(l_nz);
+        a.divsd(XMM0, XMM1);
+        emit_store_dbl((int)dst, XMM0);
+    }
+
+    void emit_num_binop(Op op, uint32_t pc, uint32_t dst, uint32_t b, uint32_t c, bool kconst, bool k_is_dbl, uint64_t kval) {
+        auto emit_int_core = [&]() {
+            switch (op) {
+            case OP_ADD:
+            case OP_ADDK:
+                a.alu_rr(0x01, RAX, RCX);
+                emit_fits48(RAX, pc);
+                emit_store_int((int)dst, RAX);
+                break;
+            case OP_SUB:
+            case OP_SUBK:
+                a.alu_rr(0x29, RAX, RCX);
+                emit_fits48(RAX, pc);
+                emit_store_int((int)dst, RAX);
+                break;
+            case OP_MUL:
+            case OP_MULK:
+                a.imul_rr(RAX, RCX);
+                emit_return_if(CC_O, pc);
+                emit_fits48(RAX, pc);
+                emit_store_int((int)dst, RAX);
+                break;
+            case OP_ISEQ:
+            case OP_ISEQK:
+                a.alu_rr(0x39, RAX, RCX);
+                emit_store_cmp_bool((int)dst, CC_E);
+                break;
+            case OP_ISNE:
+            case OP_ISNEK:
+                a.alu_rr(0x39, RAX, RCX);
+                emit_store_cmp_bool((int)dst, CC_NE);
+                break;
+            case OP_ISLT:
+            case OP_ISLTK:
+                a.alu_rr(0x39, RAX, RCX);
+                emit_store_cmp_bool((int)dst, CC_L);
+                break;
+            case OP_ISLE:
+            case OP_ISLEK:
+                a.alu_rr(0x39, RAX, RCX);
+                emit_store_cmp_bool((int)dst, CC_LE);
+                break;
+            case OP_ISGT:
+            case OP_ISGTK:
+                a.alu_rr(0x39, RAX, RCX);
+                emit_store_cmp_bool((int)dst, CC_G);
+                break;
+            case OP_ISGE:
+            case OP_ISGEK:
+                a.alu_rr(0x39, RAX, RCX);
+                emit_store_cmp_bool((int)dst, CC_GE);
+                break;
+            default:
+                break;
+            }
+        };
+        auto emit_dbl_core = [&]() {
+            if (op == OP_ADD || op == OP_ADDK) {
+                a.addsd(XMM0, XMM1);
+                emit_store_dbl((int)dst, XMM0);
+            } else if (op == OP_SUB || op == OP_SUBK) {
+                a.subsd(XMM0, XMM1);
+                emit_store_dbl((int)dst, XMM0);
+            } else if (op == OP_MUL || op == OP_MULK) {
+                a.mulsd(XMM0, XMM1);
+                emit_store_dbl((int)dst, XMM0);
+            } else {
+                emit_dbl_cmp_bool((int)dst, op, XMM0, XMM1);
+            }
+        };
+        if (kconst && k_is_dbl) {
+            int l_b_int = a.new_label(), l_b_dbl = a.new_label();
+            emit_load_num(RAX, XMM0, (int)b, l_b_int, l_b_dbl, pc);
+            a.bind_label(l_b_int);
+            a.cvtsi2sd(XMM0, RAX);
+            a.bind_label(l_b_dbl);
+            a.mov_ri64_opt(RAX, kval);
+            a.movq_xmm_r64(XMM1, RAX);
+            emit_dbl_core();
+            return;
+        }
+        int l_b_int = a.new_label(), l_b_dbl = a.new_label();
+        int l_ii = a.new_label(), l_id = a.new_label(), l_di = a.new_label(), l_dd = a.new_label(), l_done = a.new_label();
+        emit_load_num(RAX, XMM0, (int)b, l_b_int, l_b_dbl, pc);
+        a.bind_label(l_b_int);
+        if (kconst) {
+            a.mov_ri64_opt(RCX, kval);
+            emit_int_core();
+            a.jmp_label(l_done);
+        } else {
+            emit_load_num(RCX, XMM1, (int)c, l_ii, l_id, pc);
+            a.bind_label(l_ii);
+            emit_int_core();
+            a.jmp_label(l_done);
+            a.bind_label(l_id);
+            a.cvtsi2sd(XMM0, RAX);
+            a.jmp_label(l_dd);
+        }
+        a.bind_label(l_b_dbl);
+        if (kconst) {
+            a.mov_ri64_opt(RCX, kval);
+            a.cvtsi2sd(XMM1, RCX);
+            a.jmp_label(l_dd);
+        } else {
+            emit_load_num(RCX, XMM1, (int)c, l_di, l_dd, pc);
+            a.bind_label(l_di);
+            a.cvtsi2sd(XMM1, RCX);
+        }
+        a.bind_label(l_dd);
+        emit_dbl_core();
+        a.bind_label(l_done);
     }
 
     void emit_binop(Op op, uint32_t pc, uint32_t dst, uint32_t b, uint32_t c, bool kconst, int64_t cval) {
@@ -1108,6 +1403,17 @@ struct JitCompiler {
         case OP_ADD:
         case OP_SUB:
         case OP_MUL:
+        case OP_ISEQ:
+        case OP_ISNE:
+        case OP_ISLT:
+        case OP_ISLE:
+        case OP_ISGT:
+        case OP_ISGE:
+            emit_num_binop(op, pc, A, Bv, C, false, false, 0);
+            break;
+        case OP_DIV:
+            emit_div_op(pc, A, Bv, C, false, false, 0);
+            break;
         case OP_IDIV:
         case OP_MOD:
         case OP_BAND:
@@ -1115,21 +1421,27 @@ struct JitCompiler {
         case OP_BXOR:
         case OP_SHL:
         case OP_SHR:
-        case OP_ISEQ:
-        case OP_ISNE:
-        case OP_ISLT:
-        case OP_ISLE:
-        case OP_ISGT:
-        case OP_ISGE:
             emit_binop(op, pc, A, Bv, C, false, 0);
             break;
         case OP_NEG: {
-            emit_load_int(RAX, (int)Bv, pc);
+            int l_int = a.new_label(), l_dbl = a.new_label(), l_done = a.new_label();
+            emit_load_num(RAX, XMM0, (int)Bv, l_int, l_dbl, pc);
+            a.bind_label(l_int);
             if (!i_k(inst)) {
                 a.neg_r(RAX);
                 emit_fits48(RAX, pc);
             }
             emit_store_int((int)A, RAX);
+            a.jmp_label(l_done);
+            a.bind_label(l_dbl);
+            if (!i_k(inst)) {
+                a.movq_r64_xmm(RAX, XMM0);
+                a.mov_ri64(RCX, 0x8000000000000000ull);
+                a.alu_rr(0x31, RAX, RCX);
+                a.movq_xmm_r64(XMM0, RAX);
+            }
+            emit_store_dbl((int)A, XMM0);
+            a.bind_label(l_done);
             break;
         }
         case OP_BNOT: {
@@ -1161,19 +1473,36 @@ struct JitCompiler {
         case OP_ADDK:
         case OP_SUBK:
         case OP_MULK:
-        case OP_IDIVK:
-        case OP_MODK:
-        case OP_BANDK:
-        case OP_BORK:
-        case OP_BXORK:
-        case OP_SHLK:
-        case OP_SHRK:
+        case OP_DIVK:
         case OP_ISEQK:
         case OP_ISNEK:
         case OP_ISLTK:
         case OP_ISLEK:
         case OP_ISGTK:
         case OP_ISGEK: {
+            uint32_t kx = C | ((uint32_t)i_k(inst) << 8);
+            int64_t kv = 0;
+            Value dv = 0;
+            if (op == OP_DIVK) {
+                if (k_int(p, kx, &kv))
+                    emit_div_op(pc, A, Bv, 0, true, false, (uint64_t)kv);
+                else if (k_dbl(p, kx, &dv))
+                    emit_div_op(pc, A, Bv, 0, true, true, (uint64_t)dv);
+            } else {
+                if (k_int(p, kx, &kv))
+                    emit_num_binop(op, pc, A, Bv, 0, true, false, (uint64_t)kv);
+                else if (k_dbl(p, kx, &dv))
+                    emit_num_binop(op, pc, A, Bv, 0, true, true, (uint64_t)dv);
+            }
+            break;
+        }
+        case OP_IDIVK:
+        case OP_MODK:
+        case OP_BANDK:
+        case OP_BORK:
+        case OP_BXORK:
+        case OP_SHLK:
+        case OP_SHRK: {
             uint32_t kx = C | ((uint32_t)i_k(inst) << 8);
             int64_t kv = 0;
             (void)k_int(p, kx, &kv);
@@ -1186,8 +1515,12 @@ struct JitCompiler {
         case OP_FCMPGE:
         case OP_FCMPEQ:
         case OP_FCMPNE: {
-            emit_load_int(RAX, (int)A, pc);
-            emit_load_int(RCX, (int)Bv, pc);
+            int l_a_int = a.new_label(), l_a_dbl = a.new_label();
+            int l_ii = a.new_label(), l_id = a.new_label(), l_di = a.new_label(), l_dd = a.new_label(), l_false = a.new_label();
+            emit_load_num(RAX, XMM0, (int)A, l_a_int, l_a_dbl, pc);
+            a.bind_label(l_a_int);
+            emit_load_num(RCX, XMM1, (int)Bv, l_ii, l_id, pc);
+            a.bind_label(l_ii);
             a.alu_rr(0x39, RAX, RCX);
             int cc = (op == OP_FCMPLT) ? CC_L
                      : (op == OP_FCMPLE) ? CC_LE
@@ -1195,7 +1528,30 @@ struct JitCompiler {
                      : (op == OP_FCMPGE) ? CC_GE
                      : (op == OP_FCMPEQ) ? CC_E
                                           : CC_NE;
-            emit_jcc_pc(cc, pc + 2); // 真：跳过后继 JMPF/JMPT
+            emit_jcc_pc(cc, pc + 2);
+            a.jmp_label(l_false);
+            a.bind_label(l_id);
+            a.cvtsi2sd(XMM0, RAX);
+            a.jmp_label(l_dd);
+            a.bind_label(l_a_dbl);
+            emit_load_num(RCX, XMM1, (int)Bv, l_di, l_dd, pc);
+            a.bind_label(l_di);
+            a.cvtsi2sd(XMM1, RCX);
+            a.bind_label(l_dd);
+            a.ucomisd(XMM0, XMM1);
+            if (op == OP_FCMPNE) {
+                emit_jcc_pc(CC_P, pc + 2);
+                emit_jcc_pc(CC_NE, pc + 2);
+            } else {
+                a.jcc_label(CC_P, l_false);
+                int ucc = (op == OP_FCMPEQ) ? CC_E
+                          : (op == OP_FCMPLT) ? CC_B
+                          : (op == OP_FCMPLE) ? CC_BE
+                          : (op == OP_FCMPGT) ? CC_A
+                                              : CC_AE;
+                emit_jcc_pc(ucc, pc + 2);
+            }
+            a.bind_label(l_false);
             emit_store_bool((int)C, false);
             break;
         }
@@ -1259,6 +1615,7 @@ struct JitCompiler {
         case OP_ADD:
         case OP_SUB:
         case OP_MUL:
+        case OP_DIV:
         case OP_IDIV:
         case OP_MOD:
         case OP_BAND:
@@ -1269,6 +1626,7 @@ struct JitCompiler {
         case OP_ADDK:
         case OP_SUBK:
         case OP_MULK:
+        case OP_DIVK:
         case OP_BANDK:
         case OP_BORK:
         case OP_BXORK:
@@ -1305,6 +1663,7 @@ struct JitCompiler {
         case OP_ADDK:
         case OP_SUBK:
         case OP_MULK:
+        case OP_DIVK:
         case OP_BANDK:
         case OP_BORK:
         case OP_BXORK:
@@ -1328,6 +1687,10 @@ struct JitCompiler {
                op == OP_FCMPNE;
     }
     int cidx(int r) const { return (r >= 0 && r < 256) ? cache_idx[r] : -1; }
+    bool c_is_dbl(int r) const {
+        int i = cidx(r);
+        return i >= 0 && cache_kind[i] == 1;
+    }
     int cmreg(int r) const {
         int i = cidx(r);
         return i >= 0 ? cache_mregs[i] : -1;
@@ -1562,6 +1925,7 @@ struct JitCompiler {
             case OP_ADD:
             case OP_SUB:
             case OP_MUL:
+            case OP_DIV:
             case OP_IDIV:
             case OP_MOD:
             case OP_NEG:
@@ -1582,23 +1946,31 @@ struct JitCompiler {
                 break;
             case OP_LOADK: {
                 int64_t kv;
-                ok = k_int(p, i_bx(inst), &kv);
+                Value dv;
+                ok = k_int(p, i_bx(inst), &kv) || k_dbl(p, i_bx(inst), &dv);
                 break;
             }
             case OP_ADDK:
             case OP_SUBK:
             case OP_MULK:
-            case OP_BANDK:
-            case OP_BORK:
-            case OP_BXORK:
-            case OP_SHLK:
-            case OP_SHRK:
+            case OP_DIVK:
             case OP_ISEQK:
             case OP_ISNEK:
             case OP_ISLTK:
             case OP_ISLEK:
             case OP_ISGTK:
             case OP_ISGEK: {
+                uint32_t kx = (uint32_t)i_c(inst) | ((uint32_t)i_k(inst) << 8);
+                int64_t kv;
+                Value dv;
+                ok = k_int(p, kx, &kv) || k_dbl(p, kx, &dv);
+                break;
+            }
+            case OP_BANDK:
+            case OP_BORK:
+            case OP_BXORK:
+            case OP_SHLK:
+            case OP_SHRK: {
                 uint32_t kx = (uint32_t)i_c(inst) | ((uint32_t)i_k(inst) << 8);
                 int64_t kv;
                 ok = k_int(p, kx, &kv);
@@ -1693,6 +2065,83 @@ struct JitCompiler {
                     add_set(r);
             }
         }
+        // 分类寄存器类型：0=int48(GPR), 1=double(XMM)
+        bool reg_dbl[256] = {false};
+        for (int r = 0; r < 250; r++) {
+            if (!in_set[r])
+                continue;
+            if (sample_base && (uint32_t)r < p->maxstack && v_is_double(sample_base[r]))
+                reg_dbl[r] = true;
+        }
+        for (uint32_t pc = H; pc < B; pc++) {
+            Instruction inst = p->code[pc];
+            Op op = (Op)i_op(inst);
+            int A = i_a(inst), C = i_c(inst);
+            if (op == OP_DIV || op == OP_DIVK) {
+                reg_dbl[A] = true;
+            } else if (op == OP_LOADK) {
+                Value dv;
+                if (k_dbl(p, i_bx(inst), &dv))
+                    reg_dbl[A] = true;
+            } else if (c_kop(op)) {
+                uint32_t kx = (uint32_t)C | ((uint32_t)i_k(inst) << 8);
+                Value dv;
+                if (k_dbl(p, kx, &dv) && (op == OP_ADDK || op == OP_SUBK || op == OP_MULK))
+                    reg_dbl[A] = true;
+            }
+        }
+        for (int pass = 0; pass < 8; pass++) {
+            for (uint32_t pc = H; pc < B; pc++) {
+                Instruction inst = p->code[pc];
+                Op op = (Op)i_op(inst);
+                int A = i_a(inst), Bv = i_b(inst), C = i_c(inst);
+                if (op == OP_ADD || op == OP_SUB || op == OP_MUL) {
+                    if (reg_dbl[Bv] || reg_dbl[C])
+                        reg_dbl[A] = true;
+                } else if (op == OP_ADDK || op == OP_SUBK || op == OP_MULK) {
+                    if (reg_dbl[Bv])
+                        reg_dbl[A] = true;
+                } else if (op == OP_MOVE) {
+                    if (reg_dbl[A] || reg_dbl[Bv])
+                        reg_dbl[A] = reg_dbl[Bv] = true;
+                } else if (op == OP_NEG) {
+                    if (reg_dbl[A] || reg_dbl[Bv])
+                        reg_dbl[A] = reg_dbl[Bv] = true;
+                }
+            }
+        }
+        // 校验不支持 double 的指令
+        for (uint32_t pc = H; pc < B; pc++) {
+            Instruction inst = p->code[pc];
+            Op op = (Op)i_op(inst);
+            int A = i_a(inst), Bv = i_b(inst), C = i_c(inst);
+            if (op == OP_FORLOOP_II) {
+                if (reg_dbl[A] || reg_dbl[A + 1] || reg_dbl[A + 2] || reg_dbl[Bv])
+                    return nullptr;
+            } else if (op == OP_ADDI || op == OP_SUBI || op == OP_MULI || op == OP_IADDI || op == OP_ISUBI ||
+                       op == OP_IMULI) {
+                if (reg_dbl[A])
+                    return nullptr;
+            } else if (op == OP_BAND || op == OP_BOR || op == OP_BXOR || op == OP_SHL || op == OP_SHR ||
+                       op == OP_IDIV || op == OP_MOD || op == OP_BANDK || op == OP_BORK || op == OP_BXORK ||
+                       op == OP_SHLK || op == OP_SHRK || op == OP_IDIVK || op == OP_MODK) {
+                if (reg_dbl[A] || reg_dbl[Bv] || (!c_kop(op) && reg_dbl[C]))
+                    return nullptr;
+            } else if (op == OP_BNOT) {
+                if (reg_dbl[A] || reg_dbl[Bv])
+                    return nullptr;
+            } else if (op == OP_CONCAT) {
+                if (reg_dbl[A])
+                    return nullptr;
+                for (int r = Bv; r <= C; r++) {
+                    if (reg_dbl[r])
+                        return nullptr;
+                }
+            }
+        }
+        static const int gpr_pool[8] = {RBX, RBP, RDI, R11, R12, R13, R14, R15};
+        static const int xmm_pool[4] = {XMM2, XMM3, XMM4, XMM5};
+        int int_n = 0, dbl_n = 0;
         cache_n = 0;
         for (int r = 0; r < 256; r++)
             cache_idx[r] = -1;
@@ -1700,18 +2149,27 @@ struct JitCompiler {
             if (!in_set[r])
                 continue;
             if (non_int_dst[r])
-                return nullptr; // 同一寄存器既做整型运算又接收 bool/None
-            if (cache_n >= 8)
-                return nullptr;
-            cache_idx[r] = cache_n;
-            cache_regs[cache_n] = r;
-            cache_n++;
+                return nullptr; // 同一寄存器既做数值运算又接收 bool/None
+            if (reg_dbl[r]) {
+                if (dbl_n >= 4 || cache_n >= 12)
+                    return nullptr;
+                cache_idx[r] = cache_n;
+                cache_regs[cache_n] = r;
+                cache_kind[cache_n] = 1;
+                cache_mregs[cache_n] = xmm_pool[dbl_n++];
+                cache_n++;
+            } else {
+                if (int_n >= 8 || cache_n >= 12)
+                    return nullptr;
+                cache_idx[r] = cache_n;
+                cache_regs[cache_n] = r;
+                cache_kind[cache_n] = 0;
+                cache_mregs[cache_n] = gpr_pool[int_n++];
+                cache_n++;
+            }
         }
         if (cache_n == 0)
             return nullptr;
-        static const int pool[8] = {RBX, RBP, RDI, R11, R12, R13, R14, R15};
-        for (int i = 0; i < cache_n; i++)
-            cache_mregs[i] = pool[i];
         // 前向数据流计算每个 pc 的有效寄存器掩码与 entry_valid
         end_pc = B + 1;
         std::vector<uint64_t> vb((size_t)(end_pc - H + 1), 0);
@@ -1867,7 +2325,7 @@ struct JitCompiler {
         a.push(R13);
         a.push(R14);
         a.push(R15);
-        a.sub_rsp(72);
+        a.sub_rsp(104);
         a.mov_rr(RDX, ARG0_REG); // ctx（临时）
         a.load64(RAX, RDX, (int32_t)offsetof(JitCtx, vm));
         a.store64_rsp(32, RAX);
@@ -1881,13 +2339,27 @@ struct JitCompiler {
             if (!((entry_valid >> i) & 1u))
                 continue;
             int m = cache_mregs[i];
-            a.load64(m, RSI, cache_regs[i] * 8);
-            a.mov_rr(R10, m);
-            a.shr_ri8(R10, 48);
-            a.cmp_ri32(R10, 0x7FFD);
-            a.jcc_label(CC_NE, entry_fail);
-            a.shl_ri8(m, 16);
-            a.sar_ri8(m, 16);
+            if (cache_kind[i] == 1) {
+                a.load64(RAX, RSI, cache_regs[i] * 8);
+                a.mov_rr(R10, RAX);
+                a.shr_ri8(R10, 48);
+                int l_dbl_ok = a.new_label();
+                a.cmp_ri32(R10, 0x7FF9);
+                a.jcc_label(CC_B, l_dbl_ok);
+                a.cmp_ri32(R10, 0x8000);
+                a.jcc_label(CC_AE, l_dbl_ok);
+                a.jmp_label(entry_fail);
+                a.bind_label(l_dbl_ok);
+                a.movq_xmm_r64(m, RAX);
+            } else {
+                a.load64(m, RSI, cache_regs[i] * 8);
+                a.mov_rr(R10, m);
+                a.shr_ri8(R10, 48);
+                a.cmp_ri32(R10, 0x7FFD);
+                a.jcc_label(CC_NE, entry_fail);
+                a.shl_ri8(m, 16);
+                a.sar_ri8(m, 16);
+            }
         }
         if (head_for && forloop_invariant) {
             int fA = i_a(hi);
@@ -1916,9 +2388,17 @@ struct JitCompiler {
             a.store64_rsp(56, RSI);
             a.store64_rsp(64, RDI);
 #endif
+            for (int i = 0; i < cache_n; i++) {
+                if (cache_kind[i] == 1)
+                    a.movsd_store(RSP, 72 + (cache_mregs[i] - XMM2) * 8, cache_mregs[i]);
+            }
             a.load64_rsp(ARG0_REG, 32);
             a.mov_ri64(RAX, (uint64_t)(uintptr_t)&pyl_jit_backedge_due);
             a.call_rax();
+            for (int i = 0; i < cache_n; i++) {
+                if (cache_kind[i] == 1)
+                    a.movsd_load(cache_mregs[i], RSP, 72 + (cache_mregs[i] - XMM2) * 8);
+            }
 #ifndef _WIN32
             a.load64_rsp(RDI, 64);
             a.load64_rsp(RSI, 56);
@@ -1960,6 +2440,51 @@ struct JitCompiler {
             }
             if (c_fcmp(op)) {
                 int mA = cmreg(A), mB = cmreg(Bv);
+                if (c_is_dbl(A) || c_is_dbl(Bv)) {
+                    if (c_is_dbl(A))
+                        a.movsd_xx(XMM0, mA);
+                    else
+                        a.cvtsi2sd(XMM0, mA);
+                    if (c_is_dbl(Bv))
+                        a.movsd_xx(XMM1, mB);
+                    else
+                        a.cvtsi2sd(XMM1, mB);
+                    a.ucomisd(XMM0, XMM1);
+                    if (header) {
+                        int l_false = add_bail_stub(exit_target, vb[0], C, 2);
+                        if (op == OP_FCMPNE) {
+                            int l_true = a.new_label();
+                            a.jcc_label(CC_P, l_true);
+                            a.jcc_label(CC_E, l_false);
+                            a.bind_label(l_true);
+                        } else {
+                            a.jcc_label(CC_P, l_false);
+                            int ucc = (op == OP_FCMPEQ) ? CC_E
+                                      : (op == OP_FCMPLT) ? CC_B
+                                      : (op == OP_FCMPLE) ? CC_BE
+                                      : (op == OP_FCMPGT) ? CC_A
+                                                          : CC_AE;
+                            a.jcc_label(ucc ^ 1, l_false);
+                        }
+                    } else {
+                        int l_false = a.new_label();
+                        if (op == OP_FCMPNE) {
+                            emit_jcc_pc(CC_P, pc + 2);
+                            emit_jcc_pc(CC_NE, pc + 2);
+                        } else {
+                            a.jcc_label(CC_P, l_false);
+                            int ucc = (op == OP_FCMPEQ) ? CC_E
+                                      : (op == OP_FCMPLT) ? CC_B
+                                      : (op == OP_FCMPLE) ? CC_BE
+                                      : (op == OP_FCMPGT) ? CC_A
+                                                          : CC_AE;
+                            emit_jcc_pc(ucc, pc + 2);
+                        }
+                        a.bind_label(l_false);
+                        c_store_single(C, 2);
+                    }
+                    return;
+                }
                 a.alu_rr(0x39, mA, mB);
                 int cc = (op == OP_FCMPLT) ? CC_L
                          : (op == OP_FCMPLE) ? CC_LE
@@ -1980,6 +2505,47 @@ struct JitCompiler {
             if (c_int_binop(op)) {
                 bool isk = c_kop(op);
                 int mA = cmreg(A), mB = cmreg(Bv);
+                if (c_is_dbl(A) || op == OP_DIV || op == OP_DIVK) {
+                    if (c_is_dbl(Bv))
+                        a.movsd_xx(XMM0, mB);
+                    else
+                        a.cvtsi2sd(XMM0, mB);
+                    if (isk) {
+                        uint32_t kx = (uint32_t)C | ((uint32_t)i_k(inst) << 8);
+                        int64_t ikv = 0;
+                        Value dkv = 0;
+                        if (k_dbl(p, kx, &dkv)) {
+                            a.mov_ri64_opt(RAX, (uint64_t)dkv);
+                            a.movq_xmm_r64(XMM1, RAX);
+                        } else if (k_int(p, kx, &ikv)) {
+                            a.mov_ri64_opt(RAX, (uint64_t)ikv);
+                            a.cvtsi2sd(XMM1, RAX);
+                        }
+                    } else {
+                        int mC = cmreg(C);
+                        if (c_is_dbl(C))
+                            a.movsd_xx(XMM1, mC);
+                        else
+                            a.cvtsi2sd(XMM1, mC);
+                    }
+                    if (op == OP_ADD || op == OP_ADDK)
+                        a.addsd(XMM0, XMM1);
+                    else if (op == OP_SUB || op == OP_SUBK)
+                        a.subsd(XMM0, XMM1);
+                    else if (op == OP_MUL || op == OP_MULK)
+                        a.mulsd(XMM0, XMM1);
+                    else if (op == OP_DIV || op == OP_DIVK) {
+                        a.xorpd(XMM15, XMM15);
+                        a.ucomisd(XMM1, XMM15);
+                        int l_nz = a.new_label();
+                        a.jcc_label(CC_P, l_nz);
+                        emit_return_if(CC_E, pc);
+                        a.bind_label(l_nz);
+                        a.divsd(XMM0, XMM1);
+                    }
+                    a.movsd_xx(mA, XMM0);
+                    return;
+                }
                 int64_t kv = 0;
                 if (isk) {
                     uint32_t kx = (uint32_t)C | ((uint32_t)i_k(inst) << 8);
@@ -2214,9 +2780,58 @@ struct JitCompiler {
                 bool isk = c_kop(op);
                 int mB = cmreg(Bv);
                 int64_t kv = 0;
+                Value dv = 0;
+                bool k_is_dbl = false;
                 if (isk) {
                     uint32_t kx = (uint32_t)C | ((uint32_t)i_k(inst) << 8);
-                    (void)k_int(p, kx, &kv);
+                    if (!k_int(p, kx, &kv))
+                        k_is_dbl = k_dbl(p, kx, &dv);
+                }
+                if (c_is_dbl(Bv) || k_is_dbl || (!isk && c_is_dbl(C))) {
+                    if (c_is_dbl(Bv))
+                        a.movsd_xx(XMM0, mB);
+                    else
+                        a.cvtsi2sd(XMM0, mB);
+                    if (isk) {
+                        if (k_is_dbl) {
+                            a.mov_ri64_opt(RAX, (uint64_t)dv);
+                            a.movq_xmm_r64(XMM1, RAX);
+                        } else {
+                            a.mov_ri64_opt(RAX, (uint64_t)kv);
+                            a.cvtsi2sd(XMM1, RAX);
+                        }
+                    } else {
+                        int mC = cmreg(C);
+                        if (c_is_dbl(C))
+                            a.movsd_xx(XMM1, mC);
+                        else
+                            a.cvtsi2sd(XMM1, mC);
+                    }
+                    if (op == OP_ISNE || op == OP_ISNEK) {
+                        a.mov_al_imm(1);
+                        a.ucomisd(XMM0, XMM1);
+                        int l_done = a.new_label();
+                        a.jcc_label(CC_P, l_done);
+                        a.setcc_al(CC_NE);
+                        a.bind_label(l_done);
+                    } else {
+                        a.mov_ri32(RAX, 0);
+                        a.ucomisd(XMM0, XMM1);
+                        int l_done = a.new_label();
+                        a.jcc_label(CC_P, l_done);
+                        int ucc = (op == OP_ISEQ || op == OP_ISEQK) ? CC_E
+                                  : (op == OP_ISLT || op == OP_ISLTK) ? CC_B
+                                  : (op == OP_ISLE || op == OP_ISLEK) ? CC_BE
+                                  : (op == OP_ISGT || op == OP_ISGTK) ? CC_A
+                                                                      : CC_AE;
+                        a.setcc_al(ucc);
+                        a.bind_label(l_done);
+                    }
+                    a.movzx_eax_al();
+                    a.mov_ri64(R9, V_FALSE);
+                    a.alu_rr(0x29, R9, RAX);
+                    a.store64(RSI, A * 8, R9);
+                    return;
                 }
                 if (isk) {
                     if (kv >= INT32_MIN && kv <= INT32_MAX)
@@ -2240,9 +2855,12 @@ struct JitCompiler {
             switch (op) {
             case OP_LOADI: {
                 int m = cmreg(A);
-                if (m >= 0)
+                if (m >= 0 && c_is_dbl(A)) {
+                    a.mov_ri64_opt(RAX, (uint64_t)(int64_t)i_sbx(inst));
+                    a.cvtsi2sd(m, RAX);
+                } else if (m >= 0) {
                     a.mov_ri64_opt(m, (uint64_t)(int64_t)i_sbx(inst));
-                else {
+                } else {
                     a.mov_ri64_opt(R9, (uint64_t)v_int48((int64_t)i_sbx(inst)));
                     a.store64(RSI, A * 8, R9);
                 }
@@ -2251,18 +2869,42 @@ struct JitCompiler {
             case OP_LOADK: {
                 int m = cmreg(A);
                 int64_t kv = 0;
-                (void)k_int(p, i_bx(inst), &kv);
-                if (m >= 0)
-                    a.mov_ri64_opt(m, (uint64_t)kv);
-                else {
-                    a.mov_ri64_opt(R9, (uint64_t)p->k[i_bx(inst)]);
-                    a.store64(RSI, A * 8, R9);
+                Value dv = 0;
+                if (k_dbl(p, i_bx(inst), &dv)) {
+                    if (m >= 0 && c_is_dbl(A)) {
+                        a.mov_ri64_opt(RAX, (uint64_t)dv);
+                        a.movq_xmm_r64(m, RAX);
+                    } else {
+                        a.mov_ri64_opt(R9, (uint64_t)dv);
+                        a.store64(RSI, A * 8, R9);
+                    }
+                } else if (k_int(p, i_bx(inst), &kv)) {
+                    if (m >= 0 && c_is_dbl(A)) {
+                        a.mov_ri64_opt(RAX, (uint64_t)kv);
+                        a.cvtsi2sd(m, RAX);
+                    } else if (m >= 0) {
+                        a.mov_ri64_opt(m, (uint64_t)kv);
+                    } else {
+                        a.mov_ri64_opt(R9, (uint64_t)p->k[i_bx(inst)]);
+                        a.store64(RSI, A * 8, R9);
+                    }
                 }
                 break;
             }
             case OP_NEG: {
                 int mA = cmreg(A), mB = cmreg(Bv);
-                if (i_k(inst)) {
+                if (c_is_dbl(A)) {
+                    if (c_is_dbl(Bv))
+                        a.movsd_xx(mA, mB);
+                    else
+                        a.cvtsi2sd(mA, mB);
+                    if (!i_k(inst)) {
+                        a.movq_r64_xmm(RAX, mA);
+                        a.mov_ri64(RCX, 0x8000000000000000ull);
+                        a.alu_rr(0x31, RAX, RCX);
+                        a.movq_xmm_r64(mA, RAX);
+                    }
+                } else if (i_k(inst)) {
                     if (mA != mB)
                         a.mov_rr(mA, mB);
                 } else {
@@ -2317,8 +2959,16 @@ struct JitCompiler {
             case OP_MOVE: {
                 int mA = cmreg(A), mB = cmreg(Bv);
                 if (mA >= 0 && mB >= 0) {
-                    if (mA != mB)
+                    if (c_is_dbl(A)) {
+                        if (c_is_dbl(Bv)) {
+                            if (mA != mB)
+                                a.movsd_xx(mA, mB);
+                        } else {
+                            a.cvtsi2sd(mA, mB);
+                        }
+                    } else if (mA != mB) {
                         a.mov_rr(mA, mB);
+                    }
                 } else {
                     emit_return_pc(pc);
                 }
@@ -2367,7 +3017,19 @@ struct JitCompiler {
             case OP_JMPT: {
                 int64_t tgt = (int64_t)pc + 1 + i_sbx(inst);
                 int m = cmreg(A);
-                if (m >= 0) {
+                if (m >= 0 && c_is_dbl(A)) {
+                    a.xorpd(XMM0, XMM0);
+                    a.ucomisd(m, XMM0);
+                    if (op == OP_JMPF) {
+                        int l_skip = a.new_label();
+                        a.jcc_label(CC_P, l_skip);
+                        emit_jcc_pc(CC_E, (uint32_t)tgt);
+                        a.bind_label(l_skip);
+                    } else {
+                        emit_jcc_pc(CC_P, (uint32_t)tgt);
+                        emit_jcc_pc(CC_NE, (uint32_t)tgt);
+                    }
+                } else if (m >= 0) {
                     a.test_rr(m, m);
                     emit_jcc_pc(op == OP_JMPF ? CC_E : CC_NE, (uint32_t)tgt);
                 } else {
@@ -2415,7 +3077,7 @@ struct JitCompiler {
         }
         // epilogue
         a.bind_label(epilogue);
-        a.add_rsp(72);
+        a.add_rsp(104);
         a.pop(R15);
         a.pop(R14);
         a.pop(R13);
@@ -2456,6 +3118,7 @@ struct JitCompiler {
         {
             JitCompiler cc;
             cc.p = p;
+            cc.sample_base = sample_base;
             cc.H = H;
             cc.B = B;
             if (ProtoJit *pj = cc.compile_cached_impl(vm))
@@ -2614,9 +3277,7 @@ uint32_t pyl_jit_exec(VM &vm, Frame *ci, Proto *p, ProtoJit *pj) {
     return fn(&ctx);
 }
 
-} // namespace
-
-bool pyl_jit_try_compile(VM &vm, Proto *p, uint32_t entry_pc, uint32_t backedge_pc) {
+bool pyl_jit_try_compile_with_base(VM &vm, Proto *p, uint32_t entry_pc, uint32_t backedge_pc, Value *sample_base) {
     if (!jit_enabled())
         return false;
     if (entry_pc >= p->ncode || backedge_pc >= p->ncode || entry_pc > backedge_pc)
@@ -2636,6 +3297,7 @@ bool pyl_jit_try_compile(VM &vm, Proto *p, uint32_t entry_pc, uint32_t backedge_
     try {
         JitCompiler jc;
         jc.p = p;
+        jc.sample_base = sample_base;
         jc.H = entry_pc;
         jc.B = backedge_pc;
         ProtoJit *pj = jc.compile(vm);
@@ -2646,6 +3308,12 @@ bool pyl_jit_try_compile(VM &vm, Proto *p, uint32_t entry_pc, uint32_t backedge_
     } catch (...) {
         return false;
     }
+}
+
+} // namespace
+
+bool pyl_jit_try_compile(VM &vm, Proto *p, uint32_t entry_pc, uint32_t backedge_pc) {
+    return pyl_jit_try_compile_with_base(vm, p, entry_pc, backedge_pc, nullptr);
 }
 
 uint32_t pyl_jit_run(VM &vm, Frame *ci, Proto *p) {
@@ -2670,7 +3338,7 @@ bool pyl_jit_try_run(VM &vm, Frame *ci, Proto *p, uint32_t entry_pc, uint32_t ba
             return false;
         if (++slot->hot < 32u)
             return false;
-        if (!pyl_jit_try_compile(vm, p, entry_pc, backedge_pc)) {
+        if (!pyl_jit_try_compile_with_base(vm, p, entry_pc, backedge_pc, ci ? ci->base : nullptr)) {
             if (jit_debug())
                 fprintf(stderr, "[jit] compile FAIL entry=%u back=%u proto=%s\n", entry_pc, backedge_pc,
                         p->name ? p->name->data : "?");
