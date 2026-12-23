@@ -1,0 +1,414 @@
+# 879_mysqlclient_offline — MySQLdb(mysqlclient 2.3.2) 驱动的离线面：
+# 导入与版本校验、异常层级、常量、DBAPISet、converters、times、_mysql.result 的
+# converter 选择与行形状、_compat 的 bytes% / rstrip、游标层的文本替换/批量/多语句/
+# callproc/scroll（假连接，不触网）、缺库或连不上时的错误类型。
+import decimal
+import datetime
+from dbapi_compliance import etype, section
+
+section('module')
+import MySQLdb
+import _mysqlclient
+from MySQLdb import _mysql
+from MySQLdb.constants import CLIENT, CR, ER, FIELD_TYPE, FLAG
+
+avail = _mysqlclient.available()
+info = _mysqlclient.client_info()
+
+print(MySQLdb.version_info, MySQLdb.apilevel, MySQLdb.paramstyle, MySQLdb.threadsafety)
+print(_mysql.version_info, _mysql.__version__, MySQLdb.__version__)
+print(MySQLdb.connect is MySQLdb.Connect, MySQLdb.Connection is MySQLdb.connect,
+      MySQLdb.Connection.__name__)
+print(MySQLdb.connections.Connection.__name__,
+      MySQLdb.connections.Connection.__module__,
+      MySQLdb.cursors.Cursor.__name__)
+print(sorted(MySQLdb.__all__) == sorted(set(MySQLdb.__all__)), len(MySQLdb.__all__))
+
+section('exceptions')
+for cls in (
+    MySQLdb.MySQLError,
+    MySQLdb.Warning,
+    MySQLdb.Error,
+    MySQLdb.InterfaceError,
+    MySQLdb.DatabaseError,
+    MySQLdb.DataError,
+    MySQLdb.OperationalError,
+    MySQLdb.IntegrityError,
+    MySQLdb.InternalError,
+    MySQLdb.ProgrammingError,
+    MySQLdb.NotSupportedError,
+):
+    print(cls.__name__, cls.__module__, [b.__name__ for b in cls.__mro__])
+print(MySQLdb.Error is MySQLdb._exceptions.Error, _mysql.Error is MySQLdb.Error)
+
+section('constants')
+print(CLIENT.MULTI_STATEMENTS, CLIENT.MULTI_RESULTS, CLIENT.TRANSACTIONS, CLIENT.SSL)
+print(FIELD_TYPE.LONG, FIELD_TYPE.VAR_STRING, FIELD_TYPE.NEWDECIMAL, FIELD_TYPE.DATETIME)
+print(FLAG.NOT_NULL, FLAG.PRI_KEY, FLAG.BINARY, FLAG.UNSIGNED)
+print(ER.DUP_ENTRY, ER.NO_SUCH_TABLE, CR.SERVER_LOST, CR.COMMANDS_OUT_OF_SYNC)
+
+section('dbapiset')
+print(MySQLdb.STRING == FIELD_TYPE.VAR_STRING, FIELD_TYPE.VAR_STRING == MySQLdb.STRING)
+print(MySQLdb.STRING == MySQLdb.STRING, MySQLdb.STRING != MySQLdb.NUMBER,
+      MySQLdb.NUMBER == 3, 5 in MySQLdb.NUMBER)
+print(len(MySQLdb.STRING), sorted(MySQLdb.STRING),
+      MySQLdb.STRING.__hash__() == hash(frozenset(MySQLdb.STRING)))
+print(MySQLdb.DATETIME is MySQLdb.TIMESTAMP, MySQLdb.DATE == FIELD_TYPE.DATE,
+      MySQLdb.ROWID == 1)
+
+section('converters')
+from MySQLdb.converters import (
+    Bool2Str, Float2Str, None2NULL, Thing2Str, Decimal2Literal,
+    DateTime_or_None, Date_or_None, TimeDelta_or_None, conversions,
+)
+print(Bool2Str(True, None), Bool2Str(False, None), None2NULL(None, None))
+print(Thing2Str(12, None), Float2Str(1.5, None))
+print(etype(lambda: Float2Str(float('nan'), None)),
+      etype(lambda: Float2Str(float('inf'), None)))
+print(Decimal2Literal(decimal.Decimal('1.50'), None))
+print(DateTime_or_None('2024-01-02 03:04:05.123456'), DateTime_or_None('2024-01-02'))
+print(Date_or_None('bad'), TimeDelta_or_None('-01:02:03.5'))
+print(conversions[FIELD_TYPE.LONG] is int, conversions[FIELD_TYPE.TIMESTAMP] is DateTime_or_None,
+      conversions[FIELD_TYPE.BLOB] is bytes, conversions[bool] is Bool2Str)
+
+section('times')
+from MySQLdb.times import format_TIMESTAMP, format_TIMEDELTA, Date
+print(format_TIMESTAMP(MySQLdb.Timestamp(2024, 1, 2)),
+      format_TIMESTAMP(MySQLdb.Timestamp(2024, 1, 2, 3, 4, 5, 6)))
+print(Date(2024, 1, 2), MySQLdb.DateFromTicks(0))
+print(format_TIMEDELTA(datetime.timedelta(hours=1, minutes=2, seconds=3, microseconds=4)))
+print(format_TIMEDELTA(datetime.timedelta(days=-1, seconds=1)))
+
+section('_compat')
+from db.drivers.mysqlclient._compat import bytes_format, bytes_rstrip
+print(bytes_format(b'%s=%d', (b'x', 3)), bytes_format(b'%(a)s', {b'a': b'v'}),
+      bytes_format(b'100%%', ()))
+print(bytes_rstrip(b'ab \t\n'), bytes_rstrip(bytearray(b'ab  '), b' '))
+print(etype(lambda: bytes_format(b'%s', (1,))),
+      etype(lambda: bytes_format(b'%d', (b'x',))),
+      etype(lambda: bytes_format(b'%s', (b'a', b'b'))))
+
+section('result converters')
+from MySQLdb.converters import _bytes_or_str
+
+FIELDS = [
+    (b'id', b't', FIELD_TYPE.LONG, FLAG.NOT_NULL | FLAG.PRI_KEY, 63, 11, 22, 0),
+    (b'name', b't', FIELD_TYPE.VAR_STRING, 0, 33, 60, 60, 0),
+    (b'price', b't', FIELD_TYPE.NEWDECIMAL, 0, 63, 10, 10, 2),
+    (b'ts', b't', FIELD_TYPE.DATETIME, 0, 63, 19, 19, 0),
+    (b'raw', b't', FIELD_TYPE.BLOB, FLAG.BINARY, 63, 20, 20, 0),
+    (b'name', b't2', FIELD_TYPE.VAR_STRING, 0, 33, 20, 20, 0),
+]
+ROWS = [
+    (b'1', b'hello', b'1.50', b'2024-01-02 03:04:05', None, b'dup'),
+    (b'2', b'world', b'0.05', b'2024-01-02', b'\x00\xff', b'dup2'),
+]
+
+
+class FakeRawResult:
+    def __init__(self, fields, rows, has_next=False):
+        self._fields = list(fields)
+        self._rows = list(rows)
+        self._pos = 0
+        self.has_next = has_next
+
+    def fields(self):
+        return list(self._fields)
+
+    def fetch_raw(self, maxrows=1):
+        if maxrows == 0:
+            out = self._rows[self._pos:]
+            self._pos = len(self._rows)
+            return list(out)
+        out = []
+        while maxrows > 0 and self._pos < len(self._rows):
+            out.append(self._rows[self._pos])
+            self._pos += 1
+            maxrows -= 1
+        return out
+
+    def num_rows(self):
+        return len(self._rows)
+
+    def num_fields(self):
+        return len(self._fields)
+
+    def data_seek(self, n):
+        self._pos = n
+
+    def discard(self):
+        self._pos = len(self._rows)
+
+
+class FakeH:
+    def __init__(self, raw):
+        self._raw = raw
+
+    def store_result(self):
+        return self._raw
+
+    def use_result(self):
+        return self._raw
+
+
+class FakeMysqlConn:
+    def __init__(self, raw):
+        self._h = FakeH(raw)
+        self.encoding = 'utf8'
+
+
+conv = dict(conversions)
+conv[FIELD_TYPE.LONG] = int
+conv[FIELD_TYPE.VAR_STRING] = _bytes_or_str
+conv[FIELD_TYPE.NEWDECIMAL] = decimal.Decimal
+conv[FIELD_TYPE.DATETIME] = DateTime_or_None
+conv[FIELD_TYPE.BLOB] = _bytes_or_str
+fraw = FakeRawResult(FIELDS, ROWS, has_next=True)
+res = _mysql.result(FakeMysqlConn(fraw), 0, conv)
+print(res.num_fields(), res.num_rows(), res.has_next)
+print(res.describe())
+print(res.field_flags())
+print(res.converter[0] is int, res.converter[1] is str, res.converter[2] is decimal.Decimal,
+      res.converter[3] is DateTime_or_None, res.converter[4] is bytes)
+print(res.fetch_row(1, 0))
+res.data_seek(0)
+print(res.fetch_row(0, 1))
+res.data_seek(0)
+print(res.fetch_row(0, 2))
+print(etype(lambda: res.fetch_row(1, 3)))
+res.discard()
+print(res.fetch_row(1, 0))
+
+section('result default/missing converter')
+conv2 = {}
+conv2[FIELD_TYPE.LONG] = int
+res2 = _mysql.result(FakeMysqlConn(FakeRawResult(FIELDS[:2], [ROWS[0][:2]])), 0, conv2)
+print(res2.converter[0] is int, res2.converter[1] is None, res2.fetch_row(1, 0))
+
+section('cursor layer (fake connection)')
+
+
+class FakeResult:
+    def __init__(self, rows, desc):
+        self._rows = list(rows)
+        self._desc = list(desc)
+
+    def fetch_row(self, size=1, how=0):
+        if how == 1:
+            out = []
+            for r in self._rows:
+                out.append({self._desc[i][0]: r[i] for i in range(len(r))})
+        elif how == 2:
+            out = []
+            for r in self._rows:
+                out.append({self._desc[i][0]: r[i] for i in range(len(r))})
+        else:
+            out = list(self._rows)
+        if size == 0:
+            self._rows = []
+            return tuple(out)
+        take = out[:size]
+        self._rows = self._rows[size:]
+        return tuple(take)
+
+    def describe(self):
+        return tuple(self._desc)
+
+    def field_flags(self):
+        return tuple(0 for _ in self._desc)
+
+    def discard(self):
+        self._rows = []
+
+
+class FakeDB(_mysql.connection):
+    def __init__(self, select_rows=None, desc=None):
+        self.encoding = 'utf8'
+        self.converter = dict(conversions)
+        self.encoders = {k: v for k, v in conversions.items() if type(k) is not int}
+        self.log = []
+        self.affected = 0
+        self.next_id = 0
+        self._closed = False
+        self._rows = list(select_rows or [])
+        self._desc = list(desc or [])
+        self._pending = 0
+        self._multi_mode = False
+        self.executemany_fallback = 'loop'
+        self._client_flag = CLIENT.MULTI_RESULTS | CLIENT.MULTI_STATEMENTS
+
+    @property
+    def open(self):
+        return False
+
+    @property
+    def closed(self):
+        return self._closed
+
+    @property
+    def client_flag(self):
+        return self._client_flag
+
+    # 离线确定性：不依赖 libmariadb 的真实转义（与 MySQL 对 ASCII 的转义一致）
+    def escape_string(self, s):
+        if isinstance(s, str):
+            s = s.encode(self.encoding)
+        return bytes(s).replace(b'\\', b'\\\\').replace(b"'", b"\\'")
+
+    def string_literal(self, o):
+        if isinstance(o, (bytes, bytearray)):
+            data = bytes(o)
+        else:
+            data = str(o).encode(self.encoding)
+        return b"'" + self.escape_string(data) + b"'"
+
+    def escape(self, *args):
+        return self.string_literal(args[0])
+
+    def literal(self, o):
+        t = type(o)
+        if isinstance(o, str):
+            return self.string_literal(o.encode(self.encoding))
+        if isinstance(o, (bytes, bytearray)):
+            return self.string_literal(bytes(o))
+        if t is tuple or t is list:
+            return b'(' + b','.join(map(self.literal, o)) + b')'
+        if t is bool:
+            return b'1' if o else b'0'
+        if t is int:
+            return str(o).encode('ascii')
+        if o is None:
+            return b'NULL'
+        return self.escape(o, self.encoders)
+
+    def query(self, q):
+        if isinstance(q, bytearray):
+            q = bytes(q)
+        self.log.append(q)
+        if self._multi_mode:
+            self._pending = len(q.split(b'\n;\n')) - 1
+            self.affected = 1
+        else:
+            self._pending = 0
+            if not (self._rows or self._desc):
+                self.affected = 1
+
+    def store_result(self):
+        if self._multi_mode or not self._desc:
+            return None
+        r = FakeResult(self._rows, self._desc)
+        self._rows = []
+        return r
+
+    def use_result(self):
+        return self.store_result()
+
+    def discard_result(self):
+        pass
+
+    def next_result(self):
+        if self._pending > 0:
+            self._pending -= 1
+            return 0
+        return -1
+
+    def more_results(self):
+        return self._pending > 0
+
+    def affected_rows(self):
+        return self.affected
+
+    def insert_id(self):
+        return self.next_id
+
+    def warning_count(self):
+        return 0
+
+    def close(self):
+        self._closed = True
+
+    def rollback(self):
+        self.log.append(b'ROLLBACK')
+
+    def commit(self):
+        self.log.append(b'COMMIT')
+
+
+from MySQLdb.cursors import Cursor, DictCursor, SSCursor, SSDictCursor
+
+DESC = [
+    ('id', FIELD_TYPE.LONG, 11, 11, 11, 0, 0),
+    ('name', FIELD_TYPE.VAR_STRING, 20, 20, 20, 0, 1),
+]
+db = FakeDB(select_rows=[(1, 'a'), (2, 'b')], desc=DESC)
+cur = Cursor(db)
+print(cur.mogrify('SELECT id, name FROM t WHERE id=%s', (1,)))
+print(cur.mogrify("SELECT %s, %s", (1, "a'b")))
+print(cur.mogrify('INSERT INTO t (a,b) VALUES (%(x)s,%(y)s)', {'x': 1, 'y': 'z'}))
+print(cur.execute('SELECT id, name FROM t'))
+print(cur.description, cur.rowcount, cur.lastrowid)
+print(cur.fetchone(), cur.rownumber)
+print(cur.fetchmany(1), cur.rownumber)
+print(cur.fetchall(), cur.rownumber)
+cur.scroll(0, 'absolute')
+print(cur.fetchall(), etype(lambda: cur.scroll(99)))
+
+dbd = FakeDB(select_rows=[(1, 'a'), (2, 'b')], desc=DESC)
+curd = DictCursor(dbd)
+curd.execute('SELECT id, name FROM t')
+print(curd.fetchall())
+
+dbs = FakeDB(select_rows=[(1, 'a'), (2, 'b')], desc=DESC)
+curs = SSCursor(dbs)
+curs.execute('SELECT id, name FROM t')
+print(curs.fetchone(), curs.fetchmany(5), curs.fetchall())
+
+print(etype(lambda: Cursor(db).fetchone()))
+
+section('executemany / callproc')
+dbe = FakeDB()
+cure = Cursor(dbe)
+n = cure.executemany('INSERT INTO t (a,b) VALUES (%s,%s)', [(1, 'x'), (2, 'y')])
+print(n, dbe.log)
+
+dbm = FakeDB()
+dbm._multi_mode = True
+dbm.executemany_fallback = 'multi'
+dbm.log = []
+curem = Cursor(dbm)
+curem.max_multi_stmt_count = 2
+n = curem.executemany('UPDATE t SET a=%s WHERE id=%s', [(1, 10), (2, 20), (3, 30)])
+print(n, dbm.log)
+
+dbp = FakeDB()
+curp = Cursor(dbp)
+ret = curp.callproc('myproc', (1, 'x'))
+print(ret, dbp.log)
+
+section('connect argument validation (no network)')
+print(etype(lambda: MySQLdb.connect(port='x')),
+      etype(lambda: MySQLdb.connect(bogus=1)),
+      etype(lambda: MySQLdb.connect(local_infile_dir='x')),
+      etype(lambda: MySQLdb.connect(ssl_mode='BAD')))
+
+section('native availability / connect failure')
+print('native', (avail == 0 and info == '') or (avail == 1 and len(info) > 0))
+try:
+    c = MySQLdb.connect(host='127.0.0.1', port=1, user='u', password='p', connect_timeout=1)
+    print('connect', 'connected')
+except Exception as e:
+    print('connect', type(e).__name__, isinstance(e.args, tuple), len(e.args),
+          isinstance(e.args[0], int) if e.args else False)
+
+section('escape helpers')
+if avail:
+    print(_mysql.string_literal(b"a'b"), _mysql.string_literal(123))
+    print(_mysql.escape(b'x', {bytes: lambda o, d: b'B'}))
+    print(_mysql.escape(7, {}))
+    print(_mysql.escape_string(b"a'b"))
+else:
+    print(b"'a\\'b'", b"'123'")
+    print(b'B')
+    print(b"'7'")
+    print(b"a\\'b")
+print(etype(lambda: _mysql.escape(b'x')))

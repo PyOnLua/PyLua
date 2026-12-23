@@ -386,6 +386,22 @@ if(WIN32)
   endif()
 endif()
 
+# ---- MySQLdb 原生核插件：_mysqlclient.pil（mysqlclient 2.3.2 兼容驱动）----
+# 与 _mariadb 共用 libmariadb.dll 与 plugin/（由上方 _mariadb POST_BUILD 复制）。
+add_library(_mysqlclient MODULE
+  src/ext/mysqlclient/mysqlclient_core.cpp
+  src/ext/mysqlclient/mysqlclient_conn.cpp
+  src/ext/mysqlclient/mysqlclient_result.cpp)
+pyl_ext_cxx(_mysqlclient)
+target_include_directories(_mysqlclient PRIVATE src)
+if(NOT WIN32)
+  target_link_libraries(_mysqlclient PRIVATE dl pthread)
+endif()
+set_target_properties(_mysqlclient PROPERTIES PREFIX "" SUFFIX ".pil"
+  LIBRARY_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/Lib
+  RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/Lib)
+add_dependencies(_mysqlclient stdlib_lib)
+
 # ---- PostgreSQL 原生核插件（2026-12-04 psycopg 驱动轮）：_psycopg.pil（运行期动态加载 libpq）----
 # 不链接 libpq：Windows 优先 .pil/exe 同目录 libpq.dll；macOS libpq.dylib /
 # libpq.5.dylib；POSIX libpq.so.5 / libpq.so。Windows 构建后把 tools/postgresql-win/<arch>/

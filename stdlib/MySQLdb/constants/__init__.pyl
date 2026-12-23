@@ -1,0 +1,4 @@
+# MySQLdb.constants — 转发到 db.drivers.mysqlclient.constants
+from db.drivers.mysqlclient.constants import CLIENT, CR, ER, FIELD_TYPE, FLAG
+
+__all__ = ["CLIENT", "CR", "ER", "FIELD_TYPE", "FLAG"]

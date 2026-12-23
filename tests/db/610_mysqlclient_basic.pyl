@@ -1,0 +1,58 @@
+# 610_mysqlclient_basic — 联机：连接与属性、游标与简单查询、fetch*/迭代、description、
+# rowcount/lastrowid、mogrify、executemany、DictCursor/SSCursor、上下文与关闭后报错。
+# 需要 PYLUA_TEST_MYSQL；只建 TEMPORARY 表。输出为自录基线。
+from mysqlclient_compliance import connect, etype, section
+
+section('connect and attributes')
+conn = connect()
+print(type(conn).__name__, conn.open, conn.closed,
+      conn.get_server_info().split('.')[0].isdigit(), conn.get_proto_info() > 0)
+print(isinstance(conn.character_set_name(), str), isinstance(conn.get_host_info(), str),
+      conn.port > 0, conn.server_capabilities & 8192 != 0)
+
+section('cursor and simple queries')
+cur = conn.cursor()
+print(type(cur).__name__, cur.connection is conn, cur.arraysize, cur.description,
+      cur.rowcount, cur.lastrowid)
+cur.execute('CREATE TEMPORARY TABLE pylua_mysqlclient_610 '
+            '(id INT PRIMARY KEY AUTO_INCREMENT, name VARCHAR(32) NOT NULL)')
+cur.execute('INSERT INTO pylua_mysqlclient_610 (name) VALUES (%s)', ('a',))
+print(cur.rowcount > 0, cur.lastrowid >= 1)
+cur.execute('INSERT INTO pylua_mysqlclient_610 (name) VALUES (%s)', ('b',))
+cur.execute('SELECT id, name FROM pylua_mysqlclient_610 ORDER BY id')
+d = cur.description
+print(len(d), d[0][0], d[1][0], d[0][1], d[1][1], d[0][6], d[1][6])
+print(cur.fetchone()[1], cur.fetchone()[1], cur.fetchone())
+cur.execute('SELECT id, name FROM pylua_mysqlclient_610 ORDER BY id')
+print(cur.fetchmany(1)[0][1], cur.fetchall()[0][1], cur.rownumber)
+cur.execute('SELECT id, name FROM pylua_mysqlclient_610 ORDER BY id')
+print([r[1] for r in cur], cur.rownumber)
+
+section('mogrify and executemany')
+print(cur.mogrify('SELECT %s, %s', (1, "a'b")))
+cur.executemany('INSERT INTO pylua_mysqlclient_610 (name) VALUES (%s)',
+                [('c',), ('d',), ('e',)])
+cur.execute('SELECT COUNT(*) FROM pylua_mysqlclient_610')
+print(cur.fetchone()[0])
+
+section('DictCursor and SSCursor')
+dcur = conn.cursor(MySQLdb.cursors.DictCursor)
+dcur.execute('SELECT id, name FROM pylua_mysqlclient_610 ORDER BY id')
+r = dcur.fetchone()
+print(type(r).__name__, r['name'], dcur.fetchall()[0]['name'])
+scur = conn.cursor(MySQLdb.cursors.SSCursor)
+scur.execute('SELECT id, name FROM pylua_mysqlclient_610 ORDER BY id')
+print(scur.fetchone()[1], scur.fetchmany(2)[0][1], len(scur.fetchall()))
+sdcur = conn.cursor(MySQLdb.cursors.SSDictCursor)
+sdcur.execute('SELECT id, name FROM pylua_mysqlclient_610 ORDER BY id')
+print(sdcur.fetchone()['name'], len(sdcur.fetchall()))
+
+section('transaction and close')
+cur.execute('SELECT COUNT(*) FROM pylua_mysqlclient_610')
+conn.commit()
+conn.rollback()
+print(conn.get_autocommit())
+cur.close()
+print(etype(lambda: cur.execute('SELECT 1')))
+conn.close()
+print(conn.open, conn.closed, etype(lambda: conn.query('SELECT 1')))

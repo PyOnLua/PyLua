@@ -1,0 +1,96 @@
+# _compat — 本仓引擎暂缺的 bytes 能力的最小助手（设计见 docs/mysqlclient迁移评估.md §8 路线 B）
+# ----------------------------------------------------------------------------
+# MySQLdb 上游依赖 bytes 的 printf 风格 `%` 格式化、bytes.rstrip 与 bytearray.clear；
+# 本仓这两项尚未实现（2026-12-23 复核）。这里只覆盖 MySQLdb 实际用到的形态：
+#   * 格式符 %s / %b（bytes-like）、%d / %i（int）、%%、映射 %(name)s；
+#   * 其余形态抛 TypeError/ValueError，由上层的 ProgrammingError 包装。
+# 若后续内核补齐 bytes % / strip / clear，可删掉本文件并还原 cursors.py 的调用。
+
+_WS = b' \t\n\r\x0b\x0c'
+
+
+def bytes_rstrip(b, chars=None):
+    """bytes/bytearray.rstrip([chars]) 的等价实现（缺省 ASCII 空白集）。"""
+    if chars is None:
+        chars = _WS
+    n = len(b)
+    while n > 0 and b[n - 1] in chars:
+        n -= 1
+    return b[:n]
+
+
+def _fmt_s(v):
+    if isinstance(v, (bytes, bytearray)):
+        return bytes(v)
+    raise TypeError('a bytes-like object is required, not ' + type(v).__name__)
+
+
+def _fmt_d(v):
+    if isinstance(v, bool):
+        return b'1' if v else b'0'
+    if isinstance(v, int):
+        return str(int(v)).encode('ascii')
+    raise TypeError('%d format: a real number is required, not ' + type(v).__name__)
+
+
+def bytes_format(fmt, args):
+    """bytes % args（MySQLdb 子集）：%s/%b、%d/%i、%% 与 %(name)s 映射。"""
+    if isinstance(fmt, bytearray):
+        fmt = bytes(fmt)
+    if not isinstance(fmt, bytes):
+        raise TypeError('bytes_format expects bytes format')
+    mapping = isinstance(args, dict)
+    if mapping:
+        seq = ()
+    elif isinstance(args, tuple):
+        seq = args
+    else:
+        seq = (args,)
+    out = bytearray()
+    i = 0
+    n = len(fmt)
+    argi = 0
+    while i < n:
+        c = fmt[i]
+        if c != 37:  # '%'
+            out.append(c)
+            i += 1
+            continue
+        i += 1
+        if i >= n:
+            raise ValueError('incomplete format')
+        if fmt[i] == 37:
+            out.append(37)
+            i += 1
+            continue
+        key = None
+        if fmt[i] == 40:  # '('
+            j = fmt.find(b')', i + 1)
+            if j < 0:
+                raise ValueError('incomplete format key')
+            key = fmt[i + 1:j]
+            i = j + 1
+            if i >= n:
+                raise ValueError('incomplete format')
+        spec = fmt[i]
+        i += 1
+        if key is not None:
+            if not mapping:
+                raise TypeError('format requires a mapping')
+            val = args[key]
+        else:
+            if mapping:
+                raise TypeError('format requires a mapping')
+            if argi >= len(seq):
+                raise TypeError('not enough arguments for format string')
+            val = seq[argi]
+            argi += 1
+        if spec == 115 or spec == 98:  # 's' / 'b'
+            out.extend(_fmt_s(val))
+        elif spec == 100 or spec == 105:  # 'd' / 'i'
+            out.extend(_fmt_d(val))
+        else:
+            raise ValueError("unsupported format character '" + chr(spec) + "' at index " + str(i - 1))
+    if not mapping and argi != len(seq):
+        raise TypeError('not all arguments converted during bytes formatting')
+    return bytes(out)

@@ -1,0 +1,86 @@
+-- module --
+(2, 3, 2, 'final', 0) 2.0 format 1
+(2, 3, 2, 'final', 0) 2.3.2 2.3.2
+True True Connect
+Connection db.drivers.mysqlclient.connections Cursor
+True 41
+-- exceptions --
+MySQLError MySQLdb ['MySQLError', 'Exception', 'BaseException', 'object']
+Warning MySQLdb ['Warning', 'Warning', 'MySQLError', 'Exception', 'BaseException', 'object']
+Error MySQLdb ['Error', 'MySQLError', 'Exception', 'BaseException', 'object']
+InterfaceError MySQLdb ['InterfaceError', 'Error', 'MySQLError', 'Exception', 'BaseException', 'object']
+DatabaseError MySQLdb ['DatabaseError', 'Error', 'MySQLError', 'Exception', 'BaseException', 'object']
+DataError MySQLdb ['DataError', 'DatabaseError', 'Error', 'MySQLError', 'Exception', 'BaseException', 'object']
+OperationalError MySQLdb ['OperationalError', 'DatabaseError', 'Error', 'MySQLError', 'Exception', 'BaseException', 'object']
+IntegrityError MySQLdb ['IntegrityError', 'DatabaseError', 'Error', 'MySQLError', 'Exception', 'BaseException', 'object']
+InternalError MySQLdb ['InternalError', 'DatabaseError', 'Error', 'MySQLError', 'Exception', 'BaseException', 'object']
+ProgrammingError MySQLdb ['ProgrammingError', 'DatabaseError', 'Error', 'MySQLError', 'Exception', 'BaseException', 'object']
+NotSupportedError MySQLdb ['NotSupportedError', 'DatabaseError', 'Error', 'MySQLError', 'Exception', 'BaseException', 'object']
+True True
+-- constants --
+65536 131072 8192 2048
+3 253 246 12
+1 2 128 32
+1062 1146 2013 2014
+-- dbapiset --
+True True
+True True True True
+3 [247, 253, 254] True
+True True False
+-- converters --
+b'1' b'0' b'NULL'
+12 1.5e0
+ProgrammingError ProgrammingError
+1.50
+2024-01-02 03:04:05.123456 2024-01-02
+None -1 day, 22:57:56.500000
+True True True True
+-- times --
+2024-01-02 00:00:00 2024-01-02 03:04:05.000006
+2024-01-02 1970-01-01
+0 1:2:3.000004
+-0 23:59:59
+-- _compat --
+b'x=3' b'v' b'100%'
+b'ab' bytearray(b'ab')
+TypeError TypeError TypeError
+-- result converters --
+6 2 True
+(('id', 3, 22, 11, 11, 0, 0), ('name', 253, 60, 60, 60, 0, 1), ('price', 246, 10, 10, 10, 2, 1), ('ts', 12, 19, 19, 19, 0, 1), ('raw', 252, 20, 20, 20, 0, 1), ('name', 253, 20, 20, 20, 0, 1))
+(3, 0, 0, 0, 128, 0)
+True True True True True
+((1, 'hello', Decimal('1.50'), datetime.datetime(2024, 1, 2, 3, 4, 5), None, 'dup'),)
+({'id': 1, 'name': 'hello', 'price': Decimal('1.50'), 'ts': datetime.datetime(2024, 1, 2, 3, 4, 5), 'raw': None, 't2.name': 'dup'}, {'id': 2, 'name': 'world', 'price': Decimal('0.05'), 'ts': datetime.date(2024, 1, 2), 'raw': b'\x00\xff', 't2.name': 'dup2'})
+({'t.id': 1, 't.name': 'hello', 't.price': Decimal('1.50'), 't.ts': datetime.datetime(2024, 1, 2, 3, 4, 5), 't.raw': None, 't2.name': 'dup'}, {'t.id': 2, 't.name': 'world', 't.price': Decimal('0.05'), 't.ts': datetime.date(2024, 1, 2), 't.raw': b'\x00\xff', 't2.name': 'dup2'})
+ValueError
+()
+-- result default/missing converter --
+True True ((1, b'hello'),)
+-- cursor layer (fake connection) --
+SELECT id, name FROM t WHERE id=1
+SELECT 1, 'a\'b'
+INSERT INTO t (a,b) VALUES (1,'z')
+0
+(('id', 3, 11, 11, 11, 0, 0), ('name', 253, 20, 20, 20, 0, 1)) 0 0
+(1, 'a') 1
+((2, 'b'),) 2
+() 2
+((1, 'a'), (2, 'b')) IndexError
+({'id': 1, 'name': 'a'}, {'id': 2, 'name': 'b'})
+(1, 'a') ((2, 'b'),) ()
+ProgrammingError
+-- executemany / callproc --
+1 [b"INSERT INTO t (a,b) VALUES (1,'x'),(2,'y')"]
+3 [b'UPDATE t SET a=1 WHERE id=10\n;\nUPDATE t SET a=2 WHERE id=20', b'UPDATE t SET a=3 WHERE id=30']
+(1, 'x') [b"SET @`_myproc_0`=1,@`_myproc_1`='x'", b'CALL `myproc`(@`_myproc_0`,@`_myproc_1`)']
+-- connect argument validation (no network) --
+TypeError TypeError NotSupportedError NotSupportedError
+-- native availability / connect failure --
+native True
+connect OperationalError True 2 True
+-- escape helpers --
+b"'a\\'b'" b"'123'"
+b'B'
+b"'7'"
+b"a\\'b"
+TypeError

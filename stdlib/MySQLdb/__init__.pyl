@@ -1,0 +1,68 @@
+# MySQLdb — mysqlclient 2.3.2 接口兼容的顶层转发包（实现在 db.drivers.mysqlclient）
+# ============================================================================
+# 保留 upstream 的导入路径：`import MySQLdb`、`from MySQLdb.constants import FIELD_TYPE`、
+# `from MySQLdb.cursors import DictCursor` 等。类与异常对象和驱动包同一身份。
+# 设计见 docs/mysqlclient迁移评估.md。
+# ============================================================================
+
+import db.drivers.mysqlclient.connections
+import db.drivers.mysqlclient.cursors
+import db.drivers.mysqlclient.converters
+import db.drivers.mysqlclient.constants
+import db.drivers.mysqlclient.times
+import db.drivers.mysqlclient.release
+import db.drivers.mysqlclient._mysql
+import db.drivers.mysqlclient._exceptions
+
+from db.drivers.mysqlclient.release import __author__, __version__
+from db.drivers.mysqlclient import __all__
+
+from db.drivers.mysqlclient import *
+from db.drivers.mysqlclient import (
+    apilevel,
+    paramstyle,
+    threadsafety,
+    version_info,
+    FIELD_TYPE,
+    Date,
+    DateFromTicks,
+    Time,
+    TimeFromTicks,
+    Timestamp,
+    TimestampFromTicks,
+    DatabaseError,
+    DataError,
+    Error,
+    IntegrityError,
+    InterfaceError,
+    InternalError,
+    MySQLError,
+    NotSupportedError,
+    OperationalError,
+    ProgrammingError,
+    Warning,
+    debug,
+    get_client_info,
+    string_literal,
+    DBAPISet,
+    STRING,
+    BINARY,
+    NUMBER,
+    DATE,
+    TIME,
+    TIMESTAMP,
+    DATETIME,
+    ROWID,
+    Binary,
+    Connect,
+    Connection,
+    connect,
+    connections,
+    cursors,
+    converters,
+    constants,
+    times,
+    release,
+    _mysql,
+    _exceptions,
+)

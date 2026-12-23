@@ -43,7 +43,7 @@ fi
 # 重编译——手册式构建（改解释器、跑 suite）只编 C++ 内核。PIL=all 全量强制；PIL=a,b
 # 只强制点名目标（未点名且缺失的仍会生成）；未知名字 fail-fast 防拼写错误静默跳过。
 PIL="${PIL:-}"
-PIL_KNOWN="_base64 _csv _socket _ctypes _complex _hashlib _ssl _sqlite3 _mariadb _psycopg pyexpat _aes_gcm_siv _redis testext testcxx badlayout"
+PIL_KNOWN="_base64 _csv _socket _ctypes _complex _hashlib _ssl _sqlite3 _mariadb _mysqlclient _psycopg pyexpat _aes_gcm_siv _redis testext testcxx badlayout"
 if [ -n "$PIL" ] && [ "$PIL" != "all" ] && [ "$PIL" != "1" ]; then
   pil_old_ifs="$IFS"; IFS=','
   for pil_name in $PIL; do
@@ -429,6 +429,16 @@ if [ -n "$MADB_ARCH" ] && [ -f "$MADB_TOOLS/$MADB_ARCH/libmariadb.dll" ]; then
   fi
 fi
 
+# ---- MySQLdb 原生核插件 _mysqlclient.pil（mysqlclient 2.3.2 兼容驱动）----
+# 与 _mariadb 共用 libmariadb.dll 与 plugin/（上方复制段）；动态加载、不链接导入库。
+# 手写 ABI 的布局校验见 tests/ext/mysqlclient_abi_check.c（开发机单独编译，不进构建）。
+if pil_want build/Lib/_mysqlclient.pil; then
+  "$CXX" $PIL_CXXFLAGS -shared src/ext/mysqlclient/mysqlclient_core.cpp \
+    src/ext/mysqlclient/mysqlclient_conn.cpp src/ext/mysqlclient/mysqlclient_result.cpp \
+    $([ "$MINGW" = 1 ] && echo "" || echo "-ldl -lpthread") \
+    -o build/Lib/_mysqlclient.pil
+fi
+
 # ---- PostgreSQL 原生核插件 _psycopg.pil（2026-12-04 psycopg 驱动轮）----
 # 不链接 libpq：运行期动态加载（Windows: .pil/exe 同目录 libpq.dll；macOS:
 # libpq.dylib / libpq.5.dylib；POSIX: libpq.so.5 / libpq.so）。Windows 开发/测试期
@@ -658,4 +668,4 @@ fi
 if pil_want build/badlayout.pil; then
   "$CC_" $OPT -shared -fPIC -Isrc tests/ext/badlayout.c -o build/badlayout.pil
 fi
-echo "== OK: pylua/pyluac/tests/testext.pil + build/testcxx.pil + build/badlayout.pil + Lib/_base64.pil + Lib/_csv.pil + Lib/_ctypes.pil + Lib/_complex.pil + Lib/_hashlib.pil + Lib/_aes_gcm_siv.pil + Lib/_socket.pil + Lib/_ssl.pil + Lib/pyexpat.pil + Lib/_sqlite3.pil + Lib/_mariadb.pil + Lib/_psycopg.pil + Lib/_redis.pil + libpylua.a + $DYLIB + embed-kit =="
+echo "== OK: pylua/pyluac/tests/testext.pil + build/testcxx.pil + build/badlayout.pil + Lib/_base64.pil + Lib/_csv.pil + Lib/_ctypes.pil + Lib/_complex.pil + Lib/_hashlib.pil + Lib/_aes_gcm_siv.pil + Lib/_socket.pil + Lib/_ssl.pil + Lib/pyexpat.pil + Lib/_sqlite3.pil + Lib/_mariadb.pil + Lib/_mysqlclient.pil + Lib/_psycopg.pil + Lib/_redis.pil + libpylua.a + $DYLIB + embed-kit =="

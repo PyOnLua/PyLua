@@ -1,0 +1,2 @@
+# MySQLdb.constants.CLIENT — 转发到 db.drivers.mysqlclient.constants.CLIENT
+from db.drivers.mysqlclient.constants.CLIENT import *

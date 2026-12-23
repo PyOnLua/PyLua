@@ -1,9 +1,9 @@
 # mysqlclient（MySQLdb）迁移评估与设计（ABI v12）
 
-> 状态：**评估与设计文档（2026-12-23），尚未实施**。
+> 状态：**同步驱动已实施（2026-12-23）；异步 Phase 2 未实施；联机用例已写好待真实服务器录制基线**。
 > 目标：把 `A:\mysqlclient-2.3.2`（PyPI `mysqlclient` / 导入名 `MySQLdb`）迁到 PyOnLua，底层用
 > `tools/mariadb-win/x64/libmariadb.dll`（MariaDB Connector/C 3.4.11）。
-> 基线：ABI v12（`PYL_ABI_VERSION == PYL_ABI_MIN_VERSION == 12`，70 槽）、分支 `fiber`、HEAD `33fbebaf`。
+> 基线：ABI v12（`PYL_ABI_VERSION == PYL_ABI_MIN_VERSION == 12`，70 槽）、分支 `fiber`、HEAD `33fbebaf` 起。
 > 口径：**主要接口兼容**——模块/类/方法/属性名与调用形状、返回值结构、异常类型一致；错误文案不逐字对齐，差异写入 `docs/已知问题.md`。
 > 关联：[插件开发.md](插件开发.md)（ABI v12 权威）、[DB-API设计.md](DB-API设计.md)、[MariaDB驱动设计.md](MariaDB驱动设计.md)（2026-12-04 旧文，仅历史参考）、[Redis脚本库设计.md](Redis脚本库设计.md)、[已知问题.md](已知问题.md)。
 >
@@ -28,7 +28,7 @@
 1. **不能直译 `_mysql.c`**。它是 3331 行的 CPython 静态类型扩展（`PyTypeObject` 位置初始化、引用计数、`Py_BEGIN_ALLOW_THREADS`、`PyMemberDef/offsetof`、直接读 `MYSQL` 结构体 `net.fd/host/server_status/server_capabilities/client_flag/port`）。`.pil` 是另一套 C ABI，没有 CPython C-API 兼容层。
 2. **ABI v12 对“重写原生核”足够**，无需改内核、无需升版：动态加载、插件对象/类型、句柄与搬迁 GC、`temp_mark/temp_release`、`str_copy/bytes_copy`、`find_global`/`kwargs`/`type_name`、非抛出 `raise*` + `pending`、`aio_watch_cb` 都已具备。能力位用 `mariadb_get_info(MARIADB_CONNECTION_SERVER_CAPABILITIES / CLIENT_CAPABILITIES)` 取，**不必碰 `MYSQL` 内部布局**（比 upstream 更稳）。
 3. **继承模型仍只能用方案 1（脚本基类 + 原生句柄）**：v12 的 `pyl_obj_hooks` 未加原生句柄代理，`class Sub(PluginType)` 仍是普通脚本实例、不携带原生 payload（[插件开发.md](插件开发.md) §4.3）。upstream 的 `class Connection(_mysql.connection)` 通过 `_mysql.connection` 写成 `.pyl` 脚本类、内部持原生句柄对象来成立；`super().__init__`、`_mysql.connection.autocommit(self, on)`、`self.converter[...]` 都是普通脚本语义，天然可用。方案 2（内核 `wrap_object`）只在本文 §13 立项。
-4. **原生层必须按 v12 的 C++ 插件规范写**：`-std=c++20 -fexceptions -fno-rtti`，入口 `extern "C"` + `try/catch`；内部用 RAII 属主与 C++ 异常收口（`ExtFail`），`api->raise*` 只登记 pending 并返回 `PYL_UNDEF`；不再有 pin/unpin/longjmp。模板见 `src/ext/mariadb/*.cpp`（同步）与 `src/ext/redis/redis_async.cpp`（异步）。
+4. **原生层必须按 v12 的 C++ 插件规范写**：`-std=c++20 -fexceptions -fno-rtti`，入口 `extern "C"` + `try/catch`；内部用 RAII 属主与 C++ 异常收口（`ExtFail`），`api->raise*` 只登记 pending 并返回 `PYL_UNDEF`；不再有 pin/unpin/longjmp。**尽量减少裸指针**：所有权一律用 RAII 属主，裸指针只作注明有效期的非拥有借用（§5.1.1）。模板见 `src/ext/mariadb/*.cpp`（同步）与 `src/ext/redis/redis_async.cpp`（异步）。
 5. **语言/内建缺口实测仍在**（2026-12-23 用 `build/pylua.exe` 探针）：`bytes %`、`bytes/bytearray.strip/lstrip/rstrip`、`bytes.ljust`、`bytearray.clear`、`frozenset` 可继承全部不可用。移植 MySQLdb 需要它们或脚本层规避（§8）。
 
 ---
@@ -90,6 +90,19 @@ libmariadb.dll + plugin/               运行库（build/Lib，复用 _mariadb �
 - 实参：`str_data`/`bytes_data` 指针只到下次 API 调用；跨调用缓存用 `str_copy`/`bytes_copy` 或 `std::string` 拷贝。批量取行每轮 `temp_mark`/`temp_release` 回收上一轮临时句柄（见 `IterGuard` 先例）。
 - 长循环（如 `executemany` 在原生层不做，但取大结果集逐行组行）按需调用 `api->gc_poll(vm)`。
 
+#### 5.1.1 裸指针约束（设计要求）
+
+**总则：尽量减少裸指针。** 所有权只由 RAII 属主表达，裸指针只允许作**非拥有借用**并注明所有者与有效期；不得以裸指针做资源所有权交接。
+
+- **所有权**：`MYSQL`/`MYSQL_RES` 用 `std::unique_ptr<T, Deleter>`（Deleter 调 `g_api.close`/`free_result`）；变长缓冲用 `std::vector<char>`/`std::string` 或 `pylua::MallocPtr<char[]>`；字段元数据块照 `MadbFieldsPtr` 的紧凑块属主。**禁止裸 `new/delete` 与手工 `malloc/free` 配对**；确需 `malloc` 交给宿主时走 `RawBufOwner`/`release()` 显式移交。
+- **非拥有借用**：`MYSQL*` 借给库调用、`MYSQL_FIELD*` 只在 `free_result` 前有效、`ConnObj*`/`ResultObj*` 互借——一律在字段/参数名或注释标明“借用（borrow）+ 所有者 + 有效期”。C 库返回的 `mysql_error`/`mysql_info`/`row`/`lengths` 指针只在下次库调用前有效，**取到立即拷贝**（`std::string`/`std::vector` 或直接 `new_str`/`new_bytes`），不得跨 API 调用保存。
+- **函数签名**：不返回拥有裸指针；跨函数/模块移交所有权用 `unique_ptr::release()` 显式表达。输出参数优先 `T&`/`std::string&`，避免 `T**` 双指针。
+- **插件对象 `self`**：`new_function(vm, fn, self)` 的 `user` 是 `void*` 裸指针，其有效性依赖脚本层 `connection`/`result` 包装对象持有原生对象；文档与注释必须写明该前提。`pyl_obj_hooks` 的 `self` 由 GC 对象生命周期保证。
+- **容器/链表**：结果链可保留侵入式 `next/prev` 借用指针（与 `mariadb` 同型），但所有权只在 `ConnObj`，挂链/摘链必须成对且析构前摘链；若实现不复杂，优先 `std::list`/`unique_ptr` 链。
+- **脚本值**：不裸存 `pyl_value`；同步对象不持脚本值（无 `mark`）；异步 dispatcher 等必须长期持有的脚本值走 `handle_retain_slot` 持久句柄 + `mark_slots` + `barrier`，释放配对 `handle_release`。
+- **异步**：`aio_watch_cb` 的 `owner` 传 `self`（不另存裸指针）；回调 `user` 指向的对象由 owner 生命周期保证；跨线程只经 `aio_post`/`aio_wake` 传立即数或持久句柄。
+- **评审**：对照 `docs/编码规范.md` 与 `tools/check_ptr_hygiene.py` 的仓内指针卫生口径检查新增代码；能不用裸指针的地方一律用容器/属主替代。
+
 ### 5.2 ABI 声明 `mysqlclient_abi.h`
 
 - `#include "ext/mariadb/mariadb_abi.h"` 取 `madb_mysql`/`madb_res`/`madb_field`/`madb_row`/`madb_bool`/`madb_u64`/`madb_socket`、字段/选项/错误码常量；**不修改** `mariadb_abi.h`（`_mariadb.pil` 的必需符号集合不能被动）。
@@ -102,8 +115,8 @@ libmariadb.dll + plugin/               运行库（build/Lib，复用 _mariadb �
 
 ### 5.3 对象模型
 
-- `ConnObj`（`_mysqlclient.connection` 的 `self`）：`MYSQL` 属主、`closed`、`active`/`in_fetch` 重入守卫、存活结果链（侵入式双向，借用）、`client_flag`/`port` 快照、`nonblock` 标志（Phase 2）。**不持 `pyl_value`**（无 mark 钩子）。
-- `ResultObj`（`_mysqlclient.result`）：`MYSQL_RES` 属主、所属连接引用、字段元数据副本（`MYSQL_FIELD` 指针在 `free_result` 后失效，取到即拷）、`unbuffered`/`eof`、`has_next`。**不持 `pyl_value`**。
+- `ConnObj`（`_mysqlclient.connection` 的 `self`）：`std::unique_ptr<MYSQL, MclMysqlDel>` 属主、`closed`、`active`/`in_fetch` 重入守卫、存活结果链（侵入式双向，**借用**，所有者是 `ConnObj`）、`client_flag`/`port` 快照、`nonblock` 标志（Phase 2）。**不持 `pyl_value`**（无 mark 钩子）。
+- `ResultObj`（`_mysqlclient.result`）：`std::unique_ptr<MYSQL_RES, MclResDel>` 属主、所属连接引用（非拥有 `ConnObj*`，借用；`conn->refs` 计数保证存活）、字段元数据副本（`MYSQL_FIELD*` 只在 `free_result` 前有效，取到即拷进自有属主）、`unbuffered`/`eof`、`has_next`。**不持 `pyl_value`**。
 - 连接 close/GC：先让全部结果失效并释放 `MYSQL_RES`，再 `mysql_close`；结果对象随后访问报错或返回空（修 upstream 关连接后结果悬垂的隐患）。
 - 方法/属性仍由 `getattr` 每次返回 `api->new_function(vm, fn, self)`；脚本层 `connection` 包装类保证原生对象存活。
 - 自省/错误文案用 v6 通用槽：`type_name`（实参类型错误）、`repr_value`（不可转字符串的值）、`kwargs`（原生 `connect(**kw)` 兼容）、`find_global`（按需取类，异常仍走 `new_exception`/`raise_exception` 按模块名查找）。
@@ -131,7 +144,7 @@ libmariadb.dll + plugin/               运行库（build/Lib，复用 _mariadb �
 | `CR_COMMANDS_OUT_OF_SYNC`(2014)、1007、1149、1064、1146、1102、1103、1110、1111、1112、1113、1179 | `ProgrammingError` |
 | 1265、1263、1264、1230、1171、1406、1441 | `DataError` |
 | 1062、1169、1216、1452、1217、1451、1215、1364、1048 | `IntegrityError` |
-| 1400、1235、1289、1286 | `NotSupportedError` |
+| 1196（`ER_WARNING_NOT_COMPLETE_ROLLBACK`，MariaDB 头值）、1235、1289、1286 | `NotSupportedError` |
 | 其它 `< 1000` | `InternalError` |
 | 其它 `>= 1000`（含 2000 段客户端错误，如 2002/2003/2006） | `OperationalError` |
 
@@ -142,7 +155,7 @@ libmariadb.dll + plugin/               运行库（build/Lib，复用 _mariadb �
 
 ### 5.7 生命周期与 GC
 
-- 连接对象强引用存活结果；结果对象借用连接指针并让 `conn->refs++`，析构归还。
+- 连接对象强引用存活结果；结果对象以非拥有借用 `ConnObj*` 指向连接并让 `conn->refs++`，析构前摘链并归还计数（所有权仍在各自的 RAII 属主，见 §5.1.1）。
 - 结果/连接对象 `free` 钩子只释放 C 资源、不触碰 VM（`handle_release` 除外——但本层对象不持句柄，不需要）。
 - 显式 `close()` 后原生对象仍存在（`closed=1`），后续操作按 upstream 报错；GC 回收时若仍未关则关闭。
 - 批量取行的临时句柄：`fetch_raw` 每轮建行元组；脚本层大结果集转换时按 `temp_mark/temp_release` 或分块（`fetch_row(n)`）控制句柄累积。
@@ -203,6 +216,7 @@ mysqlclient 上游**没有** async API；本仓已有 `redis.asyncio` 先例与 
 
 - 连接选项 `nonblock`：建连前 `mysql_optionsv(MYSQL_OPT_NONBLOCK, &timeout)`（timeout=0 表示无超时，由脚本层 `wait_for` 控制）。
 - 非阻塞模式下所有操作走 `*_start/*_cont`；**不得与阻塞调用混用**（连接带 `nonblock` 标志，非阻塞连接的同步方法直接报 `ProgrammingError` 或只暴露 nb_* 方法）。
+- 指针纪律同 §5.1.1：`MYSQL*` 只在调用期借用；进行中的操作状态、待完成结果、dispatcher 持久句柄都由 `ConnObj`/`ResultObj` 的 RAII 属主持有，不用裸指针传所有权。
 - 原生方法（草案）：
   - `conn.nb_start(op, *args)` → `status`（`MYSQL_WAIT_*` 位掩码，0 表示完成）；`op ∈ connect/query/send_query/read_query_result/store_result/use_result/next_result/autocommit/commit/rollback/select_db/ping/close/change_user/set_character_set/reset_connection/stat/kill/dump_debug_info/set_server_option`；
   - `conn.nb_cont(status)` → 新 `status`；`conn.nb_finish()` → 完成值（`None`/int/`result` 对象；出错抛异常）；
@@ -252,21 +266,21 @@ mysqlclient 上游**没有** async API；本仓已有 `redis.asyncio` 先例与 
   - `bytearray.clear`：`del sql[:]`；
   - `DBAPISet(frozenset)`：照 `stdlib/db/drivers/mariadb/dbapi20.pyl` 的 `DbApiType` 组合实现（`==`/`!=`/`in`/迭代/`len`/哈希可用；`isinstance(x, frozenset)` 为 False，记已知差异）。
 - **建议**：`frozenset` 用组合（已有先例、零内核风险）；`bytes %`/strip/clear 若追求通用兼容走路线 A（独立阶段），否则路线 B 可让驱动先落地。**实施前由用户拍板**。
+- **2026-12-23 实施选择**：采用**路线 B**（驱动内规避），内核零改动——本轮以驱动落地为先；`_compat.pyl` 提供 `bytes_format`/`bytes_rstrip`，`cursors.pyl` 用 `del sql[:]`，`__init__.pyl` 的 `DBAPISet` 用组合类。路线 A 四项仍可后续单独补内核（届时删 `_compat` 并还原调用）。
+- 路线 B 之外的移植适配（实测）：① 本仓 `re.Pattern.pattern` 是**方法**而非属性，`cursors.pyl` 改为用源码字符串常量分别编译 str/bytes 正则；② `int(bytes)` 不支持，converter 的 int 分支用 `int(v.decode('ascii'))`；③ 引擎的 `hash(DBAPISet 实例)` 走对象身份哈希（`__hash__()` 方法本身返回 frozenset 哈希），不影响 `==`/`in`。
 
 ---
 
 ## 9. 测试计划
 
-编号以落盘时为准（当前 suite 最大 876、`tests/db` 最大 601；新用例从 **877** 起）。
+编号以落盘时为准。**2026-12-23 实施时** suite 最大已到 878（877/878 被其他轮占用），实际落地如下：
 
-- **内核（若走路线 A）**：
-  - `877_bytes_percent_format`（格式符/标志/宽度/精度/`*`/mapping/错误分支；CPython 3.15.2 golden）
-  - `878_bytes_strip`（bytes/bytearray 三族、charset 参数、类型）
-  - `879_bytearray_clear_frozenset`（clear/BufferError；frozenset 子类、构造、运算、hash/eq）
-- **驱动离线**：`880_mysqlclient_offline`（编号顺延）
-  - 导入与 `_mysql.version_info` 校验、异常身份、常量抽查、`DBAPISet` 相等/成员、converters 纯函数、times 格式化、`Cursor._mogrify`/协议选择/executemany 批量/游标类 MRO（用假连接，照 `596_mariadb_offline.pyl`）、缺库时 `connect()` 的异常类型（有无 DLL 结论相同）。
-- **联机（写好不跑）**：`tests/db/602–605`（`tests/db` 当前最大 601；需 `PYLUA_TEST_MYSQL`）：CRUD/fetch、类型往返、事务与错误映射、游标变体/多结果集；异步若实施再加 `async` 用例。
-- **golden**：用本机 `C:\Python\Python315\python.exe` 离线生成（`2>&1` 顺序注意见 `pyonlua-suite-runner-stderr`）。
+- **驱动离线**：`tests/suite/879_mysqlclient_offline.pyl`（已入库，`suite 695 passed / 0 failed`）
+  - 导入与 `_mysql.version_info` 校验、异常层级、常量抽查、`DBAPISet`、converters 纯函数、times 格式化、`_compat`、`_mysql.result` 的 converter 选择/行形状（tuple/dict/table.name）/describe/field_flags、假连接的游标层（mogrify/executemany/multi 回退/callproc/scroll/SSCursor）、连接参数校验、缺库或连不上时的异常类型。
+- **联机（写好不跑）**：`tests/db/610–613`（需 `PYLUA_TEST_MYSQL`，URI 形式；辅助 `tests/db/mysqlclient_compliance.pyl`）
+  - 610 基础 CRUD/fetch/游标变体；611 类型往返与参数绑定；612 事务与错误映射/多结果集；613 游标/批量 multi/callproc。已用 `pyluac` 做语法编译检查，`.out` 待真实服务器录制。
+- **内核（未做，路线 A 备查）**：原计划的 877–879 编号已不适用；若后续补内核，另取编号并补 CPython 3.15.2 对拍 golden。
+- **ABI 校验**：`tests/ext/mysqlclient_abi_check.c`（常量/选项）与 `mysqlclient_abi_proto.c`（`MysqlApi` 原型）已落盘并在开发机编译通过。
 
 ---
 
@@ -299,6 +313,7 @@ mysqlclient 上游**没有** async API；本仓已有 `redis.asyncio` 先例与 
 | 项 | 说明 |
 |---|---|
 | 不能直译 | 原生层为 C++ 重写；不承诺与 CPython C 扩展 ABI 互通 |
+| 裸指针约束 | 所有权只走 RAII 属主，裸指针只作注明有效期的非拥有借用；禁止裸 `new/delete`、`malloc/free` 配对（§5.1.1） |
 | 类型身份 | `_mysql.connection` 是脚本类（非 plugin 类型）；`__module__` 为 `db.drivers.mysqlclient.*`；`MySQLdb._mysql` 与驱动 `_mysql` 模块对象不同、实现同一 |
 | `_get_native_connection` | 不提供，抛 `NotSupportedError` |
 | `local_infile_dir` | MariaDB 库无 `MYSQL_OPT_LOAD_DATA_LOCAL_DIR`，抛 `NotSupportedError`（upstream 在 MariaDB 构建下同样） |
@@ -308,8 +323,10 @@ mysqlclient 上游**没有** async API；本仓已有 `redis.asyncio` 先例与 
 | 单 VM | 无 GIL/连接锁；upstream 的“另一线程在用”错误不会出现；长查询阻塞整个 VM（同步 API） |
 | use_result | 非缓冲结果必须读尽/丢弃后才能发下一条命令；与 upstream 一致 |
 | 字符集 | 列名/字符串解码在脚本层按连接编码；`escape_string(str)` 走 UTF-8（upstream 同） |
-| 异步（Phase 2） | 非 upstream 扩展；Windows 仅 socket fd 且 fd 截为 int；取消即关连接 |
-| 语言缺口 | 见 §8；路线未定前不要假设 `bytes %` 等可用 |
+| 异步（Phase 2） | 非 upstream 扩展；Windows 仅 socket fd 且 fd 截为 int；取消即关连接（**本轮未实施**） |
+| 语言缺口 | 已按 §8 路线 B 在驱动内规避（`_compat`/`del sql[:]`/`DBAPISet` 组合）；`bytes %` 等内核特性仍未补 |
+| `DBAPISet` | 组合实现：`isinstance(x, frozenset)` 为 False；`hash(实例)` 走引擎对象身份哈希（`__hash__()` 方法返回 frozenset 哈希） |
+| 错误模块名 | 原生层按 `db.drivers.mysqlclient._exceptions` 查找异常类（无论从 `MySQLdb` 还是驱动包导入都已在 `sys.modules`） |
 | 旧文档 | `docs/MariaDB驱动设计.md` 仍写旧 ABI/C 文件/pin/longjmp，勿引用其实现描述；以 `docs/插件开发.md` 为准 |
 
 ---
@@ -325,7 +342,18 @@ mysqlclient 上游**没有** async API；本仓已有 `redis.asyncio` 先例与 
 
 ## 14. 未决事项
 
-1. 本轮是“只落本文档”还是进入实施（同步驱动 / 含异步）。
-2. 异步做到哪一步：Phase 2 原生 `aio_watch_cb` + 脚本 `aio` 门面（推荐，与 redis 同构）／先 2a（脚本 `add_reader` 驱动 `nb_cont`）／暂不做。
-3. §8 语言缺口走路线 A（补内核）还是路线 B（驱动内规避）。
-4. 联机测试凭据：`PYLUA_TEST_MYSQL`（URI 形式，不进仓库）。
+1. **异步 Phase 2**：尚未实施；待定路径为原生 `aio_watch_cb` + 脚本 `aio` 门面（与 redis 同构）或先 2a（脚本 `add_reader` 驱动 `nb_cont`）。
+2. **联机基线**：`tests/db/610–613` 需 `PYLUA_TEST_MYSQL`（URI 形式，不进仓库）才能在真实服务器运行并录制 `.out`。
+3. **路线 A 内核补齐**：`bytes %`/strip/clear/`frozenset` 继承本轮未补；如需通用兼容，另立阶段并配 CPython 对拍。
+4. **已知差异收敛**：`DBAPISet` 组合（`isinstance(..., frozenset)`）、`ssl` 字典强制 SSL、`ssl_mode` 近似映射——按需再评估。
+
+---
+
+## 15. 实施记录（2026-12-23）
+
+- **原生层**：`src/ext/mysqlclient/{mysqlclient_abi.h, mysqlclient_internal.h, mysqlclient_core.cpp, mysqlclient_conn.cpp, mysqlclient_result.cpp}` → `build/Lib/_mysqlclient.pil`；C++20、`-fexceptions -fno-rtti`、入口 `pyl_module__mysqlclient`；`ExtFail` + `pending` 非抛出错误；RAII 属主（`unique_ptr`/`vector`/`string`），仅非拥有借用裸指针；`temp_mark/temp_release` 控批量取行句柄。
+- **脚本层**：`stdlib/db/drivers/mysqlclient/`（`__init__`/`_exceptions`/`release`/`times`/`constants/*`/`converters`/`connections`/`cursors`/`_mysql`/`_compat`）+ 顶层转发包 `stdlib/MySQLdb/`（逐子模块转发）。
+- **构建/登记**：`build.sh`（`PIL_KNOWN` + `pil_want` 目标 + 产物回显）、`CMakeLists.txt`（`_mysqlclient` MODULE）、`tools/embed_stdlib.py`（`PACKAGES` 加 `"MySQLdb"`）。
+- **测试**：`tests/suite/879_mysqlclient_offline.pyl/.out`；`tests/db/mysqlclient_compliance.pyl` + `610–613`（已语法编译，未跑）；`tests/ext/mysqlclient_abi_check.c` / `mysqlclient_abi_proto.c`（开发机编译通过，输出 `OK`）。
+- **门禁结果**：`./build.sh release` OK；`--test-suite tests/suite` **695 passed / 0 failed**；`build/tests.exe` **36460 passed / 0 failed**；`./build.sh check` PASS（`ptr_hygiene` 告警已消）；ABI check/proto OK。
+- **未做**：异步 Phase 2；路线 A 内核四项；联机基线录制；`CMake` 实跑（与 mariadb 轮同，未验证）。

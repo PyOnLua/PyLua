@@ -1,0 +1,584 @@
+# _mysql -- MySQLdb 的原生扩展门面（脚本层；底层是外置 _mysqlclient.pil）
+# ============================================================================
+# 上游 `_mysql` 是 CPython C 扩展；本仓按 docs/mysqlclient迁移评估.md 方案 1 用
+# “脚本基类 + 原生句柄”实现同一接口：
+#   * connection 是脚本类，内部持 _mysqlclient 的连接句柄；MySQLdb.Connection 继承它；
+#   * result 负责逐列 converter 选择、行形状（tuple/dict）与 describe 7 元组；
+#   * 原生层只给原始 bytes/None 与字段元数据。
+# ============================================================================
+
+import _mysqlclient as _native
+
+from . import _exceptions
+from ._exceptions import (
+    MySQLError,
+    Warning,
+    Error,
+    InterfaceError,
+    DatabaseError,
+    DataError,
+    OperationalError,
+    IntegrityError,
+    InternalError,
+    ProgrammingError,
+    NotSupportedError,
+)
+from .constants import FIELD_TYPE, FLAG
+from ._compat import bytes_format
+
+__version__ = "2.3.2"
+version_info = (2, 3, 2, "final", 0)
+
+# 连接字符集名 → Python 编码（与 MySQLdb.connections._charset_to_encoding 同义；
+# 此处用于直接使用 _mysql 的调用方——MySQLdb.Connection 会在实例上设 self.encoding）
+_CHARSET_TO_ENCODING = {
+    "utf8mb4": "utf8",
+    "utf8mb3": "utf8",
+    "latin1": "cp1252",
+    "koi8r": "koi8_r",
+    "koi8u": "koi8_u",
+}
+
+
+def _conn_encoding(conn):
+    if conn is not None:
+        enc = getattr(conn, "encoding", None)
+        if isinstance(enc, str) and enc:
+            return enc
+        try:
+            cs = conn.character_set_name()
+        except Exception:
+            return "utf8"
+        if isinstance(cs, str) and cs:
+            return _CHARSET_TO_ENCODING.get(cs, cs)
+    return "utf8"
+
+
+def _raw_escape(conn, data):
+    """对 bytes 做 MySQL 转义：连接开着用连接字符集版，否则用无连接版。"""
+    if conn is not None and conn.open:
+        return conn._h.escape_string(data)
+    return _native.escape_string(data)
+
+
+def _string_literal(conn, o):
+    """object → 带单引号的 SQL 字符串字面量（bytes）。语义对齐上游 _mysql_string_literal。"""
+    if isinstance(o, bytes):
+        data = o
+    elif isinstance(o, bytearray):
+        data = bytes(o)
+    else:
+        s = str(o)
+        enc = _conn_encoding(conn)
+        if enc == "utf8":
+            data = s.encode("utf8")
+        else:
+            data = s.encode(enc, "strict")
+    return b"'" + _raw_escape(conn, data) + b"'"
+
+
+def _escape_string(conn, s):
+    if isinstance(s, str):
+        data = s.encode("utf8")
+    elif isinstance(s, (bytes, bytearray)):
+        data = bytes(s)
+    else:
+        raise TypeError("escape_string() argument must be str or bytes, not " + type(s).__name__)
+    return _raw_escape(conn, data)
+
+
+def _escape_item(conn, item, d):
+    """按 type(item) 查转换表；缺失回落 string_literal（对齐上游 _escape_item）。"""
+    try:
+        conv = d[type(item)]
+    except (KeyError, TypeError):
+        return _string_literal(conn, item)
+    return conv(item, d)
+
+
+class result:
+    """结果集对象（替代上游 `_mysql.result`）。"""
+
+    def __init__(self, connection, use=0, converter={}):
+        self.connection = connection
+        if use:
+            self._res = connection._h.use_result()
+        else:
+            self._res = connection._h.store_result()
+        self._encoding = _conn_encoding(connection)
+        if self._res is None:
+            self._fields = ()
+        else:
+            self._fields = self._res.fields()
+        conv_map = converter if converter is not None else {}
+        cols = []
+        names = []
+        tables = []
+        for f in self._fields:
+            ftype = f[2]
+            try:
+                cv = conv_map[ftype]
+            except KeyError:
+                cv = None
+            if isinstance(cv, (tuple, list)):
+                flags = f[3]
+                if f[4] == 63:  # 二进制字符集
+                    flags = flags | FLAG.BINARY
+                else:
+                    flags = flags & ~FLAG.BINARY
+                chosen = None
+                for pair in cv:
+                    if isinstance(pair, (tuple, list)) and len(pair) == 2:
+                        mask = pair[0]
+                        if isinstance(mask, int):
+                            if mask & flags:
+                                chosen = pair[1]
+                                break
+                        else:
+                            # 非整数 mask（如 (None, str)）是缺省分支：命中即停
+                            chosen = pair[1]
+                            break
+                cv = chosen
+            cols.append(cv)
+            names.append(f[0].decode(self._encoding, "replace"))
+            tables.append(f[1].decode(self._encoding, "replace"))
+        self._col_converters = tuple(cols)
+        self._names = tuple(names)
+        self._tables = tuple(tables)
+        # how=1：列名重复时改用 table.name；how=2：始终 table.name（table 为空则 name）
+        keys1 = []
+        seen = set()
+        keys2 = []
+        for i in range(len(self._names)):
+            nm = self._names[i]
+            tb = self._tables[i]
+            if nm in seen:
+                keys1.append(tb + "." + nm)
+            else:
+                seen.add(nm)
+                keys1.append(nm)
+            keys2.append((tb + "." + nm) if tb else nm)
+        self._keys1 = tuple(keys1)
+        self._keys2 = tuple(keys2)
+
+    @property
+    def converter(self):
+        return self._col_converters
+
+    @property
+    def has_next(self):
+        if self._res is None:
+            return False
+        return self._res.has_next
+
+    def _convert(self, i, v):
+        if v is None:
+            return None
+        cv = self._col_converters[i]
+        if cv is str:
+            return v.decode(self._encoding, "strict")
+        if cv is bytes or cv is None:
+            return v
+        if cv is int:
+            return int(v.decode("ascii"))
+        ftype = self._fields[i][2]
+        if ftype in (
+            FIELD_TYPE.DECIMAL,
+            FIELD_TYPE.NEWDECIMAL,
+            FIELD_TYPE.TIMESTAMP,
+            FIELD_TYPE.DATETIME,
+            FIELD_TYPE.TIME,
+            FIELD_TYPE.DATE,
+        ):
+            return cv(v.decode(self._encoding, "strict"))
+        return cv(v)
+
+    def fetch_row(self, maxrows=1, how=0):
+        if how not in (0, 1, 2):
+            raise ValueError("how out of range")
+        if self._res is None:
+            return ()
+        raw_rows = self._res.fetch_raw(maxrows)
+        out = []
+        ncol = len(self._fields)
+        for raw in raw_rows:
+            if how == 0:
+                row = []
+                for i in range(ncol):
+                    row.append(self._convert(i, raw[i]))
+                out.append(tuple(row))
+            elif how == 1:
+                row = {}
+                for i in range(ncol):
+                    row[self._keys1[i]] = self._convert(i, raw[i])
+                out.append(row)
+            else:
+                row = {}
+                for i in range(ncol):
+                    row[self._keys2[i]] = self._convert(i, raw[i])
+                out.append(row)
+        return tuple(out)
+
+    def describe(self):
+        out = []
+        for i in range(len(self._fields)):
+            f = self._fields[i]
+            not_null = 0 if (f[3] & FLAG.NOT_NULL) else 1
+            out.append((self._names[i], f[2], f[6], f[5], f[5], f[7], not_null))
+        return tuple(out)
+
+    def field_flags(self):
+        out = []
+        for f in self._fields:
+            out.append(f[3])
+        return tuple(out)
+
+    def num_fields(self):
+        return len(self._fields)
+
+    def num_rows(self):
+        if self._res is None:
+            return 0
+        return self._res.num_rows()
+
+    def data_seek(self, n):
+        if self._res is not None:
+            self._res.data_seek(n)
+
+    def discard(self):
+        if self._res is not None:
+            self._res.discard()
+
+
+def _opt_str(name, v):
+    if v is not None and not isinstance(v, str):
+        raise TypeError(name + " must be str, not " + type(v).__name__)
+    return v
+
+
+def _opt_int(name, v):
+    if isinstance(v, bool):
+        return int(v)
+    if not isinstance(v, int):
+        raise TypeError(name + " must be an integer, not " + type(v).__name__)
+    return v
+
+
+class connection:
+    """连接对象（`_mysql.connection` 的脚本实现；MySQLdb.Connection 的基类）。"""
+
+    def __init__(
+        self,
+        host=None,
+        user=None,
+        password=None,
+        database=None,
+        port=0,
+        unix_socket=None,
+        conv=None,
+        connect_timeout=0,
+        compress=-1,
+        named_pipe=-1,
+        init_command=None,
+        read_default_file=None,
+        read_default_group=None,
+        client_flag=0,
+        ssl=None,
+        ssl_mode=None,
+        local_infile=-1,
+        read_timeout=0,
+        write_timeout=0,
+        charset=None,
+        auth_plugin=None,
+        server_public_key_path=None,
+        local_infile_dir=None,
+    ):
+        if local_infile_dir is not None:
+            raise NotSupportedError("local_infile_dir is not supported")
+        _opt_str("host", host)
+        _opt_str("user", user)
+        _opt_str("password", password)
+        _opt_str("database", database)
+        _opt_str("unix_socket", unix_socket)
+        _opt_int("port", port)
+        _opt_int("client_flag", client_flag)
+        _opt_int("connect_timeout", connect_timeout)
+        _opt_int("read_timeout", read_timeout)
+        _opt_int("write_timeout", write_timeout)
+        _opt_int("local_infile", local_infile)
+        _opt_int("compress", compress)
+        _opt_int("named_pipe", named_pipe)
+        for _optname, _optval in (
+            ("init_command", init_command),
+            ("read_default_file", read_default_file),
+            ("read_default_group", read_default_group),
+            ("charset", charset),
+            ("auth_plugin", auth_plugin),
+            ("server_public_key_path", server_public_key_path),
+        ):
+            _opt_str(_optname, _optval)
+        opts = []
+        if host is not None:
+            opts.append(["host", host])
+        if user is not None:
+            opts.append(["user", user])
+        if password is not None:
+            opts.append(["password", password])
+        if database is not None:
+            opts.append(["db", database])
+        if unix_socket is not None:
+            opts.append(["unix_socket", unix_socket])
+        if port:
+            opts.append(["port", int(port)])
+        if client_flag:
+            opts.append(["client_flag", int(client_flag)])
+        if connect_timeout:
+            opts.append(["connect_timeout", int(connect_timeout)])
+        if read_timeout:
+            opts.append(["read_timeout", int(read_timeout)])
+        if write_timeout:
+            opts.append(["write_timeout", int(write_timeout)])
+        if compress != -1:
+            if compress:
+                opts.append(["compress", 1])
+        if named_pipe != -1:
+            if named_pipe:
+                opts.append(["named_pipe", 1])
+        if local_infile != -1:
+            opts.append(["local_infile", 1 if local_infile else 0])
+        if init_command is not None:
+            opts.append(["init_command", init_command])
+        if read_default_file is not None:
+            opts.append(["default_file", read_default_file])
+        if read_default_group is not None:
+            opts.append(["default_group", read_default_group])
+        if charset:
+            opts.append(["charset", charset])
+        if auth_plugin:
+            opts.append(["auth_plugin", auth_plugin])
+        if server_public_key_path is not None:
+            opts.append(["server_public_key", server_public_key_path])
+        mode = "PREFERRED"
+        if ssl is not None:
+            if isinstance(ssl, dict):
+                if ssl:
+                    mode = "REQUIRED"
+                for key, opt in (
+                    ("ca", "ssl_ca"),
+                    ("capath", "ssl_capath"),
+                    ("cert", "ssl_cert"),
+                    ("key", "ssl_key"),
+                    ("cipher", "ssl_cipher"),
+                ):
+                    if key in ssl and ssl[key] is not None:
+                        opts.append([opt, ssl[key]])
+            elif ssl:
+                mode = "REQUIRED"
+            else:
+                mode = "DISABLED"
+        if ssl_mode is not None:
+            if ssl_mode not in ("DISABLED", "PREFERRED", "REQUIRED", "VERIFY_CA", "VERIFY_IDENTITY"):
+                raise NotSupportedError("Unknown ssl_mode specification")
+            mode = ssl_mode
+        if mode == "DISABLED":
+            opts.append(["ssl", 0])
+        elif mode == "REQUIRED":
+            opts.append(["ssl", 1])
+        elif mode == "VERIFY_CA" or mode == "VERIFY_IDENTITY":
+            opts.append(["ssl", 1])
+            opts.append(["ssl_verify_cert", 1])
+        self._host = host
+        self._h = _native.connect(opts)
+        self.converter = conv
+
+    # ---- 状态属性（与上游 C member 对应） ----
+    @property
+    def open(self):
+        return self._h.open
+
+    @property
+    def closed(self):
+        return self._h.closed
+
+    @property
+    def server_capabilities(self):
+        return self._h.server_capabilities
+
+    @property
+    def client_flag(self):
+        return self._h.client_flag
+
+    @property
+    def port(self):
+        return self._h.port
+
+    def __repr__(self):
+        if self.open:
+            return f"<_mysql.connection open to '{self._host}' at {hex(id(self))}>"
+        return f"<_mysql.connection closed at {hex(id(self))}>"
+
+    # ---- 查询与结果 ----
+    def query(self, query):
+        self._h.query(query)
+
+    def send_query(self, query):
+        self._h.send_query(query)
+
+    def read_query_result(self):
+        self._h.read_query_result()
+
+    def store_result(self):
+        r = result(self, 0, self.converter)
+        if r._res is None:
+            return None
+        return r
+
+    def use_result(self):
+        r = result(self, 1, self.converter)
+        if r._res is None:
+            return None
+        return r
+
+    def discard_result(self):
+        self._h.discard_result()
+
+    def more_results(self):
+        return self._h.more_results()
+
+    def next_result(self):
+        return self._h.next_result()
+
+    # ---- 状态与信息 ----
+    def affected_rows(self):
+        return self._h.affected_rows()
+
+    def insert_id(self):
+        return self._h.insert_id()
+
+    def warning_count(self):
+        return self._h.warning_count()
+
+    def field_count(self):
+        return self._h.field_count()
+
+    def errno(self):
+        return self._h.errno()
+
+    def error(self):
+        return self._h.error()
+
+    def sqlstate(self):
+        return self._h.sqlstate()
+
+    def info(self):
+        return self._h.info()
+
+    def thread_id(self):
+        return self._h.thread_id()
+
+    def get_server_info(self):
+        return self._h.get_server_info()
+
+    def get_host_info(self):
+        return self._h.get_host_info()
+
+    def get_proto_info(self):
+        return self._h.get_proto_info()
+
+    def character_set_name(self):
+        return self._h.character_set_name()
+
+    def set_character_set(self, charset):
+        self._h.set_character_set(charset)
+
+    def get_character_set_info(self):
+        return self._h.get_character_set_info()
+
+    # ---- 会话命令 ----
+    def select_db(self, db):
+        self._h.select_db(db)
+
+    def change_user(self, user=None, passwd=None, db=None):
+        self._h.change_user(user, passwd, db)
+
+    def ping(self, *args):
+        return self._h.ping(*args)
+
+    def kill(self, pid):
+        self._h.kill(pid)
+
+    def shutdown(self):
+        self._h.shutdown()
+
+    def stat(self):
+        return self._h.stat()
+
+    def dump_debug_info(self):
+        self._h.dump_debug_info()
+
+    def set_server_option(self, option):
+        self._h.set_server_option(option)
+
+    def commit(self):
+        self._h.commit()
+
+    def rollback(self):
+        self._h.rollback()
+
+    def autocommit(self, on):
+        self._h.autocommit(on)
+
+    def get_autocommit(self):
+        return self._h.get_autocommit()
+
+    def close(self):
+        self._h.close()
+
+    def fileno(self):
+        return self._h.fileno()
+
+    # ---- 转义与字面量 ----
+    def escape_string(self, s):
+        return _escape_string(self, s)
+
+    def string_literal(self, o):
+        return _string_literal(self, o)
+
+    def escape(self, *args):
+        if len(args) == 2:
+            o = args[0]
+            d = args[1]
+            if not isinstance(d, dict):
+                raise TypeError("argument 2 must be a mapping")
+            return _escape_item(self, o, d)
+        if len(args) == 1:
+            if self.converter is None:
+                raise InterfaceError("connection has no converter")
+            return _escape_item(self, args[0], self.converter)
+        raise TypeError("escape() takes 1 or 2 arguments")
+
+
+def connect(*args, **kwargs):
+    return connection(*args, **kwargs)
+
+
+def escape(o, d=None):
+    if not isinstance(d, dict):
+        raise TypeError("argument 2 must be a mapping")
+    return _escape_item(None, o, d)
+
+
+def escape_string(s):
+    return _escape_string(None, s)
+
+
+def string_literal(o):
+    return _string_literal(None, o)
+
+
+def debug(s):
+    _native.debug(s)
+
+
+def get_client_info():
+    return _native.client_info()

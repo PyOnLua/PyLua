@@ -1,0 +1,2 @@
+# MySQLdb._exceptions — 转发到 db.drivers.mysqlclient._exceptions
+from db.drivers.mysqlclient._exceptions import *

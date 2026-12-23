@@ -1,0 +1,54 @@
+# 611_mysqlclient_types — 联机：各列类型往返与参数绑定（int/float/Decimal/str/bytes/
+# date/datetime/timedelta/None）、use_unicode 开关。需要 PYLUA_TEST_MYSQL。
+import datetime
+import decimal
+from mysqlclient_compliance import connect, section
+
+section('create and insert')
+conn = connect()
+cur = conn.cursor()
+cur.execute(
+    'CREATE TEMPORARY TABLE pylua_mysqlclient_611 ('
+    'i INT, bi BIGINT, d DOUBLE, dec DECIMAL(10,2), s VARCHAR(32), '
+    'b BLOB, dt DATE, ts DATETIME, tm TIME)'
+)
+cur.execute(
+    'INSERT INTO pylua_mysqlclient_611 VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s)',
+    (42, 1234567890123, 1.5, decimal.Decimal('12.34'), 'héllo', b'\x00\xff',
+     datetime.date(2024, 1, 2), datetime.datetime(2024, 1, 2, 3, 4, 5),
+     datetime.timedelta(hours=1, minutes=2, seconds=3)),
+)
+cur.execute('INSERT INTO pylua_mysqlclient_611 VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s)',
+            (None,) * 9)
+conn.commit()
+
+section('fetch types')
+cur.execute('SELECT i, bi, d, dec, s, b, dt, ts, tm FROM pylua_mysqlclient_611 ORDER BY i IS NULL')
+r1 = cur.fetchone()
+r2 = cur.fetchone()
+print(type(r1[0]).__name__, r1[0], type(r1[1]).__name__, r1[1],
+      type(r1[2]).__name__, r1[2])
+print(type(r1[3]).__name__, str(r1[3]), type(r1[4]).__name__, r1[4])
+print(type(r1[5]).__name__, r1[5], type(r1[6]).__name__, r1[6])
+print(type(r1[7]).__name__, r1[7], type(r1[8]).__name__, r1[8])
+print(r2 == (None, None, None, None, None, None, None, None, None))
+
+section('parameter binding variants')
+cur.execute('SELECT %s, %s, %s, %s, %s',
+            (1, 2.5, decimal.Decimal('3.50'), b'ab', None))
+print(cur.fetchone())
+cur.execute('SELECT %s, %s', (datetime.date(2024, 5, 6), datetime.datetime(2024, 5, 6, 7, 8, 9)))
+print(cur.fetchone())
+cur.execute('SELECT %s', (datetime.timedelta(minutes=90),))
+print(cur.fetchone())
+cur.execute('SELECT %%', ())
+print(cur.fetchone())
+
+section('use_unicode False')
+conn2 = connect(use_unicode=False)
+c2 = conn2.cursor()
+c2.execute("SELECT 'abc', 123")
+r = c2.fetchone()
+print(type(r[0]).__name__, r[0], type(r[1]).__name__, r[1])
+conn2.close()
+conn.close()

@@ -1,0 +1,52 @@
+# 613_mysqlclient_cursors_multi — 联机：DictCursor/SSCursor/SSDictCursor 的
+# fetchone/fetchmany/fetchall/scroll、executemany 批量与 multi 回退、callproc。
+# 需要 PYLUA_TEST_MYSQL；只建 TEMPORARY 表/过程。
+from mysqlclient_compliance import connect, etype, section
+
+section('dict and streaming cursors')
+conn = connect()
+cur = conn.cursor()
+cur.execute('CREATE TEMPORARY TABLE pylua_mysqlclient_613 '
+            '(id INT PRIMARY KEY AUTO_INCREMENT, name VARCHAR(32))')
+cur.executemany('INSERT INTO pylua_mysqlclient_613 (name) VALUES (%s)',
+                [('a',), ('b',), ('c',), ('d',)])
+d = conn.cursor(MySQLdb.cursors.DictCursor)
+d.execute('SELECT id, name FROM pylua_mysqlclient_613 ORDER BY id')
+print([r['name'] for r in d.fetchall()])
+s = conn.cursor(MySQLdb.cursors.SSCursor)
+s.execute('SELECT id, name FROM pylua_mysqlclient_613 ORDER BY id')
+r1 = s.fetchone()
+print(r1[1])
+s.execute('SELECT id, name FROM pylua_mysqlclient_613 ORDER BY id')
+print(len(s.fetchall()))
+sd = conn.cursor(MySQLdb.cursors.SSDictCursor)
+sd.execute('SELECT id, name FROM pylua_mysqlclient_613 ORDER BY id')
+print(sd.fetchone()['name'], len(sd.fetchall()))
+
+section('scroll and fetchmany')
+cur.execute('SELECT id, name FROM pylua_mysqlclient_613 ORDER BY id')
+cur.scroll(1, 'absolute')
+print(cur.fetchone()[1], cur.rownumber)
+cur.scroll(-1)
+print(cur.fetchone()[1])
+print([r[1] for r in cur.fetchmany(2)])
+
+section('executemany fallback multi')
+conn2 = connect(multi_statements=True, executemany_fallback='multi')
+c2 = conn2.cursor()
+c2.execute('CREATE TEMPORARY TABLE pylua_mysqlclient_613b (id INT PRIMARY KEY, v INT)')
+c2.executemany('INSERT INTO pylua_mysqlclient_613b VALUES (%s, %s)',
+               [(1, 10), (2, 20), (3, 30)])
+print(c2.executemany('UPDATE pylua_mysqlclient_613b SET v=%s WHERE id=%s',
+                     [(11, 1), (22, 2), (33, 3)]))
+c2.execute('SELECT v FROM pylua_mysqlclient_613b ORDER BY id')
+print([r[0] for r in c2.fetchall()])
+conn2.close()
+
+section('callproc')
+cur.execute('DROP PROCEDURE IF EXISTS pylua_mysqlclient_613_p')
+cur.execute('CREATE PROCEDURE pylua_mysqlclient_613_p(IN a INT) SELECT a + 1 AS x')
+cur.callproc('pylua_mysqlclient_613_p', (41,))
+print(cur.fetchone()[0])
+cur.execute('DROP PROCEDURE IF EXISTS pylua_mysqlclient_613_p')
+conn.close()

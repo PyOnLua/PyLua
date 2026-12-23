@@ -1,0 +1,63 @@
+# mysqlclient_compliance — MySQLdb 联机用例的公共辅助（无 .out：辅助模块，不算用例）
+# ============================================================================
+# 连接参数取环境变量 PYLUA_TEST_MYSQL（URI 形式，不进仓库）：
+#     mysql://user:password@host:port/database
+# 显式运行：pylua --test-suite tests/db（未设环境变量时各用例以提示信息失败）。
+# 用例只建 TEMPORARY 表，避免污染目标库；输出只打印确定性的布尔/类型名/归一后的值。
+# 设计见 docs/mysqlclient迁移评估.md。
+import os
+from urllib.parse import urlsplit, unquote
+import MySQLdb
+
+URI = os.environ.get('PYLUA_TEST_MYSQL') or ''
+
+
+def _uri_kw():
+    kw = {}
+    if not URI:
+        return kw
+    u = urlsplit(URI)
+    if u.hostname:
+        kw['host'] = u.hostname
+    if u.port:
+        kw['port'] = u.port
+    if u.username:
+        kw['user'] = unquote(u.username)
+    if u.password is not None:
+        kw['password'] = unquote(u.password)
+    if u.path and u.path != '/':
+        kw['database'] = unquote(u.path[1:])
+    return kw
+
+
+def connect(**override):
+    if not URI:
+        raise SystemExit('PYLUA_TEST_MYSQL is not set '
+                         '(mysql://user:password@host:port/database)')
+    kw = _uri_kw()
+    kw.setdefault('charset', 'utf8mb4')
+    kw.setdefault('connect_timeout', 5)
+    kw.update(override)
+    return MySQLdb.connect(**kw)
+
+
+def section(title):
+    print('--', title, '--')
+
+
+def etype(fn):
+    try:
+        fn()
+        return 'no-error'
+    except Exception as e:
+        return type(e).__name__
+
+
+def err_of(fn):
+    """返回 (异常类名, errno, 是否有 msg, args[0]==errno)；成功为 'no-error'。"""
+    try:
+        fn()
+    except MySQLdb.Error as e:
+        return (type(e).__name__, e.args[0] if e.args else None,
+                isinstance(e.args[1], str) if len(e.args) > 1 else False)
+    return 'no-error'

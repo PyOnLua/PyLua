@@ -1,0 +1,5 @@
+# MySQLdb.constants — 常量子模块（CLIENT / CR / ER / FIELD_TYPE / FLAG）
+# 驱动侧显式绑定子模块，顶层转发层与 `from MySQLdb.constants import FIELD_TYPE` 才能命中。
+from . import CLIENT, CR, ER, FIELD_TYPE, FLAG
+
+__all__ = ["CLIENT", "CR", "ER", "FIELD_TYPE", "FLAG"]

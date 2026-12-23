@@ -1,0 +1,2 @@
+# MySQLdb.release — 转发到 db.drivers.mysqlclient.release
+from db.drivers.mysqlclient.release import __author__, __version__, version_info

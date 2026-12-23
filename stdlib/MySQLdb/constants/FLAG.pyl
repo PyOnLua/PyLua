@@ -1,0 +1,2 @@
+# MySQLdb.constants.FLAG — 转发到 db.drivers.mysqlclient.constants.FLAG
+from db.drivers.mysqlclient.constants.FLAG import *

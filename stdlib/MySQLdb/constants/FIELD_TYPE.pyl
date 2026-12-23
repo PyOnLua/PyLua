@@ -1,0 +1,2 @@
+# MySQLdb.constants.FIELD_TYPE — 转发到 db.drivers.mysqlclient.constants.FIELD_TYPE
+from db.drivers.mysqlclient.constants.FIELD_TYPE import *

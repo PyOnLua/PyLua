@@ -1,0 +1,3 @@
+# MySQLdb.converters — 转发到 db.drivers.mysqlclient.converters
+from db.drivers.mysqlclient.converters import *
+from db.drivers.mysqlclient.converters import _bytes_or_str

@@ -1,0 +1,2 @@
+# MySQLdb.cursors — 转发到 db.drivers.mysqlclient.cursors
+from db.drivers.mysqlclient.cursors import *

@@ -1,0 +1,2 @@
+# MySQLdb.constants.ER — 转发到 db.drivers.mysqlclient.constants.ER
+from db.drivers.mysqlclient.constants.ER import *

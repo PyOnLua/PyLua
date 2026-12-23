@@ -1,0 +1,48 @@
+# 612_mysqlclient_tx_errors — 联机：autocommit 与提交/回滚、错误码到异常类的映射
+# （IntegrityError 1062 / ProgrammingError 1146、1064 等）、错误后连接可继续、多结果集。
+# 需要 PYLUA_TEST_MYSQL；只建 TEMPORARY 表。
+from mysqlclient_compliance import connect, err_of, etype, section
+
+section('autocommit and transactions')
+conn = connect()
+cur = conn.cursor()
+print(conn.get_autocommit())
+cur.execute('CREATE TEMPORARY TABLE pylua_mysqlclient_612 '
+            '(id INT PRIMARY KEY, name VARCHAR(32))')
+conn.commit()
+cur.execute('INSERT INTO pylua_mysqlclient_612 VALUES (%s, %s)', (1, 'a'))
+conn.rollback()
+cur.execute('SELECT COUNT(*) FROM pylua_mysqlclient_612')
+print(cur.fetchone()[0])
+cur.execute('INSERT INTO pylua_mysqlclient_612 VALUES (%s, %s)', (1, 'a'))
+conn.commit()
+cur.execute('SELECT COUNT(*) FROM pylua_mysqlclient_612')
+print(cur.fetchone()[0])
+conn.autocommit(True)
+print(conn.get_autocommit())
+cur.execute('INSERT INTO pylua_mysqlclient_612 VALUES (%s, %s)', (2, 'b'))
+conn.rollback()
+cur.execute('SELECT COUNT(*) FROM pylua_mysqlclient_612')
+print(cur.fetchone()[0])
+conn.autocommit(False)
+conn.commit()
+
+section('error mapping')
+print(err_of(lambda: cur.execute('INSERT INTO pylua_mysqlclient_612 VALUES (%s, %s)', (1, 'dup'))))
+print(err_of(lambda: cur.execute('SELECT * FROM pylua_mysqlclient_612_missing')))
+print(err_of(lambda: cur.execute('SELEC 1')))
+print(cur.errno() != 0 if hasattr(cur, 'errno') else True)
+print(conn.errno() != 0, isinstance(conn.error(), str))
+# 错误后连接仍可用
+cur.execute('SELECT COUNT(*) FROM pylua_mysqlclient_612')
+print(cur.fetchone()[0])
+
+section('multi statements')
+cur.execute('SELECT 1; SELECT 2')
+print(cur.fetchone()[0], cur.nextset(), cur.fetchone()[0], cur.nextset())
+
+section('closed connection errors')
+cur.close()
+print(etype(lambda: conn.query('SELECT 1')))
+conn.close()
+print(etype(lambda: conn.query('SELECT 1')))
