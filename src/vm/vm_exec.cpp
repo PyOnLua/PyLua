@@ -403,9 +403,34 @@ static inline Str *kname(VM &vm, Proto *p, uint32_t idx) {
         pyl_error(vm, EXC_RUNTIME, "invalid bytecode: attribute name is not a string");
     return (Str *)v_ptr(kv);
 }
+// 热路径版本：合法字节码零写入；仅错误路径补 saved_pc 再抛。
+static inline Str *kname_at(VM &vm, Frame *ci, Instruction *pc, Proto *p, uint32_t idx) {
+    if (__builtin_expect(idx >= p->nk, 0)) {
+        ci->saved_pc = pc;
+        kname(vm, p, idx);
+    }
+    Value kv = p->k[idx];
+    if (__builtin_expect(!v_is_ptr(kv) || v_ptr(kv)->tt != T_STR, 0)) {
+        ci->saved_pc = pc;
+        kname(vm, p, idx);
+    }
+    return (Str *)v_ptr(kv);
+}
+static inline ICSlot *ics_at_save(VM &vm, Frame *ci, Instruction *pc, Proto *p, uint32_t pcidx) {
+    if (__builtin_expect(p->ic_map == nullptr, 0))
+        ci->saved_pc = pc; // 懒分配 ic_map 可能分配/触发 GC
+    return ics_at(vm, p, pcidx);
+}
 static inline Value kconst_at(VM &vm, Proto *p, uint32_t idx) {
     if (__builtin_expect(idx >= p->nk, 0))
         pyl_error(vm, EXC_RUNTIME, "invalid bytecode: constant index out of range");
+    return p->k[idx];
+}
+static inline Value kconst_at_save(VM &vm, Frame *ci, Instruction *pc, Proto *p, uint32_t idx) {
+    if (__builtin_expect(idx >= p->nk, 0)) {
+        ci->saved_pc = pc;
+        pyl_error(vm, EXC_RUNTIME, "invalid bytecode: constant index out of range");
+    }
     return p->k[idx];
 }
 
@@ -735,6 +760,7 @@ static bool vm_try_land_same_frame(VM &vm, Coroutine *entry_co, uint32_t roots_n
 static bool vm_local_raise_msg(VM &vm, Coroutine *entry_co, uint32_t roots_n0, uint32_t addr_root_n0,
                                uint32_t mon_cb0, ExcKind kind, const char *msg, uint32_t fault, Frame *&ci,
                                Value *&base, Proto *&proto, Instruction *&pc) {
+    ci->saved_pc = pc; // 同帧快路径可能构造异常/落点重入；统一刷新 saved_pc（调用方随后可能回退 pyl_error）
     if (!vm_local_handler_covers(ci->proto, fault))
         return false;
     Value exc = pyl_make_exc(vm, kind, msg);
@@ -1433,20 +1459,26 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
 #define VM_DISPATCH(op) goto *disp[op]
 #define VM_CASE(name) L_##name:
 #ifndef PYL_VM_TRACE
+// saved_pc 只由可能抛异常/重入/GC 的慢路径按需写入（SAVE_PC()），纯寄存器指令不再每指令写内存。
 #define DISPATCH_NEXT()                                                                                                \
     do {                                                                                                               \
         inst = *pc;                                                                                                    \
-        ci->saved_pc = pc + 1;                                                                                         \
         op = (Op)(inst & 0x7F);                                                                                        \
         pc++;                                                                                                          \
         goto *cur_disp[op];                                                                                            \
     } while (0)
+#define SAVE_PC() (ci->saved_pc = pc)
 #define VM_BREAK()                                                                                                     \
     do {                                                                                                               \
         ci = vm.co->ci;                                                                                                \
         base = ci->base;                                                                                               \
         proto = ci->proto;                                                                                             \
-        cur_disp = vm.mon_active ? disp_mon : disp_fast;                                                               \
+        if (__builtin_expect(vm.mon_active != 0, 0)) {                                                                 \
+            if (cur_disp != disp_mon)                                                                                  \
+                cur_disp = disp_mon;                                                                                   \
+        } else if (__builtin_expect(cur_disp != disp_fast, 0)) {                                                       \
+            cur_disp = disp_fast;                                                                                      \
+        }                                                                                                              \
         DISPATCH_NEXT();                                                                                               \
     } while (0)
 #else
@@ -1458,6 +1490,7 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
         continue;                                                                                                      \
     }
 #define DISPATCH_NEXT() continue
+#define SAVE_PC() (ci->saved_pc = pc)
 #endif
 #else
 #define VM_DISPATCH(op) goto switch_dispatch
@@ -1470,6 +1503,7 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
         break;                                                                                                         \
     }
 #define DISPATCH_NEXT() continue
+#define SAVE_PC() (ci->saved_pc = pc)
 #endif
 
 #ifdef PYL_COMPUTED_GOTO
@@ -1706,13 +1740,13 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                 }
 #if defined(PYL_COMPUTED_GOTO) && !defined(PYL_VM_TRACE)
                 Instruction inst = *pc;
-                ci->saved_pc = pc + 1;
                 Op op = (Op)(inst & 0x7F);
                 cur_disp = vm.mon_active ? disp_mon : disp_fast;
                 pc++;
                 goto *cur_disp[op];
             L_mon_head:
                 {
+                    ci->saved_pc = pc; // 监控活跃时保持每指令刷新（回调/帧对象读取 saved_pc）
                     uint32_t mon_off = (uint32_t)((pc - 1) - proto->code);
                     if (mon_instruction_head(vm, proto, ci, mon_off)) {
                         ci = vm.co->ci;
@@ -1787,15 +1821,19 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
 #endif
                 VM_CASE(MOVE) {
                     Value v = R(i_b(inst));
-                    if (v == VAL_UNDEF && !i_k(inst))
+                    if (__builtin_expect(v == VAL_UNDEF && !i_k(inst), 0)) {
+                        SAVE_PC();
                         chk_def(vm, v);
+                    }
                     R(i_a(inst)) = v;
                     DISPATCH_NEXT(); // 纯寄存器操作：无分配/无重入，ci/base/proto 不可能变
                 }
                 VM_CASE(LOADK) {
                     uint32_t bx = i_bx(inst);
-                    if (bx >= proto->nk)
+                    if (__builtin_expect(bx >= proto->nk, 0)) {
+                        SAVE_PC();
                         pyl_error(vm, EXC_RUNTIME, "invalid bytecode: constant index out of range");
+                    }
                     R(i_a(inst)) = proto->k[bx];
                     DISPATCH_NEXT(); // 纯读常量
                 }
@@ -1820,8 +1858,8 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                 VM_CASE(GETGLOBAL) {
                     Function *fn = (Function *)v_ptr(*ci->func);
                     Dict *env = (Dict *)v_ptr(*fn->upvals[0]->slot);
-                    Str *name = kname(vm, proto, i_bx(inst));
-                    ICSlot *ic = ics_at(vm, proto, (uint32_t)(pc - 1 - proto->code));
+                    Str *name = kname_at(vm, ci, pc, proto, i_bx(inst));
+                    ICSlot *ic = ics_at_save(vm, ci, pc, proto, (uint32_t)(pc - 1 - proto->code));
                     if (env && ic_slot_live(vm, *ic) && ic->kind == 5 &&
                         ic->ver1 == env->gen && ic->key1 == ic_ptr_key((GCObject *)env) &&
                         ic->key2 == (uintptr_t)name) {
@@ -1841,6 +1879,7 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                         R(i_a(inst)) = ic->val;
                         DISPATCH_NEXT(); // 同上
                     }
+                    SAVE_PC();
                     Value out;
                     // globals 为 generic 时 dict_find_index_str 会重入键 __eq__（可清空/缩容/rehash env），
                     // 返回的裸下标 ei 在重入后不再可信 → 改用按内容查找并跳过基于下标的 IC 回填
@@ -1910,8 +1949,8 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                     bool got = false;
                     Function *fn = (Function *)v_ptr(*ci->func);
                     Dict *env = (Dict *)v_ptr(*fn->upvals[0]->slot);
-                    Str *name = kname(vm, proto, c9);
-                    ICSlot *ic = ics_at(vm, proto, pcidx);
+                    Str *name = kname_at(vm, ci, pc, proto, c9);
+                    ICSlot *ic = ics_at_save(vm, ci, pc, proto, pcidx);
                     if (env && ic_slot_live(vm, *ic) && ic->kind == 5 && ic->ver1 == env->gen &&
                         ic->key1 == ic_ptr_key((GCObject *)env) && ic->key2 == (uintptr_t)name) {
                         uint32_t ei = ic->aux;
@@ -1929,21 +1968,27 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                         out = ic->val;
                         got = true;
                     }
-                    if (!got)
+                    if (!got) {
+                        SAVE_PC();
                         out = vm_get_global_slow(vm, ci, base, proto, pcidx, c9);
+                    }
                     ci = vm.co->ci;
                     base = ci->base;
                     base[_a] = out;
+                    SAVE_PC();
                     inst = mk_iABC(OP_CALL, (int)_a, (int)_b, 0);
                     goto L_CALL;
                 }
                 VM_CASE(SETGLOBAL) {
                     Value val = R(i_a(inst));
-                    chk_def(vm, val);
+                    if (__builtin_expect(val == VAL_UNDEF, 0)) {
+                        SAVE_PC();
+                        chk_def(vm, val);
+                    }
                     Function *fn = (Function *)v_ptr(*ci->func);
                     Dict *env = (Dict *)v_ptr(*fn->upvals[0]->slot);
-                    Str *name = kname(vm, proto, i_bx(inst));
-                    ICSlot *ic = ics_at(vm, proto, (uint32_t)(pc - 1 - proto->code));
+                    Str *name = kname_at(vm, ci, pc, proto, i_bx(inst));
+                    ICSlot *ic = ics_at_save(vm, ci, pc, proto, (uint32_t)(pc - 1 - proto->code));
                     // kind9：全局写槽缓存（key1=env 地址，key2=name*，ver1=env->gen，aux=entry 下标）。
                     // 同键更新不改 gen（仅新键/清墓碑触发 rehash 才 ++）：命中直写 entries[ei].v，
                     // version++ 维持 GETGLOBAL kind3（builtins 值缓存）的失效依据。
@@ -1959,6 +2004,7 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                             DISPATCH_NEXT();                                     // 纯载荷写 + 屏障：无分配/无重入
                         }
                     }
+                    SAVE_PC();
                     if (!env)
                         pyl_error(vm, EXC_NAME, "name '%s' is not defined", name->data); // upvals[0] 未绑定字典
                     dict_set_str(vm, ::pyl::root_arg(vm, env), name, val);
@@ -1982,13 +2028,19 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                 VM_CASE(GETUPVAL) {
                     Function *fn = (Function *)v_ptr(*ci->func);
                     Value v = *fn->upvals[i_b(inst)]->slot;
-                    chk_def(vm, v);
+                    if (__builtin_expect(v == VAL_UNDEF, 0)) {
+                        SAVE_PC();
+                        chk_def(vm, v);
+                    }
                     R(i_a(inst)) = v;
                     DISPATCH_NEXT();
                 }
                 VM_CASE(SETUPVAL) {
                     Value val = R(i_a(inst));
-                    chk_def(vm, val);
+                    if (__builtin_expect(val == VAL_UNDEF, 0)) {
+                        SAVE_PC();
+                        chk_def(vm, val);
+                    }
                     Function *fn = (Function *)v_ptr(*ci->func);
                     Upvalue *u = fn->upvals[i_b(inst)];
                     *u->slot = val;
@@ -1998,7 +2050,10 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
 
                 VM_CASE(GETFIELD) {
                     Value obj = R(i_b(inst));
-                    chk_def(vm, obj);
+                    if (__builtin_expect(obj == VAL_UNDEF, 0)) {
+                        SAVE_PC();
+                        chk_def(vm, obj);
+                    }
 #ifdef PYLUA_APICHECK
                     {
                         char wb[80];
@@ -2012,8 +2067,8 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                     uintptr_t fp_m = 0, fp_v = 0;
                     uint64_t ver_type = 0;
                     uint32_t ver_attrs = 0;
-                    Str *name = kname(vm, proto, kx);
-                    ICSlot *ic = ics_at(vm, proto, (uint32_t)(pc - 1 - proto->code));
+                    Str *name = kname_at(vm, ci, pc, proto, kx);
+                    ICSlot *ic = ics_at_save(vm, ci, pc, proto, (uint32_t)(pc - 1 - proto->code));
                     if (ic_slot_live(vm, *ic)) {
                         switch (ic->kind) {
                         case 6:
@@ -2031,6 +2086,7 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                                             DISPATCH_NEXT();
                                         }
                                     } else if (ic->ver2 & 1) {
+                                        SAVE_PC();
                                         vm.ic_hits++;
                                         Bound *b = (Bound *)gc_alloc_tmp(vm, T_BOUND, sizeof(Bound));
                                         b->self = obj;
@@ -2061,6 +2117,7 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                                     if (!gen12 && !vm_is_special_inst_attr(name) && ce->name == name &&
                                         ce->epoch == vm.type_dict_epoch && (ce->kind & TF_HAS_GET) &&
                                         ce->get_fn != VAL_UNDEF) {
+                                        SAVE_PC();
                                         bool data12 = (ce->kind & (TF_HAS_SET | TF_HAS_DELETE)) != 0;
                                         if (data12 || inst_attrs_miss_str(vm, obj, name)) {
                                             vm.ic_hits++;
@@ -2123,6 +2180,7 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                             }
                             if (ic->kind == 1 && !gen_attrs && ic->key1 == fp_m && ic->key2 == (uintptr_t)name &&
                                 ic->ver1 == ver_type) {
+                                SAVE_PC();
                                 bool miss = inst_attrs_miss_str(vm, obj, name);
                                 base = vm.co->ci->base;
                                 obj = R(i_b(inst));
@@ -2151,6 +2209,7 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                                 }
                             } else if (ic->kind == 2 && !gen_attrs && ic->key1 == fp_v && ic->key2 == (uintptr_t)name &&
                                        ic->ver1 == ver_type && ic->ver2 == ver_attrs) {
+                                SAVE_PC();
                                 if (inst_attrs_miss_str(vm, obj, name)) {
                                     vm.ic_hits++;
                                     base = vm.co->ci->base;
@@ -2167,6 +2226,7 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                     // 上方 inst_attrs_miss_str（generic attrs）可能已重入搬迁：寄存器槽是 obj 的唯一真相
                     base = vm.co->ci->base;
                     obj = base[i_b(inst)];
+                    SAVE_PC();
                     Value raw;
                     int kind = pyl_lookup_attr(vm, obj, name, &raw);
                     // pyl_lookup_attr 可重入（attrs generic 的键 __eq__）：base/obj 须重取后再写回
@@ -2360,8 +2420,10 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                 }
                 VM_CASE(EXTEND) {
                     // 属性指令名字常量下标的高位字节（EXTENDED_ARG 同型）。
-                    if (ext > 0xFFFFu)
+                    if (__builtin_expect(ext > 0xFFFFu, 0)) {
+                        SAVE_PC();
                         pyl_error(vm, EXC_RUNTIME, "invalid bytecode: extended operand overflow");
+                    }
                     ext = (ext << 8) | i_c(inst);
                     DISPATCH_NEXT();
                 }
@@ -2373,6 +2435,7 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                     } else if (v_is_double(av) && v_is_double(bv2)) {
                         t = v_dbl(av) < v_dbl(bv2);
                     } else {
+                        SAVE_PC();
                         chk_def(vm, av);
                         chk_def(vm, bv2);                   // 慢路径不得把未初始化寄存器当值比较
                         pyl_cmp(vm, av, bv2, i_c(inst), 0); // B 轨 dst（ISLT 同款 cmpop=0）
@@ -2403,6 +2466,7 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                     } else if (v_is_double(av) && v_is_double(bv2)) {
                         t = v_dbl(av) <= v_dbl(bv2);
                     } else {
+                        SAVE_PC();
                         chk_def(vm, av);
                         chk_def(vm, bv2);
                         pyl_cmp(vm, av, bv2, i_c(inst), 1);
@@ -2433,6 +2497,7 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                     } else if (v_is_double(av) && v_is_double(bv2)) {
                         t = v_dbl(av) > v_dbl(bv2);
                     } else {
+                        SAVE_PC();
                         chk_def(vm, av);
                         chk_def(vm, bv2);
                         pyl_cmp(vm, av, bv2, i_c(inst), 2);
@@ -2463,6 +2528,7 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                     } else if (v_is_double(av) && v_is_double(bv2)) {
                         t = v_dbl(av) >= v_dbl(bv2);
                     } else {
+                        SAVE_PC();
                         chk_def(vm, av);
                         chk_def(vm, bv2);
                         pyl_cmp(vm, av, bv2, i_c(inst), 3);
@@ -2493,6 +2559,7 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                     } else if (v_is_double(av) && v_is_double(bv2)) {
                         t = v_dbl(av) == v_dbl(bv2);
                     } else {
+                        SAVE_PC();
                         chk_def(vm, av);
                         chk_def(vm, bv2);
                         pyl_eq(vm, av, bv2, i_c(inst)); // B 轨 dst（ISEQ 同款）
@@ -2523,6 +2590,7 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                     } else if (v_is_double(av) && v_is_double(bv2)) {
                         t = v_dbl(av) != v_dbl(bv2);
                     } else {
+                        SAVE_PC();
                         chk_def(vm, av);
                         chk_def(vm, bv2);
                         pyl_ne(vm, av, bv2, i_c(inst)); // B 轨 dst（ISNE 同款）
@@ -2547,11 +2615,15 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                 }
                 VM_CASE(TOSTR) {
                     Value v = R(i_b(inst));
-                    chk_def(vm, v);
+                    if (__builtin_expect(v == VAL_UNDEF, 0)) {
+                        SAVE_PC();
+                        chk_def(vm, v);
+                    }
                     if (v_is_ptr(v) && v_ptr(v)->tt == T_STR) {
                         R(i_a(inst)) = v; // str 直通（无 GC 点）
-                        VM_BREAK();
+                        DISPATCH_NEXT();
                     }
+                    SAVE_PC();
                     Str *s = nullptr; // R12：创建即 nullptr
                     if (v_is_int(v))
                         s = int_to_str(vm, v_int(v));
@@ -2565,7 +2637,11 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                 }
                 VM_CASE(TOREPR) {
                     Value v = R(i_b(inst));
-                    chk_def(vm, v);
+                    if (__builtin_expect(v == VAL_UNDEF, 0)) {
+                        SAVE_PC();
+                        chk_def(vm, v);
+                    }
+                    SAVE_PC();
                     Str *s = nullptr; // R12：创建即 nullptr
                     if (v_is_int(v))
                         s = int_to_str(vm, v_int(v));
@@ -2579,16 +2655,22 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                 }
                 VM_CASE(SETFIELD) {
                     Value obj = R(i_b(inst));
-                    chk_def(vm, obj);
+                    if (__builtin_expect(obj == VAL_UNDEF, 0)) {
+                        SAVE_PC();
+                        chk_def(vm, obj);
+                    }
                     uint32_t kx = (ext << 8) | i_c(inst);
                     ext = 0; // EXTEND 高位拼低 8 位；随即清零
-                    Str *name = kname(vm, proto, kx);
+                    Str *name = kname_at(vm, ci, pc, proto, kx);
                     Value val = R(i_a(inst));
-                    chk_def(vm, val);
+                    if (__builtin_expect(val == VAL_UNDEF, 0)) {
+                        SAVE_PC();
+                        chk_def(vm, val);
+                    }
                     if (v_is_ptr(obj) && v_ptr(obj)->tt == T_INSTANCE) {
                         Instance *in = (Instance *)v_ptr(obj);
                         Type *t = in->type;
-                        ICSlot *ic = ics_at(vm, proto, (uint32_t)(pc - 1 - proto->code));
+                        ICSlot *ic = ics_at_save(vm, ci, pc, proto, (uint32_t)(pc - 1 - proto->code));
                         if (ic_slot_live(vm, *ic)) {
                             uint64_t ver_type = type_mro_stamp(vm, t);
                             switch (ic->kind) {
@@ -2633,6 +2715,7 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                                         &t->descr_cache[str_hash_lazy(name) & (TYPE_DESCR_CACHE_SLOTS - 1)];
                                     if (ce->name == name && ce->epoch == vm.type_dict_epoch &&
                                         (ce->kind & TF_HAS_SET) && ce->set_fn != VAL_UNDEF) {
+                                        SAVE_PC();
                                         vm.ic_hits++;
                                         pyl_descr_set_call_fn(vm, ce->descr, ce->set_fn, obj, val);
                                         base = vm.co->ci->base;
@@ -2645,9 +2728,11 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                                 break;
                             }
                         }
+                        SAVE_PC();
                         vm_op_setfield_inst_slow(vm, obj, name, val, ic);
                         VM_BREAK();
                     }
+                    SAVE_PC();
                     vm_op_setfield_gen_slow(vm, obj, name, val);
                     VM_BREAK();
                 }
@@ -2694,7 +2779,7 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                     if (v_is_ptr(ov) && v_ptr(ov)->tt == T_DICT && v_is_ptr(kv) && v_ptr(kv)->tt == T_STR) {
                         Dict *d = (Dict *)v_ptr(ov);
                         Str *key = (Str *)v_ptr(kv);
-                        ICSlot *ic = ics_at(vm, proto, (uint32_t)(pc - 1 - proto->code));
+                        ICSlot *ic = ics_at_save(vm, ci, pc, proto, (uint32_t)(pc - 1 - proto->code));
                         // kind10：dict[str] 读槽缓存（key1=dict 地址，key2=key*，ver1=dict->gen，aux=entry）。
                         // 值变更不 bump gen → 命中直读 entries[ei].v 恒为最新；新键/删除/rehash bump gen，
                         // 且命中还要求 entries[ei].k 与当前 key 同一对象——结构变动至多退化为未命中。
@@ -2732,6 +2817,7 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                             if (__builtin_expect(vm.mon_any == 0, 1)) {
                                 uint32_t fault = (uint32_t)(pc - 1 - proto->code);
                                 if (vm_local_handler_covers(proto, fault)) {
+                                    SAVE_PC();
                                     Str *r = pyl_repr(vm, kv);
                                     if (vm_local_raise_fmt(vm, entry_co, roots_n0, addr_root_n0, mon_cb0, EXC_KEY,
                                                            fault, ci, base, proto, pc, "%s", r->data)) {
@@ -2741,6 +2827,7 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                                 }
                             }
                         }
+                        SAVE_PC();
                         pyl_getitem(vm, ov, kv, i_a(inst)); // 慢路径（含 KeyError 语义）
                         base = vm.co->ci->base;
                         ov = base[i_b(inst)];
@@ -2788,6 +2875,7 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                             }
                         }
                     }
+                    SAVE_PC();
                     chk_def(vm, R(i_b(inst)));
                     chk_def(vm, R(i_c(inst)));
                     pyl_getitem(vm, ov, kv, i_a(inst)); // B 轨 dst
@@ -2796,14 +2884,19 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                 }
                 VM_CASE(SETTABLE) {
                     Value ov = R(i_a(inst)), kv = R(i_b(inst)), vv = R(i_c(inst));
-                    chk_def(vm, vv);
+                    if (__builtin_expect(vv == VAL_UNDEF, 0)) {
+                        SAVE_PC();
+                        chk_def(vm, vv);
+                    }
                     if (v_is_ptr(ov) && v_ptr(ov)->tt == T_LIST && v_is_int(kv)) {
                         List *l = (List *)v_ptr(ov);
                         int64_t idx = v_int(kv);
                         if (idx < 0)
                             idx += l->size;
-                        if (idx < 0 || idx >= (int64_t)l->size)
+                        if (idx < 0 || idx >= (int64_t)l->size) {
+                            SAVE_PC();
                             pyl_error(vm, EXC_INDEX, "list assignment index out of range");
+                        }
                         l->items[idx] = vv;
                         gc_barrier_chunk(vm, (GCObject *)l, (uint32_t)(idx >> 6), vv);
                         DISPATCH_NEXT(); // list+int 快路径：纯寄存器/载荷写
@@ -2811,7 +2904,7 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                     if (v_is_ptr(ov) && v_ptr(ov)->tt == T_DICT && v_is_ptr(kv) && v_ptr(kv)->tt == T_STR) {
                         Dict *d = (Dict *)v_ptr(ov);
                         Str *key = (Str *)v_ptr(kv);
-                        ICSlot *ic = ics_at(vm, proto, (uint32_t)(pc - 1 - proto->code));
+                        ICSlot *ic = ics_at_save(vm, ci, pc, proto, (uint32_t)(pc - 1 - proto->code));
                         // kind11：dict[str] 写槽缓存（字段同 kind10）。命中直写 + version++（保持 dict
                         // 内容版本语义）+ 写屏障；结构变动（gen 变/条目身份不符）走 dict_set 慢路径。
                         if (ic_slot_live(vm, *ic) && ic->kind == 11 &&
@@ -2825,6 +2918,7 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                                 DISPATCH_NEXT();
                             }
                         }
+                        SAVE_PC();
                         pyl_setitem(vm, ov, kv, vv);
                         base = vm.co->ci->base;
                         ov = base[i_a(inst)];
@@ -2847,6 +2941,7 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                         }
                         continue;
                     }
+                    SAVE_PC();
                     chk_def(vm, R(i_a(inst)));
                     chk_def(vm, R(i_b(inst)));
                     pyl_setitem(vm, ov, kv, vv);
@@ -2855,14 +2950,17 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                 }
                 VM_CASE(SELF) {
                     Value obj = R(i_b(inst));
-                    chk_def(vm, obj);
+                    if (__builtin_expect(obj == VAL_UNDEF, 0)) {
+                        SAVE_PC();
+                        chk_def(vm, obj);
+                    }
                     uint32_t kx = (ext << 8) | i_c(inst);
                     ext = 0;
-                    Str *name = kname(vm, proto, kx);
+                    Str *name = kname_at(vm, ci, pc, proto, kx);
                     uintptr_t fp_m = 0;
                     uint64_t ver_type = 0;
                     uint32_t ver_attrs = 0;
-                    ICSlot *ic = ics_at(vm, proto, (uint32_t)(pc - 1 - proto->code));
+                    ICSlot *ic = ics_at_save(vm, ci, pc, proto, (uint32_t)(pc - 1 - proto->code));
                     if (ic_slot_live(vm, *ic)) {
                         switch (ic->kind) {
                         case 6:
@@ -2912,6 +3010,7 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                                 fp_m = (((uintptr_t)vtag(obj) + 1) << 40) | 2;
                             }
                             if (!gen_attrs && ic->key1 == fp_m && ic->key2 == (uintptr_t)name && ic->ver1 == ver_type) {
+                                SAVE_PC();
                                 bool miss = inst_attrs_miss_str(vm, obj, name);
                                 base = vm.co->ci->base;
                                 obj = R(i_b(inst));
@@ -2931,6 +3030,7 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                     // 上方判断链可能已重入搬迁；进入慢路径前把 base/obj 重取到现态
                     base = vm.co->ci->base;
                     obj = base[i_b(inst)];
+                    SAVE_PC();
                     Value raw;
                     int kind = pyl_lookup_attr(vm, obj, name, &raw);
                     // pyl_lookup_attr 可重入（attrs generic 的键 __eq__）：写回/绑定前重取 base 与 obj
@@ -3018,6 +3118,7 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                 }
 
                 VM_CASE(NEWLIST) {
+                    SAVE_PC();
                     // 按元素数构造：小列表字面量整个内联在对象里（单次分配）
                     uint32_t n = i_b(inst);
                     List *l = n ? pyl_new_list_n(vm, n) : pyl_new_list_tmp(vm);
@@ -3037,6 +3138,7 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                     VM_BREAK();
                 }
                 VM_CASE(LIST_APPEND) {
+                    SAVE_PC();
                     Value lv = R(i_a(inst)), ev = R(i_b(inst));
                     chk_def(vm, ev);
                     if (!(v_is_ptr(lv) && v_ptr(lv)->tt == T_LIST))
@@ -3051,6 +3153,7 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                         R(i_a(inst)) = v_ptrv(vm.empty_tuple);
                         DISPATCH_NEXT();
                     }
+                    SAVE_PC();
                     // 分配不搬栈；源与写回经恒稳 vm.co->ci 取（B 轨同型，CLOSURE 先例）
                     Tuple *t = (Tuple *)gc_alloc_tmp(vm, T_TUPLE, sizeof(Tuple) + n * sizeof(Value));
                     t->len = n;
@@ -3070,6 +3173,7 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                     VM_BREAK();
                 }
                 VM_CASE(NEWDICT) {
+                    SAVE_PC();
                     Dict *d = pyl_new_dict_tmp(vm);
                     uint32_t n = i_b(inst);
                     uint32_t cap = i_c(inst); // C=预留条目数（codegen 字面量；crafted .plc 恒 0）
@@ -3095,6 +3199,7 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                     VM_BREAK();
                 }
                 VM_CASE(NEWSET) {
+                    SAVE_PC();
                     Set *s = pyl_new_set_tmp(vm, false);
                     if (i_c(inst))
                         dict_reserve(vm, ::pyl::root_arg(vm, s->items), i_c(inst)); // 字面量已知元素数
@@ -3103,6 +3208,7 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                     VM_BREAK();
                 }
                 VM_CASE(DICT_INSERT) {
+                    SAVE_PC();
                     Value kv = R(i_b(inst)), vv = R(i_c(inst));
                     if (!(i_k(inst) && vv == VAL_UNDEF)) {
                         chk_def(vm, kv);
@@ -3116,6 +3222,7 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                     VM_BREAK();
                 }
                 VM_CASE(SET_INSERT) {
+                    SAVE_PC();
                     Value ev = R(i_b(inst));
                     chk_def(vm, ev);
                     Value sv = R(i_a(inst));
@@ -3126,25 +3233,28 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                     VM_BREAK();
                 }
                 VM_CASE(SETDEF) {
+                    SAVE_PC();
                     Value fnv = R(i_a(inst)), defv = R(i_b(inst));
                     if (!(v_is_ptr(fnv) && v_ptr(fnv)->tt == T_FUNCTION && v_is_ptr(defv) && v_ptr(defv)->tt == T_LIST))
                         pyl_error(vm, EXC_RUNTIME, "SETDEF expects function and list");
                     Function *fn = (Function *)v_ptr(fnv);
                     fn->defaults = (List *)v_ptr(defv);
                     gc_barrier(vm, (GCObject *)fn, defv);
-                    VM_BREAK();
+                    DISPATCH_NEXT();
                 }
                 VM_CASE(SETKWDEF) {
+                    SAVE_PC();
                     Value fnv = R(i_a(inst)), defv = R(i_b(inst));
                     if (!(v_is_ptr(fnv) && v_ptr(fnv)->tt == T_FUNCTION && v_is_ptr(defv) && v_ptr(defv)->tt == T_LIST))
                         pyl_error(vm, EXC_RUNTIME, "SETKWDEF expects function and list");
                     Function *fn = (Function *)v_ptr(fnv);
                     fn->kw_defaults = (List *)v_ptr(defv);
                     gc_barrier(vm, (GCObject *)fn, defv);
-                    VM_BREAK();
+                    DISPATCH_NEXT();
                 }
 
                 VM_CASE(CLOSURE) {
+                    SAVE_PC();
                     uint32_t bx = i_bx(inst);
                     if (bx >= proto->nprotos)
                         pyl_error(vm, EXC_RUNTIME, "invalid bytecode: proto index out of range");
@@ -3180,8 +3290,9 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                     VM_BREAK();
                 }
                 VM_CASE(CALL) {
+                    SAVE_PC();
                     // 畸形字节码：B=0 会让 nargs-1 无符号下溢（审计-11 L2）
-                    if (i_b(inst) == 0)
+                    if (__builtin_expect(i_b(inst) == 0, 0))
                         pyl_error(vm, EXC_RUNTIME, "invalid bytecode: CALL with zero argument count");
                     // 调试：CALL 事件（在 IC/参数整理之前；回调可能搬栈，随后重算 fi）
                     if (__builtin_expect(vm.mon_any != 0, 0)) {
@@ -3489,6 +3600,7 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                     VM_BREAK();
                 }
                 VM_CASE(CALL_LIST) {
+                    SAVE_PC();
                     int pre_rc = vm_op_call_list(vm, inst, pc);
                     if (pre_rc == PRE_PY_FRAME) {
                         ci = vm.co->ci;
@@ -3503,6 +3615,7 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                     VM_BREAK();
                 }
                 VM_CASE(CALL_KW) {
+                    SAVE_PC();
                     uint32_t fi = (uint32_t)(base - vm.co->vs.slots) + i_a(inst);
                     uint32_t B = i_b(inst), C = i_c(inst);
                     if (B < C || ((B - C) & 1))
@@ -3587,6 +3700,7 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                     VM_BREAK();
                 }
                 VM_CASE(TAILCALL) {
+                    SAVE_PC();
                     if (vm_op_tailcall(vm, inst, pc)) {
                         pc = vm.co->ci->proto->code;
                         VM_BREAK();
@@ -3594,8 +3708,10 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                     VM_BREAK();
                 }
                 VM_CASE(RETURN) {
+                    SAVE_PC();
                     Value result = R(i_a(inst));
-                    chk_def(vm, result); // 监控事件也不得收到未初始化寄存器
+                    if (__builtin_expect(result == VAL_UNDEF, 0))
+                        chk_def(vm, result); // 监控事件也不得收到未初始化寄存器
                     if (__builtin_expect(vm.mon_any != 0, 0)) {
                         ci = vm.co->ci;
                         if (vm.mon_active) {
@@ -3701,6 +3817,7 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                     if (done) {
                         DISPATCH_NEXT();
                     }                                  // 快路径纯寄存器（慢路径才可能重入）
+                    SAVE_PC();
                     Value iv = v_int48(imm);           // 慢路径右操作数（±65535 恒在 int48 域）
                     pyl_arith(vm, OP_ADD, bv, iv, _a); // 🔴k 位在 iAsBx 中=立即数 bit0
 
@@ -3724,6 +3841,7 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                     if (done) {
                         DISPATCH_NEXT();
                     } // 快路径纯寄存器（慢路径才可能重入）
+                    SAVE_PC();
                     Value iv = v_int48(imm);
                     pyl_arith(vm, OP_SUB, bv, iv, _a); // 🔴k 位不可读（同 ADDI）——原位走 ISUBI
 
@@ -3748,6 +3866,7 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                     if (done) {
                         DISPATCH_NEXT();
                     } // 快路径纯寄存器（慢路径才可能重入）
+                    SAVE_PC();
                     Value iv = v_int48(imm);
                     pyl_arith(vm, OP_MUL, bv, iv, _a); // 🔴k 位不可读（同 ADDI）——原位走 IMULI
 
@@ -3768,6 +3887,7 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                         R(_a) = v_dblv(v_dbl(bv) + (double)i_sbx(inst));
                         DISPATCH_NEXT();
                     }
+                    SAVE_PC();
                     pyl_arith_inplace(vm, OP_ADD, bv, iv, _a);
 
                     VM_BREAK();
@@ -3786,6 +3906,7 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                         R(_a) = v_dblv(v_dbl(bv) - (double)i_sbx(inst));
                         DISPATCH_NEXT();
                     }
+                    SAVE_PC();
                     pyl_arith_inplace(vm, OP_SUB, bv, iv, _a);
 
                     VM_BREAK();
@@ -3804,6 +3925,7 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                         R(_a) = v_dblv(v_dbl(bv) * (double)i_sbx(inst));
                         DISPATCH_NEXT();
                     }
+                    SAVE_PC();
                     pyl_arith_inplace(vm, OP_MUL, bv, iv, _a);
 
                     VM_BREAK();
@@ -3819,6 +3941,7 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                         R(_a) = v_dblv(v_dbl(bv) + v_dbl(cv));
                         DISPATCH_NEXT();
                     }
+                    SAVE_PC();
                     if (!i_k(inst) && __builtin_expect(vm.mon_any == 0, 1)) {
                         bool bnum = v_is_int(bv) || v_is_double(bv);
                         bool cnum = v_is_int(cv) || v_is_double(cv);
@@ -3835,6 +3958,7 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                             }
                         }
                     }
+                    SAVE_PC();
                     if (i_k(inst))
                         pyl_arith_inplace(vm, OP_ADD, bv, cv, _a);
                     else
@@ -3852,6 +3976,7 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                         R(_a) = v_dblv(v_dbl(bv) - v_dbl(cv));
                         DISPATCH_NEXT();
                     }
+                    SAVE_PC();
                     if (i_k(inst))
                         pyl_arith_inplace(vm, OP_SUB, bv, cv, _a);
                     else
@@ -3871,6 +3996,7 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                         R(_a) = v_dblv(v_dbl(bv) * v_dbl(cv));
                         DISPATCH_NEXT();
                     }
+                    SAVE_PC();
                     if (i_k(inst))
                         pyl_arith_inplace(vm, OP_MUL, bv, cv, _a);
                     else
@@ -3896,6 +4022,7 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                             VM_BREAK();
                         }
                     }
+                    SAVE_PC();
                     if (i_k(inst))
                         pyl_arith_inplace(vm, OP_DIV, bv, cv, _a);
                     else
@@ -3923,6 +4050,7 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                             VM_BREAK();
                         }
                     }
+                    SAVE_PC();
                     if (i_k(inst))
                         pyl_arith_inplace(vm, OP_IDIV, bv, cv, _a);
                     else
@@ -3948,6 +4076,7 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                             VM_BREAK();
                         }
                     }
+                    SAVE_PC();
                     if (i_k(inst))
                         pyl_arith_inplace(vm, OP_MOD, bv, cv, _a);
                     else
@@ -3956,6 +4085,7 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                 }
                 VM_CASE(POW) {
                     uint32_t _a = i_a(inst); // B 轨：dst 重载内写回（操作数按值先取）
+                    SAVE_PC();
                     if (i_k(inst))
                         pyl_arith_inplace(vm, OP_POW, base[i_b(inst)], base[i_c(inst)], _a);
                     else
@@ -3974,6 +4104,7 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                         R(i_a(inst)) = i_k(inst) ? bv : v_dblv(-v_dbl(bv));
                         DISPATCH_NEXT();
                     }
+                    SAVE_PC();
                     pyl_unary(vm, i_k(inst) ? OP_ADD : OP_NEG, bv, i_a(inst));
                     VM_BREAK();
                 } // B 轨 dst；k=1 一元 +
@@ -3984,6 +4115,7 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                         R(_a) = v_int48(v_int(bv) & v_int(cv));
                         DISPATCH_NEXT();
                     }
+                    SAVE_PC();
                     if (i_k(inst))
                         pyl_arith_inplace(vm, OP_BAND, bv, cv, _a);
                     else
@@ -3997,6 +4129,7 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                         R(_a) = v_int48(v_int(bv) | v_int(cv));
                         DISPATCH_NEXT();
                     }
+                    SAVE_PC();
                     if (i_k(inst))
                         pyl_arith_inplace(vm, OP_BOR, bv, cv, _a);
                     else
@@ -4010,6 +4143,7 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                         R(_a) = v_int48(v_int(bv) ^ v_int(cv));
                         DISPATCH_NEXT();
                     }
+                    SAVE_PC();
                     if (i_k(inst))
                         pyl_arith_inplace(vm, OP_BXOR, bv, cv, _a);
                     else
@@ -4029,6 +4163,7 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                             }
                         }
                     }
+                    SAVE_PC();
                     if (i_k(inst))
                         pyl_arith_inplace(vm, OP_SHL, bv, cv, _a);
                     else
@@ -4043,6 +4178,7 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                         R(_a) = v_int48(y >= 48 ? (x < 0 ? -1 : 0) : (x >> y));
                         DISPATCH_NEXT();
                     }
+                    SAVE_PC();
                     if (i_k(inst))
                         pyl_arith_inplace(vm, OP_SHR, bv, cv, _a);
                     else
@@ -4053,7 +4189,7 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                 VM_CASE(ADDK) {
                     uint32_t _a = i_a(inst);
                     uint32_t _k = (uint32_t)i_c(inst) | ((uint32_t)i_k(inst) << 8);
-                    Value bv = base[i_b(inst)], cv = kconst_at(vm, proto, _k);
+                    Value bv = base[i_b(inst)], cv = kconst_at_save(vm, ci, pc, proto, _k);
                     if (v_is_int(bv) && v_is_int(cv) && i_fits48(v_int(bv) + v_int(cv))) {
                         R(_a) = v_int48(v_int(bv) + v_int(cv));
                         DISPATCH_NEXT();
@@ -4062,13 +4198,14 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                         R(_a) = v_dblv(v_dbl(bv) + v_dbl(cv));
                         DISPATCH_NEXT();
                     }
+                    SAVE_PC();
                     pyl_arith(vm, OP_ADD, bv, cv, _a);
                     VM_BREAK();
                 }
                 VM_CASE(SUBK) {
                     uint32_t _a = i_a(inst);
                     uint32_t _k = (uint32_t)i_c(inst) | ((uint32_t)i_k(inst) << 8);
-                    Value bv = base[i_b(inst)], cv = kconst_at(vm, proto, _k);
+                    Value bv = base[i_b(inst)], cv = kconst_at_save(vm, ci, pc, proto, _k);
                     if (v_is_int(bv) && v_is_int(cv) && i_fits48(v_int(bv) - v_int(cv))) {
                         R(_a) = v_int48(v_int(bv) - v_int(cv));
                         DISPATCH_NEXT();
@@ -4077,13 +4214,14 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                         R(_a) = v_dblv(v_dbl(bv) - v_dbl(cv));
                         DISPATCH_NEXT();
                     }
+                    SAVE_PC();
                     pyl_arith(vm, OP_SUB, bv, cv, _a);
                     VM_BREAK();
                 }
                 VM_CASE(MULK) {
                     uint32_t _a = i_a(inst);
                     uint32_t _k = (uint32_t)i_c(inst) | ((uint32_t)i_k(inst) << 8);
-                    Value bv = base[i_b(inst)], cv = kconst_at(vm, proto, _k);
+                    Value bv = base[i_b(inst)], cv = kconst_at_save(vm, ci, pc, proto, _k);
                     if (v_is_int(bv) && v_is_int(cv)) {
                         __int128 r = (__int128)v_int(bv) * v_int(cv);
                         if (r >= -(__int128)(1ll << 47) && r < (__int128)(1ll << 47)) {
@@ -4094,13 +4232,14 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                         R(_a) = v_dblv(v_dbl(bv) * v_dbl(cv));
                         DISPATCH_NEXT();
                     }
+                    SAVE_PC();
                     pyl_arith(vm, OP_MUL, bv, cv, _a);
                     VM_BREAK();
                 }
                 VM_CASE(DIVK) {
                     uint32_t _a = i_a(inst);
                     uint32_t _k = (uint32_t)i_c(inst) | ((uint32_t)i_k(inst) << 8);
-                    Value bv = base[i_b(inst)], cv = kconst_at(vm, proto, _k);
+                    Value bv = base[i_b(inst)], cv = kconst_at_save(vm, ci, pc, proto, _k);
                     if (v_is_double(bv) && v_is_double(cv) && v_dbl(cv) != 0.0) {
                         R(_a) = v_dblv(v_dbl(bv) / v_dbl(cv));
                         DISPATCH_NEXT();
@@ -4109,13 +4248,14 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                         R(_a) = v_dblv((double)v_int(bv) / (double)v_int(cv));
                         DISPATCH_NEXT();
                     }
+                    SAVE_PC();
                     pyl_arith(vm, OP_DIV, bv, cv, _a);
                     VM_BREAK();
                 }
                 VM_CASE(IDIVK) {
                     uint32_t _a = i_a(inst);
                     uint32_t _k = (uint32_t)i_c(inst) | ((uint32_t)i_k(inst) << 8);
-                    Value bv = base[i_b(inst)], cv = kconst_at(vm, proto, _k);
+                    Value bv = base[i_b(inst)], cv = kconst_at_save(vm, ci, pc, proto, _k);
                     if (v_is_int(bv) && v_is_int(cv) && v_int(cv) != 0) {
                         int64_t x = v_int(bv), y = v_int(cv);
                         int64_t q = x / y, r = x % y;
@@ -4126,13 +4266,14 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                             DISPATCH_NEXT();
                         }
                     }
+                    SAVE_PC();
                     pyl_arith(vm, OP_IDIV, bv, cv, _a);
                     VM_BREAK();
                 }
                 VM_CASE(MODK) {
                     uint32_t _a = i_a(inst);
                     uint32_t _k = (uint32_t)i_c(inst) | ((uint32_t)i_k(inst) << 8);
-                    Value bv = base[i_b(inst)], cv = kconst_at(vm, proto, _k);
+                    Value bv = base[i_b(inst)], cv = kconst_at_save(vm, ci, pc, proto, _k);
                     if (v_is_int(bv) && v_is_int(cv) && v_int(cv) != 0) {
                         int64_t x = v_int(bv), y = v_int(cv);
                         int64_t r = x % y;
@@ -4141,46 +4282,50 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                         R(_a) = v_int48(r);
                         DISPATCH_NEXT();
                     }
+                    SAVE_PC();
                     pyl_arith(vm, OP_MOD, bv, cv, _a);
                     VM_BREAK();
                 }
                 VM_CASE(BANDK) {
                     uint32_t _a = i_a(inst);
                     uint32_t _k = (uint32_t)i_c(inst) | ((uint32_t)i_k(inst) << 8);
-                    Value bv = base[i_b(inst)], cv = kconst_at(vm, proto, _k);
+                    Value bv = base[i_b(inst)], cv = kconst_at_save(vm, ci, pc, proto, _k);
                     if (v_is_int(bv) && v_is_int(cv)) {
                         R(_a) = v_int48(v_int(bv) & v_int(cv));
                         DISPATCH_NEXT();
                     }
+                    SAVE_PC();
                     pyl_arith(vm, OP_BAND, bv, cv, _a);
                     VM_BREAK();
                 }
                 VM_CASE(BORK) {
                     uint32_t _a = i_a(inst);
                     uint32_t _k = (uint32_t)i_c(inst) | ((uint32_t)i_k(inst) << 8);
-                    Value bv = base[i_b(inst)], cv = kconst_at(vm, proto, _k);
+                    Value bv = base[i_b(inst)], cv = kconst_at_save(vm, ci, pc, proto, _k);
                     if (v_is_int(bv) && v_is_int(cv)) {
                         R(_a) = v_int48(v_int(bv) | v_int(cv));
                         DISPATCH_NEXT();
                     }
+                    SAVE_PC();
                     pyl_arith(vm, OP_BOR, bv, cv, _a);
                     VM_BREAK();
                 }
                 VM_CASE(BXORK) {
                     uint32_t _a = i_a(inst);
                     uint32_t _k = (uint32_t)i_c(inst) | ((uint32_t)i_k(inst) << 8);
-                    Value bv = base[i_b(inst)], cv = kconst_at(vm, proto, _k);
+                    Value bv = base[i_b(inst)], cv = kconst_at_save(vm, ci, pc, proto, _k);
                     if (v_is_int(bv) && v_is_int(cv)) {
                         R(_a) = v_int48(v_int(bv) ^ v_int(cv));
                         DISPATCH_NEXT();
                     }
+                    SAVE_PC();
                     pyl_arith(vm, OP_BXOR, bv, cv, _a);
                     VM_BREAK();
                 }
                 VM_CASE(SHLK) {
                     uint32_t _a = i_a(inst);
                     uint32_t _k = (uint32_t)i_c(inst) | ((uint32_t)i_k(inst) << 8);
-                    Value bv = base[i_b(inst)], cv = kconst_at(vm, proto, _k);
+                    Value bv = base[i_b(inst)], cv = kconst_at_save(vm, ci, pc, proto, _k);
                     if (v_is_int(bv) && v_is_int(cv)) {
                         int64_t x = v_int(bv), y = v_int(cv);
                         if (x >= 0 && y >= 0 && y < 48) {
@@ -4191,25 +4336,27 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                             }
                         }
                     }
+                    SAVE_PC();
                     pyl_arith(vm, OP_SHL, bv, cv, _a);
                     VM_BREAK();
                 }
                 VM_CASE(SHRK) {
                     uint32_t _a = i_a(inst);
                     uint32_t _k = (uint32_t)i_c(inst) | ((uint32_t)i_k(inst) << 8);
-                    Value bv = base[i_b(inst)], cv = kconst_at(vm, proto, _k);
+                    Value bv = base[i_b(inst)], cv = kconst_at_save(vm, ci, pc, proto, _k);
                     if (v_is_int(bv) && v_is_int(cv) && v_int(cv) >= 0) {
                         int64_t x = v_int(bv), y = v_int(cv);
                         R(_a) = v_int48(y >= 48 ? (x < 0 ? -1 : 0) : (x >> y));
                         DISPATCH_NEXT();
                     }
+                    SAVE_PC();
                     pyl_arith(vm, OP_SHR, bv, cv, _a);
                     VM_BREAK();
                 }
                 VM_CASE(ISEQK) {
                     uint32_t _a = i_a(inst);
                     uint32_t _k = (uint32_t)i_c(inst) | ((uint32_t)i_k(inst) << 8);
-                    Value bv = base[i_b(inst)], cv = kconst_at(vm, proto, _k);
+                    Value bv = base[i_b(inst)], cv = kconst_at_save(vm, ci, pc, proto, _k);
                     if (v_is_int(bv) && v_is_int(cv)) {
                         R(_a) = v_int(bv) == v_int(cv) ? VAL_TRUE : VAL_FALSE;
                         DISPATCH_NEXT();
@@ -4218,6 +4365,7 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                         R(_a) = v_dbl(bv) == v_dbl(cv) ? VAL_TRUE : VAL_FALSE;
                         DISPATCH_NEXT();
                     }
+                    SAVE_PC();
                     chk_def(vm, bv);
                     chk_def(vm, cv);
                     pyl_eq(vm, bv, cv, _a);
@@ -4226,7 +4374,7 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                 VM_CASE(ISNEK) {
                     uint32_t _a = i_a(inst);
                     uint32_t _k = (uint32_t)i_c(inst) | ((uint32_t)i_k(inst) << 8);
-                    Value bv = base[i_b(inst)], cv = kconst_at(vm, proto, _k);
+                    Value bv = base[i_b(inst)], cv = kconst_at_save(vm, ci, pc, proto, _k);
                     if (v_is_int(bv) && v_is_int(cv)) {
                         R(_a) = v_int(bv) != v_int(cv) ? VAL_TRUE : VAL_FALSE;
                         DISPATCH_NEXT();
@@ -4235,6 +4383,7 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                         R(_a) = v_dbl(bv) != v_dbl(cv) ? VAL_TRUE : VAL_FALSE;
                         DISPATCH_NEXT();
                     }
+                    SAVE_PC();
                     chk_def(vm, bv);
                     chk_def(vm, cv);
                     pyl_ne(vm, bv, cv, _a);
@@ -4243,7 +4392,7 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                 VM_CASE(ISLTK) {
                     uint32_t _a = i_a(inst);
                     uint32_t _k = (uint32_t)i_c(inst) | ((uint32_t)i_k(inst) << 8);
-                    Value bv = base[i_b(inst)], cv = kconst_at(vm, proto, _k);
+                    Value bv = base[i_b(inst)], cv = kconst_at_save(vm, ci, pc, proto, _k);
                     if (v_is_int(bv) && v_is_int(cv)) {
                         R(_a) = v_int(bv) < v_int(cv) ? VAL_TRUE : VAL_FALSE;
                         DISPATCH_NEXT();
@@ -4252,6 +4401,7 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                         R(_a) = v_dbl(bv) < v_dbl(cv) ? VAL_TRUE : VAL_FALSE;
                         DISPATCH_NEXT();
                     }
+                    SAVE_PC();
                     chk_def(vm, bv);
                     chk_def(vm, cv);
                     pyl_cmp(vm, bv, cv, _a, 0);
@@ -4260,7 +4410,7 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                 VM_CASE(ISLEK) {
                     uint32_t _a = i_a(inst);
                     uint32_t _k = (uint32_t)i_c(inst) | ((uint32_t)i_k(inst) << 8);
-                    Value bv = base[i_b(inst)], cv = kconst_at(vm, proto, _k);
+                    Value bv = base[i_b(inst)], cv = kconst_at_save(vm, ci, pc, proto, _k);
                     if (v_is_int(bv) && v_is_int(cv)) {
                         R(_a) = v_int(bv) <= v_int(cv) ? VAL_TRUE : VAL_FALSE;
                         DISPATCH_NEXT();
@@ -4269,6 +4419,7 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                         R(_a) = v_dbl(bv) <= v_dbl(cv) ? VAL_TRUE : VAL_FALSE;
                         DISPATCH_NEXT();
                     }
+                    SAVE_PC();
                     chk_def(vm, bv);
                     chk_def(vm, cv);
                     pyl_cmp(vm, bv, cv, _a, 1);
@@ -4277,7 +4428,7 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                 VM_CASE(ISGTK) {
                     uint32_t _a = i_a(inst);
                     uint32_t _k = (uint32_t)i_c(inst) | ((uint32_t)i_k(inst) << 8);
-                    Value bv = base[i_b(inst)], cv = kconst_at(vm, proto, _k);
+                    Value bv = base[i_b(inst)], cv = kconst_at_save(vm, ci, pc, proto, _k);
                     if (v_is_int(bv) && v_is_int(cv)) {
                         R(_a) = v_int(bv) > v_int(cv) ? VAL_TRUE : VAL_FALSE;
                         DISPATCH_NEXT();
@@ -4286,6 +4437,7 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                         R(_a) = v_dbl(bv) > v_dbl(cv) ? VAL_TRUE : VAL_FALSE;
                         DISPATCH_NEXT();
                     }
+                    SAVE_PC();
                     chk_def(vm, bv);
                     chk_def(vm, cv);
                     pyl_cmp(vm, bv, cv, _a, 2);
@@ -4294,7 +4446,7 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                 VM_CASE(ISGEK) {
                     uint32_t _a = i_a(inst);
                     uint32_t _k = (uint32_t)i_c(inst) | ((uint32_t)i_k(inst) << 8);
-                    Value bv = base[i_b(inst)], cv = kconst_at(vm, proto, _k);
+                    Value bv = base[i_b(inst)], cv = kconst_at_save(vm, ci, pc, proto, _k);
                     if (v_is_int(bv) && v_is_int(cv)) {
                         R(_a) = v_int(bv) >= v_int(cv) ? VAL_TRUE : VAL_FALSE;
                         DISPATCH_NEXT();
@@ -4303,6 +4455,7 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                         R(_a) = v_dbl(bv) >= v_dbl(cv) ? VAL_TRUE : VAL_FALSE;
                         DISPATCH_NEXT();
                     }
+                    SAVE_PC();
                     chk_def(vm, bv);
                     chk_def(vm, cv);
                     pyl_cmp(vm, bv, cv, _a, 3);
@@ -4314,10 +4467,12 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                         R(i_a(inst)) = v_int48(~v_int(bv));
                         DISPATCH_NEXT();
                     }
+                    SAVE_PC();
                     pyl_unary(vm, OP_BNOT, bv, i_a(inst));
                     VM_BREAK();
                 } // B 轨 dst
                 VM_CASE(NOT) {
+                    SAVE_PC();
                     Value bv = R(i_b(inst));
                     chk_def(vm, bv);
                     pyl_truthy(vm, bv, i_a(inst), true); // B 轨 dst（invert=true 写反转布尔）
@@ -4326,22 +4481,31 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                 }
                 VM_CASE(ISNONE) {
                     Value bv = R(i_b(inst));
-                    chk_def(vm, bv);
+                    if (__builtin_expect(bv == VAL_UNDEF, 0)) {
+                        SAVE_PC();
+                        chk_def(vm, bv);
+                    }
                     R(i_a(inst)) = bv == VAL_NONE ? VAL_TRUE : VAL_FALSE;
                     DISPATCH_NEXT();
                 }
                 VM_CASE(TRYGETFIELD) { // ??. 全吞取属性：None/缺失 → None；其他异常照常上抛
                     uint32_t kx = (ext << 8) | i_c(inst);
                     ext = 0; // EXTEND 高位拼低 8 位；随即清零
-                    Str *name = kname(vm, proto, kx);
+                    Str *name = kname_at(vm, ci, pc, proto, kx);
                     Value out;
                     uint32_t _a = i_a(inst);
-                    chk_def(vm, base[i_b(inst)]);
-                    pyl_trygetattr(vm, base[i_b(inst)], name, &out, _a); // B 轨 dst（ok?out:None）
+                    Value obj = base[i_b(inst)];
+                    if (__builtin_expect(obj == VAL_UNDEF, 0)) {
+                        SAVE_PC();
+                        chk_def(vm, obj);
+                    }
+                    SAVE_PC();
+                    pyl_trygetattr(vm, obj, name, &out, _a); // B 轨 dst（ok?out:None）
 
                     VM_BREAK();
                 }
                 VM_CASE(TRYGETTABLE) { // ??. 全吞取下标：缺键/越界/不可下标 → None
+                    SAVE_PC();
                     Value out;
                     uint32_t _a = i_a(inst);
                     chk_def(vm, base[i_b(inst)]);
@@ -4387,11 +4551,13 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                             DISPATCH_NEXT();
                         }
                     }
+                    SAVE_PC();
                     pyl_len(vm, v, i_a(inst));
                 }
                 VM_BREAK(); // B 轨 dst（重载内物化 int）
 
                 VM_CASE(CONCAT) {
+                    SAVE_PC();
                     // k=1：codegen 展平的左结合 + 链（a+b+c）。k=0 保留 f-string 的 str() 拼接语义。
                     if (i_k(inst)) {
                         uint32_t b0 = i_b(inst), c0 = i_c(inst);
@@ -4463,6 +4629,7 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                     VM_BREAK();
                 }
                 VM_CASE(IN) {
+                    SAVE_PC();
                     chk_def(vm, R(i_b(inst)));
                     chk_def(vm, R(i_c(inst)));
                     pyl_contains(vm, base[i_b(inst)], base[i_c(inst)], i_a(inst)); // B 轨 dst
@@ -4481,6 +4648,7 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                         R(i_a(inst)) = v_dbl(bv) == v_dbl(cv) ? VAL_TRUE : VAL_FALSE;
                         DISPATCH_NEXT();
                     }
+                    SAVE_PC();
                     chk_def(vm, bv);
                     chk_def(vm, cv);
                     pyl_eq(vm, bv, cv, i_a(inst)); // B 轨 dst
@@ -4496,6 +4664,7 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                         R(i_a(inst)) = v_dbl(bv) != v_dbl(cv) ? VAL_TRUE : VAL_FALSE;
                         DISPATCH_NEXT();
                     }
+                    SAVE_PC();
                     chk_def(vm, bv);
                     chk_def(vm, cv);
                     pyl_ne(vm, bv, cv, i_a(inst)); // B 轨 dst
@@ -4511,6 +4680,7 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                         R(i_a(inst)) = v_dbl(bv) < v_dbl(cv) ? VAL_TRUE : VAL_FALSE;
                         DISPATCH_NEXT();
                     }
+                    SAVE_PC();
                     chk_def(vm, bv);
                     chk_def(vm, cv);
                     pyl_cmp(vm, bv, cv, i_a(inst), 0); // B 轨 dst（cmpop=0）
@@ -4526,6 +4696,7 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                         R(i_a(inst)) = v_dbl(bv) <= v_dbl(cv) ? VAL_TRUE : VAL_FALSE;
                         DISPATCH_NEXT();
                     }
+                    SAVE_PC();
                     chk_def(vm, bv);
                     chk_def(vm, cv);
                     pyl_cmp(vm, bv, cv, i_a(inst), 1); // B 轨 dst（cmpop=1）
@@ -4541,6 +4712,7 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                         R(i_a(inst)) = v_dbl(bv) > v_dbl(cv) ? VAL_TRUE : VAL_FALSE;
                         DISPATCH_NEXT();
                     }
+                    SAVE_PC();
                     chk_def(vm, bv);
                     chk_def(vm, cv);
                     pyl_cmp(vm, bv, cv, i_a(inst), 2); // B 轨 dst（cmpop=2）
@@ -4556,6 +4728,7 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                         R(i_a(inst)) = v_dbl(bv) >= v_dbl(cv) ? VAL_TRUE : VAL_FALSE;
                         DISPATCH_NEXT();
                     }
+                    SAVE_PC();
                     chk_def(vm, bv);
                     chk_def(vm, cv);
                     pyl_cmp(vm, bv, cv, i_a(inst), 3); // B 轨 dst（cmpop=3）
@@ -4563,6 +4736,7 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                 }
                 VM_CASE(ISID) {
                     Value bv = R(i_b(inst)), cv = R(i_c(inst));
+                    SAVE_PC();
                     chk_def(vm, bv);
                     chk_def(vm, cv);
                     R(i_a(inst)) = bv == cv ? VAL_TRUE : VAL_FALSE;
@@ -4580,6 +4754,7 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                     }
                     pc += off;
                     if (off < 0 && __builtin_expect(gc_backedge_due(vm), 0)) {
+                        ci->saved_pc = pc - off; // 回边故障点仍是 JMP 自身（pc 已移到目标）
                         gc_safepoint_blocked(vm);
                         if (pyl_green_preempt_take(vm, pc, ci)) return ExecOutcome{VAL_NONE, 1};
                         VM_BREAK();
@@ -4608,12 +4783,16 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                 }
                 VM_CASE(JMPF) { // iAsBx：A=条件寄存器，sBx=偏移
                     Value cond = R(i_a(inst));
-                    chk_def(vm, cond);
+                    if (__builtin_expect(cond == VAL_UNDEF, 0)) {
+                        SAVE_PC();
+                        chk_def(vm, cond);
+                    }
                     bool truth;
                     bool reentered = false;
                     if (!v_is_ptr(cond)) {
                         truth = v_truthy_raw(cond);
                     } else {
+                        SAVE_PC();
                         truth = pyl_truthy(vm, cond);
                         reentered = true;
                     }
@@ -4626,6 +4805,7 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                         }
                         pc += off;
                         if (off < 0 && __builtin_expect(gc_backedge_due(vm), 0)) {
+                            ci->saved_pc = pc - off; // 回边故障点仍是条件跳转自身
                             gc_safepoint_blocked(vm);
                             if (pyl_green_preempt_take(vm, pc, ci)) return ExecOutcome{VAL_NONE, 1};
                             reentered = true;
@@ -4638,12 +4818,16 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                 }
                 VM_CASE(JMPT) {
                     Value cond = R(i_a(inst));
-                    chk_def(vm, cond);
+                    if (__builtin_expect(cond == VAL_UNDEF, 0)) {
+                        SAVE_PC();
+                        chk_def(vm, cond);
+                    }
                     bool truth;
                     bool reentered = false;
                     if (!v_is_ptr(cond)) {
                         truth = v_truthy_raw(cond);
                     } else {
+                        SAVE_PC();
                         truth = pyl_truthy(vm, cond);
                         reentered = true;
                     }
@@ -4656,6 +4840,7 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                         }
                         pc += off;
                         if (off < 0 && __builtin_expect(gc_backedge_due(vm), 0)) {
+                            ci->saved_pc = pc - off; // 回边故障点仍是条件跳转自身
                             gc_safepoint_blocked(vm);
                             if (pyl_green_preempt_take(vm, pc, ci)) return ExecOutcome{VAL_NONE, 1};
                             reentered = true;
@@ -4668,12 +4853,14 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                 }
 
                 VM_CASE(GETITER) {
+                    SAVE_PC();
                     chk_def(vm, R(i_b(inst)));
                     pyl_getiter(vm, base[i_b(inst)], i_a(inst)); // B 轨 dst
 
                     VM_BREAK();
                 }
                 VM_CASE(FORITER) {
+                    SAVE_PC();
                     if (vm.prof)
                         prof_sample(vm);
                     if (vm_foriter_step_generic(vm, proto, inst, pc, base, true) != 0)
@@ -4682,6 +4869,7 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                 }
 
                 VM_CASE(FORPREP) {
+                    SAVE_PC();
                     // 数值模式：源 T_RANGE → R[A..A+2] 落 cur/stop/step（int48 免装箱，越界 pyl_int 恒稳写）
                     uint32_t _a = i_a(inst);
                     Value srcv = R(_a);
@@ -4703,6 +4891,7 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                     VM_BREAK();
                 }
                 VM_CASE(FORLOOP) {
+                    SAVE_PC();
                     if (vm.prof)
                         prof_sample(vm);
                     if (vm_forloop_step_generic(vm, proto, inst, pc, base, true) != 0)
@@ -4730,8 +4919,10 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                             int64_t niv = cur + step;
                             if (i_fits48(niv))
                                 base[_a] = v_int48(niv);
-                            else
+                            else {
+                                SAVE_PC();
                                 vm.co->ci->base[_a] = pyl_int(vm, niv);
+                            }
                             bool reentered = false;
                             if (__builtin_expect(vm.mon_active != 0, 0)) {
                                 mon_branch_event(vm, proto, (uint32_t)(pc - 1 - proto->code),
@@ -4740,6 +4931,7 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                             }
                             pc += 1;
                             if (__builtin_expect(gc_backedge_due(vm), 0)) {
+                                ci->saved_pc = pc - 1; // 循环步进已 pc+=1：故障点回到本迭代指令
                                 gc_safepoint_blocked(vm);
                                 if (pyl_green_preempt_take(vm, pc, ci))
                                     return ExecOutcome{VAL_NONE, 1};
@@ -4751,6 +4943,7 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                             DISPATCH_NEXT();
                         }
                     }
+                    SAVE_PC();
                     quicken_deopt(vm, proto, (uint32_t)(pc - 1 - proto->code), inst, OP_FORLOOP);
                     if (vm_forloop_step_generic(vm, proto, inst, pc, base, false) != 0)
                         return ExecOutcome{VAL_NONE, 1};
@@ -4778,6 +4971,7 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                                 }
                                 pc += 1;
                                 if (__builtin_expect(gc_backedge_due(vm), 0)) {
+                                    ci->saved_pc = pc - 1; // 循环步进已 pc+=1：故障点回到本迭代指令
                                     gc_safepoint_blocked(vm);
                                     if (pyl_green_preempt_take(vm, pc, ci))
                                         return ExecOutcome{VAL_NONE, 1};
@@ -4793,6 +4987,7 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                             VM_BREAK();
                         }
                     }
+                    SAVE_PC();
                     quicken_deopt(vm, proto, (uint32_t)(pc - 1 - proto->code), inst, OP_FORLOOP);
                     if (vm_forloop_step_generic(vm, proto, inst, pc, base, false) != 0)
                         return ExecOutcome{VAL_NONE, 1};
@@ -4820,6 +5015,7 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                                 }
                                 pc += 1;
                                 if (__builtin_expect(gc_backedge_due(vm), 0)) {
+                                    ci->saved_pc = pc - 1; // 循环步进已 pc+=1：故障点回到本迭代指令
                                     gc_safepoint_blocked(vm);
                                     if (pyl_green_preempt_take(vm, pc, ci))
                                         return ExecOutcome{VAL_NONE, 1};
@@ -4835,6 +5031,7 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                             VM_BREAK();
                         }
                     }
+                    SAVE_PC();
                     quicken_deopt(vm, proto, (uint32_t)(pc - 1 - proto->code), inst, OP_FORLOOP);
                     if (vm_forloop_step_generic(vm, proto, inst, pc, base, false) != 0)
                         return ExecOutcome{VAL_NONE, 1};
@@ -4862,6 +5059,7 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                                 }
                                 pc += 1;
                                 if (__builtin_expect(gc_backedge_due(vm), 0)) {
+                                    ci->saved_pc = pc - 1; // 循环步进已 pc+=1：故障点回到本迭代指令
                                     gc_safepoint_blocked(vm);
                                     if (pyl_green_preempt_take(vm, pc, ci))
                                         return ExecOutcome{VAL_NONE, 1};
@@ -4877,6 +5075,7 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                             VM_BREAK();
                         }
                     }
+                    SAVE_PC();
                     quicken_deopt(vm, proto, (uint32_t)(pc - 1 - proto->code), inst, OP_FORITER);
                     if (vm_foriter_step_generic(vm, proto, inst, pc, base, false) != 0)
                         return ExecOutcome{VAL_NONE, 1};
@@ -4904,6 +5103,7 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                                 }
                                 pc += 1;
                                 if (__builtin_expect(gc_backedge_due(vm), 0)) {
+                                    ci->saved_pc = pc - 1; // 循环步进已 pc+=1：故障点回到本迭代指令
                                     gc_safepoint_blocked(vm);
                                     if (pyl_green_preempt_take(vm, pc, ci))
                                         return ExecOutcome{VAL_NONE, 1};
@@ -4919,6 +5119,7 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                             VM_BREAK();
                         }
                     }
+                    SAVE_PC();
                     quicken_deopt(vm, proto, (uint32_t)(pc - 1 - proto->code), inst, OP_FORITER);
                     if (vm_foriter_step_generic(vm, proto, inst, pc, base, false) != 0)
                         return ExecOutcome{VAL_NONE, 1};
@@ -4946,6 +5147,7 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                                 }
                                 pc += 1;
                                 if (__builtin_expect(gc_backedge_due(vm), 0)) {
+                                    ci->saved_pc = pc - 1; // 循环步进已 pc+=1：故障点回到本迭代指令
                                     gc_safepoint_blocked(vm);
                                     if (pyl_green_preempt_take(vm, pc, ci))
                                         return ExecOutcome{VAL_NONE, 1};
@@ -4961,6 +5163,7 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                             VM_BREAK();
                         }
                     }
+                    SAVE_PC();
                     quicken_deopt(vm, proto, (uint32_t)(pc - 1 - proto->code), inst, OP_FORITER);
                     if (vm_foriter_step_generic(vm, proto, inst, pc, base, false) != 0)
                         return ExecOutcome{VAL_NONE, 1};
@@ -4988,6 +5191,7 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                                 }
                                 pc += 1;
                                 if (__builtin_expect(gc_backedge_due(vm), 0)) {
+                                    ci->saved_pc = pc - 1; // 循环步进已 pc+=1：故障点回到本迭代指令
                                     gc_safepoint_blocked(vm);
                                     if (pyl_green_preempt_take(vm, pc, ci))
                                         return ExecOutcome{VAL_NONE, 1};
@@ -5003,12 +5207,14 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                             VM_BREAK();
                         }
                     }
+                    SAVE_PC();
                     quicken_deopt(vm, proto, (uint32_t)(pc - 1 - proto->code), inst, OP_FORITER);
                     if (vm_foriter_step_generic(vm, proto, inst, pc, base, false) != 0)
                         return ExecOutcome{VAL_NONE, 1};
                     VM_BREAK();
                 }
                 VM_CASE(SLICE_GET) { // dst=A；slice 三量在 A+1..A+3（缺省=VAL_NONE），obj=B
+                    SAVE_PC();
                     uint32_t _a = i_a(inst);
                     Value ov = base[i_b(inst)];
                     chk_def(vm, ov);
@@ -5023,6 +5229,7 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                 }
 
                 VM_CASE(UNPACK_SEQUENCE) {
+                    SAVE_PC();
                     uint32_t dst = i_a(inst), n = i_c(inst);
                     Value src = base[i_b(inst)];
                     chk_def(vm, src);
@@ -5030,6 +5237,7 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                     VM_BREAK();
                 }
                 VM_CASE(UNPACK_EX) {
+                    SAVE_PC();
                     uint32_t dst = i_a(inst), packed = i_c(inst);
                     Value src = base[i_b(inst)];
                     chk_def(vm, src);
@@ -5038,6 +5246,7 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                 }
 
                 VM_CASE(FORITER_DICT) {
+                    SAVE_PC();
                     if (vm.prof)
                         prof_sample(vm);
                     uint32_t _b = i_b(inst);
@@ -5061,6 +5270,7 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                     FORITER_DEOPT();
                 }
                 VM_CASE(FORITER_DICT_KEYS) {
+                    SAVE_PC();
                     if (vm.prof)
                         prof_sample(vm);
                     uint32_t _b = i_b(inst);
@@ -5085,6 +5295,7 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                     FORITER_DEOPT();
                 }
                 VM_CASE(FORITER_DICT_VALUES) {
+                    SAVE_PC();
                     if (vm.prof)
                         prof_sample(vm);
                     uint32_t _b = i_b(inst);
@@ -5109,6 +5320,7 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                     FORITER_DEOPT();
                 }
                 VM_CASE(FORITER_DICT_ITEMS) {
+                    SAVE_PC();
                     if (vm.prof)
                         prof_sample(vm);
                     uint32_t _b = i_b(inst);
@@ -5149,6 +5361,7 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                     FORITER_DEOPT();
                 }
                 VM_CASE(FORITER_RANGE) {
+                    SAVE_PC();
                     if (vm.prof)
                         prof_sample(vm);
                     uint32_t _b = i_b(inst);
@@ -5179,6 +5392,7 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                     FORITER_DEOPT();
                 }
                 VM_CASE(FORITER_ENUM) {
+                    SAVE_PC();
                     if (vm.prof)
                         prof_sample(vm);
                     uint32_t _b = i_b(inst);
@@ -5215,6 +5429,7 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                     FORITER_DEOPT();
                 }
                 VM_CASE(FORITER_ZIP) {
+                    SAVE_PC();
                     if (vm.prof)
                         prof_sample(vm);
                     uint32_t _b = i_b(inst);
@@ -5256,6 +5471,7 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                     FORITER_DEOPT();
                 }
                 VM_CASE(FORITER_REVERSED) {
+                    SAVE_PC();
                     if (vm.prof)
                         prof_sample(vm);
                     uint32_t _b = i_b(inst);
@@ -5318,6 +5534,7 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                 }
 
                 VM_CASE(RAISE) {
+                    SAVE_PC();
                     if (!i_k(inst) && __builtin_expect(vm.mon_any == 0, 1)) {
                         Value v = base[i_a(inst)];
                         chk_def(vm, v);
@@ -5333,6 +5550,7 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                     vm_op_raise(vm, inst);
                 }
                 VM_CASE(RERAISE) {
+                    SAVE_PC();
                     vm.mon_reraise = 1; // 调试：落点按 RERAISE 事件分发（而非 RAISE）
                     Value ev;
                     if (i_k(inst)) {
@@ -5348,6 +5566,7 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                 }
 
                 VM_CASE(YIELD) {
+                    SAVE_PC();
                     Coroutine *co = vm.co;
                     if (!co->prev || !vm.resume_top)
                         pyl_error(vm, EXC_RUNTIME, "yield outside generator");
@@ -5380,9 +5599,11 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
 
 #ifdef PYL_COMPUTED_GOTO
             bad_opcode:
+                SAVE_PC();
                 pyl_error(vm, EXC_RUNTIME, "invalid opcode %d", (int)op);
 #else
                 default:
+                    SAVE_PC();
                     pyl_error(vm, EXC_RUNTIME, "invalid opcode %d", (int)op);
                 } // switch
 #endif
