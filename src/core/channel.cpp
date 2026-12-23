@@ -12,6 +12,7 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <unordered_set>
 #include <vector>
 #ifdef _WIN32
 #include <process.h>
@@ -274,9 +275,15 @@ static void worker_str(VM &vm, void *ud) {
     c.text = pyl_strvalue(vm, c.exc);
 }
 
-static void thread_body(std::string mod, std::string qual, std::string args_ser, std::vector<int> cids,
-                        std::string script_dir, ThreadImpl *ti) {
-    WorkerCtx c{&mod, &qual, &args_ser, &cids, &script_dir, VAL_NONE, nullptr, nullptr, nullptr, false};
+struct ThreadStart {
+    std::string mod, qual, args_ser, script_dir;
+    std::vector<int> cids;
+    ThreadImpl *ti;
+};
+
+static void run_task_on_vm(VM *vm, ThreadStart *a) {
+    WorkerCtx c{&a->mod, &a->qual, &a->args_ser, &a->cids, &a->script_dir, VAL_NONE, nullptr, nullptr, nullptr, false};
+    ThreadImpl *ti = a->ti;
     // 结果/异常文本落缓冲。🔴 须在 vm_destroy 之前调：c.text/c.result 指向子 VM 内对象
     auto store_text = [&]() {
         if (c.fixed) {
@@ -310,7 +317,6 @@ static void thread_body(std::string mod, std::string qual, std::string args_ser,
             ti->ok = false;
         }
     };
-    VM *vm = vm_create();
     if (!vm) {
         c.fixed = "vm_create failed";
         store_text();
@@ -328,11 +334,10 @@ static void thread_body(std::string mod, std::string qual, std::string args_ser,
             }
         }
         store_text();
-        vm_destroy(vm);
     }
     // 完成：登记结果 → 解绑写端（排空后 EOF 语义）→ 唤醒等待方 → 句柄已弃则自清
-    std::vector<void *> wakes;      // 唤醒句柄（pyl_aio_warm 返回）；出锁后逐个唤醒
-    wakes.reserve(cids.size() + 1); // 锁外预留：锁内 push_back 不再分配
+    std::vector<void *> wakes;        // 唤醒句柄（pyl_aio_warm 返回）；出锁后逐个唤醒
+    wakes.reserve(a->cids.size() + 1); // 锁外预留：锁内 push_back 不再分配
     {
         std::lock_guard<std::mutex> g(g_m);
         if (!ti->seized) {
@@ -340,27 +345,27 @@ static void thread_body(std::string mod, std::string qual, std::string args_ser,
             ti->done = true;
             wake_take(ti->wait_wakes, wakes);
             // 写端生命周期解绑：曾绑定且归零 → 排空存量后读者得 EOF
-            for (int cid : cids) { // nogc: 锁内纯 C++ 向量操作与原子引用计数，无 VM/GC
-                if (ChanImpl *c = chan_find(cid)) {
+            for (int cid : a->cids) { // nogc: 锁内纯 C++ 向量操作与原子引用计数，无 VM/GC
+                if (ChanImpl *ch = chan_find(cid)) {
                     bool notify_eof = false;
                     {
-                        std::lock_guard<std::mutex> cl(c->mu);
-                        if (c->writers > 0)
-                            c->writers--;
-                        if (c->writers == 0 && c->ever_bound) {
+                        std::lock_guard<std::mutex> cl(ch->mu);
+                        if (ch->writers > 0)
+                            ch->writers--;
+                        if (ch->writers == 0 && ch->ever_bound) {
                             notify_eof = true;
-                            if (c->q.empty())
-                                wake_take(c->wait_wakes, wakes);
+                            if (ch->q.empty())
+                                wake_take(ch->wait_wakes, wakes);
                         }
-                        c->seq.fetch_add(1, std::memory_order_release);
+                        ch->seq.fetch_add(1, std::memory_order_release);
                     }
                     if (notify_eof)
-                        c->cv_not_empty.notify_all();
-                    if (--c->refs <= 0) {
+                        ch->cv_not_empty.notify_all();
+                    if (--ch->refs <= 0) {
                         g_chans.erase(cid);
-                        c->dead = true;
-                        if (c->ops == 0)
-                            delete c;
+                        ch->dead = true;
+                        if (ch->ops == 0)
+                            delete ch;
                     }
                 }
             }
@@ -374,8 +379,17 @@ static void thread_body(std::string mod, std::string qual, std::string args_ser,
                     }
                 if (tid)
                     g_threads.erase(tid);
-                if (thread_joinable_impl(ti))
-                    thread_detach_impl(ti);
+#ifdef _WIN32
+                if (ti->th) {
+                    CloseHandle(ti->th);
+                    ti->th = nullptr;
+                }
+#else
+                if (ti->th_valid) {
+                    pthread_detach(ti->th);
+                    ti->th_valid = false;
+                }
+#endif
                 delete ti;
                 ti = nullptr;
             }
@@ -388,21 +402,241 @@ static void thread_body(std::string mod, std::string qual, std::string args_ser,
     } // nogc: 纯 OS 唤醒与原子释放，无 VM/GC
 }
 
-// 原生线程创建：返回错误码而非 std::thread 的异常终止；失败路径可回滚 writers/refs
-struct ThreadStart {
-    std::string mod, qual, args_ser, script_dir;
-    std::vector<int> cids;
-    ThreadImpl *ti;
-};
+static void thread_body(ThreadStart *a) {
+    VM *vm = vm_create();
+    run_task_on_vm(vm, a);
+    if (vm)
+        vm_destroy(vm);
+}
+
+// ---------------- Worker VM 池 ----------------
+struct PoolWorker {
+    std::mutex mu;
+    std::condition_variable cv;
+    ThreadStart *task = nullptr;
+    bool stop = false;
 #ifdef _WIN32
+    HANDLE th = nullptr;
+#else
+    pthread_t th{};
+    bool th_valid = false;
+#endif
+};
+
+static std::mutex g_pool_mu;
+static std::vector<PoolWorker *> g_pool_all;
+static std::vector<PoolWorker *> g_pool_idle;
+static bool g_pool_disabled = false;
+
+static bool pool_enabled() {
+    return !getenv("PYLUA_NO_VM_POOL") && !getenv("PYLUA_ALLOC_FAIL_NTH") && !getenv("PYLUA_ALLOC_FAIL_HARD");
+}
+
+static size_t pool_max_workers() {
+    unsigned hw = std::thread::hardware_concurrency();
+    if (hw < 4u)
+        hw = 4u;
+    if (hw > 16u)
+        hw = 16u;
+    return (size_t)hw;
+}
+
+static void snapshot_vm_baseline(VM &vm, std::unordered_set<std::string> &base_mods,
+                                 std::vector<std::string> &base_path) {
+    base_mods.clear();
+    base_path.clear();
+    Value exc = VAL_NONE;
+    (void)pyl_pcall_native(
+        vm,
+        [](VM &v, void *) {
+            pyl_run_threads_module(v);
+        },
+        nullptr, &exc);
+    if (vm.modules && vm.modules->entries) {
+        for (uint32_t i = vm.modules->head; i < vm.modules->esize; i++) {
+            Entry &e = vm.modules->entries[i];
+            if (e.k != VAL_UNDEF && v_is_ptr(e.k) && v_ptr(e.k)->tt == T_STR) {
+                Str *ks = (Str *)v_ptr(e.k);
+                base_mods.emplace(ks->data, ks->len);
+            }
+        }
+    }
+    Value sv;
+    if (vm.modules && dict_get_str(vm, ::pyl::root_arg(vm, vm.modules), pyl_str_c(vm, "sys"), &sv) &&
+        v_is_ptr(sv) && v_ptr(sv)->tt == T_MODULE) {
+        Value pv;
+        Module *sm = (Module *)v_ptr(sv);
+        if (sm->globals && dict_get_str(vm, ::pyl::root_arg(vm, sm->globals), pyl_str_c(vm, "path"), &pv) &&
+            v_is_ptr(pv) && v_ptr(pv)->tt == T_LIST) {
+            List *pl = (List *)v_ptr(pv);
+            for (uint32_t i = 0; i < pl->size; i++) {
+                Value item = pl->items[i];
+                if (v_is_ptr(item) && v_ptr(item)->tt == T_STR) {
+                    Str *ps = (Str *)v_ptr(item);
+                    base_path.emplace_back(ps->data, ps->len);
+                }
+            }
+        }
+    }
+}
+
+static void reset_vm_for_pool(VM *&vm, const std::unordered_set<std::string> &base_mods,
+                              const std::vector<std::string> &base_path) {
+    if (!vm)
+        return;
+    if (vm->gc.oom_pending || vm->exit_requested || vm->shutdown_state != VMS_RUNNING) {
+        vm_destroy(vm);
+        vm = nullptr;
+        return;
+    }
+    vm->err = VAL_NONE;
+    vm->err_pending = 0;
+    vm->last_exc = VAL_NONE;
+    vm->co = &vm->main_co;
+    vm->main_co.vs.top = 0;
+    vm->gc.user_pause = 0;
+    free(vm->script_dir);
+    vm->script_dir = nullptr;
+
+    Value exc = VAL_NONE;
+    struct ResetCtx {
+        const std::unordered_set<std::string> *base_mods;
+        const std::vector<std::string> *base_path;
+    } rctx{&base_mods, &base_path};
+    if (pyl_pcall_native(
+            *vm,
+            [](VM &v, void *ud) {
+                ResetCtx *rc = (ResetCtx *)ud;
+                if (v.modules && v.modules->entries) {
+                    std::vector<std::string> drop;
+                    for (uint32_t i = v.modules->head; i < v.modules->esize; i++) {
+                        Entry &e = v.modules->entries[i];
+                        if (e.k != VAL_UNDEF && v_is_ptr(e.k) && v_ptr(e.k)->tt == T_STR) {
+                            Str *ks = (Str *)v_ptr(e.k);
+                            std::string name(ks->data, ks->len);
+                            if (rc->base_mods->find(name) == rc->base_mods->end())
+                                drop.push_back(std::move(name));
+                        }
+                    }
+                    for (const std::string &name : drop) {
+                        Str *ks = pyl_str_new(v, name.data(), (uint32_t)name.size(), true);
+                        Root<Value> pk(v, v_ptrv(ks));
+                        (void)dict_del(v, ::pyl::root_arg(v, v.modules), pk.get());
+                    }
+                }
+                if (v.builtins) {
+                    Str *srk = pyl_str_c(v, "__ser_reg");
+                    Root<Value> psrk(v, v_ptrv(srk));
+                    (void)dict_del(v, ::pyl::root_arg(v, v.builtins), psrk.get());
+                }
+                Value sv;
+                if (v.modules && dict_get_str(v, ::pyl::root_arg(v, v.modules), pyl_str_c(v, "sys"), &sv) &&
+                    v_is_ptr(sv) && v_ptr(sv)->tt == T_MODULE) {
+                    Value pv;
+                    Module *sm = (Module *)v_ptr(sv);
+                    if (sm->globals && dict_get_str(v, ::pyl::root_arg(v, sm->globals), pyl_str_c(v, "path"), &pv) &&
+                        v_is_ptr(pv) && v_ptr(pv)->tt == T_LIST) {
+                        Root<List> pl(v, (List *)v_ptr(pv));
+                        {
+                            NoGCGuard ng(v);
+                            pl.raw(ng)->size = 0;
+                        }
+                        for (const std::string &p : *rc->base_path) {
+                            Str *ps = pyl_str_new(v, p.data(), (uint32_t)p.size(), false);
+                            list_push(v, pl, v_ptrv(ps));
+                        }
+                    }
+                }
+                if (v.gc.heap) {
+                    if (v.gc.heap->old_bytes() > 8u * 1024u * 1024u)
+                        gc_full(v);
+                    else if (v.gc.heap->young_used() > 256u * 1024u)
+                        gc_minor(v);
+                }
+            },
+            &rctx, &exc) != 0) {
+        vm_destroy(vm);
+        vm = nullptr;
+    }
+}
+
+static void pool_worker_loop(PoolWorker *w) {
+    VM *vm = vm_create();
+    std::unordered_set<std::string> base_mods;
+    std::vector<std::string> base_path;
+    if (vm)
+        snapshot_vm_baseline(*vm, base_mods, base_path);
+    for (;;) {
+        ThreadStart *a = nullptr;
+        {
+            std::lock_guard<std::mutex> wl(w->mu);
+            a = w->task;
+            w->task = nullptr;
+        }
+        if (a) {
+            if (!vm) {
+                vm = vm_create();
+                if (vm)
+                    snapshot_vm_baseline(*vm, base_mods, base_path);
+            }
+            run_task_on_vm(vm, a);
+            delete a;
+            a = nullptr;
+            reset_vm_for_pool(vm, base_mods, base_path);
+        }
+        {
+            std::lock_guard<std::mutex> pg(g_pool_mu);
+            if (g_pool_disabled)
+                break;
+            g_pool_idle.push_back(w);
+        }
+        std::unique_lock<std::mutex> wl(w->mu);
+        w->cv.wait(wl, [&]() { return w->task != nullptr || w->stop; });
+        if (w->stop && !w->task)
+            break;
+    }
+    if (vm)
+        vm_destroy(vm);
+}
+
+#ifdef _WIN32
+static unsigned __stdcall pool_worker_entry(void *p) {
+    pool_worker_loop((PoolWorker *)p);
+    return 0;
+}
 static unsigned __stdcall thread_entry(void *p) {
     ThreadStart *a = (ThreadStart *)p;
-    thread_body(std::move(a->mod), std::move(a->qual), std::move(a->args_ser), std::move(a->cids),
-                std::move(a->script_dir), a->ti);
+    thread_body(a);
     delete a;
     return 0;
 }
 static bool thread_create(ThreadImpl *ti, ThreadStart *a) {
+    if (!ti->daemon && pool_enabled()) {
+        std::lock_guard<std::mutex> pg(g_pool_mu);
+        if (!g_pool_disabled) {
+            if (!g_pool_idle.empty()) {
+                PoolWorker *w = g_pool_idle.back();
+                g_pool_idle.pop_back();
+                {
+                    std::lock_guard<std::mutex> wl(w->mu);
+                    w->task = a;
+                }
+                w->cv.notify_one();
+                return true;
+            }
+            if (g_pool_all.size() < pool_max_workers()) {
+                PoolWorker *w = new PoolWorker();
+                w->task = a;
+                uintptr_t h = _beginthreadex(nullptr, 0, pool_worker_entry, w, 0, nullptr);
+                if (h) {
+                    w->th = (HANDLE)h;
+                    g_pool_all.push_back(w);
+                    return true;
+                }
+                delete w;
+            }
+        }
+    }
     uintptr_t h = _beginthreadex(nullptr, 0, thread_entry, a, 0, nullptr);
     if (!h) {
         delete a;
@@ -426,14 +660,42 @@ static void thread_join_impl(ThreadImpl *t) {
     }
 }
 #else
+static void *pool_worker_entry(void *p) {
+    pool_worker_loop((PoolWorker *)p);
+    return nullptr;
+}
 static void *thread_entry(void *p) {
     ThreadStart *a = (ThreadStart *)p;
-    thread_body(std::move(a->mod), std::move(a->qual), std::move(a->args_ser), std::move(a->cids),
-                std::move(a->script_dir), a->ti);
+    thread_body(a);
     delete a;
     return nullptr;
 }
 static bool thread_create(ThreadImpl *ti, ThreadStart *a) {
+    if (!ti->daemon && pool_enabled()) {
+        std::lock_guard<std::mutex> pg(g_pool_mu);
+        if (!g_pool_disabled) {
+            if (!g_pool_idle.empty()) {
+                PoolWorker *w = g_pool_idle.back();
+                g_pool_idle.pop_back();
+                {
+                    std::lock_guard<std::mutex> wl(w->mu);
+                    w->task = a;
+                }
+                w->cv.notify_one();
+                return true;
+            }
+            if (g_pool_all.size() < pool_max_workers()) {
+                PoolWorker *w = new PoolWorker();
+                w->task = a;
+                if (pthread_create(&w->th, nullptr, pool_worker_entry, w) == 0) {
+                    w->th_valid = true;
+                    g_pool_all.push_back(w);
+                    return true;
+                }
+                delete w;
+            }
+        }
+    }
     if (pthread_create(&ti->th, nullptr, thread_entry, a) != 0) {
         delete a;
         return false;
@@ -1237,8 +1499,44 @@ void pyl_threads_shutdown(bool join_all) {
     }
     for (ChanImpl *c : cs)
         chan_release(c); // 释放 shutdown 钉住；仍被等待方引用时由最后一次释放回收
-    if (join_all && !any_detached)
+    if (join_all) {
+        std::vector<PoolWorker *> pw;
+        {
+            std::lock_guard<std::mutex> pg(g_pool_mu);
+            g_pool_disabled = true;
+            pw.swap(g_pool_all);
+            g_pool_idle.clear();
+        }
+        for (PoolWorker *w : pw) {
+            {
+                std::lock_guard<std::mutex> wl(w->mu);
+                w->stop = true;
+            }
+            w->cv.notify_one();
+        }
+        for (PoolWorker *w : pw) {
+#ifdef _WIN32
+            if (w->th) {
+                WaitForSingleObject(w->th, INFINITE);
+                CloseHandle(w->th);
+                w->th = nullptr;
+            }
+#else
+            if (w->th_valid) {
+                pthread_join(w->th, nullptr);
+                w->th_valid = false;
+            }
+#endif
+            delete w;
+        }
+    }
+    if (join_all && !any_detached) {
+        {
+            std::lock_guard<std::mutex> pg(g_pool_mu);
+            g_pool_disabled = false;
+        }
         pyl_thread_shared_clear_shutdown();
+    }
 }
 
 // natives 注入 threads 模块（模块由 prelude THREADS_SRC 建立；PYLUA_NO_PRELUDE 时跳过）

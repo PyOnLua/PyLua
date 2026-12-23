@@ -592,17 +592,10 @@ static Value str_getitem_index(VM &vm, Str *s, int64_t idx) {
     }
     if (s->h.marked & GC_ASCII)
         return v_ptrv(pyl_str_new(vm, s->data + idx, 1, false));
-    const char *p = s->data, *e = s->data + s->len;
-    int64_t i = 0;
-    while (p < e) {
-        uint32_t adv;
-        utf8_decode(p, e, &adv);
-        if (i == idx)
-            return v_ptrv(pyl_str_new(vm, p, adv, false));
-        p += adv;
-        i++;
-    }
-    pyl_error(vm, EXC_INDEX, "string index out of range");
+    uint32_t b0 = pyl_str_cp_to_byte_vm(vm, s, (uint32_t)idx);
+    uint32_t adv = 1;
+    utf8_decode(s->data + b0, s->data + s->len, &adv);
+    return v_ptrv(pyl_str_new(vm, s->data + b0, adv, false));
 }
 
 // 精确 int 索引：仅精确内建序列 + 精确 int（int48/bool/Int64），命中即完成或抛出原错误。
@@ -1564,22 +1557,9 @@ static Value slice_container(VM &vm, Value obj, Slice *sl) {
             }
             if (cplen == s->len) // 纯 ASCII：字节 == 码点，直达
                 return sub(s->data + (size_t)lo, (uint32_t)(hi - lo));
-            const char *p = s->data, *e = s->data + s->len;
-            uint32_t cp = 0;
-            while (cp < (uint32_t)lo && p < e) {
-                uint32_t adv;
-                utf8_decode(p, e, &adv);
-                p += adv;
-                cp++;
-            }
-            const char *b0 = p;
-            while (cp < (uint32_t)hi && p < e) {
-                uint32_t adv;
-                utf8_decode(p, e, &adv);
-                p += adv;
-                cp++;
-            }
-            return sub(b0, (uint32_t)(p - b0));
+            uint32_t b0 = pyl_str_cp_to_byte_vm(vm, s, (uint32_t)lo);
+            uint32_t b1 = pyl_str_cp_to_byte_vm(vm, s, (uint32_t)hi);
+            return sub(s->data + b0, b1 >= b0 ? (b1 - b0) : 0u);
         }
         // 步长切片：按定位方式分三路（纯 ASCII 直取 / 侧表查表 / 通用偏移表），结果都用 cp_copy 内联写
         if (s->h.marked & GC_ASCII) { // 纯 ASCII：码点下标==字节偏移，逐位置取单字节，免偏移表

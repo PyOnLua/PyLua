@@ -315,10 +315,11 @@ inline constexpr uint8_t STR_DBG_NO_CP_SLOT = 0x80u;
 #endif
 // str 码点位置侧表条目（_enable_side_table 显式启用；per-VM 开放寻址表，非 GC 根）
 struct StrPosEnt {
-    Str *s;         // 键：建表时 pin_forever 固定地址（可搬 Str 不再默认稳定）
-    uint64_t uid;   // 建表时的 gc_obj_uid；APICHECK/地址复用防御
-    uint32_t cplen; // 码点数 == len(s)
-    uint32_t *offs; // cplen+1 个字节偏移；offs[0]==0，offs[cplen]==s->len
+    Str *s;          // 键：建表时 pin_forever 固定地址（可搬 Str 不再默认稳定）
+    uint64_t uid;    // 建表时的 gc_obj_uid；APICHECK/地址复用防御
+    uint32_t cplen;  // 码点数 == len(s)
+    uint32_t stride; // 1=全量偏移（_enable_side_table）；32=自动惰性步进检查点索引
+    uint32_t *offs;  // stride==1 时 cplen+1 个；stride>1 时 ceil(cplen/stride)+1 个字节偏移
 };
 // 字节串：Str 同型布局（无 NUL 终止）。
 struct Bytes {
@@ -2048,12 +2049,15 @@ Str *pyl_str_fmt(VM &vm, const char *fmt, ...) __attribute__((format(printf, 2, 
 uint32_t pyl_str_cp_to_byte(Str *s, uint32_t cps);
 // str 码点位置侧表（_enable_side_table 显式 opt-in；非 ASCII 且 len >= 64 才建表）
 constexpr uint32_t STR_POS_MIN_BYTES = 64;
+constexpr uint32_t STR_POS_AUTO_STRIDE = 32;
+constexpr uint32_t STR_POS_AUTO_MIN_BYTES = 128;
 bool pyl_str_pos_enable(VM &vm, Str *s);                      // 幂等；失败抛 MemoryError 不置位
 void pyl_str_pos_erase(VM &vm, Str *s);                       // 死亡删除；不分配、不抛错
 void pyl_str_pos_clear(VM &vm);                               // vm_destroy 整体清空
-const uint32_t *pyl_str_pos_offsets(VM &vm, Str *s);          // 未启用/未找到返回 nullptr
+const uint32_t *pyl_str_pos_offsets(VM &vm, Str *s);          // 仅返回 stride==1 全量偏移表；未启用/未找到返回 nullptr
 uint32_t pyl_str_cplen_vm(VM &vm, Str *s);                    // 热路径码点计数：ASCII=len，否则尾部码点槽（0 则慢路径算好写回）
-uint32_t pyl_str_cp_to_byte_vm(VM &vm, Str *s, uint32_t cps); // 码点→字节偏移：启用侧表 O(1)，否则回退
+uint32_t pyl_str_cp_to_byte_vm(VM &vm, Str *s, uint32_t cps); // 码点→字节偏移：全量表 O(1) / 自动步进检查点 O(1)+局部扫
+uint32_t pyl_str_byte_to_cp_vm(VM &vm, Str *s, uint32_t byte_off); // 字节偏移→码点下标：二分检查点+局部扫
 void pyl_str_pos_check(VM &vm);                               // APICHECK 不变式校验（release 空操作）
 void reg_method(VM &vm, PrimKind k, const char *name, NativeFn fn);        // 方法表登记（methods.cpp）
 // 建.Native 并登记进任意 Dict（builtins/模块 globals/类字典…）

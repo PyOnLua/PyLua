@@ -1,6 +1,7 @@
 // obj_primitives.cpp — 数值、UTF-8、str 码点侧表与 bytes/bytearray
 
 #include "object_internal.h"
+#include <algorithm>
 
 namespace pyl {
 
@@ -138,7 +139,14 @@ static inline uint64_t str_pos_hash(const Str *s) {
     h ^= h >> 29;
     return h;
 }
-static inline size_t str_pos_offs_bytes(uint32_t cplen) { return ((size_t)cplen + 1) * sizeof(uint32_t); }
+static inline uint32_t str_pos_offs_count(uint32_t cplen, uint32_t stride) {
+    if (stride <= 1)
+        return cplen + 1;
+    return (cplen + stride - 1u) / stride + 1u;
+}
+static inline size_t str_pos_offs_bytes(uint32_t cplen, uint32_t stride) {
+    return (size_t)str_pos_offs_count(cplen, stride) * sizeof(uint32_t);
+}
 static StrPosEnt *str_pos_slot(VM &vm, Str *s, bool *found) {
     *found = false;
     if (!vm.str_pos || !vm.str_pos_cap)
@@ -206,17 +214,17 @@ static bool str_pos_make_room(VM &vm, uint32_t add) {
         return false;
     return str_pos_rehash_to(vm, ncap);
 }
-static bool str_pos_insert(VM &vm, Str *s, uint64_t uid, uint32_t cplen, uint32_t *offs) {
+static bool str_pos_insert(VM &vm, Str *s, uint64_t uid, uint32_t cplen, uint32_t stride, uint32_t *offs) {
     bool found = false;
     StrPosEnt *e = str_pos_slot(vm, s, &found);
     if (!e) {
-        gc_block_free(vm, offs, str_pos_offs_bytes(cplen));
+        gc_block_free(vm, offs, str_pos_offs_bytes(cplen, stride));
         return false;
     }
     if (found) {
-        // 同地址旧条目（理论上死亡时已删；防御地址复用残留）：释放旧 offs 后替换
+        // 同地址旧条目（升级 stride 32->1 或地址复用残留）：释放旧 offs 后替换
         if (e->offs) {
-            const size_t oldb = str_pos_offs_bytes(e->cplen);
+            const size_t oldb = str_pos_offs_bytes(e->cplen, e->stride);
             gc_payload_sub(vm, oldb);
             if (vm.str_pos_bytes >= oldb)
                 vm.str_pos_bytes -= oldb;
@@ -226,6 +234,7 @@ static bool str_pos_insert(VM &vm, Str *s, uint64_t uid, uint32_t cplen, uint32_
         }
         e->uid = uid;
         e->cplen = cplen;
+        e->stride = stride;
         e->offs = offs;
         return true;
     }
@@ -234,6 +243,7 @@ static bool str_pos_insert(VM &vm, Str *s, uint64_t uid, uint32_t cplen, uint32_
     e->s = s;
     e->uid = uid;
     e->cplen = cplen;
+    e->stride = stride;
     e->offs = offs;
     vm.str_pos_n++;
     return true;
@@ -242,8 +252,12 @@ static bool str_pos_insert(VM &vm, Str *s, uint64_t uid, uint32_t cplen, uint32_
 bool pyl_str_pos_enable(VM &vm, Str *s) {
     if (!s)
         return false;
-    if (s->h.marked & GC_STR_SIDE)
-        return true; // 幂等
+    if (s->h.marked & GC_STR_SIDE) {
+        bool found = false;
+        StrPosEnt *existing = str_pos_slot(vm, s, &found);
+        if (found && existing && existing->stride == 1)
+            return true; // 幂等：已有全量表
+    }
     if (s->h.marked & GC_ASCII)
         return false;
     if (s->len < STR_POS_MIN_BYTES)
@@ -253,7 +267,7 @@ bool pyl_str_pos_enable(VM &vm, Str *s) {
 
     // 码点数取自尾部槽（顺带把槽算好）；条目里的 cplen 保留，APICHECK 校验两者一致
     const uint32_t cplen = pyl_str_cplen_vm(vm, s);
-    const size_t bytes = str_pos_offs_bytes(cplen);
+    const size_t bytes = str_pos_offs_bytes(cplen, 1);
     if (bytes / sizeof(uint32_t) != (size_t)cplen + 1) {
         vm.gc.oom_pending = 1;
         pyl_throw_oom(vm, bytes);
@@ -277,7 +291,7 @@ bool pyl_str_pos_enable(VM &vm, Str *s) {
         p += adv;
     }
     offs[cplen] = s->len;
-    if (!str_pos_insert(vm, s, uid, cplen, offs)) {
+    if (!str_pos_insert(vm, s, uid, cplen, 1, offs)) {
         vm.gc.oom_pending = 1;
         pyl_throw_oom(vm, bytes); // insert 内部已释放 offs；不置位
     }
@@ -298,7 +312,7 @@ void pyl_str_pos_erase(VM &vm, Str *s) {
     if (!found || !e)
         return;
     if (e->offs) {
-        const size_t bytes = str_pos_offs_bytes(e->cplen);
+        const size_t bytes = str_pos_offs_bytes(e->cplen, e->stride);
         gc_payload_sub(vm, bytes);
         if (vm.str_pos_bytes >= bytes)
             vm.str_pos_bytes -= bytes;
@@ -310,6 +324,7 @@ void pyl_str_pos_erase(VM &vm, Str *s) {
     e->s = (Str *)STR_POS_TOMB;
     e->uid = 0;
     e->cplen = 0;
+    e->stride = 0;
     if (vm.str_pos_n)
         vm.str_pos_n--;
     vm.str_pos_tomb++;
@@ -322,7 +337,7 @@ void pyl_str_pos_clear(VM &vm) {
             if (!e.s || (uintptr_t)e.s == STR_POS_TOMB)
                 continue;
             if (e.offs) {
-                const size_t bytes = str_pos_offs_bytes(e.cplen);
+                const size_t bytes = str_pos_offs_bytes(e.cplen, e.stride);
                 gc_payload_sub(vm, bytes);
                 gc_block_free(vm, e.offs, bytes);
                 e.offs = nullptr;
@@ -342,7 +357,7 @@ const uint32_t *pyl_str_pos_offsets(VM &vm, Str *s) {
         return nullptr;
     bool found = false;
     StrPosEnt *e = str_pos_slot(vm, s, &found);
-    return (found && e) ? e->offs : nullptr;
+    return (found && e && e->stride == 1) ? e->offs : nullptr;
 }
 
 uint32_t pyl_str_cplen_vm(VM &vm, Str *s) {
@@ -363,14 +378,113 @@ uint32_t pyl_str_cplen_vm(VM &vm, Str *s) {
     return str_cplen_slow(s); // 防御回退：分配点漏了槽（has_cp_slot 的注释）
 }
 
-uint32_t pyl_str_cp_to_byte_vm(VM &vm, Str *s, uint32_t cps) {
+// 自动惰性步进检查点索引（stride = 32）：长非 ASCII 串首次随机定位/切片/搜索时建表，
+// 仅记录每 32 个码点的字节偏移（内存约占 3–4%），失败静默回退线性扫描（不抛错）。
+static StrPosEnt *str_pos_ensure_stride(VM &vm, Str *s) {
+    if (!s || (s->h.marked & GC_ASCII))
+        return nullptr;
     if (s->h.marked & GC_STR_SIDE) {
         bool found = false;
         StrPosEnt *e = str_pos_slot(vm, s, &found);
-        if (found && e && e->offs)
-            return cps < e->cplen ? e->offs[cps] : s->len;
+        return (found && e && e->offs) ? e : nullptr;
+    }
+    if (s->len < STR_POS_AUTO_MIN_BYTES)
+        return nullptr;
+    const uint32_t cplen = pyl_str_cplen_vm(vm, s);
+    if (cplen == s->len)
+        return nullptr;
+    uint64_t uid = 0;
+    try {
+        uid = gc_obj_uid(vm, (GCObject *)s);
+    } catch (...) {
+        return nullptr;
+    }
+    if (!str_pos_make_room(vm, 1))
+        return nullptr;
+    const uint32_t n = str_pos_offs_count(cplen, STR_POS_AUTO_STRIDE);
+    const size_t bytes = (size_t)n * sizeof(uint32_t);
+    uint32_t *offs = (uint32_t *)gc_block_alloc(vm, bytes);
+    if (!offs)
+        return nullptr;
+    const char *p = s->data;
+    const char *end = s->data + s->len;
+    for (uint32_t cp = 0; cp < cplen; cp++) {
+        if ((cp & (STR_POS_AUTO_STRIDE - 1u)) == 0)
+            offs[cp >> 5] = (uint32_t)(p - s->data);
+        uint32_t adv;
+        utf8_decode(p, end, &adv);
+        p += adv;
+    }
+    offs[n - 1] = s->len;
+    if (!str_pos_insert(vm, s, uid, cplen, STR_POS_AUTO_STRIDE, offs))
+        return nullptr;
+    s->h.marked |= GC_STR_SIDE;
+    if (vm.gc.heap)
+        vm.gc.heap->pin_forever((GCObject *)s);
+    gc_payload_add(vm, bytes);
+    vm.str_pos_bytes += bytes;
+    bool found = false;
+    StrPosEnt *e = str_pos_slot(vm, s, &found);
+    return (found && e) ? e : nullptr;
+}
+
+uint32_t pyl_str_cp_to_byte_vm(VM &vm, Str *s, uint32_t cps) {
+    if (s->h.marked & GC_ASCII)
+        return cps < s->len ? cps : s->len;
+    if (StrPosEnt *e = str_pos_ensure_stride(vm, s)) {
+        if (cps >= e->cplen)
+            return s->len;
+        if (e->stride <= 1)
+            return e->offs[cps];
+        uint32_t bo = e->offs[cps >> 5];
+        uint32_t rem = cps & (STR_POS_AUTO_STRIDE - 1u);
+        const char *p = s->data + bo;
+        const char *end = s->data + s->len;
+        while (rem > 0 && p < end) {
+            uint32_t adv;
+            utf8_decode(p, end, &adv);
+            p += adv;
+            rem--;
+        }
+        return (uint32_t)(p - s->data);
     }
     return pyl_str_cp_to_byte(s, cps);
+}
+
+uint32_t pyl_str_byte_to_cp_vm(VM &vm, Str *s, uint32_t byte_off) {
+    if (byte_off > s->len)
+        byte_off = s->len;
+    if (s->h.marked & GC_ASCII)
+        return byte_off;
+    if (StrPosEnt *e = str_pos_ensure_stride(vm, s)) {
+        if (byte_off == s->len)
+            return e->cplen;
+        if (e->stride <= 1)
+            return (uint32_t)(std::lower_bound(e->offs, e->offs + e->cplen + 1, byte_off) - e->offs);
+        const uint32_t n = str_pos_offs_count(e->cplen, e->stride);
+        const uint32_t *it = std::upper_bound(e->offs, e->offs + n, byte_off);
+        const uint32_t blk = (it > e->offs) ? (uint32_t)(it - e->offs - 1) : 0u;
+        uint32_t cp = blk << 5;
+        const char *p = s->data + e->offs[blk];
+        const char *target = s->data + byte_off;
+        const char *end = s->data + s->len;
+        while (p < target && p < end) {
+            uint32_t adv;
+            utf8_decode(p, end, &adv);
+            p += adv;
+            cp++;
+        }
+        return cp;
+    }
+    uint32_t cp = 0;
+    const char *p = s->data, *target = s->data + byte_off, *end = s->data + s->len;
+    while (p < target && p < end) {
+        uint32_t adv;
+        utf8_decode(p, end, &adv);
+        p += adv;
+        cp++;
+    }
+    return cp;
 }
 
 void pyl_str_pos_check(VM &vm) {
@@ -440,21 +554,32 @@ void pyl_str_pos_check(VM &vm) {
             fail("entry uid mismatch", s);
         if (e.cplen != str_cplen_slow(s))
             fail("entry cplen mismatch", s);
+        if (e.stride != 1 && e.stride != STR_POS_AUTO_STRIDE)
+            fail("invalid stride", s);
+        const uint32_t n = str_pos_offs_count(e.cplen, e.stride);
         if (e.offs[0] != 0)
             fail("offs[0] != 0", s);
-        if (e.offs[e.cplen] != s->len)
-            fail("offs[cplen] != len", s);
+        if (e.offs[n - 1] != s->len)
+            fail("offs[end] != len", s);
         const char *p = s->data, *end = s->data + s->len;
         for (uint32_t k = 0; k < e.cplen; k++) {
-            uint32_t adv;
-            utf8_decode(p, end, &adv);
-            if (e.offs[k] != (uint32_t)(p - s->data) || e.offs[k + 1] <= e.offs[k] || e.offs[k + 1] - e.offs[k] != adv)
-                fail("offs invalid / not boundary", s);
-            p += adv;
+            if (e.stride == 1) {
+                uint32_t adv;
+                utf8_decode(p, end, &adv);
+                if (e.offs[k] != (uint32_t)(p - s->data) || e.offs[k + 1] <= e.offs[k] || e.offs[k + 1] - e.offs[k] != adv)
+                    fail("offs invalid / not boundary", s);
+                p += adv;
+            } else {
+                if ((k & (STR_POS_AUTO_STRIDE - 1u)) == 0 && e.offs[k >> 5] != (uint32_t)(p - s->data))
+                    fail("stride offs invalid / not boundary", s);
+                uint32_t adv;
+                utf8_decode(p, end, &adv);
+                p += adv;
+            }
         }
         if (p != end)
             fail("offs did not cover data", s);
-        bytes += str_pos_offs_bytes(e.cplen);
+        bytes += str_pos_offs_bytes(e.cplen, e.stride);
     }
     if (live != vm.str_pos_n)
         fail("n mismatch", nullptr);

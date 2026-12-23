@@ -780,8 +780,10 @@ static void find_window(Str* s, VM& vm, uint32_t args_base, int nargs, const cha
     *bs = offs[(uint32_t)stc];
     *be = (*en >= *st) ? offs[(uint32_t)enc] : *bs;
   } else {
-    *bs = sf_cp_to_byte(s, 0, *st);
-    *be = sf_cp_to_byte(s, *bs, *en - *st);
+    int64_t stc = *st > cplen ? cplen : *st;
+    int64_t enc = *en > cplen ? cplen : *en;
+    *bs = pyl_str_cp_to_byte_vm(vm, s, (uint32_t)stc);
+    *be = (*en >= *st) ? pyl_str_cp_to_byte_vm(vm, s, (uint32_t)enc) : *bs;
   }
 }
 // startswith/endswith：接受 str 或 tuple（任一命中即真）
@@ -1165,7 +1167,7 @@ static int64_t str_find_impl(VM& vm, Str* s, Str* sub, int64_t st, int64_t en, u
       return (int64_t)(std::lower_bound(offs, offs + cplen + 1, target) - offs);
     }
   }
-  return st + sf_count_cp(s->data + bs, s->data + bs + r);
+  return (int64_t)pyl_str_byte_to_cp_vm(vm, s, bs + (uint32_t)r);
 }
 static Value m_str_find(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
   MNEED(1, "find");
