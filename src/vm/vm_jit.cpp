@@ -20,10 +20,18 @@
 
 namespace pyl {
 extern "C" int pyl_jit_backedge_due(VM *vm);
+
+#if defined(__x86_64__) || defined(_M_X64)
 namespace {
 
 // ---- 寄存器编号（Windows x64 / System V 通用编码） ----
 enum Reg : int { RAX = 0, RCX = 1, RDX = 2, RBX = 3, RSP = 4, RBP = 5, RSI = 6, RDI = 7, R8 = 8, R9 = 9, R10 = 10, R11 = 11, R12 = 12, R13 = 13, R14 = 14, R15 = 15 };
+
+#ifdef _WIN32
+constexpr int ARG0_REG = RCX;
+#else
+constexpr int ARG0_REG = RDI;
+#endif
 
 // 条件码（与 x86 0x0F 8x / 0F 9x 一致）
 enum Cond : int { CC_O = 0, CC_NO = 1, CC_B = 2, CC_AE = 3, CC_E = 4, CC_NE = 5, CC_BE = 6, CC_A = 7, CC_S = 8, CC_NS = 9, CC_L = 12, CC_GE = 13, CC_LE = 14, CC_G = 15 };
@@ -204,6 +212,11 @@ struct X64 {
         u8(0xD3);
         modrm(3, 4, reg);
     }
+    void shr_cl(int reg) {
+        rex(1, 0, 0, reg >> 3);
+        u8(0xD3);
+        modrm(3, 5, reg);
+    }
     void sar_cl(int reg) {
         rex(1, 0, 0, reg >> 3);
         u8(0xD3);
@@ -322,19 +335,26 @@ bool jit_debug() {
     return v != 0;
 }
 
-uint8_t *alloc_exec(size_t sz) {
+uint8_t *alloc_exec_rw(size_t sz) {
 #ifdef _WIN32
-    void *p = VirtualAlloc(nullptr, sz, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
+    void *p = VirtualAlloc(nullptr, sz, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
     return (uint8_t *)p;
 #else
     void *p = mmap(nullptr, sz, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    if (p == MAP_FAILED)
-        return nullptr;
-    if (mprotect(p, sz, PROT_READ | PROT_EXEC) != 0) {
-        munmap(p, sz);
-        return nullptr;
-    }
-    return (uint8_t *)p;
+    return (p == MAP_FAILED) ? nullptr : (uint8_t *)p;
+#endif
+}
+bool finalize_exec_rx(uint8_t *p, size_t sz) {
+    if (!p)
+        return false;
+#ifdef _WIN32
+    DWORD old = 0;
+    if (!VirtualProtect(p, sz, PAGE_EXECUTE_READ, &old))
+        return false;
+    FlushInstructionCache(GetCurrentProcess(), p, sz);
+    return true;
+#else
+    return mprotect(p, sz, PROT_READ | PROT_EXEC) == 0;
 #endif
 }
 void free_exec(uint8_t *p, size_t sz) {
@@ -495,8 +515,7 @@ struct JitCompiler {
         a.jcc_label(CC_E, l_single);
         a.cmp_ri32(RDX, 0x7FF9);
         a.jcc_label(CC_B, l_dbl); // tag < 0x7FF9：double（含 0..0x7FF8）
-        a.jcc_label(CC_AE, l_high);
-        emit_return_pc(bail_pc);
+        a.jmp_label(l_high);
         // l_high: tag >= 0x7FF9：>=0x8000 为负 double，其余（HANDLE/PTR/MISC）不支持
         a.bind_label(l_high);
         a.cmp_ri32(RDX, 0x8000);
@@ -642,8 +661,14 @@ struct JitCompiler {
         a.jcc_label(CC_NE, l_ok);
         a.mov_ri32(R15, 64);
         a.mov_ri64(RAX, (uint64_t)(uintptr_t)&pyl_jit_backedge_due);
-        a.mov_rr(RCX, RBX);
+#ifndef _WIN32
+        a.store64_rsp(32, RSI);
+#endif
+        a.mov_rr(ARG0_REG, RBX);
         a.call_rax();
+#ifndef _WIN32
+        a.load64_rsp(RSI, 32);
+#endif
         a.test_rr(RAX, RAX);
         emit_return_if(CC_NE, H);
         a.bind_label(l_ok);
@@ -702,8 +727,13 @@ struct JitCompiler {
             emit_return_if(CC_L, pc);
             a.cmp_ri32(RCX, 48);
             emit_return_if(CC_GE, pc);
+            a.mov_rr(RDX, RAX);
             a.shl_cl(RAX);
             emit_fits48(RAX, pc);
+            a.mov_rr(R10, RAX);
+            a.shr_cl(R10);
+            a.alu_rr(0x39, R10, RDX);
+            emit_return_if(CC_NE, pc);
             emit_store_int((int)dst, RAX);
             break;
         case OP_SHR:
@@ -1175,7 +1205,7 @@ struct JitCompiler {
                 return nullptr;
             exit_target = (uint32_t)t;
         } else {
-            if (h1op != OP_JMPF)
+            if (h1op != OP_JMPF || i_a(h1) != i_c(hi))
                 return nullptr;
             int64_t t = (int64_t)H + 1 + 1 + i_sbx(h1);
             if (t >= (int64_t)H && t <= (int64_t)B)
@@ -1374,8 +1404,8 @@ struct JitCompiler {
         a.push(R13);
         a.push(R14);
         a.push(R15);
-        a.sub_rsp(56);
-        a.mov_rr(RDX, RCX); // ctx（临时）
+        a.sub_rsp(72);
+        a.mov_rr(RDX, ARG0_REG); // ctx（临时）
         a.load64(RAX, RDX, (int32_t)offsetof(JitCtx, vm));
         a.store64_rsp(32, RAX);
         a.load64(RAX, RDX, (int32_t)offsetof(JitCtx, breaker));
@@ -1407,9 +1437,17 @@ struct JitCompiler {
             a.cmp_m8_imm(R9, 0, 0);
             emit_return_if(CC_NE, H);
             a.store64_rsp(48, R11); // helper 可能改写 caller-saved R11（第 8 个缓存寄存器）
-            a.load64_rsp(RCX, 32);
+#ifndef _WIN32
+            a.store64_rsp(56, RSI);
+            a.store64_rsp(64, RDI);
+#endif
+            a.load64_rsp(ARG0_REG, 32);
             a.mov_ri64(RAX, (uint64_t)(uintptr_t)&pyl_jit_backedge_due);
             a.call_rax();
+#ifndef _WIN32
+            a.load64_rsp(RDI, 64);
+            a.load64_rsp(RSI, 56);
+#endif
             a.load64_rsp(R11, 48);
             a.test_rr(RAX, RAX);
             emit_return_if(CC_NE, H);
@@ -1547,19 +1585,27 @@ struct JitCompiler {
                         a.alu_rr(0x31, RAX, mC);
                     }
                 } else if (op == OP_SHL || op == OP_SHLK) {
+                    a.cmp_ri32(RAX, 0);
+                    emit_return_if(CC_L, pc);
+                    a.mov_rr(R9, RAX);
                     if (isk) {
                         a.shl_ri8(RAX, (uint8_t)kv);
+                        emit_fits48(RAX, pc);
+                        a.mov_rr(R10, RAX);
+                        a.shr_ri8(R10, (uint8_t)kv);
                     } else {
-                        a.cmp_ri32(RAX, 0);
-                        emit_return_if(CC_L, pc);
                         a.cmp_ri32(mC, 0);
                         emit_return_if(CC_L, pc);
                         a.cmp_ri32(mC, 48);
                         emit_return_if(CC_GE, pc);
                         a.mov_rr(RCX, mC);
                         a.shl_cl(RAX);
+                        emit_fits48(RAX, pc);
+                        a.mov_rr(R10, RAX);
+                        a.shr_cl(R10);
                     }
-                    emit_fits48(RAX, pc);
+                    a.alu_rr(0x39, R10, R9);
+                    emit_return_if(CC_NE, pc);
                 } else if (op == OP_SHR || op == OP_SHRK) {
                     if (isk) {
                         a.sar_ri8(RAX, (uint8_t)kv);
@@ -1771,7 +1817,7 @@ struct JitCompiler {
         }
         // epilogue
         a.bind_label(epilogue);
-        a.add_rsp(56);
+        a.add_rsp(72);
         a.pop(R15);
         a.pop(R14);
         a.pop(R13);
@@ -1784,16 +1830,19 @@ struct JitCompiler {
         if (!a.resolve())
             return nullptr;
         size_t sz = a.c.size();
-        uint8_t *mem = alloc_exec(sz);
+        uint8_t *mem = alloc_exec_rw(sz);
         if (!mem)
             return nullptr;
         memcpy(mem, a.c.data(), sz);
-#ifdef _WIN32
-        FlushInstructionCache(GetCurrentProcess(), mem, sz);
-#endif
+        if (!finalize_exec_rx(mem, sz)) {
+            free_exec(mem, sz);
+            mem = nullptr;
+            return nullptr;
+        }
         ProtoJit *pj = (ProtoJit *)vm.alloc_fn(vm.alloc_ud, nullptr, 0, sizeof(ProtoJit));
         if (!pj) {
             free_exec(mem, sz);
+            mem = nullptr;
             return nullptr;
         }
         memset(pj, 0, sizeof(ProtoJit));
@@ -1851,7 +1900,7 @@ struct JitCompiler {
         a.push(R14);
         a.push(R15);
         a.sub_rsp(40);
-        a.mov_rr(RBX, RCX); // ctx
+        a.mov_rr(RBX, ARG0_REG); // ctx
         a.load64(RSI, RBX, (int32_t)offsetof(JitCtx, base));
         a.load64(RDI, RBX, (int32_t)offsetof(JitCtx, k));
         a.load64(R14, RBX, (int32_t)offsetof(JitCtx, breaker));
@@ -1886,16 +1935,19 @@ struct JitCompiler {
         if (!a.resolve())
             return nullptr;
         size_t sz = a.c.size();
-        uint8_t *mem = alloc_exec(sz);
+        uint8_t *mem = alloc_exec_rw(sz);
         if (!mem)
             return nullptr;
         memcpy(mem, a.c.data(), sz);
-#ifdef _WIN32
-        FlushInstructionCache(GetCurrentProcess(), mem, sz);
-#endif
+        if (!finalize_exec_rx(mem, sz)) {
+            free_exec(mem, sz);
+            mem = nullptr;
+            return nullptr;
+        }
         ProtoJit *pj = (ProtoJit *)vm.alloc_fn(vm.alloc_ud, nullptr, 0, sizeof(ProtoJit));
         if (!pj) {
             free_exec(mem, sz);
+            mem = nullptr;
             return nullptr;
         }
         memset(pj, 0, sizeof(ProtoJit));
@@ -1991,11 +2043,25 @@ void pyl_jit_free_proto(VM &vm, Proto *p) {
     if (!p || !p->jit_data)
         return;
     ProtoJit *pj = (ProtoJit *)p->jit_data;
-    if (pj->code)
+    if (pj->code) {
         free_exec(pj->code, pj->code_size);
+        pj->code = nullptr;
+    }
     vm.alloc_fn(vm.alloc_ud, pj, 0, 0);
     pj = nullptr;
     p->jit_data = nullptr;
 }
+
+#else // !(__x86_64__ || _M_X64)
+
+bool pyl_jit_try_compile(VM &, Proto *, uint32_t, uint32_t) { return false; }
+uint32_t pyl_jit_run(VM &, Frame *, Proto *) { return 0; }
+bool pyl_jit_try_run(VM &, Frame *, Proto *, uint32_t, uint32_t, uint32_t *) { return false; }
+void pyl_jit_free_proto(VM &, Proto *p) {
+    if (p)
+        p->jit_data = nullptr;
+}
+
+#endif // x86-64
 
 } // namespace pyl
