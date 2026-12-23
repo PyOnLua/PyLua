@@ -773,15 +773,30 @@ void ImmixSpace::begin_collection() {
 #ifdef PYLUA_APICHECK
     ImmixBlock *prev_b = nullptr;
 #endif
-    for (ImmixBlock *b = all_head_; b; b = b->all_next) {
+    for (ImmixBlock *b = all_head_, *next_b = nullptr; b; b = next_b) {
 #ifdef PYLUA_APICHECK
-        if (!addr_is_aligned(b, kBlockBytes) || !arena_.owns(b) || b->reserved != kBlockMagic) {
+        if (!addr_is_aligned(b, kBlockBytes) || !arena_.owns(b)) {
             std::fprintf(stderr,
-                         "[pyl::mm] FATAL: corrupt ImmixBlock in begin_collection: b=%p prev=%p reserved=0x%x flags=0x%x\n",
-                         (const void *)b, (const void *)prev_b, b ? b->reserved : 0u, b ? b->flags : 0u);
+                         "[pyl::mm] FATAL: invalid ImmixBlock pointer in begin_collection: b=%p prev=%p\n",
+                         (const void *)b, (const void *)prev_b);
+            std::abort();
+        }
+        next_b = b->all_next;
+        if (b->reserved != kBlockMagic) {
+            std::fprintf(stderr,
+                         "[pyl::mm] FATAL: corrupt ImmixBlock in begin_collection: b=%p prev=%p reserved=0x%x flags=0x%x next=%p\n",
+                         (const void *)b, (const void *)prev_b, b->reserved, b->flags, (const void *)next_b);
+            std::abort();
+        }
+        if (next_b && (!addr_is_aligned(next_b, kBlockBytes) || !arena_.owns(next_b))) {
+            std::fprintf(stderr,
+                         "[pyl::mm] FATAL: corrupt all_next in begin_collection: b=%p prev=%p reserved=0x%x flags=0x%x next=%p\n",
+                         (const void *)b, (const void *)prev_b, b->reserved, b->flags, (const void *)next_b);
             std::abort();
         }
         prev_b = b;
+#else
+        next_b = b->all_next;
 #endif
         if (b->flags & kBlockFree) {
             const uint32_t old = b->flags;
@@ -821,15 +836,30 @@ void ImmixSpace::sweep(Heap &heap) {
 #ifdef PYLUA_APICHECK
     ImmixBlock *prev_b = nullptr;
 #endif
-    for (ImmixBlock *b = all_head_; b; b = b->all_next) {
+    for (ImmixBlock *b = all_head_, *next_b = nullptr; b; b = next_b) {
 #ifdef PYLUA_APICHECK
-        if (!addr_is_aligned(b, kBlockBytes) || !arena_.owns(b) || b->reserved != kBlockMagic) {
+        if (!addr_is_aligned(b, kBlockBytes) || !arena_.owns(b)) {
             std::fprintf(stderr,
-                         "[pyl::mm] FATAL: corrupt ImmixBlock in sweep: b=%p prev=%p reserved=0x%x flags=0x%x\n",
-                         (const void *)b, (const void *)prev_b, b ? b->reserved : 0u, b ? b->flags : 0u);
+                         "[pyl::mm] FATAL: invalid ImmixBlock pointer in sweep: b=%p prev=%p\n",
+                         (const void *)b, (const void *)prev_b);
+            std::abort();
+        }
+        next_b = b->all_next;
+        if (b->reserved != kBlockMagic) {
+            std::fprintf(stderr,
+                         "[pyl::mm] FATAL: corrupt ImmixBlock in sweep: b=%p prev=%p reserved=0x%x flags=0x%x next=%p\n",
+                         (const void *)b, (const void *)prev_b, b->reserved, b->flags, (const void *)next_b);
+            std::abort();
+        }
+        if (next_b && (!addr_is_aligned(next_b, kBlockBytes) || !arena_.owns(next_b))) {
+            std::fprintf(stderr,
+                         "[pyl::mm] FATAL: corrupt all_next in sweep: b=%p prev=%p reserved=0x%x flags=0x%x next=%p\n",
+                         (const void *)b, (const void *)prev_b, b->reserved, b->flags, (const void *)next_b);
             std::abort();
         }
         prev_b = b;
+#else
+        next_b = b->all_next;
 #endif
         if (b->flags & kBlockFree) {
             push_free(b);
@@ -963,15 +993,30 @@ void ImmixSpace::finish_collection() {
 #ifdef PYLUA_APICHECK
     ImmixBlock *prev_b = nullptr;
 #endif
-    for (ImmixBlock *b = all_head_; b; b = b->all_next) {
+    for (ImmixBlock *b = all_head_, *next_b = nullptr; b; b = next_b) {
 #ifdef PYLUA_APICHECK
-        if (!addr_is_aligned(b, kBlockBytes) || !arena_.owns(b) || b->reserved != kBlockMagic) {
+        if (!addr_is_aligned(b, kBlockBytes) || !arena_.owns(b)) {
             std::fprintf(stderr,
-                         "[pyl::mm] FATAL: corrupt ImmixBlock in finish_collection: b=%p prev=%p reserved=0x%x flags=0x%x\n",
-                         (const void *)b, (const void *)prev_b, b ? b->reserved : 0u, b ? b->flags : 0u);
+                         "[pyl::mm] FATAL: invalid ImmixBlock pointer in finish_collection: b=%p prev=%p\n",
+                         (const void *)b, (const void *)prev_b);
+            std::abort();
+        }
+        next_b = b->all_next;
+        if (b->reserved != kBlockMagic) {
+            std::fprintf(stderr,
+                         "[pyl::mm] FATAL: corrupt ImmixBlock in finish_collection: b=%p prev=%p reserved=0x%x flags=0x%x next=%p\n",
+                         (const void *)b, (const void *)prev_b, b->reserved, b->flags, (const void *)next_b);
+            std::abort();
+        }
+        if (next_b && (!addr_is_aligned(next_b, kBlockBytes) || !arena_.owns(next_b))) {
+            std::fprintf(stderr,
+                         "[pyl::mm] FATAL: corrupt all_next in finish_collection: b=%p prev=%p reserved=0x%x flags=0x%x next=%p\n",
+                         (const void *)b, (const void *)prev_b, b->reserved, b->flags, (const void *)next_b);
             std::abort();
         }
         prev_b = b;
+#else
+        next_b = b->all_next;
 #endif
         const uint32_t old = b->flags;
         b->flags &= ~kBlockCollect;
