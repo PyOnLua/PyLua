@@ -1,0 +1,84 @@
+# 880_unpack_fastpath — UNPACK_SEQUENCE / UNPACK_EX 专用指令回归
+# 覆盖：tuple/list/str/range/生成器/自定义迭代器、嵌套目标、复杂目标（属性/下标）、
+# 星号解包（含 >15 回退 helper）、长度错误文案、被迭代对象与目标同源。
+
+print('seq', end=' ')
+a, b, c = [1, 2, 3]
+print(a, b, c)
+
+print('tup', end=' ')
+x, y = (4, 5)
+print(x, y)
+
+print('str', end=' ')
+c1, c2, c3 = 'abc'
+print(c1, c2, c3)
+
+print('range', end=' ')
+r1, r2, r3, r4 = range(1, 5)
+print(r1, r2, r3, r4)
+
+def gen():
+    yield 10
+    yield 20
+    yield 30
+
+print('gen', end=' ')
+g1, g2, g3 = gen()
+print(g1, g2, g3)
+
+class It:
+    def __iter__(self):
+        return iter(['p', 'q'])
+
+print('inst', end=' ')
+i1, i2 = It()
+print(i1, i2)
+
+# 嵌套目标与复杂目标：解包块不能被目标表达式求值临时槽覆盖
+class Box:
+    pass
+box = Box()
+l = [0, 0, 0]
+((n1, n2), n3) = ([7, 8], 9)
+box.v, l[1] = [11, 22]
+print('nested', n1, n2, n3, box.v, l[1])
+
+# 星号解包：空中段 / 仅中段 / 前后各一 / >15 回退
+p, *q, r = [1, 2]
+print('star-empty', p, q, r)
+*m, = (1, 2, 3)
+print('star-only', m)
+h, *mid, t = range(6)
+print('star-mid', h, mid, t)
+
+vals = list(range(20))
+a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15, *rest16, z = vals
+print('star-16', a0, a15, rest16, z)
+
+# 同源：从列表解包并写回同一列表元素（先全部读出再写目标）
+same = [1, 2, 3]
+same[0], same[1], same[2] = same
+print('same', same)
+
+# 错误文案与副作用：过少/过多/星号过少
+try:
+    u1, u2 = [1]
+except ValueError as e:
+    print('err-few', str(e))
+try:
+    v1, v2 = [1, 2, 3]
+except ValueError as e:
+    print('err-many', str(e))
+try:
+    w1, *w2, w3 = [1]
+except ValueError as e:
+    print('err-star', str(e))
+
+# for 循环解包（dict.items / enumerate / zip）
+d = {'a': 1, 'b': 2}
+print('items', sorted((k, v) for k, v in d.items()))
+print('enum', [(i, ch) for i, ch in enumerate('xy')])
+print('zip', [(a, b) for a, b in zip([1, 2], [3, 4])])
+
+print('880 ok')

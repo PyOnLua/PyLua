@@ -154,6 +154,10 @@ enum Op : uint8_t {
     OP_IMULI,
     OP_FORPREP,
     OP_FORLOOP,
+    // 解包专用指令（编译器发射）：A=目标连续寄存器基址，B=源寄存器；
+    // UNPACK_SEQUENCE C=元素数；UNPACK_EX C=before | (after<<4)（各 4 位，超界回退 __unpack_ex）。
+    OP_UNPACK_SEQUENCE,
+    OP_UNPACK_EX,
     // 自适应特化变体（运行时 quickening 产物，编译器不发射、.plc 不序列化；编码与泛型同型）。
     // 仅保留循环类特化（真正内联 out-of-line 的 FORITER/FORLOOP 步进）；算术/比较/下标/LEN 的
     // 泛型 handler 已内联同样的快路径，不再另设特化操作码。见 docs/字节码规范.md §4.3。
@@ -2579,8 +2583,8 @@ int pyl_code_reg_bound(const Instruction *code, uint32_t n);
 
 // .plc 序列化（compiler/serial.cpp）
 #define PYL_PLC_VER_PLAIN                                                                                              \
-    20 // v20：追加编译器指令 OP_SLICE_GET（obj[a:b:c] 单指令切片）；v18 起尾部含局部变量调试段；只接受当前版本（明文 v20 / 加密 v21）
-#define PYL_PLC_VER_CRYPT 21 // 同步 bump（避免旧版 VM 读取新指令/新段）
+    21 // v21：追加编译器指令 OP_UNPACK_SEQUENCE / OP_UNPACK_EX（解包专用）；只接受当前版本（明文 v21 / 加密 v22）
+#define PYL_PLC_VER_CRYPT 22 // 同步 bump（避免旧版 VM 读取新指令/新段）
 bool pyl_serialize(VM &vm, Proto *p, const char *path, bool plain = false, bool strip = false);
 Proto *pyl_deserialize(VM &vm, const char *path);
 Proto *pyl_deserialize_buf(VM &vm, const uint8_t *data, size_t sz, const char *origin);

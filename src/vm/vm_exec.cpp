@@ -129,6 +129,8 @@ static const char *opnames[OP_COUNT] = {
     "IMULI",
     "FORPREP",
     "FORLOOP",
+    "UNPACK_SEQUENCE",
+    "UNPACK_EX",
     "FORLOOP_II",
     "FORLOOP_LIST",
     "FORLOOP_TUPLE",
@@ -731,6 +733,122 @@ __attribute__((noinline, noreturn)) static void vm_throw_init_ret_error(VM &vm, 
     pyl_error(vm, EXC_TYPE, "%s() should return None, not '%s'", tn, pyl_type_name(vm, result));
 }
 
+// UNPACK_SEQUENCE：目标连续寄存器 [dst, dst+n)；exact tuple/list 直拷，其余走通用迭代。
+static void vm_unpack_sequence(VM &vm, Value src, uint32_t n, uint32_t dst) {
+    if (v_is_ptr(src)) {
+        GCObject *o = v_ptr(src);
+        if (o->tt == T_TUPLE) {
+            Tuple *t = (Tuple *)o;
+            if (t->len != n) {
+                if (t->len > n)
+                    pyl_error(vm, EXC_VALUE, "too many values to unpack (expected %lld)", (long long)n);
+                pyl_error(vm, EXC_VALUE, "not enough values to unpack (expected %lld, got %u)", (long long)n,
+                          (unsigned)t->len);
+            }
+            Value *base = vm.co->ci->base;
+            for (uint32_t i = 0; i < n; i++)
+                base[dst + i] = t->items[i];
+            return;
+        }
+        if (o->tt == T_LIST) {
+            List *l = (List *)o;
+            if (l->size != n) {
+                if (l->size > n)
+                    pyl_error(vm, EXC_VALUE, "too many values to unpack (expected %lld)", (long long)n);
+                pyl_error(vm, EXC_VALUE, "not enough values to unpack (expected %lld, got %u)", (long long)n,
+                          (unsigned)l->size);
+            }
+            Value *base = vm.co->ci->base;
+            for (uint32_t i = 0; i < n; i++)
+                base[dst + i] = l->items[i];
+            return;
+        }
+    }
+    Root<Value> psrc(vm, src);
+    IterGuard ig(vm, psrc.get());
+    Value out = VAL_NONE;
+    uint32_t got = 0;
+    while (got < n) {
+        if (!ig.next(&out))
+            pyl_error(vm, EXC_VALUE, "not enough values to unpack (expected %lld, got %u)", (long long)n,
+                      (unsigned)got);
+        Value *base = vm.co->ci->base;
+        base[dst + got] = out;
+        got++;
+    }
+    if (ig.next(&out))
+        pyl_error(vm, EXC_VALUE, "too many values to unpack (expected %lld)", (long long)n);
+}
+
+// UNPACK_EX：输出布局 [head(before) | mid_list | tail(after)] 到 [dst, dst+before+1+after)。
+static void vm_unpack_ex(VM &vm, Value src, uint32_t before, uint32_t after, uint32_t dst) {
+    const uint32_t minlen = before + after;
+    if (v_is_ptr(src)) {
+        GCObject *o = v_ptr(src);
+        if (o->tt == T_TUPLE || o->tt == T_LIST) {
+            uint32_t got = o->tt == T_TUPLE ? ((Tuple *)o)->len : ((List *)o)->size;
+            if (got < minlen)
+                pyl_error(vm, EXC_VALUE, "not enough values to unpack (expected at least %lld, got %u)",
+                          (long long)minlen, (unsigned)got);
+            uint32_t mid_n = got - minlen;
+            Root<Value> psrc(vm, src);
+            Root<List> pmid(vm, pyl_new_list_n(vm, mid_n));
+            {
+                NoGCGuard ng(vm);
+                Value sv = psrc.get();
+                GCObject *so = v_ptr(sv);
+                const Value *items = so->tt == T_TUPLE ? ((Tuple *)so)->items : ((List *)so)->items;
+                List *mp = pmid.raw(ng);
+                Value *base = vm.co->ci->base;
+                for (uint32_t i = 0; i < before; i++)
+                    base[dst + i] = items[i];
+                for (uint32_t j = 0; j < mid_n; j++) {
+                    mp->items[j] = items[before + j];
+                    gc_barrier_chunk(vm, (GCObject *)mp, j >> 6, mp->items[j]);
+                }
+                mp->size = mid_n;
+                base[dst + before] = pmid.value();
+                for (uint32_t j = 0; j < after; j++)
+                    base[dst + before + 1 + j] = items[got - after + j];
+            }
+            return;
+        }
+    }
+    Root<List> l(vm, pyl_new_list(vm));
+    {
+        Root<Value> psrc(vm, src);
+        IterGuard ig(vm, psrc.get());
+        Value out;
+        while (true) {
+            if (!ig.next(&out))
+                break;
+            list_push(vm, l, out);
+        }
+    }
+    uint32_t total = l->size;
+    if (total < minlen)
+        pyl_error(vm, EXC_VALUE, "not enough values to unpack (expected at least %lld, got %u)", (long long)minlen,
+                  (unsigned)total);
+    uint32_t mid_n = total - minlen;
+    Root<List> mid(vm, pyl_new_list_n(vm, mid_n));
+    {
+        NoGCGuard ng(vm);
+        List *lp = l.raw(ng);
+        List *mp = mid.raw(ng);
+        Value *base = vm.co->ci->base;
+        for (uint32_t i = 0; i < before; i++)
+            base[dst + i] = lp->items[i];
+        for (uint32_t j = 0; j < mid_n; j++) {
+            mp->items[j] = lp->items[before + j];
+            gc_barrier_chunk(vm, (GCObject *)mp, j >> 6, mp->items[j]);
+        }
+        mp->size = mid_n;
+        base[dst + before] = mid.value();
+        for (uint32_t j = 0; j < after; j++)
+            base[dst + before + 1 + j] = lp->items[total - after + j];
+    }
+}
+
 // FORITER/FORLOOP 泛型步进（quickened 变体失配时的共享回落；allow_quicken=false 防止回落中再次特化）。
 // 返回 1 = green 抢占需返回 ExecOutcome{VAL_NONE,1}；0 = 调用方 VM_BREAK() 分派当前 pc。
 static int vm_foriter_step_generic(VM &vm, Proto *proto, Instruction inst, Instruction *&pc, Value *&base,
@@ -1031,7 +1149,7 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
 #endif
 
 #ifdef PYL_COMPUTED_GOTO
-    static_assert(OP_COUNT == 92, "sync disp[] and 128-slot padding");
+    static_assert(OP_COUNT == 94, "sync disp[] and 128-slot padding");
 #define BAD8                                                                                                           \
     &&bad_opcode, &&bad_opcode, &&bad_opcode, &&bad_opcode, &&bad_opcode, &&bad_opcode, &&bad_opcode, &&bad_opcode
     static void *disp[128] = {
@@ -1119,6 +1237,8 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
         &&L_IMULI,
         &&L_FORPREP,
         &&L_FORLOOP,
+        &&L_UNPACK_SEQUENCE,
+        &&L_UNPACK_EX,
         &&L_FORLOOP_II,
         &&L_FORLOOP_LIST,
         &&L_FORLOOP_TUPLE,
@@ -1128,7 +1248,7 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
         &&L_FORITER_BYTEARRAY,
         &&L_SLICE_GET,
         BAD8, BAD8, BAD8, BAD8,
-        &&bad_opcode, &&bad_opcode, &&bad_opcode, &&bad_opcode,
+        &&bad_opcode, &&bad_opcode,
     };
 #undef BAD8
 #ifndef PYL_VM_TRACE
@@ -3802,6 +3922,21 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                     pyl_getitem(vm, base[i_b(inst)], base[_a], _a); // B 轨 dst
                     base = vm.co->ci->base;                     // 用户 __getitem__ 可搬栈
                     continue;
+                }
+
+                VM_CASE(UNPACK_SEQUENCE) {
+                    uint32_t dst = i_a(inst), n = i_c(inst);
+                    Value src = base[i_b(inst)];
+                    chk_def(vm, src);
+                    vm_unpack_sequence(vm, src, n, dst);
+                    VM_BREAK();
+                }
+                VM_CASE(UNPACK_EX) {
+                    uint32_t dst = i_a(inst), packed = i_c(inst);
+                    Value src = base[i_b(inst)];
+                    chk_def(vm, src);
+                    vm_unpack_ex(vm, src, packed & 0x0F, (packed >> 4) & 0x0F, dst);
+                    VM_BREAK();
                 }
 
                 VM_CASE(RAISE) { vm_op_raise(vm, inst); }

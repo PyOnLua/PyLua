@@ -47,6 +47,12 @@ int pyl_inst_reg_hi(Instruction inst) {
     case OP_FORLOOP_LIST:
     case OP_FORLOOP_TUPLE:
         return mx(a + 2, b) + 1;
+    case OP_UNPACK_SEQUENCE:
+        return mx(a + c, b) + 1; // A=目标基址，B=源，C=元素数
+    case OP_UNPACK_EX: {
+        int before = c & 0x0F, after = (c >> 4) & 0x0F;
+        return mx(a + before + 1 + after, b) + 1; // A=目标基址，B=源，C=before|after<<4
+    }
     case OP_MOVE:
     case OP_GETFIELD:
     case OP_SETFIELD:

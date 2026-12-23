@@ -91,8 +91,49 @@ void Codegen::store_target(FnState *fs, Node *t, int val_reg) {
             }
             star_i = (int)i;
         }
+        const int nkids = (int)t->kids.size();
+        if (star_i < 0 && nkids >= 1 && nkids <= 255 && fs->nregs + nkids <= 250) {
+            // 常规：UNPACK_SEQUENCE 直接写连续目标寄存器，省掉全局 __unpack 调用与临时容器
+            int base = fs->nregs;
+            fs->nregs = base + nkids;
+            fs->emit(mk_iABC(OP_UNPACK_SEQUENCE, base, val_reg, nkids));
+            for (int i = 0; i < nkids; i++) {
+                fs->nregs = base + nkids; // 目标表达式求值临时槽必须高于解包块
+                store_target(fs, t->kids[(size_t)i], base + i);
+                if (err.msg.size())
+                    return;
+            }
+            fs->nregs = base;
+            return;
+        }
+        if (star_i >= 0) {
+            int nbefore = star_i;
+            int nafter = nkids - star_i - 1;
+            int span = nbefore + 1 + nafter; // 前缀 + 中段列表 + 后缀
+            if (nbefore <= 15 && nafter <= 15 && fs->nregs + span <= 250) {
+                int base = fs->nregs;
+                fs->nregs = base + span;
+                fs->emit(mk_iABC(OP_UNPACK_EX, base, val_reg, (nbefore & 0x0F) | ((nafter & 0x0F) << 4)));
+                for (int i = 0; i < nbefore; i++) {
+                    fs->nregs = base + span;
+                    store_target(fs, t->kids[(size_t)i], base + i);
+                    if (err.msg.size())
+                        return;
+                }
+                fs->nregs = base + span;
+                store_name(fs, t->kids[(size_t)star_i], base + nbefore); // 中段列表
+                for (int j = 0; j < nafter; j++) {
+                    fs->nregs = base + span;
+                    store_target(fs, t->kids[(size_t)star_i + 1 + j], base + nbefore + 1 + j);
+                    if (err.msg.size())
+                        return;
+                }
+                fs->nregs = base;
+                return;
+            }
+        }
         if (star_i < 0) {
-            // 常规：__unpack(val, n) → tuple，逐个存
+            // 常规：__unpack(val, n) → tuple，逐个存（寄存器不足/元素过多回退）
             int f = fs->reg();
             fs->emit(mk_iABx(OP_GETGLOBAL, f, fs->kstr(fs->intern_c("__unpack"))));
             fs->emit(mk_iABC(OP_MOVE, f + 1, val_reg, 0));
