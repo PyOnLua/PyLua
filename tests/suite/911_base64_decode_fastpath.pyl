@@ -1,0 +1,37 @@
+# 911_base64_decode_fastpath — base64 单遍 AVX2 解码快路径回归
+# 覆盖：标准字母表各长度（含 padding 0/1/2）、validate=True/False、非法字符回退、altchars、>32 字节 SIMD 分块。
+
+import base64
+
+for n in (0, 1, 2, 3, 4, 5, 30, 31, 32, 33, 47, 48, 49, 63, 64, 65, 100, 255, 1000):
+    raw = bytes((i * 37 + 11) & 0xFF for i in range(n))
+    enc = base64.b64encode(raw)
+    assert base64.b64decode(enc) == raw, n
+    assert base64.b64decode(enc, validate=True) == raw, n
+    assert base64.b64decode(enc.decode('ascii')) == raw, n
+
+# 非法字符：validate=True 报错；validate=False 忽略（与原全量路径一致）
+bad = base64.b64encode(b'hello world, this is a somewhat long payload for fastpath')
+assert base64.b64decode(bad + b'!!') == b'hello world, this is a somewhat long payload for fastpath'
+try:
+    base64.b64decode(bad[:-1] + b'!' + bad[-1:], validate=True)
+    raise AssertionError('expected ValueError')
+except ValueError:
+    pass
+
+# 换行/空格在 lenient 模式忽略
+assert base64.b64decode(b'YWJj\n ZGVm\n') == b'abcdef'
+
+# altchars（urlsafe）走通用路径
+raw = bytes(range(200))
+ue = base64.urlsafe_b64encode(raw)
+assert base64.urlsafe_b64decode(ue) == raw
+assert base64.b64decode(ue, altchars=b'-_') == raw
+
+# b64decode(None) 等错误保持
+try:
+    base64.b64decode(None)
+    raise AssertionError('expected TypeError')
+except TypeError:
+    pass
+print('base64-fast-ok')

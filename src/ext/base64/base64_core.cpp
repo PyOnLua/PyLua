@@ -374,7 +374,9 @@ static void b64_write(const uint8_t *d, size_t n, const uint8_t *tab, const uint
     size_t w = 0;
     size_t i = 0;
 #if defined(__x86_64__) && !defined(_MSC_VER)
-    if (!alt && n >= 32 && outn == (n / 4) * 3 && (n & 3) == 0 && b64_has_avx2()) {
+    // 标准字母表且输入按 4 对齐：padding 只缩短 outn（少 1/2 字节），不再要求 outn==(n/4)*3；
+    // AVX2 循环按 32 字符块写 24 字节，边界内自动停在前导/尾部填充处，余量交标量收尾。
+    if (!alt && n >= 32 && (n & 3) == 0 && b64_has_avx2()) {
         i = b64_dec_avx2(d, n, o, outn);
         w = (i / 4) * 3;
     }
@@ -762,6 +764,52 @@ static pyl_value f_b64_decode(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int
     const uint8_t *altp = opt_small(api, vm, api->arg(vm, 1), alt, 2, "altchars") ? alt : nullptr;
     uint8_t tab[256];
     b64_dec_tab(tab, altp);
+#if defined(__x86_64__) && !defined(_MSC_VER)
+    // 单遍快路径：标准字母表 + 4 对齐 + AVX2。先由 AVX2 解码前缀并校验，
+    // 仅对尾部 <32 字符做标量结构校验（合法标准填充/无非法字符）后一次产出；
+    // 任何不合规输入（非法字符/非尾填充/结构异常）回退原 b64_count 全量校验以保持错误原文。
+    if (!altp && n >= 32 && (n & 3) == 0 && b64_has_avx2()) {
+        size_t maxout = (n / 4) * 3;
+        OutBuf fast(maxout);
+        size_t i = b64_dec_avx2(d, n, fast.base, maxout);
+        size_t tail_n = n - i;
+        bool tail_ok = true;
+        size_t data_chars = 0, pads = 0;
+        if (i == 0 && tail_n > 0 && d[0] == '=')
+            tail_ok = false; // 前导填充（strict 非法；lenient 交回全量路径保持原语义）
+        for (size_t k = 0; tail_ok && k < tail_n; k++) {
+            uint8_t ch = d[i + k];
+            if (ch == '=') {
+                if (k + 2 < tail_n) {
+                    tail_ok = false;
+                    break;
+                }
+                pads++;
+            } else if (pads > 0 || tab[ch] == 255) {
+                tail_ok = false;
+                break;
+            } else {
+                data_chars++;
+            }
+        }
+        if (tail_ok && pads <= 2) {
+            if (pads > 0) {
+                size_t m = data_chars & 3;
+                if (tail_n < 4 || (pads == 1 && m != 3) || (pads == 2 && m != 2))
+                    tail_ok = false;
+            } else if ((data_chars & 3) != 0) {
+                tail_ok = false;
+            }
+        }
+        if (tail_ok) {
+            size_t tail_out = data_chars / 4 * 3 + (data_chars % 4 == 2 ? 1 : data_chars % 4 == 3 ? 2 : 0);
+            size_t prefix_out = (i / 4) * 3;
+            if (tail_n)
+                b64_write(d + i, tail_n, tab, altp, fast.base + prefix_out, tail_out);
+            return finish(api, vm, fast, prefix_out + tail_out);
+        }
+    }
+#endif
     size_t outn = b64_count(api, vm, d, n, tab, strict);
     OutBuf out(outn);
     b64_write(d, n, tab, altp, out.base, outn);
