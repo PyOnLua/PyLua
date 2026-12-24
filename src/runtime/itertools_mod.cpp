@@ -138,6 +138,53 @@ static Value tuple_from_pools(VM &vm, RootScope &s, RootScope::Slot pit, const i
     return v_ptrv(t);
 }
 
+static Value tuple_from_pool_raw(VM &vm, NatIter *it, const int64_t *idx, int64_t r) {
+    if (r == 0)
+        return v_ptrv(pyl_new_tuple(vm, nullptr, 0));
+    Value poolv = ni_its(it)[0];
+    if (!(v_is_ptr(poolv) && v_ptr(poolv)->tt == T_LIST))
+        pyl_error(vm, EXC_RUNTIME, "itertools pool corrupted");
+    List *pl = (List *)v_ptr(poolv);
+    Tuple *t = pyl_new_tuple_n(vm, (uint32_t)r);
+    for (int64_t i = 0; i < r; i++) {
+        int64_t k = idx[i];
+        if (k < 0 || (uint64_t)k >= pl->size)
+            pyl_error(vm, EXC_RUNTIME, "itertools index out of range");
+        Value v = pl->items[k];
+        t->items[i] = v;
+        if (v_is_ptr(v))
+            gc_barrier(vm, (GCObject *)t, v);
+    }
+    t->len = (uint32_t)r;
+    t->hash_ok = 0;
+    t->hash = 0;
+    return v_ptrv(t);
+}
+
+static Value tuple_from_pools_raw(VM &vm, NatIter *it, const int64_t *idx, int32_t n) {
+    if (n == 0)
+        return v_ptrv(pyl_new_tuple(vm, nullptr, 0));
+    Value *its = ni_its(it);
+    Tuple *t = pyl_new_tuple_n(vm, (uint32_t)n);
+    for (int32_t i = 0; i < n; i++) {
+        Value poolv = its[i];
+        if (!(v_is_ptr(poolv) && v_ptr(poolv)->tt == T_LIST))
+            pyl_error(vm, EXC_RUNTIME, "itertools pool corrupted");
+        List *pl = (List *)v_ptr(poolv);
+        int64_t k = idx[i];
+        if (k < 0 || (uint64_t)k >= pl->size)
+            pyl_error(vm, EXC_RUNTIME, "itertools index out of range");
+        Value v = pl->items[k];
+        t->items[i] = v;
+        if (v_is_ptr(v))
+            gc_barrier(vm, (GCObject *)t, v);
+    }
+    t->len = (uint32_t)n;
+    t->hash_ok = 0;
+    t->hash = 0;
+    return v_ptrv(t);
+}
+
 static void set_extra(VM &vm, NatIter *it, Value v) {
     it->extra = v;
     gc_barrier(vm, (GCObject *)it, v);
@@ -200,6 +247,124 @@ bool itertools_natiter_next(VM &vm, Value self, Value *out) {
                 }
             }
         }
+    }
+    if (it0->kind == IT_PERMUTATIONS || it0->kind == IT_COMBINATIONS || it0->kind == IT_COMBINATIONS_R ||
+        it0->kind == IT_PRODUCT) {
+        // 组合类迭代器：池为 List、无用户代码可重入——省 RootScope + tuple_from_pool 的 Root/NoGC 包装
+        NatIter *it = it0;
+        if (it->kind == IT_PERMUTATIONS) {
+            int64_t r = it->aux, n = it->aux2;
+            if (r > n)
+                return false;
+            int64_t *st = (int64_t *)it->state;
+            if (it->strict == 1) {
+                it->strict = 0;
+                *out = tuple_from_pool_raw(vm, it, st, r);
+                return true;
+            }
+            if (n <= 0)
+                return false;
+            while (n > 0) {
+                for (int64_t i = r - 1; i >= 0; i--) {
+                    st[n + i] -= 1;
+                    if (st[n + i] == 0) {
+                        int64_t first = st[i];
+                        for (int64_t j = i; j < n - 1; j++)
+                            st[j] = st[j + 1];
+                        st[n - 1] = first;
+                        st[n + i] = n - i;
+                    } else {
+                        int64_t j = st[n + i];
+                        int64_t other = n - j;
+                        int64_t tmp = st[i];
+                        st[i] = st[other];
+                        st[other] = tmp;
+                        *out = tuple_from_pool_raw(vm, it, st, r);
+                        return true;
+                    }
+                }
+                return false;
+            }
+            return false;
+        }
+        if (it->kind == IT_COMBINATIONS) {
+            int64_t r = it->aux, n = it->aux2;
+            if (r > n)
+                return false;
+            int64_t *st = (int64_t *)it->state;
+            if (it->strict == 1) {
+                it->strict = 0;
+                *out = tuple_from_pool_raw(vm, it, st, r);
+                return true;
+            }
+            int64_t i;
+            for (i = r - 1; i >= 0; i--)
+                if (st[i] != i + n - r)
+                    break;
+            if (i < 0)
+                return false;
+            st[i]++;
+            for (int64_t j = i + 1; j < r; j++)
+                st[j] = st[j - 1] + 1;
+            *out = tuple_from_pool_raw(vm, it, st, r);
+            return true;
+        }
+        if (it->kind == IT_COMBINATIONS_R) {
+            int64_t r = it->aux, n = it->aux2;
+            if (n == 0 && r > 0)
+                return false;
+            int64_t *st = (int64_t *)it->state;
+            if (it->strict == 1) {
+                it->strict = 0;
+                *out = tuple_from_pool_raw(vm, it, st, r);
+                return true;
+            }
+            int64_t i;
+            for (i = r - 1; i >= 0; i--)
+                if (st[i] != n - 1)
+                    break;
+            if (i < 0)
+                return false;
+            int64_t nv = st[i] + 1;
+            for (int64_t j = i; j < r; j++)
+                st[j] = nv;
+            *out = tuple_from_pool_raw(vm, it, st, r);
+            return true;
+        }
+        // IT_PRODUCT
+        int32_t n = it->n;
+        if (it->aux < 0)
+            return false;
+        int64_t *st = (int64_t *)it->state;
+        if (n == 0) {
+            if (it->strict == 1) {
+                it->strict = 0;
+                *out = v_ptrv(pyl_new_tuple(vm, nullptr, 0));
+                return true;
+            }
+            return false;
+        }
+        if (it->strict == 1) {
+            it->strict = 0;
+            *out = tuple_from_pools_raw(vm, it, st, n);
+            return true;
+        }
+        Value *its = ni_its(it);
+        int32_t i = n - 1;
+        for (; i >= 0; i--) {
+            st[i]++;
+            Value poolv = its[i];
+            if (!(v_is_ptr(poolv) && v_ptr(poolv)->tt == T_LIST))
+                pyl_error(vm, EXC_RUNTIME, "itertools pool corrupted");
+            List *pl = (List *)v_ptr(poolv);
+            if ((uint64_t)st[i] < pl->size)
+                break;
+            st[i] = 0;
+        }
+        if (i < 0)
+            return false;
+        *out = tuple_from_pools_raw(vm, it, st, n);
+        return true;
     }
     RootScope s(vm);
     RootScope::Slot pit = s.slot(self);
