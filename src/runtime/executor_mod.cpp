@@ -470,6 +470,8 @@ static Value ex_wait_result(VM &vm, uint32_t ab, int nargs, Handle<Dict>) {
             pyl_error(vm, EXC_TYPE, "executor wait timeout must be a number or None");
         if (timeout_s < 0.0 || timeout_s != timeout_s)
             pyl_error(vm, EXC_VALUE, "executor wait timeout must be >= 0");
+        if (timeout_s > 1e9)
+            timeout_s = 1e9;
     }
     ExecutorCore *core = ex_find(exec_id);
     if (!core)
@@ -480,8 +482,9 @@ static Value ex_wait_result(VM &vm, uint32_t ab, int nargs, Handle<Dict>) {
     bool broken = false;
     {
         std::unique_lock<std::mutex> lk(core->mu);
+        double clamped_s = (has_timeout && timeout_s > 0.0) ? timeout_s : 0.0;
         auto deadline = std::chrono::steady_clock::now() +
-                        std::chrono::microseconds((int64_t)(timeout_s * 1e6));
+                        std::chrono::microseconds((int64_t)(clamped_s * 1e6));
         for (;;) {
             for (auto it = core->completed.begin(); it != core->completed.end(); ++it) {
                 if (it->task_id == tid) {

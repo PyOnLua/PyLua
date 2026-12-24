@@ -120,7 +120,7 @@ bool fiber_runtime_yield(Value value, Value *resumed) {
     f->yield_value = value;
     f->status = FB_SUSPENDED;
     tls_current_fiber = caller;
-    fc->switch_to(*cc);
+    fc->switch_to(*cc, true);
     // 被再次 resume 后从切换点继续。
     tls_current_fiber = f;
     f->status = FB_RUNNING;

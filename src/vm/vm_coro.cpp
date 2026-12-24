@@ -791,7 +791,7 @@ static void coroutine_entry_body(VM &vm, Coroutine *co, bool stackless) {
                     return; // 状态已留在 Coroutine（pc/ci/status/yield_value），调用方栈继续
                 Coroutine *caller = co->prev;
                 FiberContext *cc = fib_ensure_ctx(vm, caller);
-                co->fiber_ctx->switch_to(*cc);
+                co->fiber_ctx->switch_to(*cc, true);
                 // 被再次 resume：pyl_resume 已恢复 vm.co/status/resume_arg。
                 vm.co = co;
                 co->status = CO_RUNNING;

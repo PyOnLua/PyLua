@@ -765,11 +765,7 @@ static void gen_close_guarded(VM &vm, void *ud) {
     pyl_resume(vm, co, VAL_NONE, &errored);
     if (errored || co->status == CO_SUSPENDED) {
         pyl_fiber_count_release(vm, co);
-        stack_shrink_top(co, 0);
-        co->status = CO_DEAD;
-        co->yield_value = VAL_NONE;
-        co->resume_arg = VAL_NONE;
-        co->pending_exc = VAL_NONE;
+        co_finalize_dead(vm, co);
     }
 }
 void pyl_gen_close_for_gc(VM &vm, Coroutine *co) {
@@ -779,9 +775,7 @@ void pyl_gen_close_for_gc(VM &vm, Coroutine *co) {
     Value inner = VAL_NONE;
     if (pyl_pcall_native(vm, gen_close_guarded, &a, &inner) != 0) {
         pyl_fiber_count_release(vm, co);
-        stack_shrink_top(co, 0);
-        co->pending_exc = VAL_NONE;
-        co->status = CO_DEAD;
+        co_finalize_dead(vm, co);
     }
 }
 
@@ -838,6 +832,8 @@ static Value m_gen_throw(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
         e = pyl_call(vm, e, nullptr, 0);
     if (!(v_is_ptr(e) && v_ptr(e)->tt == T_INSTANCE))
         pyl_error(vm, EXC_TYPE, "throw() expects an exception instance");
+    if (co->status == CO_RUNNING || co->status == CO_NORMAL)
+        pyl_error(vm, EXC_VALUE, "generator already executing");
     co->pending_exc = e;
     gc_barrier(vm, (GCObject *)co, e);
     bool errored;
