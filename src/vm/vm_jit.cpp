@@ -61,7 +61,6 @@ struct JitSlab {
     size_t cap = 0;
     size_t used = 0;
     std::atomic<uint32_t> live{0};
-    std::atomic<bool> retired{false};
 };
 
 struct ProtoJit {
@@ -372,8 +371,7 @@ struct X64 {
     void cmp_m8_imm(int base, int32_t disp, uint8_t imm) {
         rex(0, 0, 0, base >> 3);
         u8(0x80);
-        modrm(2, 7, base);
-        u32((uint32_t)disp);
+        emit_mem_disp(7, base, disp);
         u8(imm);
     }
     void push(int reg) {
@@ -562,14 +560,19 @@ void free_slab(JitSlab *s) {
     delete s;
 }
 
+void arena_release(JitSlab *s) {
+    if (!s)
+        return;
+    if (s->live.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+        free_slab(s);
+    }
+}
+
 struct TlJitSlab {
     JitSlab *cur = nullptr;
     ~TlJitSlab() {
         if (cur) {
-            cur->retired.store(true, std::memory_order_release);
-            if (cur->live.load(std::memory_order_acquire) == 0) {
-                free_slab(cur);
-            }
+            arena_release(cur);
             cur = nullptr;
         }
     }
@@ -601,20 +604,16 @@ uint8_t *arena_publish(const uint8_t *src, size_t sz, JitSlab **out_slab) {
         s->cap = cap;
         s->used = aligned;
         s->live.store(1, std::memory_order_relaxed);
-        s->retired.store(true, std::memory_order_relaxed);
         *out_slab = s;
         return mem;
     }
     JitSlab *s = tl_jit_slab.cur;
-    if (s && s->live.load(std::memory_order_acquire) == 0 && s->used > 0) {
+    if (s && s->live.load(std::memory_order_acquire) == 1 && s->used > 0) {
         s->used = 0;
     }
     if (!s || s->used + aligned > s->cap) {
         if (s) {
-            s->retired.store(true, std::memory_order_release);
-            if (s->live.load(std::memory_order_acquire) == 0) {
-                free_slab(s);
-            }
+            arena_release(s);
             tl_jit_slab.cur = nullptr;
             s = nullptr;
         }
@@ -630,6 +629,7 @@ uint8_t *arena_publish(const uint8_t *src, size_t sz, JitSlab **out_slab) {
         s->base = mem;
         s->cap = kSlabSize;
         s->used = 0;
+        s->live.store(1, std::memory_order_relaxed);
         tl_jit_slab.cur = s;
     } else {
         if (!set_exec_rw(s->base, s->cap))
@@ -637,20 +637,16 @@ uint8_t *arena_publish(const uint8_t *src, size_t sz, JitSlab **out_slab) {
     }
     uint8_t *dst = s->base + s->used;
     memcpy(dst, src, sz);
-    if (!finalize_exec_rx(s->base, s->cap))
+    if (!finalize_exec_rx(s->base, s->cap)) {
+        (void)finalize_exec_rx(s->base, s->cap);
+        arena_release(s);
+        tl_jit_slab.cur = nullptr;
         return nullptr;
+    }
     s->used += aligned;
     s->live.fetch_add(1, std::memory_order_relaxed);
     *out_slab = s;
     return dst;
-}
-
-void arena_release(JitSlab *s) {
-    if (!s)
-        return;
-    if (s->live.fetch_sub(1, std::memory_order_acq_rel) == 1 && s->retired.load(std::memory_order_acquire)) {
-        free_slab(s);
-    }
 }
 
 static inline bool k_int(Proto *p, uint32_t idx, int64_t *out) {
@@ -2250,9 +2246,17 @@ struct JitCompiler {
             return true;
         }
         case OP_JMP:
+            return true;
         case OP_JMPF:
-        case OP_JMPT:
-            return true; // 仅头部后继（body 内分支已在前面拒绝）
+        case OP_JMPT: {
+            int i = cidx(A);
+            if (i >= 0) {
+                if (need_check && !(valid & (1ull << i)))
+                    return false;
+                c_read(A, valid, need);
+            }
+            return true;
+        }
         case OP_GETGLOBAL:
             c_write(A, valid);
             return true;
@@ -2541,6 +2545,24 @@ struct JitCompiler {
                     if (reg_dbl[r])
                         return nullptr;
                 }
+            } else if (op == OP_LOADI) {
+                if (reg_dbl[A])
+                    return nullptr;
+            } else if (op == OP_LOADK) {
+                int64_t ikv = 0;
+                if (reg_dbl[A] && k_int(p, i_bx(inst), &ikv))
+                    return nullptr;
+            } else if (op == OP_ADD || op == OP_SUB || op == OP_MUL) {
+                if (reg_dbl[A] && !reg_dbl[Bv] && !reg_dbl[C])
+                    return nullptr;
+            } else if (op == OP_ADDK || op == OP_SUBK || op == OP_MULK) {
+                uint32_t kx = (uint32_t)C | ((uint32_t)i_k(inst) << 8);
+                int64_t ikv = 0;
+                if (reg_dbl[A] && !reg_dbl[Bv] && k_int(p, kx, &ikv))
+                    return nullptr;
+            } else if (op == OP_MOVE || op == OP_NEG) {
+                if (reg_dbl[A] != reg_dbl[Bv])
+                    return nullptr;
             }
         }
         static const int gpr_pool[8] = {RBX, RBP, RDI, R11, R12, R13, R14, R15};
@@ -2688,6 +2710,35 @@ struct JitCompiler {
         }
         if (!df_ok)
             return nullptr;
+        // 收集所有在循环内可能被写入的缓存寄存器，要求均在入口校验并在所有退出点写回
+        uint64_t may_write = 0;
+        auto mark_w = [&](int r) {
+            int idx = cidx(r);
+            if (idx >= 0)
+                may_write |= 1ull << idx;
+        };
+        for (uint32_t pc = H; pc < B; pc++) {
+            Instruction inst = p->code[pc];
+            Op op = (Op)i_op(inst);
+            int wA = i_a(inst), wB = i_b(inst);
+            if (op == OP_FORLOOP_II) {
+                mark_w(wA);
+                mark_w(wB);
+            } else if (op == OP_FORLOOP_LIST || op == OP_FORLOOP_TUPLE || op == OP_FORITER_LIST ||
+                       op == OP_FORITER_TUPLE) {
+                mark_w(wB);
+            } else if (op != OP_JMP && op != OP_JMPF && op != OP_JMPT && !c_fcmp(op) && op != OP_LOADNIL) {
+                mark_w(wA);
+            }
+        }
+        if ((may_write & ~entry_valid) != 0) {
+            uint64_t expanded = entry_valid | may_write;
+            uint64_t missing_w = 0;
+            bool ok_w = false;
+            if (!run_dataflow(expanded, &missing_w, &ok_w) || !ok_w)
+                return nullptr;
+            entry_valid = expanded;
+        }
         // 尽量将回边时所有路径均有效的寄存器也纳入 entry_valid，保证退出时局部整型变量完整写回
         if ((vb[B - H] & ~entry_valid) != 0) {
             uint64_t expanded = vb[B - H];
@@ -3012,12 +3063,10 @@ struct JitCompiler {
                     else if (op == OP_MUL || op == OP_MULK)
                         a.mulsd(XMM0, XMM1);
                     else if (op == OP_DIV || op == OP_DIVK) {
-                        a.xorpd(XMM15, XMM15);
-                        a.ucomisd(XMM1, XMM15);
-                        int l_nz = a.new_label();
-                        a.jcc_label(CC_P, l_nz);
+                        a.movq_r64_xmm(RAX, XMM1);
+                        a.shl_ri8(RAX, 1);
+                        a.test_rr(RAX, RAX);
                         emit_return_if(CC_E, pc);
-                        a.bind_label(l_nz);
                         a.divsd(XMM0, XMM1);
                     }
                     a.movsd_xx(mA, XMM0);
@@ -3401,7 +3450,11 @@ struct JitCompiler {
             }
             case OP_NOT: {
                 int mB = cmreg(Bv);
-                if (mB >= 0) {
+                if (mB >= 0 && c_is_dbl(Bv)) {
+                    a.movq_r64_xmm(RAX, mB);
+                    a.shl_ri8(RAX, 1);
+                    a.test_rr(RAX, RAX);
+                } else if (mB >= 0) {
                     a.test_rr(mB, mB);
                 } else {
                     emit_truthy_al(Bv, pc);
