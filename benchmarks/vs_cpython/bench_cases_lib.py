@@ -6,7 +6,7 @@
 import os
 
 import bench_kit as K
-from bench_kit import S, F, Skip, bind1, bind2, clock, rints, rfloats, ikeys, records, txt, cjk, WORDS
+from bench_kit import S, F, Skip, bind1, bind2, clock, rints, rfloats, ikeys, records, txt, cjk, cjk_side, WORDS
 
 
 # ================================ collections ================================
@@ -459,7 +459,7 @@ def _json(n, inner, pkind, op):
         for i, k in enumerate(ikeys(n)):
             obj[k] = i
     else:
-        obj = cjk(n) if pkind == 5 else txt(n)
+        obj = cjk_side(n) if pkind == 5 else txt(n)
     dumps = json.dumps
     loads = json.loads
     # 两侧显式用同一组分隔符（CPython 的默认值）：PyOnLua 的默认值是紧凑的 (',', ':')，

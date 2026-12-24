@@ -1,4 +1,5 @@
 int-ok 21
+fmterr-ok
 fmt-ok
 parse-ok
 899 ok

@@ -46,8 +46,21 @@ assert ('%.3f' % 1e-7) == '0.000'
 assert ('%g' % 1e-7) == '1e-07'
 assert ('%g' % 1e20) == '1e+20'
 
-# 非有限值
-assert ('%.3f' % float('inf')) == 'inf'
+# TypeError/ValueError 路径：格式码不匹配必须抛 ValueError（不崩溃、不读坏指针）
+for bad_spec in ('d', 'x', 'X', 'o', 'b'):
+    try:
+        format(object(), bad_spec)
+        raise AssertionError(("expected ValueError", bad_spec))
+    except ValueError:
+        pass
+try:
+    '{:d}'.format(object())
+    raise AssertionError("expected ValueError")
+except ValueError:
+    pass
+print("fmterr-ok")
+
+# 非有限值assert ('%.3f' % float('inf')) == 'inf'
 assert ('%.3f' % float('-inf')) == '-inf'
 assert format(float('inf'), 'F') == 'INF'
 assert format(float('inf'), 'E') == 'INF'

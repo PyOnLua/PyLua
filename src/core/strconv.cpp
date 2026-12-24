@@ -619,7 +619,7 @@ Str *format_value(VM &vm, Value v, Str *spec) {
     }
     case 'd': {
         if (!is_int && !is_big)
-            pyl_error(vm, EXC_VALUE, "Unknown format code 'd' for object of type '%s'", type, pyl_type_name(vm, v));
+            pyl_error(vm, EXC_VALUE, "Unknown format code 'd' for object of type '%s'", pyl_type_name(vm, v));
         if (is_big) {
             body = bi_to_str(vm, bi);
         } else {
