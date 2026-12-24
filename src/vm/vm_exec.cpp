@@ -3447,6 +3447,8 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                     Proto *p = (Proto *)ic->key2;
                     Coroutine *co = vm.co;
                     if (__builtin_expect(vm.mon_any != 0 || co->active_frames >= PYL_MAX_FRAME_DEPTH ||
+                                             (vm.fiber_limits.max_frame_stack &&
+                                              co->active_frames >= vm.fiber_limits.max_frame_stack) ||
                                              fi + 1 + p->maxstack > co->vs.size,
                                          0))
                         goto L_CALL; // 运行时条件暂不满足：直接走通用路径（保留特化）
@@ -3587,6 +3589,8 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                                 Coroutine *co = vm.co;
                                 if (!vm.mon_any && nargs == p->numparams && !p->is_vararg && !p->has_kwargs &&
                                     p->nkwonly == 0 && co->active_frames < PYL_MAX_FRAME_DEPTH &&
+                                    (!vm.fiber_limits.max_frame_stack ||
+                                     co->active_frames < vm.fiber_limits.max_frame_stack) &&
                                     fi + 1 + p->maxstack <= co->vs.size) {
                                     if (__builtin_expect((uint8_t)i_c(inst) < 0xFE, 1))
                                         call_ic_note(vm, proto, (uint32_t)(pc - 1 - proto->code), inst, callee, 1, p,
@@ -3663,6 +3667,8 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                                     uint32_t total = nargs + 1;
                                     if (!vm.mon_any && total == p2->numparams && !p2->is_vararg && !p2->has_kwargs &&
                                         p2->nkwonly == 0 && co2->active_frames < PYL_MAX_FRAME_DEPTH &&
+                                        (!vm.fiber_limits.max_frame_stack ||
+                                         co2->active_frames < vm.fiber_limits.max_frame_stack) &&
                                         fi + 1 + p2->maxstack <= co2->vs.size) {
                                         Frame *nci = frame_stack_push_fast(vm, co2->fs);
                                         nci->func = co2->vs.slots + fi;
@@ -3745,6 +3751,8 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                                     Coroutine *co2 = vm.co;
                                     if (total == p2->numparams && !p2->is_vararg && !p2->has_kwargs &&
                                         p2->nkwonly == 0 && co2->active_frames < PYL_MAX_FRAME_DEPTH &&
+                                        (!vm.fiber_limits.max_frame_stack ||
+                                         co2->active_frames < vm.fiber_limits.max_frame_stack) &&
                                         fi + 1 + nbound + p2->maxstack <= co2->vs.size) {
                                         if (nbound) {
                                             if (nargs)
@@ -3890,13 +3898,17 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                             base = co->ci->base;
                             callee = vm.co->vs.slots[fi];
                             fn = (Function *)v_ptr(callee);
-                            RootScope kwscope(vm);
-                            for (uint32_t i = 0; i < nkwp; i++) {
-                                kwscope.pin(vm.co->vs.slots[fi + 1 + C + 2 * i]);
-                                kwscope.pin(vm.co->vs.slots[fi + 2 + C + 2 * i]);
+                            int kw_rc = 0;
+                            {
+                                RootScope kwscope(vm);
+                                for (uint32_t i = 0; i < nkwp; i++) {
+                                    kwscope.pin(vm.co->vs.slots[fi + 1 + C + 2 * i]);
+                                    kwscope.pin(vm.co->vs.slots[fi + 2 + C + 2 * i]);
+                                }
+                                const Value *kwpairs = nkwp ? kwscope.co->roots + kwscope.wm : nullptr;
+                                kw_rc = push_pyframe_kwvec(vm, fi, fn, npos, kwpairs, nkwp, false);
                             }
-                            const Value *kwpairs = nkwp ? kwscope.co->roots + kwscope.wm : nullptr;
-                            if (push_pyframe_kwvec(vm, fi, fn, npos, kwpairs, nkwp, false) == PRE_PY_FRAME) {
+                            if (kw_rc == PRE_PY_FRAME) {
                                 ci = vm.co->ci;
                                 base = ci->base;
                                 proto = ci->proto;
@@ -3907,19 +3919,20 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                             VM_BREAK();
                         }
                     }
-                    Root<Dict> kwr(vm, VAL_NONE);
-                    if (nkwp) {
-                        Root<Dict> dk(vm, pyl_new_dict(vm));
-                        for (uint32_t i = 0; i < nkwp; i++) {
-                            Value kk = vm.co->vs.slots[fi + 1 + C + 2 * i];
-                            Value vv = vm.co->vs.slots[fi + 2 + C + 2 * i];
-                            if (!(v_is_ptr(kk) && v_ptr(kk)->tt == T_STR))
-                                pyl_error(vm, EXC_TYPE, "keywords must be strings");
-                            dict_set(vm, ::pyl::root_arg(vm, dk), kk, vv);
+                    int pre_rc = 0;
+                    {
+                        Root<Dict> kwr(vm, nkwp ? v_ptrv(pyl_new_dict(vm)) : VAL_NONE);
+                        if (nkwp) {
+                            for (uint32_t i = 0; i < nkwp; i++) {
+                                Value kk = vm.co->vs.slots[fi + 1 + C + 2 * i];
+                                Value vv = vm.co->vs.slots[fi + 2 + C + 2 * i];
+                                if (!(v_is_ptr(kk) && v_ptr(kk)->tt == T_STR))
+                                    pyl_error(vm, EXC_TYPE, "keywords must be strings");
+                                dict_set(vm, ::pyl::root_arg(vm, kwr), kk, vv);
+                            }
                         }
-                        kwr.set(dk.value());
+                        pre_rc = precall(vm, fi, npos, kwr.handle());
                     }
-                    int pre_rc = precall(vm, fi, npos, kwr.handle());
                     if (pre_rc == PRE_PY_FRAME) {
                         ci = vm.co->ci;
                         base = ci->base;
@@ -5603,6 +5616,10 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                             t->items[0] = e.k;
                             t->items[1] = e.v;
                             t->len = 2;
+                            if (!gc_is_young_object(vm, (GCObject *)t)) {
+                                gc_barrier(vm, (GCObject *)t, e.k);
+                                gc_barrier(vm, (GCObject *)t, e.v);
+                            }
                             nb[_b] = v_ptrv(t);
                             FORITER_YIELD_TAIL();
                         }
@@ -5670,6 +5687,8 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                                 t->items[0] = v_int48(idx);
                                 t->items[1] = a;
                                 t->len = 2;
+                                if (!gc_is_young_object(vm, (GCObject *)t))
+                                    gc_barrier(vm, (GCObject *)t, a);
                                 nb[_b] = v_ptrv(t);
                                 FORITER_YIELD_TAIL();
                             }
@@ -5710,6 +5729,10 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                                     for (int32_t j = 0; j < n; j++)
                                         t->items[j] = vals[j];
                                     t->len = (uint32_t)n;
+                                    if (!gc_is_young_object(vm, (GCObject *)t)) {
+                                        for (uint32_t j = 0; j < t->len; j++)
+                                            gc_barrier(vm, (GCObject *)t, t->items[j]);
+                                    }
                                     nb[_b] = v_ptrv(t);
                                     FORITER_YIELD_TAIL();
                                 }

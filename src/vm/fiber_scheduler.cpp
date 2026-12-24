@@ -31,16 +31,15 @@ bool scheduler_add(GreenScheduler &s, FiberCore *f) {
 
 bool scheduler_yield(GreenScheduler &s) {
     FiberCore *cur = fiber_current();
-    if (!cur || cur->kind != FK_GREEN || cur != s.main_fiber) {
-        Value resumed = VAL_NONE;
-        if (!fiber_runtime_yield(VAL_NONE, &resumed))
-            return false;
-        cur->sched.quantum_left = cur->sched.quantum;
-        s.yield_count++;
-        s.switch_count++;
-        return true;
-    }
-    return false;
+    if (!cur || cur->kind != FK_GREEN || cur == s.main_fiber)
+        return false;
+    Value resumed = VAL_NONE;
+    if (!fiber_runtime_yield(VAL_NONE, &resumed))
+        return false;
+    cur->sched.quantum_left = cur->sched.quantum;
+    s.yield_count++;
+    s.switch_count++;
+    return true;
 }
 
 bool scheduler_tick(GreenScheduler &s, uint32_t ticks) {

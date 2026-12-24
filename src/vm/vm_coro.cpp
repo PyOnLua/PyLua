@@ -728,6 +728,7 @@ static void coroutine_entry_body(VM &vm, Coroutine *co, bool stackless) {
         Root<Value> late_root(RootLocalTag{}, vm, out);
         co_finalize_dead(vm, co);
         co->yield_value = out;
+        gc_barrier(vm, (GCObject *)co, co->yield_value);
         co->err_flag = 1;
         co->status = CO_DEAD;
         vm_clear_err_pending(vm);
@@ -836,6 +837,7 @@ static void coroutine_entry_body(VM &vm, Coroutine *co, bool stackless) {
         }
     }
     co->yield_value = out;
+    gc_barrier(vm, (GCObject *)co, co->yield_value);
     co->err_flag = err ? 1 : 0;
     co->status = CO_DEAD;
     co->roots_n = co_roots_n0;

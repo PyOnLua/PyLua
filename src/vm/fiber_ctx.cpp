@@ -215,7 +215,7 @@ static void WINAPI win_fiber_entry(void *param) {
     std::abort();
 }
 #else
-static FiberContextImpl *g_posix_start = nullptr;
+static thread_local FiberContextImpl *g_posix_start = nullptr;
 
 static void capture_stack_bounds(FiberContextImpl &impl) {
 #if defined(__linux__)
