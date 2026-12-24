@@ -2256,6 +2256,7 @@ bool dict_fill_keys_plain(VM &vm, Value dst, Value src, Value fill);
 bool dict_del_int_no_rehash(VM &vm, Handle<Dict> d, int64_t k);
 int32_t dict_find_index_str(VM &vm, Handle<Dict> d, Str *k);
 Range *pyl_new_range(VM &vm, int64_t a, int64_t b, int64_t step);
+uint64_t range_count(Range *r);
 Slice *pyl_new_slice(VM &vm, Value start, Value stop, Value step);
 Value pyl_slice_indices(VM &vm, Handle<Slice> s, int64_t len); // slice.indices(length)（CPython AdjustIndices 同型）
 Set *pyl_new_set(VM &vm, bool frozen);
