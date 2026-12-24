@@ -1,0 +1,40 @@
+# 910_decimal_int_fastpath — int(Decimal) 直接 mpd limb→uint64 快路径 + 无信号跳过检查回归
+# 覆盖：小系数正/负指数/截断向零、-0、科学计数、18 位边界、超界回落、NaN/Inf 错误、四则运算后 int()。
+
+from decimal import Decimal
+
+assert int(Decimal('1.10') + Decimal('3.25')) == 4
+assert int(Decimal('1.99')) == 1
+assert int(Decimal('-1.99')) == -1
+assert int(Decimal('0.0001')) == 0
+assert int(Decimal('-0.0001')) == 0
+assert int(Decimal('-0')) == 0
+assert int(Decimal('0')) == 0
+assert int(Decimal('1E10')) == 10 ** 10
+assert int(Decimal('-1E10')) == -(10 ** 10)
+assert int(Decimal('1.2345E+8')) == 123450000
+assert int(Decimal('123456789012345678')) == 123456789012345678
+assert int(Decimal('-999999999999999999')) == -999999999999999999
+assert int(Decimal('1E18')) == 10 ** 18
+assert int(Decimal('1E20')) == 10 ** 20
+assert int(Decimal('9223372036854775807')) == 2 ** 63 - 1
+assert int(Decimal('12345678901234567890.99')) == 12345678901234567890
+assert int(Decimal('0.999999999999999999')) == 0
+assert int(Decimal('999999999999999999.9')) == 999999999999999999
+
+a = Decimal('1.10')
+b = Decimal('3.25')
+assert int(a + b) == 4
+assert int(a * b) == 3
+assert int(a / b) == 0
+assert int(b / a) == 2
+assert int((-a) / b) == 0
+assert int((-b) / a) == -2
+
+for bad, exc in ((Decimal('NaN'), ValueError), (Decimal('Infinity'), OverflowError)):
+    try:
+        int(bad)
+        raise AssertionError('expected error')
+    except exc:
+        pass
+print('decimal-int-fast-ok')

@@ -72,6 +72,8 @@ void dec_free_mpd(void *p) {
 
 void dec_signal_check(VM &vm, DecCtx *c, uint32_t status) {
     status = dec_map_status(status);
+    if (!status)
+        return; // 无信号：免 9 轮 flags/traps 查询
     if (status & MPD_Malloc_error)
         pyl_error(vm, EXC_MEMORY, "decimal: out of memory");
     Root<Value> pc(vm, c ? v_ptrv(c) : VAL_NONE); // dict_set/dict_get 可重入，保活非当前上下文 c
@@ -890,6 +892,35 @@ Value dec_to_int(VM &vm, Decimal *dec) {
         pyl_error(vm, EXC_VALUE, "cannot convert NaN to integer");
     if (mpd_isinfinite(d))
         pyl_error(vm, EXC_OVERFLOW, "cannot convert Infinity to integer");
+    if (mpd_iszero(d))
+        return pyl_int(vm, 0);
+    // 小系数快路径：直接将 mpd 十进制 limb 组成 uint64，再按指数移位/截断，
+    // 免 mpd_to_sci 字符串分配 + 重新解析 + BigInt 构造（常见金融/度量值均落此域）。
+    if (d->len > 0 && d->digits <= 18 && d->exp >= -18 && d->exp <= 18) {
+        uint64_t base = 1;
+        for (int i = 0; i < MPD_RDIGITS; i++)
+            base *= 10;
+        unsigned __int128 coef = 0;
+        for (mpd_ssize_t i = d->len; i-- > 0;)
+            coef = coef * base + (uint64_t)d->data[i];
+        bool neg = mpd_sign(d) != 0;
+        if (d->exp < 0) {
+            mpd_ssize_t k = -d->exp;
+            if (k >= d->digits)
+                return pyl_int(vm, 0); // |value| < 1：向零截断为 0
+            uint64_t div = 1;
+            for (mpd_ssize_t i = 0; i < k; i++)
+                div *= 10;
+            uint64_t q = (uint64_t)(coef / div);
+            int64_t sv = (int64_t)q;
+            return pyl_int(vm, neg ? -sv : sv);
+        }
+        unsigned __int128 mag = coef;
+        for (mpd_ssize_t i = 0; i < d->exp; i++)
+            mag *= 10;
+        if (mag <= (unsigned __int128)INT64_MAX)
+            return pyl_int(vm, neg ? -(int64_t)mag : (int64_t)mag);
+    }
     char *scis = mpd_to_sci(d, 1);
     if (!scis)
         pyl_error(vm, EXC_MEMORY, "decimal: out of memory");
