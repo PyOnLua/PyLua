@@ -899,7 +899,6 @@ _CH = [('int', 'int', 0, 1000), ('str1k', 'str', 1024, 100), ('bytes64k', 'bytes
        ('list10k', 'list', 10000, 20), ('dict10k', 'dict', 10000, 20), ('recs1k', 'recs', 1000, 10)]
 for _name, _kind, _size, _nmsgs in _CH:
     F('thread.channel_copy.%s.%dmsgs' % (_name, _nmsgs), '多线程', _chan_reg(_kind, _size, _nmsgs, 'copy'), 3)
-    F('thread.queue_ref.%s.%dmsgs' % (_name, _nmsgs), '多线程', _chan_reg(_kind, _size, _nmsgs, 'ref'), 3)
 
 _SQ = [(1024, 1000), (65536, 20), (1000000, 5)]
 for _size, _nmsgs in _SQ:

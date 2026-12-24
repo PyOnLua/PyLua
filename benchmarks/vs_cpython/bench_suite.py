@@ -14,7 +14,8 @@ import bench_kit as K
 from bench_kit import CASES, clock
 import bench_cases_core
 import bench_cases_lib
-import bench_cases_u32str
+import bench_cases_modules
+import bench_cases_utf8
 
 
 def _run(fn, k):

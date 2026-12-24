@@ -25,7 +25,16 @@ RUNTIMES = [('pylua', [PYLUA]), ('cpython', [sys.executable, '-B'])]
 GROUP_ORDER = ['数值', '字符串', '正则', 'bytes', 'list', 'tuple', 'dict', 'set', '迭代器与生成器',
                '函数调用', '类与对象', '变量访问', '控制流与异常', 'collections', 'heapq/bisect',
                'array/struct', 'datetime', 'decimal', 'hashlib', 'base64', 'zlib', 'random', 'statistics',
-               'csv/copy/io', 'JSON', '序列化', '文件IO', '多线程']
+               'csv/copy/io', 'JSON', '序列化', '文件IO', 'functools', 'operator', 'string', 'textwrap',
+               'difflib', 'urllib.parse', 'ipaddress', 'fnmatch', 'shlex', 'configparser', 'tomllib',
+               'hmac', 'binascii', 'uuid', 'gzip', 'pathlib/posixpath', 'pprint', 'colorsys', 'quopri',
+               'email', 'html', 'math', 'sqlite3', 'utf8字符串比较', '多线程']
+THREAD_GROUP = '多线程'
+
+
+def is_thread_case(name, group=''):
+    """线程用例只做 PyLua 自身纵向比较，不与 CPython 横向比较。"""
+    return group == THREAD_GROUP or name.startswith('thread.')
 
 
 def run(cmd, env=None, timeout=300, cwd=HERE):
@@ -145,15 +154,70 @@ def best(recs):
     return recs[0]
 
 
-def summarize(res, names):
+def load_json(path):
+    try:
+        with open(path, encoding='utf-8') as f:
+            return json.load(f)
+    except Exception:
+        return None
+
+
+def resolve_baseline(a, out_path=''):
+    """线程用例的 PyLua 纵向基线：--baseline 显式路径 / 'none' 关闭 / 缺省取 build/tmp 最新一份 JSON。"""
+    val = (getattr(a, 'baseline', '') or '').strip()
+    if val.lower() == 'none':
+        return '', None
+    if val:
+        path = val if os.path.isabs(val) else os.path.join(ROOT, val)
+        data = load_json(path)
+        return path, data['res'] if data and 'res' in data else None
+    base_dir = os.path.join(ROOT, 'build', 'tmp')
+    if not os.path.isdir(base_dir):
+        return '', None
+    skip = set()
+    if out_path:
+        skip.add(os.path.abspath(out_path))
+    if getattr(a, 'from_json', ''):
+        skip.add(os.path.abspath(a.from_json))
+    cands = []
+    for fn in os.listdir(base_dir):
+        if fn.startswith('compare_') and fn.endswith('.json'):
+            p = os.path.join(base_dir, fn)
+            if os.path.abspath(p) not in skip:
+                cands.append(p)
+    cands.sort(key=lambda p: os.path.getmtime(p), reverse=True)
+    for p in cands:
+        data = load_json(p)
+        if not (data and isinstance(data.get('res'), dict)):
+            continue
+        pyl = data['res'].get('pylua') or {}
+        if any(k.startswith('thread.') for k in pyl):
+            return p, data['res']
+    return '', None
+
+
+def summarize(res, names, base_res=None):
     rows = []
     for name in names:
         p = best(res['pylua'].get(name) or [dict(kind='missing', msg='not run')])
-        c = best(res['cpython'].get(name) or [dict(kind='missing', msg='not run')])
+        c_recs = res.get('cpython', {}).get(name)
+        c = best(c_recs) if c_recs else dict(kind='n/a', msg='线程用例不与 CPython 比较')
         row = dict(name=name, p=p, c=c)
-        if p['kind'] == 'ok' and c['kind'] == 'ok':
-            row['ratio'] = (p['ns'] / p['inner']) / (c['ns'] / c['inner'])
-            row['mismatch'] = p['chk'] != c['chk']
+        grp = p.get('group') or c.get('group')
+        if is_thread_case(name, grp):
+            row['self_only'] = True
+            if base_res:
+                br = base_res.get('pylua', {}).get(name)
+                if br:
+                    prev = best(br)
+                    row['prev'] = prev
+                    if p['kind'] == 'ok' and prev['kind'] == 'ok':
+                        row['self_ratio'] = ((p['ns'] / p['inner']) /
+                                             (prev['ns'] / prev['inner']))
+        else:
+            if p['kind'] == 'ok' and c['kind'] == 'ok':
+                row['ratio'] = (p['ns'] / p['inner']) / (c['ns'] / c['inner'])
+                row['mismatch'] = p['chk'] != c['chk']
         rows.append(row)
     return rows
 
@@ -176,13 +240,15 @@ def group_table(L, title, rows, groups):
     return L
 
 
-def build_report(a, names, res, info):
-    rows = summarize(res, names)
+def build_report(a, names, res, info, base_res=None, base_path=''):
+    rows = summarize(res, names, base_res)
     for r in rows:   # 用例所属分组：优先取任一侧 RESULT 里带的分组
         r['group'] = r['p'].get('group') or r['c'].get('group')
-    groups = [g for g in GROUP_ORDER if any(r['group'] == g for r in rows)]
-    groups += sorted(set(r['group'] for r in rows if r['group'] and r['group'] not in groups))
+    groups = [g for g in GROUP_ORDER if g != THREAD_GROUP and any(r['group'] == g for r in rows)]
+    groups += sorted(set(r['group'] for r in rows
+                         if r['group'] and r['group'] != THREAD_GROUP and r['group'] not in groups))
     cmp_ = [r for r in rows if 'ratio' in r]
+    thread_rows = [r for r in rows if r.get('self_only')]
     ratios = sorted(r['ratio'] for r in cmp_)
     cp, pl = info['cpython'], info['pylua']
 
@@ -202,7 +268,8 @@ def build_report(a, names, res, info):
         pl.get('version'), pl.get('vm_version'), pl.get('abi_version'), a.build))
     L.append('| 计时 | `%s`；每用例两侧各起独立进程；进程内校准到约 %d ms 一轮、每轮计 %d 次取最小；'
              '两侧交错共 %d 轮，再取最小 |' % (a.clock, int(a.target * 1000), a.reps, a.rounds))
-    L.append('| 用例数 | %d（两侧都有有效结果的 %d 个） |\n' % (len(rows), len(cmp_)))
+    L.append('| 用例数 | %d（与 CPython 可比的 %d 个；线程用例 %d 个只做 PyLua 纵向比较，见 §5） |\n' % (
+        len(rows), len(cmp_), len(thread_rows)))
 
     L.append('## 2. 口径\n')
     L.append('- **命名** `类别.操作.规模`：规模是元素数 / 字符数 / 字节数，或“每次调用的迭代次数”'
@@ -212,25 +279,24 @@ def build_report(a, names, res, info):
              'JSON 两侧都是 `json.dumps/loads`，其中 dumps 显式传同一组分隔符 `(\', \', \': \')`'
              '（CPython 的默认值；PyOnLua 的默认值是紧凑的 `(\',\', \':\')`，不指定则两边输出字节数不同、负载不可比）。')
     L.append('- **线程** 模型不同（PyOnLua 每线程一个独立 VM、数据必须拷贝或走共享区；CPython 共享内存 + GIL），'
-             '按“语义对齐”配对，详见 §5：')
+             '与 CPython 横向比较意义不大：线程用例**只在 PyLua 侧运行**，并与上一份基线 JSON 中的 PyLua 结果做纵向比较（见 §5）；'
+             'CPython 侧不运行线程用例。用例包括：')
     L.append('  - `thread.spawn_join.*`（批量：先起 N 个再逐个 join）/ `spawn_join_seq.*`（顺序：起一个、join 一个）/'
              '`spawn_join_args.*`（带参数与返回值）：线程创建 + 回收的成本。')
     L.append('  - `thread.cpu_parallel.k`：起 k 个线程各算 10 万次迭代再全部 join（含起线程开销）；'
              '`thread.cpu_pool.k`：k 个预启动 worker 就绪后同时开跑，只计并行计算段。')
-    L.append('  - `thread.channel_copy.*`：线程间**拷贝**传值 —— PyOnLua `threads.channel`（固有序列化）'
-             '对 CPython `queue.Queue` + `pickle` 往返；`thread.queue_ref.*` 是 CPython Queue 传引用（不拷贝）的参照，PyLua 无此语义。')
-    L.append('  - `thread.result_copy.*`：spawn 传参 + join 取回大对象（两侧都是序列化拷贝；含起线程）。')
+    L.append('  - `thread.channel_copy.*`：线程间**拷贝**传值（PyOnLua `threads.channel`，沿用序列化通道）。')
+    L.append('  - `thread.result_copy.*`：spawn 传参 + join 取回大对象（PyOnLua `threads.join` 返回值拷贝；含起线程）。')
     L.append('  - `thread.sharedq_enq_*` / `sharedq_deq_*`：共享队列纯入队 / 纯出队（不跨线程等待），即数据拷贝成本；'
-             '`sharedq_bytes_*`：有界（容量 64）生产者→消费者端到端；`sharedq_nowait_bytes_*`：容量充足、生产者不阻塞。'
-             'PyOnLua 为 `thread_shared` 零拷贝槽队列，CPython 为 `queue.Queue` 传 bytes 引用（不拷贝）。')
-    L.append('  - `thread.shared_array_*`：10 万个 int64 的共享数组，k 个线程各处理自己那段，只计计算段'
-             '（PyOnLua `thread_shared.array`；CPython 共享 `array`）。')
+             '`sharedq_bytes_*`：有界（容量 64）生产者→消费者端到端；`sharedq_nowait_bytes_*`：容量充足、生产者不阻塞。')
+    L.append('  - `thread.shared_array_*`：10 万个 int64 的共享数组，k 个线程各处理自己那段，只计计算段。')
     L.append('  - `thread.pingpong.100`：主线程 ↔ 子线程 100 次往返（每条消息的延迟）。\n')
 
     L.append('## 3. 总览\n')
     L.append('| 统计 | 值 |')
     L.append('|---|---|')
-    L.append('| 可比较用例 | %d |' % len(cmp_))
+    L.append('| 可比较用例（与 CPython） | %d |' % len(cmp_))
+    L.append('| 线程用例（只做 PyLua 纵向比较） | %d |' % len(thread_rows))
     L.append('| 几何平均耗时比（PyOnLua / CPython） | **%s**（相对速度 %.0f%%） |' % (
         fmt_ratio(gmean([r['ratio'] for r in cmp_])), 100.0 / gmean([r['ratio'] for r in cmp_])))
     L.append('| 中位耗时比 | %s |' % (fmt_ratio(ratios[len(ratios) // 2]) if ratios else '—'))
@@ -287,35 +353,33 @@ def build_report(a, names, res, info):
                     fmt_time(r['p']['ns'] / r['p']['inner'] / 1000.0) if r['p']['kind'] == 'ok' else '—'))
         L.append('')
 
-    L.append('## 5. 线程与序列化\n')
-    L.append('线程用例里 `channel_copy`（拷贝语义，两侧对齐）与 `queue_ref`（CPython 传引用，不拷贝）'
-             '成对出现；读法是：PyOnLua 线程间传对象必须付 `channel_copy` 的代价，'
-             '而 CPython 多线程共享内存、原生只需要 `queue_ref` 的代价。'
-             '`sharedq_*` 一组里 CPython 侧只是移动引用（不拷贝），PyOnLua 侧是真实的入队 / 出队拷贝，'
-             '比值反映的是“拷贝 vs 不拷贝”加等待策略的差距，不是拷贝本身的快慢。\n')
-    L.append('| 用例 | CPython 每次 | PyLua 每次 | 耗时比 |')
+    L.append('## 5. 线程（PyLua 纵向比较）\n')
+    L.append('线程模型不同（PyOnLua 每线程独立 VM，跨线程必须经 channel 序列化拷贝或 thread_shared 共享区；'
+             'CPython 共享内存 + GIL），两侧横向比值意义不大。按约定，**线程用例不与 CPython 比较**，'
+             '只在 PyLua 自身与上一份基线 JSON 之间做纵向对照；基线：%s。\n' % (
+                 ('`%s`' % base_path) if base_res else '无（本次没有可用的 PyLua 基线 JSON）'))
+    L.append('| 用例 | PyLua 前次 | PyLua 本次 | 本次/前次 |')
     L.append('|---|---:|---:|---:|')
-    for r in rows:
-        if r['group'] == '多线程' and 'ratio' in r:
-            L.append('| `%s` | %s | %s | %s |' % (
-                r['name'], fmt_time(r['c']['ns'] / r['c']['inner'] / 1000.0),
-                fmt_time(r['p']['ns'] / r['p']['inner'] / 1000.0), fmt_ratio(r['ratio'])))
-    L.append('\n仅 CPython 可测（PyOnLua 无对应语义）：\n')
-    L.append('| 用例 | CPython 每次 | 说明 |')
-    L.append('|---|---:|---|')
-    for r in rows:
-        if r['group'] == '多线程' and 'ratio' not in r and r['c']['kind'] == 'ok':
-            L.append('| `%s` | %s | %s |' % (r['name'], fmt_time(r['c']['ns'] / r['c']['inner'] / 1000.0),
-                                           'PyOnLua 线程间不能传引用'))
+    for r in thread_rows:
+        p = r['p']
+        prev = r.get('prev')
+        cur_s = fmt_time(p['ns'] / p['inner'] / 1000.0) if p['kind'] == 'ok' else ('—（%s）' % p['kind'])
+        prev_s = fmt_time(prev['ns'] / prev['inner'] / 1000.0) if prev and prev['kind'] == 'ok' else '—'
+        chg = fmt_ratio(r['self_ratio']) if 'self_ratio' in r else '—'
+        L.append('| `%s` | %s | %s | %s |' % (r['name'], prev_s, cur_s, chg))
     L.append('')
 
-    bad = [r for r in rows if r.get('mismatch') or 'ratio' not in r]
+    bad = [r for r in rows if (not r.get('self_only') and (r.get('mismatch') or 'ratio' not in r))
+           or (r.get('self_only') and r['p']['kind'] != 'ok')]
     L.append('## 6. 校验和不一致 / 未通过 / 不支持的用例（%d）\n' % len(bad))
     L.append('| 用例 | 状态 | 说明 |')
     L.append('|---|---|---|')
     for r in bad:
         if r.get('mismatch'):
             L.append('| `%s` | 校验和不一致 | CPython=%s PyLua=%s |' % (r['name'], r['c']['chk'], r['p']['chk']))
+        elif r.get('self_only'):
+            L.append('| `%s` | 未通过 | PyLua: %s %s |' % (
+                r['name'], r['p']['kind'], r['p'].get('msg', '')))
         else:
             why = []
             for side, k in (('CPython', 'c'), ('PyLua', 'p')):
@@ -328,12 +392,16 @@ def build_report(a, names, res, info):
     L.append('C:\\Python\\Python315\\python.exe -B benchmarks\\vs_cpython\\run_compare.py --rounds 2 --reps 3 --target 0.04   :: 全量测量（%d 个用例，约 20 分钟），出报告' % len(rows))
     L.append('C:\\Python\\Python315\\python.exe -B benchmarks\\vs_cpython\\run_compare.py --smoke                                :: 冒烟：快速跑一遍，只报失败')
     L.append('C:\\Python\\Python315\\python.exe -B benchmarks\\vs_cpython\\run_compare.py --filter str --rounds 1 --no-report     :: 只跑一部分')
+    L.append('C:\\Python\\Python315\\python.exe -B benchmarks\\vs_cpython\\run_compare.py --baseline none                        :: 线程用例不与基线比较（--baseline <json> 指定基线，缺省取 build/tmp 最新）')
     L.append('C:\\Python\\Python315\\python.exe -B benchmarks\\vs_cpython\\run_compare.py --from-json build\\tmp\\compare_2026-12-21.json   :: 不重测，用已落盘的结果 JSON 重建 §1–§7（JSON 默认落在 build/tmp，未入库）')
     L.append('build\\pylua.exe benchmarks\\vs_cpython\\bench_suite.py list.append.10k                                          :: 单独跑一个用例')
     L.append('```')
     L.append('')
     L.append('套件在 `benchmarks/vs_cpython/`：`bench_cases_core.py`（内置类型与语言特性）、`bench_cases_lib.py`'
-             '（标准库 / 序列化 / 文件 IO / 线程）定义用例，`bench_kit.py`（注册、数据、运行时适配）、'
+             '（标准库 / 序列化 / 文件 IO / 线程）、`bench_cases_modules.py`（functools/operator/string/textwrap/'
+             'difflib/urllib.parse/ipaddress/fnmatch/shlex/configparser/tomllib/hmac/binascii/uuid/gzip/'
+             'pathlib/pprint/colorsys/quopri/email/html/math）、`bench_cases_utf8.py`（UTF-8 字符串，CJK 用例先开侧表）'
+             '定义用例，`bench_kit.py`（注册、数据、运行时适配）、'
              '`bench_workers.py`（线程 worker）、`bench_suite.py`（两侧通用的计时 harness）、`run_compare.py`（编排与报告）。'
              '同一份源码在两个运行时上运行，差异只在适配层。\n')
     return '\n'.join(L)
@@ -343,10 +411,10 @@ def report_path(a, info):
     return a.report or os.path.join(ROOT, 'docs', '性能对比_CPython%s_%s.md' % (info['cpython'].get('version', ''), info['date']))
 
 
-def write_report(a, names, res, info):
+def write_report(a, names, res, info, base_res=None, base_path=''):
     path = report_path(a, info)
     with open(path, 'w', encoding='utf-8', newline='\n') as f:
-        f.write(build_report(a, names, res, info))
+        f.write(build_report(a, names, res, info, base_res, base_path))
     print('report written: %s' % path)
 
 
@@ -364,18 +432,25 @@ def main():
     ap.add_argument('--build', default='release（-O2，mimalloc 默认开）',
                     help='报告里注明的 PyLua 构建档位（按实际构建填写）')
     ap.add_argument('--out', default='', help='原始结果 JSON 落盘路径（默认 build/tmp/compare_<日期>.json）')
+    ap.add_argument('--baseline', default='',
+                    help="线程用例的 PyLua 纵向基线 JSON；缺省自动取 build/tmp 最新 compare_*.json，'none' 关闭")
     ap.add_argument('--from-json', default='', help='不测量，直接用已有 JSON 重建报告')
     a = ap.parse_args()
     if a.from_json:
         with open(a.from_json, encoding='utf-8') as f:
             data = json.load(f)
         for k in ('rounds', 'reps', 'target', 'clock', 'build'):
-            setattr(a, k, data['args'][k])
-        write_report(a, data['names'], data['res'], data['info'])
+            if k in data.get('args', {}):
+                setattr(a, k, data['args'][k])
+        a.baseline = data.get('args', {}).get('baseline', '')
+        base_path, base_res = resolve_baseline(a)
+        write_report(a, data['names'], data['res'], data['info'], base_res, base_path)
         return 0
     if a.smoke:
         a.rounds, a.reps, a.target = 1, 1, 0.01
         a.no_report = True
+    out_planned = a.out or os.path.join(ROOT, 'build', 'tmp', 'compare_%s.json' % time.strftime('%Y-%m-%d'))
+    base_path, base_res = resolve_baseline(a, out_planned)
 
     cases = list_cases()
     group_of = dict(cases)
@@ -392,9 +467,10 @@ def main():
     info = {'date': time.strftime('%Y-%m-%d'), 'cpu': cpu_name(), 'cpus': os.cpu_count(),
             'os': '%s %s' % (platform.system(), platform.version()),
             'cpython': cpython_info(), 'pylua': pylua_info()}
-    print('cpu=%s x%s | cpython=%s gil=%s jit=%s | pylua=%s | cases=%d rounds=%d reps=%d target=%s' % (
+    print('cpu=%s x%s | cpython=%s gil=%s jit=%s | pylua=%s | cases=%d rounds=%d reps=%d target=%s | baseline=%s' % (
         info['cpu'], info['cpus'], info['cpython'].get('version'), info['cpython'].get('gil'),
-        info['cpython'].get('jit_enabled'), info['pylua'].get('version'), len(names), a.rounds, a.reps, a.target))
+        info['cpython'].get('jit_enabled'), info['pylua'].get('version'), len(names), a.rounds, a.reps, a.target,
+        base_path or 'none'))
 
     res = {rt: {} for rt, _ in RUNTIMES}
     t_all = time.time()
@@ -403,6 +479,8 @@ def main():
         for i, name in enumerate(names):
             line = ['[r%d %d/%d] %-40s' % (rnd + 1, i + 1, len(names), name)]
             for rt, cmd in order:
+                if rt == 'cpython' and is_thread_case(name, group_of[name]):
+                    continue        # 线程用例只跑 PyLua（纵向对比自身基线）
                 rec = run_case(cmd, name, group_of[name], env, a.timeout)
                 res[rt].setdefault(name, []).append(rec)
                 line.append('%s=%s%s' % (rt, ('%.3gus' % (rec['ns'] / rec['inner'] / 1000.0)) if rec['kind'] == 'ok'
@@ -410,29 +488,36 @@ def main():
             print(' '.join(line), flush=True)
     shutil.rmtree(tmpdir, ignore_errors=True)
 
-    rows = summarize(res, names)
+    rows = summarize(res, names, base_res)
     for r in rows:
         r['group'] = r['p'].get('group') or r['c'].get('group')
-    bad = [r for r in rows if r.get('mismatch') or 'ratio' not in r]
+    bad = [r for r in rows if (not r.get('self_only') and (r.get('mismatch') or 'ratio' not in r))
+           or (r.get('self_only') and r['p']['kind'] != 'ok')]
     ratios = [r['ratio'] for r in rows if 'ratio' in r]
-    print('\ndone in %.0fs: %d comparable, geometric mean ratio (pylua/cpython) = %s, %d faster, %d problem cases' % (
-        time.time() - t_all, len(ratios), fmt_ratio(gmean(ratios)), sum(1 for x in ratios if x < 1.0), len(bad)))
+    n_thread = sum(1 for r in rows if r.get('self_only'))
+    print('\ndone in %.0fs: %d comparable with cpython, geometric mean ratio (pylua/cpython) = %s, %d faster, '
+          '%d thread self-only, %d problem cases' % (
+              time.time() - t_all, len(ratios), fmt_ratio(gmean(ratios)), sum(1 for x in ratios if x < 1.0),
+              n_thread, len(bad)))
     for r in bad:
         if r.get('mismatch'):
             print('  MISMATCH %s cpython=%s pylua=%s' % (r['name'], r['c']['chk'], r['p']['chk']))
+        elif r.get('self_only'):
+            print('  BAD      %s pylua=%s%s' % (
+                r['name'], r['p']['kind'], ' (' + str(r['p'].get('msg', ''))[:120] + ')' if r['p']['kind'] != 'ok' else ''))
         else:
             print('  BAD      %s cpython=%s%s pylua=%s%s' % (
                 r['name'], r['c']['kind'], ' (' + str(r['c'].get('msg', ''))[:120] + ')' if r['c']['kind'] != 'ok' else '',
                 r['p']['kind'], ' (' + str(r['p'].get('msg', ''))[:120] + ')' if r['p']['kind'] != 'ok' else ''))
     if not a.no_report:
-        out = a.out or os.path.join(ROOT, 'build', 'tmp', 'compare_%s.json' % info['date'])
+        out = out_planned
         os.makedirs(os.path.dirname(out), exist_ok=True)
+        args = {k: getattr(a, k) for k in ('rounds', 'reps', 'target', 'clock', 'build')}
+        args['baseline'] = base_path if base_res else 'none'
         with open(out, 'w', encoding='utf-8') as f:
-            json.dump({'info': info, 'names': names, 'res': res,
-                       'args': {k: getattr(a, k) for k in ('rounds', 'reps', 'target', 'clock', 'build')}}, f,
-                      ensure_ascii=False)
+            json.dump({'info': info, 'names': names, 'res': res, 'args': args}, f, ensure_ascii=False)
         print('results written: %s' % out)
-        write_report(a, names, res, info)
+        write_report(a, names, res, info, base_res, base_path)
     return 0
 
 

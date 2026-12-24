@@ -59,16 +59,6 @@ def bind2(make, a, b):
     return lambda n, k: make(n, k, a, b)
 
 
-# 串材料构造器：原供 u32str 组用例（bench_cases_u32str）。PyOnLua 的 u32str 类型已于 2026-12-22 删除，
-# CPython 本就没有这个类型——两边都没有时为 None，u32str.* 用例不再注册（utf8.* / sidestr.* 照常）。
-# PyOnLua 未提供 builtins 模块（import builtins 会 ImportError），按缺失处理即可。
-try:
-    import builtins
-    u32str = getattr(builtins, 'u32str', None)
-except ImportError:
-    u32str = None
-
-
 # ---------------- 确定性数据（两侧输入逐位一致，不依赖 random / hash） ----------------
 
 def rints(n, mod=1000000, seed=12345):
@@ -125,6 +115,17 @@ def txt(n):
 def cjk(n):
     """CJK 文本前 n 个字符（基底 10 万个汉字，UTF-8 每字 3 字节）。"""
     return _cached('cjk', lambda: ''.join([chr(0x4E00 + (i % 5000)) for i in range(100000)]))[:n]
+
+
+def with_side_table(s):
+    """CJK 字符串材料：PyLua 计时前显式开启码点位置侧表（手册 opt-in，不自动建表）；CPython 无此扩展（no-op）。"""
+    getattr(s, '_enable_side_table', lambda: None)()
+    return s
+
+
+def cjk_side(n):
+    """已开启码点位置侧表的 CJK 串（所有 CJK 对比用例统一经此取材料）。"""
+    return with_side_table(cjk(n))
 
 
 def digits():

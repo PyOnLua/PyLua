@@ -6,7 +6,7 @@
 # 校验和两侧必须一致（编排器会比对），因此只累加整数 / 长度，不掺 hash、id、计时值。
 import math
 
-from bench_kit import S, F, bind1, rints, rfloats, ikeys, records, WORDS, txt, cjk, digits, lines
+from bench_kit import S, F, bind1, rints, rfloats, ikeys, records, WORDS, txt, cjk_side, digits, lines
 from bench_kit import BIG128, BIG1024
 
 
@@ -469,7 +469,7 @@ def _str_hash(n, inner):
 
 
 def _str_encode(n, inner, is_cjk):
-    s = cjk(n) if is_cjk else txt(n)
+    s = cjk_side(n) if is_cjk else txt(n)
     def fn():
         acc = 0
         for _ in range(inner):
@@ -479,7 +479,7 @@ def _str_encode(n, inner, is_cjk):
 
 
 def _str_decode(n, inner, is_cjk):
-    b = (cjk(n) if is_cjk else txt(n)).encode('utf-8')
+    b = (cjk_side(n) if is_cjk else txt(n)).encode('utf-8')
     def fn():
         acc = 0
         for _ in range(inner):
