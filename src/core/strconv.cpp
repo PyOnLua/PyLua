@@ -34,6 +34,38 @@ static uint32_t str_prec_cut(VM &vm, Str *s, uint32_t prec) {
     return pyl_str_cp_to_byte(s, prec);
 }
 
+// 快速十进制：out 至少 24 字节；按两位一组查表写尾，再反转到 out。返回长度。
+static uint32_t int64_to_dec_buf(char *out, int64_t i) {
+    static const char DIG2[201] =
+        "0001020304050607080910111213141516171819"
+        "2021222324252627282930313233343536373839"
+        "4041424344454647484950515253545556575859"
+        "6061626364656667686970717273747576777879"
+        "8081828384858687888990919293949596979899";
+    bool neg = i < 0;
+    uint64_t u = neg ? (uint64_t)(-(i + 1)) + 1 : (uint64_t)i;
+    char tmp[24];
+    uint32_t n = 0;
+    while (u >= 100) {
+        uint32_t r = (uint32_t)(u % 100);
+        u /= 100;
+        tmp[n++] = DIG2[r * 2 + 1];
+        tmp[n++] = DIG2[r * 2];
+    }
+    if (u >= 10) {
+        tmp[n++] = DIG2[u * 2 + 1];
+        tmp[n++] = DIG2[u * 2];
+    } else {
+        tmp[n++] = (char)('0' + (uint32_t)u);
+    }
+    uint32_t w = 0;
+    if (neg)
+        out[w++] = '-';
+    while (n > 0)
+        out[w++] = tmp[--n];
+    return w;
+}
+
 Str *int_to_str(VM &vm, int64_t i) {
     // 整数缓存（str(i) 热点；-16..8191）。
     if (i >= -16 && i <= 8191) {
@@ -42,15 +74,47 @@ Str *int_to_str(VM &vm, int64_t i) {
         if (s)
             return s;
         char buf[24];
-        int n = snprintf(buf, sizeof(buf), "%lld", (long long)i);
-        s = pyl_str_new(vm, buf, (uint32_t)n, true);
+        uint32_t n = int64_to_dec_buf(buf, i);
+        s = pyl_str_new(vm, buf, n, true);
         vm.small_int_strs[idx] = s;
         if (idx + 1 > vm.small_int_strs_hi)
             vm.small_int_strs_hi = idx + 1;
         return s;
     }
     char buf[24];
-    return fmt_buf(vm, buf, sizeof(buf), "%lld", (long long)i);
+    uint32_t n = int64_to_dec_buf(buf, i);
+    return pyl_str_new(vm, buf, n, false);
+}
+
+// 浮点格式快路径（to_chars / Ryu）：type ∈ f/F/e/E/g/G；返回写入长度，0 = 不支持（调用方回落 snprintf）。
+// alt '#' 不在本函数处理（printf 的 # 语义不同，调用方保留原路径）。to_chars 恒输出 '.'，与 locale 无关。
+static uint32_t fmt_double_fast(char *b, size_t bsz, double d, char type, int prec) {
+    if (prec < 0 || prec > 512 || bsz < 2)
+        return 0;
+    bool upper = type == 'E' || type == 'F' || type == 'G';
+    char lt = upper ? (char)(type + ('a' - 'A')) : type;
+    std::chars_format cf;
+    if (lt == 'f')
+        cf = std::chars_format::fixed;
+    else if (lt == 'e')
+        cf = std::chars_format::scientific;
+    else if (lt == 'g')
+        cf = std::chars_format::general;
+    else
+        return 0;
+    std::to_chars_result r = std::to_chars(b, b + bsz - 1, d, cf, prec);
+    if (r.ec != std::errc())
+        return 0;
+    uint32_t n = (uint32_t)(r.ptr - b);
+    if (upper) {
+        for (uint32_t i = 0; i < n; i++) {
+            char c = b[i];
+            if (c >= 'a' && c <= 'z')
+                b[i] = (char)(c - ('a' - 'A')); // E/G/F：e→E；inf/nan→INF/NAN
+        }
+    }
+    b[n] = 0;
+    return n;
 }
 
 // 最短往返渲染到调用方缓冲（buf ≥ 64 字节），返回字节数；不分配。
@@ -287,6 +351,35 @@ bool str_to_double(VM &vm, const char *s, uint32_t n, double *out) {
         return false;
     if (memchr(s, 0, n))
         return false; // 内嵌 NUL：strtod 会在此截断——CPython 同样拒绝（float('1.5\x00x') → ValueError）
+    // 快路径：无下划线、C/POSIX 小数点的常见十进制串走 std::from_chars（Ryu，正确舍入，约快 4×）。
+    // 失败/OOM 边界/hex/特殊拼写回落下方 strtod 原路径，语义不变。
+    if (n < 256 && !memchr(s, '_', n)) {
+        const char *dp = localeconv()->decimal_point;
+        if (dp && dp[0] == '.' && dp[1] == 0) {
+            const char *p = s;
+            uint32_t len = n;
+            if (len && *p == '+') {
+                p++;
+                len--;
+            }
+            // 仅十进制字面量（[+-] 数字/'.'）走 from_chars；inf/nan 拼写校验由下方原路径负责
+            // （libc++ from_chars 会接受 nan(payload)，CPython 拒绝）。
+            const char *q = p;
+            uint32_t ql = len;
+            if (ql && *q == '-') {
+                q++;
+                ql--;
+            }
+            if (ql && ((*q >= '0' && *q <= '9') || *q == '.')) {
+                double d = 0.0;
+                std::from_chars_result r = std::from_chars(p, p + len, d, std::chars_format::general);
+                if (r.ec == std::errc() && r.ptr == p + len) {
+                    *out = d;
+                    return true;
+                }
+            }
+        }
+    }
     if (!num_underscores_ok(s, n, 10))
         return false; // 下划线须夹在两个十进制数字之间（'.' / 'e' 不算）
     char sbuf[256];
@@ -504,13 +597,17 @@ Str *format_value(VM &vm, Value v, Str *spec) {
         if (prec >= 0 && !is_int && !is_big && v_is_double(v)) {
             // 无类型说明但有精度：CPython 按 'g' 使用精度（format(1.23456, '.2') → '1.2'）
             char nb[1024]; // 精度上限 512：为符号/小数点/指数留余量，避免旧 64B 截断
-            int nn = snprintf(nb, sizeof nb, "%.*g", (int)prec, v_dbl(v));
-            if (nn < 0)
-                nn = 0;
-            if (nn >= (int)sizeof nb)
-                nn = (int)sizeof nb - 1;
-            fix_locale_decimal(nb, (size_t)nn); // L12：无类型码浮点同样按 '.' 输出
-            body = pyl_str_new(vm, nb, (uint32_t)nn, false);
+            uint32_t nn = fmt_double_fast(nb, sizeof nb, v_dbl(v), 'g', prec);
+            if (nn == 0) {
+                int ns = snprintf(nb, sizeof nb, "%.*g", (int)prec, v_dbl(v));
+                if (ns < 0)
+                    ns = 0;
+                if (ns >= (int)sizeof nb)
+                    ns = (int)sizeof nb - 1;
+                fix_locale_decimal(nb, (size_t)ns); // L12：无类型码浮点同样按 '.' 输出
+                nn = (uint32_t)ns;
+            }
+            body = pyl_str_new(vm, nb, nn, false);
         } else if (prec >= 0 && !is_int && !is_big && v_is_ptr(v) && v_ptr(v)->tt == T_STR) {
             Str *s = pyl_strvalue(vm, v);
             uint32_t cpn = pyl_str_cplen_vm(vm, s);
@@ -522,9 +619,14 @@ Str *format_value(VM &vm, Value v, Str *spec) {
     }
     case 'd': {
         if (!is_int && !is_big)
-            pyl_error(vm, EXC_VALUE, "Unknown format code 'd' for object of type '%s'", pyl_type_name(vm, v));
-        char b[24];
-        body = is_big ? bi_to_str(vm, bi) : fmt_buf(vm, b, sizeof(b), "%lld", (long long)iv);
+            pyl_error(vm, EXC_VALUE, "Unknown format code 'd' for object of type '%s'", type, pyl_type_name(vm, v));
+        if (is_big) {
+            body = bi_to_str(vm, bi);
+        } else {
+            char b[24];
+            uint32_t bn = int64_to_dec_buf(b, iv);
+            body = pyl_str_new(vm, b, bn, false);
+        }
         break;
     }
     case 'x':
@@ -565,12 +667,17 @@ Str *format_value(VM &vm, Value v, Str *spec) {
             }
             while (t2 > 0 && m + 1 < sizeof(b))
                 b[m++] = t[--t2];
-        } else if (type == 'x') {
-            m += (uint32_t)snprintf(b + m, sizeof(b) - m, "%llx", (unsigned long long)u);
-        } else if (type == 'X') {
-            m += (uint32_t)snprintf(b + m, sizeof(b) - m, "%llX", (unsigned long long)u);
         } else {
-            m += (uint32_t)snprintf(b + m, sizeof(b) - m, "%llo", (unsigned long long)u);
+            char t[32];
+            int base = type == 'o' ? 8 : 16;
+            std::to_chars_result tr = std::to_chars(t, t + sizeof t, u, base);
+            uint32_t tn = (uint32_t)(tr.ptr - t);
+            for (uint32_t q = 0; q < tn && m + 1 < sizeof(b); q++) {
+                char c = t[q];
+                if (type == 'X' && c >= 'a' && c <= 'f')
+                    c = (char)(c - 'a' + 'A');
+                b[m++] = c;
+            }
         }
         body = pyl_str_new(vm, b, m, false);
         break;
@@ -590,6 +697,13 @@ Str *format_value(VM &vm, Value v, Str *spec) {
             prec = 6;
         // P1：640 字节在"大指数×高精度"下不够——'{:.330f}'.format(1e308)需 640 字符，被 fmt_buf 钳制静默截尾。
         char b[1024];
+        if (!alt) { // 快路径：to_chars（Ryu）精确舍入；'#' 备选形式保留 printf 旗标
+            uint32_t bn = fmt_double_fast(b, sizeof b, d, type, prec);
+            if (bn) {
+                body = pyl_str_new(vm, b, bn, false);
+                break;
+            }
+        }
         // '#' 备选形式走 printf 旗标（%#.0f→"3."、%#g→保尾零；'#e' 仅补 '.'）。
         char fb[8];
         uint32_t fq = 0;
@@ -772,6 +886,36 @@ static void pct_put_int(VM &vm, StrBuf &sb, const char *digits, uint32_t ndig, b
     if (left)
         for (int64_t q = 0; q < pad; q++)
             sb.putc1(vm, ' ');
+}
+
+// 浮点转换的输出（printf 语义）：to_chars 生成数字串，再按宽度与 -/0/+/空格 旗标填充。
+// 返回 false = 不支持（精度/宽度过大或转换失败），调用方回落 snprintf。
+static bool pct_put_double(VM &vm, StrBuf &sb, double d, char type, int64_t prec, bool left, bool plus,
+                           bool space, bool zero, int64_t width) {
+    if (prec > 400 || width > 1000000)
+        return false;
+    char buf[512];
+    uint32_t n = fmt_double_fast(buf, sizeof buf, d, type, prec < 0 ? 6 : (int)prec);
+    if (n == 0)
+        return false;
+    bool neg = buf[0] == '-';
+    uint32_t off = neg ? 1u : 0u;
+    char sign = neg ? '-' : plus ? '+' : space ? ' ' : 0;
+    int64_t body = (sign ? 1 : 0) + (int64_t)(n - off);
+    int64_t pad = width > body ? width - body : 0;
+    if (!left && !zero)
+        for (int64_t q = 0; q < pad; q++)
+            sb.putc1(vm, ' ');
+    if (sign)
+        sb.putc1(vm, sign);
+    if (!left && zero)
+        for (int64_t q = 0; q < pad; q++)
+            sb.putc1(vm, '0');
+    sb.put(vm, buf + off, n - off);
+    if (left)
+        for (int64_t q = 0; q < pad; q++)
+            sb.putc1(vm, ' ');
+    return true;
 }
 
 // 支持 %s %r %d %i %u? no
@@ -991,6 +1135,8 @@ Str *str_percent_format(VM &vm, Str *fmt, Value rhs) {
         double d;
         if (!v_as_double_chk(vm, av, &d))
             pyl_error(vm, EXC_TYPE, "must be real number, not %s", pyl_type_name(vm, av));
+        if (pct_put_double(vm, sb, d, type, prec, left, plus, space, zero, width))
+            continue;
         char spec[48];
         char *sp = spec;
         *sp++ = '%';

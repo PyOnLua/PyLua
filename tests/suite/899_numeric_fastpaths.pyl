@@ -1,0 +1,83 @@
+# 899_numeric_fastpaths —— int.to_str / float 解析与 f/e/g 格式快路径（to_chars/from_chars）回归
+# 覆盖 C++ 侧新增：int64_to_dec_buf、fmt_double_fast、pct_put_double、str_to_double from_chars 快路径。
+import math
+
+# ---- int 十进制（缓存区外 + 缓存区内）----
+ivals = [0, 1, -1, 9, 10, 99, 100, 999, 1000, 8191, 8192, -16, -17, 123456789, -123456789,
+         10 ** 12, -(10 ** 12), 2 ** 31, -(2 ** 31), 2 ** 63 - 1, -(2 ** 63)]
+for i in ivals:
+    s = str(i)
+    assert s == '%d' % i or i >= 2 ** 63, (i, s)
+    assert int(s) == i
+assert str(0) == "0" and str(-1) == "-1" and str(-16) == "-16" and str(8191) == "8191" and str(8192) == "8192"
+assert ('%d' % 42) == '42' and ('%d' % -42) == '-42' and ('%05d' % 42) == '00042'
+assert format(123456, 'd') == '123456' and format(-123456, 'd') == '-123456'
+print("int-ok", len(ivals))
+
+# ---- float 格式化：快路径 f/F/e/E/g/G 与百分号一致 ----
+f = 3.14159265358979
+assert ('%f' % f) == '3.141593'
+assert ('%.3f' % f) == '3.142'
+assert ('%.0f' % f) == '3'
+assert ('%+08.2f' % f) == '+0003.14'
+assert ('%e' % f) == '3.141593e+00'
+assert ('%.6e' % f) == '3.141593e+00'
+assert ('%.0e' % f) == '3e+00'
+assert ('%g' % f) == '3.14159'
+assert ('%.17g' % f) == '3.14159265358979'
+assert format(f, '.3f') == '3.142'
+assert format(f, '>10.2f') == '      3.14'
+assert format(f, '.6e') == '3.141593e+00'
+assert format(f, '.4g') == '3.142'
+assert format(f, 'E') == '3.141593E+00'
+assert format(f, 'F') == '3.141593'
+assert f"{f:+08.2f}" == '+0003.14'
+assert f"{f:.3f}" == '3.142'
+
+# 0 / -0.0 / 大数 / 小数
+assert ('%f' % 0.0) == '0.000000' and ('%f' % -0.0) == '-0.000000'
+assert ('%+08.2f' % 0.0) == '+0000.00'
+assert ('%e' % 0.0) == '0.000000e+00' and ('%e' % -0.0) == '-0.000000e+00'
+assert format(0.0, 'g') == '0' and format(-0.0, 'g') == '-0'
+assert ('%f' % 1e20) == '100000000000000000000.000000'
+assert ('%.3f' % 1e20) == '100000000000000000000.000'
+assert ('%e' % 1e20) == '1.000000e+20'
+assert ('%.3f' % 1e-7) == '0.000'
+assert ('%g' % 1e-7) == '1e-07'
+assert ('%g' % 1e20) == '1e+20'
+
+# 非有限值
+assert ('%.3f' % float('inf')) == 'inf'
+assert ('%.3f' % float('-inf')) == '-inf'
+assert format(float('inf'), 'F') == 'INF'
+assert format(float('inf'), 'E') == 'INF'
+assert format(float('nan'), 'F') == 'NAN'
+
+# '#' 备选形式仍走 printf 回退
+assert format(3.0, '#.0f') == '3.'
+assert format(1.0, '#g') == '1.00000'
+print("fmt-ok")
+
+# ---- float 解析快路径（from_chars）与回退（strtod）----
+assert float('3.14159265358979') == 3.14159265358979
+assert float('+1.5') == 1.5 and float('-0') == 0.0 and math.copysign(1.0, float('-0')) == -1.0
+assert float(' 1e-5 ') == 1e-5
+assert float('1_000.5') == 1000.5
+assert math.isinf(float('inf')) and math.isinf(float('Infinity')) and math.isnan(float('NaN'))
+assert math.isinf(float('1e400')) and float('1e-400') == 0.0
+assert float('1e-400') == 0.0
+for bad in ('nan(1)', '0x1p4', '1,,2', '12a', '', ' ', '+', '1e', '.', 'infi'):
+    try:
+        float(bad)
+        raise AssertionError(("expected ValueError", bad))
+    except ValueError:
+        pass
+# 长输入（>=256 字节）走回退路径
+long_s = '1.' + '0' * 300 + '1'
+assert float(long_s) == 1.0
+print("parse-ok")
+
+# 往返：格式化回解析
+for x in (0.0, 1.5, -2.25, 3.14159265358979, 1e-300, 1e300, 123456789.125):
+    assert float(repr(x)) == x or (math.isnan(x) and math.isnan(float(repr(x))))
+print("899 ok")
