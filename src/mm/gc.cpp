@@ -779,7 +779,8 @@ GCObject *Heap::resurrect_finalizer(GCObject *obj) {
         return obj;
 
     const TypeDescriptor &td = type_of(obj->tt);
-    GCObject *dst = no_move_ ? nullptr : old_.allocate(obj->tt, obj->size, false);
+    const bool stay_in_place = no_move_ || ((obj->flags & OBJ_FLAG_FIXED) != 0);
+    GCObject *dst = stay_in_place ? nullptr : old_.allocate(obj->tt, obj->size, false);
 
     if (!dst) {
         // 老年代分配失败：原地钉住保活，队列仍登记（调用方必须尽快挂根）。
@@ -949,6 +950,8 @@ void Heap::trace_remembered(bool in_major_sweep) {
                 holder->marked &= static_cast<uint16_t>(~OBJ_REMEMBERED);
             }
         });
+        for (GCObject *holder : remembered_)
+            push_or_abort(keep, holder);
         remembered_.swap(keep);
         return;
     }
@@ -1372,6 +1375,10 @@ void Heap::write_barrier_holder(GCObject *holder) {
     if (dirty_eligible(holder))
         dirty_mark_all(holder);
     else if (holder->flags & OBJ_FLAG_DIRTY_TRACKED) {
+        if (last_dirty_holder_ == holder) {
+            last_dirty_holder_ = nullptr;
+            last_dirty_bits_ = nullptr;
+        }
         dirty_chunks_.erase(holder);
         holder->flags &= static_cast<uint8_t>(~OBJ_FLAG_DIRTY_TRACKED);
     }

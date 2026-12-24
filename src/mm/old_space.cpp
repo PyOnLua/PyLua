@@ -177,26 +177,26 @@ void OldSpace::erase_page_map(OldPage *pg) noexcept {
 bool OldSpace::prepare_conservative_index() noexcept {
     if (track_page_map_)
         return true;
+    size_t need_entries = page_map_used_;
     for (OldPage *pg : pages_) {
-        if (!pg || pg->pending_free)
+        if (!pg || pg->pending_free || pg->mapped)
+            continue;
+        need_entries += (size_t)(pg->last_bucket - pg->first_bucket) + 1u;
+    }
+    size_t cap = page_map_.empty() ? 256u : page_map_.size();
+    while ((need_entries + 1u) * 10u >= cap * 7u) {
+        if (cap > SIZE_MAX / 2u)
+            return false;
+        cap *= 2u;
+    }
+    if ((page_map_.empty() || cap > page_map_.size() || page_map_tomb_ > 0) && !map_grow(cap))
+        return false;
+    for (OldPage *pg : pages_) {
+        if (!pg || pg->pending_free || pg->mapped)
             continue;
         for (uintptr_t k = pg->first_bucket; k <= pg->last_bucket; ++k) {
-            if (!map_insert(k, pg)) {
-                // 补建失败：清表后至少把原始块页补回去（free_block 靠页表定位），其余页留待下次补建。
-                map_clear();
-                for (OldPage *rp : pages_) {
-                    if (!rp || rp->pending_free)
-                        continue;
-                    if (!rp->is_raw) {
-                        rp->mapped = 0;
-                        continue;
-                    }
-                    if (!map_insert(rp->first_bucket, rp))
-                        break;
-                    rp->mapped = 1;
-                }
+            if (!map_insert(k, pg))
                 return false;
-            }
             pg->mapped = 1;
             if (k == ~uintptr_t(0))
                 break;

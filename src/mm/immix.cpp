@@ -748,11 +748,12 @@ GCObject *ImmixSpace::object_start_for(const void *p) const noexcept {
         return nullptr;
 
     auto *obj = reinterpret_cast<GCObject *>(base + start_off);
-    if (obj->size < sizeof(GCObject))
+    const uint32_t obj_sz = hb_is_forwarded(obj) ? hb_get_forward(obj)->size : obj->size;
+    if (obj_sz < sizeof(GCObject))
         return nullptr;
-    if (static_cast<size_t>(start_off) + obj->size > kBlockBytes)
+    if (static_cast<size_t>(start_off) + obj_sz > kBlockBytes)
         return nullptr;
-    if (off < start_off || off >= start_off + obj->size)
+    if (off < start_off || off >= start_off + obj_sz)
         return nullptr;
     return obj;
 }

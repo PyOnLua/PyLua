@@ -1169,11 +1169,19 @@ static void gc_before_sweep(void *user, bool major) {
     if (!vmp || !vmp->gc.heap || !major)
         return;
     // MajorSweep 开始前：为本轮判死的协程闭合其仍存活的 open upvalue（仅触碰已标记存活的 Upvalue，
-    // 绝不在 sweep_step 中解引用可能已清扫释放的死 Upvalue）。
+    // 绝不在 sweep_step 中解引用可能已清扫释放的死 Upvalue），并同步压缩 vm.gc.co_roots，
+    // 防止增量清扫期间嵌套 minor GC 的 gc_rescan_coroutines_minor 扫描已死亡/已复用页的协程槽。
+    uint32_t co_keep = 0;
     for (uint32_t i = 0; i < vmp->gc.co_roots_n; i++) {
         Coroutine *co = (Coroutine *)vmp->gc.co_roots[i];
-        if (!co || vmp->gc.heap->is_marked_major((GCObject *)co))
+        if (!co)
             continue;
+        if (vmp->gc.heap->is_marked_major((GCObject *)co)) {
+            co->co_roots_idx = co_keep;
+            vmp->gc.co_roots[co_keep++] = (GCObject *)co;
+            continue;
+        }
+        co->co_roots_idx = UINT32_MAX;
         Upvalue *u = co->open_upvals;
         co->open_upvals = nullptr;
         while (u) {
@@ -1191,6 +1199,7 @@ static void gc_before_sweep(void *user, bool major) {
             u = nxt;
         }
     }
+    vmp->gc.co_roots_n = co_keep;
     uint32_t keep = 0;
     for (uint32_t i = 0; i < vmp->gc.memviews_n; i++) {
         GCObject *o = vmp->gc.memviews[i];

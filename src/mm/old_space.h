@@ -138,7 +138,9 @@ class OldSpace {
     // 遍历全部老对象（存活已分配槽位；不保证顺序）。原始块页不在其中。
     void for_each_object(ObjectFn fn, void *ctx) const;
     template <typename Fn> void for_each(Fn &&fn) const {
-        for (OldPage *pg : pages_) {
+        const size_t n = pages_.size();
+        for (size_t i = 0; i < n; ++i) {
+            OldPage *pg = pages_[i];
             if (!pg || pg->is_raw)
                 continue;
             if (pg->class_id == kOldLargeClass) {
@@ -161,7 +163,9 @@ class OldSpace {
     template <typename Fn> void for_each_with_sweep_flag(Fn &&fn) const {
         const OldPage *cur_pg =
             (sweeping_ && sweep_page_idx_ < sweep_pages_.size()) ? sweep_pages_[sweep_page_idx_] : nullptr;
-        for (OldPage *pg : pages_) {
+        const size_t n = pages_.size();
+        for (size_t i = 0; i < n; ++i) {
+            OldPage *pg = pages_[i];
             if (!pg || pg->is_raw)
                 continue;
             const bool in_sweep = (pg->in_sweep != 0);
