@@ -1,0 +1,133 @@
+# 925_setfield_shape_transition_ic — SETFIELD shape 转移 IC 回归
+# 覆盖：新实例首次/第二次属性写、已有属性覆写、多实例独立、子类与同名字段、
+# 超内联容量扩展、物化字典后写、__setattr__/property/__slots__ 不被快路径绕过。
+
+class P:
+    def __init__(self, x, y):
+        self.x = x
+        self.y = y
+
+def make_check():
+    ps = []
+    for i in range(200):
+        ps.append(P(i, i * 2))
+    for i, p in enumerate(ps):
+        assert p.x == i and p.y == i * 2, (i, p.x, p.y)
+    for i, p in enumerate(ps):
+        p.x = i + 1000
+    for i, p in enumerate(ps):
+        assert p.x == i + 1000 and p.y == i * 2
+    p = ps[0]
+    p.y = 'str'
+    assert p.x == 1000 and p.y == 'str'
+make_check()
+
+# 超内联槽容量：8 个字段，触发外置槽扩容；随后覆写与读取
+class Many:
+    def __init__(self):
+        self.a = 1
+        self.b = 2
+        self.c = 3
+        self.d = 4
+        self.e = 5
+        self.f = 6
+        self.g = 7
+        self.h = 8
+
+ms = [Many() for _ in range(30)]
+for m in ms:
+    assert (m.a, m.b, m.c, m.d, m.e, m.f, m.g, m.h) == (1, 2, 3, 4, 5, 6, 7, 8)
+for i, m in enumerate(ms):
+    m.a = i
+    m.h = i + 100
+for i, m in enumerate(ms):
+    assert m.a == i and m.h == i + 100 and m.d == 4
+
+# 同字段名不同类 + 继承
+class A:
+    def __init__(self, v):
+        self.x = v
+class B(A):
+    def __init__(self, v):
+        super().__init__(v)
+        self.y = v + 1
+
+b = B(10)
+a = A(20)
+assert a.x == 20 and b.x == 10 and b.y == 11
+b.x = 30
+assert b.x == 30 and a.x == 20 and b.y == 11
+
+# 动态加属性（shape 第三层）与删除物化后回字典模式
+p = P(1, 2)
+p.z = 3
+assert p.z == 3
+p.z = 4
+assert p.z == 4
+d = p.__dict__
+assert d['x'] == 1 and d['y'] == 2 and d['z'] == 4
+p.x = 9
+assert p.x == 9 and d['x'] == 9
+del p.y
+assert not hasattr(p, 'y') and p.x == 9 and p.z == 4
+
+# 自定义 __setattr__ 必须生效（新旧实例均不得被 shape IC 短路）
+class Hook:
+    def __init__(self, v):
+        object.__setattr__(self, 'log', [])
+        self.x = v
+    def __setattr__(self, name, val):
+        log = object.__getattribute__(self, 'log')
+        log.append((name, val))
+        object.__setattr__(self, name, val)
+
+h1 = Hook(1)
+h2 = Hook(2)
+h1.x = 5
+assert h1.x == 5 and h2.x == 2
+assert h1.log == [('x', 1), ('x', 5)] and h2.log == [('x', 2)]
+
+# 运行时给类加 __setattr__：旧 IC 必须因类字典版本失效
+class Late:
+    pass
+l1 = Late()
+for i in range(20):
+    l1.x = i
+assert l1.x == 19
+seen = []
+def late_set(self, name, val):
+    seen.append(name)
+    object.__setattr__(self, name, val)
+Late.__setattr__ = late_set
+l2 = Late()
+l2.x = 7
+assert l2.x == 7 and seen == ['x']
+
+# property 数据描述符仍走 setter，不被同名属性 shape 快路径绕过
+class Prop:
+    def __init__(self, v):
+        self._x = v
+    @property
+    def x(self):
+        return self._x
+    @x.setter
+    def x(self, v):
+        self._x = v * 2
+
+pr = Prop(3)
+assert pr.x == 3
+pr.x = 5
+assert pr.x == 10 and pr._x == 10
+assert pr.x == 10
+
+# __slots__
+class S:
+    __slots__ = ('x', 'y')
+    def __init__(self, x, y):
+        self.x = x
+        self.y = y
+s1 = S(1, 2)
+s2 = S(3, 4)
+s1.x = 8
+assert s1.x == 8 and s1.y == 2 and s2.x == 3 and s2.y == 4
+print('setfield-shape-transition-ok')

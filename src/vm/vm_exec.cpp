@@ -2871,15 +2871,39 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                             uint64_t ver_type = type_mro_stamp(vm, t);
                             switch (ic->kind) {
                             case 6: {
-                                if (ic->key1 == ic_shape_key(in) && ic->key2 == (uintptr_t)name &&
-                                    ic->ver1 == ver_type) {
+                                if (!in->attrs && ic->key2 == (uintptr_t)name && ic->ver1 == ver_type &&
+                                    ic->key1) {
+                                    Shape *tgt = (Shape *)(ic->key1 & ~IC_PTR_BIT);
                                     uint32_t sl = ic->aux;
-                                    if (!in->attrs && in->slots && sl < inst_cap(in)) {
-                                        vm.ic_hits++;
-                                        in->slots[sl] = val;
-                                        in->attrs_version++;
-                                        gc_barrier_chunk(vm, (GCObject *)in, sl >> 6, val); // 仅标该槽所在脏块
-                                        DISPATCH_NEXT();
+                                    bool direct = in->shape == tgt;
+                                    bool trans = false;
+                                    if (!direct) {
+                                        trans = in->shape ? (in->shape == tgt->parent)
+                                                          : (tgt->parent != nullptr &&
+                                                             tgt->parent == in->type->shape_root);
+                                        if (trans && !(tgt->key && (tgt->key == name || str_eq(tgt->key, name))))
+                                            trans = false;
+                                    }
+                                    if (direct || trans) {
+                                        if (trans && !in->slots) {
+                                            in->slots = in->inline_slots;
+                                            uint32_t cap = inst_inline_cap(in);
+                                            for (uint32_t k = 0; k < cap; k++)
+                                                in->slots[k] = VAL_UNDEF;
+                                            inst_set_cap(in, cap);
+                                        }
+                                        if (in->slots && sl < inst_cap(in)) {
+                                            if (trans) {
+                                                // 新键/空布局转移：先提交 shape（含 OLD→幼年屏障），再写槽
+                                                in->shape = tgt;
+                                                gc_barrier(vm, (GCObject *)in, v_ptrv(tgt));
+                                            }
+                                            vm.ic_hits++;
+                                            in->slots[sl] = val;
+                                            in->attrs_version++;
+                                            gc_barrier_chunk(vm, (GCObject *)in, sl >> 6, val);
+                                            DISPATCH_NEXT();
+                                        }
                                     }
                                 }
                                 break;
