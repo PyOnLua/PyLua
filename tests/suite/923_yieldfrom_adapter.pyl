@@ -1,0 +1,71 @@
+# 923_yieldfrom_adapter — yield from 内建迭代器适配器（NatIter kind 20）语义回归
+# 覆盖：range/list/tuple/str/bytes/dict/set 委托；非 None send 报 AttributeError；
+# throw 穿透并终止生成器；close 正常收尾；返回值与嵌套委托。
+
+def g_range():
+    r = yield from range(3)
+    return r
+
+x = g_range()
+assert next(x) == 0
+try:
+    x.send(1)
+    raise AssertionError('expected AttributeError')
+except AttributeError as e:
+    assert 'send' in str(e), str(e)
+assert list(g_range()) == [0, 1, 2]
+
+def g_list():
+    return (yield from [7, 8])
+y = g_list()
+assert list(y) == [7, 8]
+try:
+    next(y)
+    raise AssertionError('expected StopIteration')
+except StopIteration:
+    pass
+
+def g_tuple():
+    yield from (1, 2)
+assert list(g_tuple()) == [1, 2]
+
+def g_str():
+    yield from 'ab'
+assert list(g_str()) == ['a', 'b']
+
+def g_bytes():
+    yield from b'ab'
+assert list(g_bytes()) == [97, 98]
+
+def g_dict():
+    yield from {'k': 1}
+assert list(g_dict()) == ['k']
+
+def g_set():
+    yield from {3}
+assert list(g_set()) == [3]
+
+def boom():
+    yield from range(10)
+
+b = boom()
+assert next(b) == 0
+try:
+    b.throw(ValueError('stop'))
+    raise AssertionError('expected ValueError')
+except ValueError as e:
+    assert str(e) == 'stop'
+
+def boom2():
+    yield from range(3)
+
+b2 = boom2()
+assert next(b2) == 0
+b2.close()
+
+def outer():
+    r = yield from g_range()
+    yield r
+
+assert list(outer()) == [0, 1, 2, None]
+print('yieldfrom-adapter-ok')

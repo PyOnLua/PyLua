@@ -230,6 +230,10 @@ def __yf_wrap(it):
         yield _item
     return None
 def __yf_iter(x):
+    t = type(x)
+    if t is list or t is tuple or t is range or t is str or t is bytes or t is bytearray or \
+       t is dict or t is set or t is frozenset:
+        return __yf_adapter(iter(x))
     return x if hasattr(x, 'send') else __yf_wrap(iter(x))
 import _os as os  # 原生内核（import os 的脚本前端 stdlib/os.pyl 由此转出 stat）
 class stat_result:

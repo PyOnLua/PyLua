@@ -409,9 +409,10 @@ int Codegen::gen_yf_seq(FnState *fs, int dst, int src, const char *iter_helper) 
     fs->emit(mk_iABC(OP_MOVE, v + 1, it, 0));
     fs->emit(mk_iABC(OP_CALL, v, 2, 0));
     uint32_t jdead = fs->emit(mk_iAsBx(OP_JMPF, v, 0)); // 子侧已死 → 原样上抛
-    fs->kname_op(OP_GETFIELD, r, it, fs->intern_c("throw"));
-    fs->emit(mk_iABC(OP_MOVE, r + 1, depth, 0));
-    fs->emit(mk_iABC(OP_CALL, r, 2, 0));                       // r = it.throw(exc)；其自身异常穿透至外层
+    fs->emit(mk_iABx(OP_GETGLOBAL, r, fs->kstr(fs->intern_c("__yf_throw"))));
+    fs->emit(mk_iABC(OP_MOVE, r + 1, it, 0));    // 实参1 = 子迭代器
+    fs->emit(mk_iABC(OP_MOVE, r + 2, depth, 0)); // 实参2 = 异常（r+2 即异常槽）
+    fs->emit(mk_iABC(OP_CALL, r, 3, 0));         // 自定义/协程委托 throw；普通迭代器向上传播
     fs->emit(mk_iJ(OP_JMP, (int32_t)(post - fs->here() - 1))); // 捕获后继续 → 复用三态
     uint32_t hdead = fs->here();
     fs->set_sbx(jdead, OP_JMPF, v, (int32_t)(hdead - jdead - 1));

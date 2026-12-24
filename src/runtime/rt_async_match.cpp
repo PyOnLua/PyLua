@@ -28,15 +28,48 @@ static Value n_await_iter(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
 static Value n_co_alive(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
     NARGC(nargs, 1);
     Value v = ARG(0);
+    if (v_is_ptr(v) && v_ptr(v)->tt == T_NATITER) {
+        // yield from 普通迭代器适配器（kind 20）：strict=1 表示子迭代器已耗尽
+        NatIter *ni = (NatIter *)v_ptr(v);
+        if (ni->kind == 20)
+            return ni->strict == 0 ? VAL_TRUE : VAL_FALSE;
+    }
     if (!(v_is_ptr(v) && v_ptr(v)->tt == T_COROUTINE))
         pyl_error(vm, EXC_TYPE, "__co_alive expects a coroutine");
     return ((Coroutine *)v_ptr(v))->status != CO_DEAD ? VAL_TRUE : VAL_FALSE;
 }
+// yield from 普通可迭代对象适配器：包一个迭代器（T_NATITER kind 20），send 时直接 iternext，
+// 避免为 range/list 等无 send 对象包 __yf_wrap 生成器（每项多一次生成器 resume）。
+static Value n_yf_adapter(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
+    NARGC(nargs, 1);
+    Root<Value> p(vm, ARG(0));
+    Value iv = p.get();
+    return pyl_natiter_new(vm, 20, 0, VAL_NONE, VAL_NONE, 1, &iv, 0);
+}
 // __yf_send(it, v)：yield from 委托步进。子迭代器是 Coroutine 时直接 pyl_resume（免每次
-// GETFIELD it.send 绑方法对象+属性查找）；自定义 send 对象回退通用属性查找调用。
+// GETFIELD it.send 绑方法对象+属性查找）；kind20 适配器直接 iternext；自定义 send 对象回退通用调用。
 static Value n_yf_send(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
     NARGC(nargs, 2);
     Value it = ARG(0);
+    if (v_is_ptr(it) && v_ptr(it)->tt == T_NATITER && ((NatIter *)v_ptr(it))->kind == 20) {
+        Value v = ARG(1);
+        RootScope s(vm);
+        RootScope::Slot pit = s.slot(it);
+        NatIter *ni = (NatIter *)v_ptr(s.get(pit));
+        if (ni->strict)
+            return VAL_NONE;
+        if (!v_is_none(v)) {
+            Value inner = ni_its(ni)[0];
+            pyl_error(vm, EXC_ATTRIBUTE, "'%s' object has no attribute 'send'", pyl_type_name(vm, inner));
+        }
+        Value inner = ni_its(ni)[0];
+        Value r;
+        if (pyl_iternext(vm, inner, &r))
+            return r;
+        ni = (NatIter *)v_ptr(s.get(pit));
+        ni->strict = 1;
+        return VAL_NONE;
+    }
     if (v_is_ptr(it) && v_ptr(it)->tt == T_COROUTINE) {
         Coroutine *co = (Coroutine *)v_ptr(it);
         bool err = false;
@@ -49,6 +82,20 @@ static Value n_yf_send(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
     Value f = pyl_getattr(vm, pit.get(), pyl_str_c(vm, "send"));
     Root<Value> pf(vm, f);
     Value args[1] = {pv.get()};
+    return pyl_call(vm, pf.get(), args, 1);
+}
+// __yf_throw(it, exc)：yield from 异常注入。普通迭代器适配器无 throw：异常在 yield from 点向上传播。
+static Value n_yf_throw(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
+    NARGC(nargs, 2);
+    Value it = ARG(0), exc = ARG(1);
+    if (v_is_ptr(it) && v_ptr(it)->tt == T_NATITER && ((NatIter *)v_ptr(it))->kind == 20) {
+        Root<Value> pe(vm, exc);
+        pyl_throw(vm, pe.get());
+    }
+    Root<Value> pit(vm, it), pe(vm, exc);
+    Value f = pyl_getattr(vm, pit.get(), pyl_str_c(vm, "throw"));
+    Root<Value> pf(vm, f);
+    Value args[1] = {pe.get()};
     return pyl_call(vm, pf.get(), args, 1);
 }
 
@@ -926,7 +973,9 @@ void rt_reg_async_match(VM &vm) {
     rt_reg_native(vm, "__match_posattr", mn_match_posattr);
     rt_reg_native(vm, "__await_iter", n_await_iter);
     rt_reg_native(vm, "__co_alive", n_co_alive);
+    rt_reg_native(vm, "__yf_adapter", n_yf_adapter);
     rt_reg_native(vm, "__yf_send", n_yf_send);
+    rt_reg_native(vm, "__yf_throw", n_yf_throw);
     rt_reg_native(vm, "__net_socket", aio_socket);
     rt_reg_native(vm, "__net_listen", aio_listen);
     rt_reg_native(vm, "__net_port", aio_port);
