@@ -175,8 +175,8 @@ def resolve_baseline(a, out_path=''):
     if not os.path.isdir(base_dir):
         return '', None
     skip = set()
-    if out_path:
-        skip.add(os.path.abspath(out_path))
+    # 注意：resolve_baseline 在测量/写盘之前调用；out_path 若已存在正是上一次运行的结果，应作为基线候选，
+    # 不能因为与本次输出同名而跳过（否则同日第二次运行只剩更旧基线）。仅 --from-json 时跳过自身。
     if getattr(a, 'from_json', ''):
         skip.add(os.path.abspath(a.from_json))
     cands = []
