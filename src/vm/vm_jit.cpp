@@ -607,6 +607,8 @@ uint8_t *arena_publish(const uint8_t *src, size_t sz, JitSlab **out_slab) {
         *out_slab = s;
         return mem;
     }
+    // 单线程 VM 亲和性约束：tl_jit_slab 仅由本线程编译与执行；若未来支持跨线程迁移执行 Proto，
+    // 需在 s->live > 1 时分配新 slab 或仅对未用页切换 W^X，避免剥夺其他线程的 EXEC 权限。
     JitSlab *s = tl_jit_slab.cur;
     if (s && s->live.load(std::memory_order_acquire) == 1 && s->used > 0) {
         s->used = 0;
@@ -2148,18 +2150,16 @@ struct JitCompiler {
             return true;
         }
         if (c_int_binop(op)) {
+            if (cidx(A) < 0 || cidx(Bv) < 0)
+                return false;
             bool isk = c_kop(op);
+            if (!isk && cidx(C) < 0)
+                return false;
             if (need_check) {
-                for (int r : {Bv}) {
-                    int i = cidx(r);
-                    if (i < 0 || !(valid & (1ull << i)))
-                        return false;
-                }
-                if (!isk) {
-                    int i = cidx(C);
-                    if (i < 0 || !(valid & (1ull << i)))
-                        return false;
-                }
+                if (!(valid & (1ull << cidx(Bv))))
+                    return false;
+                if (!isk && !(valid & (1ull << cidx(C))))
+                    return false;
             }
             c_read(Bv, valid, need);
             if (!isk)
@@ -2169,13 +2169,15 @@ struct JitCompiler {
         }
         if (c_cmp(op)) {
             bool isk = c_kop(op);
+            if (cidx(Bv) < 0 || (!isk && cidx(C) < 0))
+                return false;
             if (need_check) {
                 int i = cidx(Bv);
-                if (i < 0 || !(valid & (1ull << i)))
+                if (!(valid & (1ull << i)))
                     return false;
                 if (!isk) {
                     int j = cidx(C);
-                    if (j < 0 || !(valid & (1ull << j)))
+                    if (!(valid & (1ull << j)))
                         return false;
                 }
             }
@@ -2191,9 +2193,11 @@ struct JitCompiler {
         case OP_IADDI:
         case OP_ISUBI:
         case OP_IMULI:
+            if (cidx(A) < 0)
+                return false;
             if (need_check) {
                 int i = cidx(A);
-                if (i < 0 || !(valid & (1ull << i)))
+                if (!(valid & (1ull << i)))
                     return false;
             }
             c_read(A, valid, need);
@@ -2201,13 +2205,17 @@ struct JitCompiler {
             return true;
         case OP_LOADI:
         case OP_LOADK:
+            if (cidx(A) < 0)
+                return false;
             c_write(A, valid);
             return true;
         case OP_NEG:
         case OP_BNOT:
+            if (cidx(A) < 0 || cidx(Bv) < 0)
+                return false;
             if (need_check) {
                 int i = cidx(Bv);
-                if (i < 0 || !(valid & (1ull << i)))
+                if (!(valid & (1ull << i)))
                     return false;
             }
             c_read(Bv, valid, need);
@@ -2261,14 +2269,12 @@ struct JitCompiler {
             c_write(A, valid);
             return true;
         case OP_CONCAT: {
-            if (!i_k(inst) || Bv > C)
+            if (!i_k(inst) || Bv > C || cidx(A) < 0)
                 return false;
-            if (need_check) {
-                for (int r = Bv; r <= C; r++) {
-                    int i = cidx(r);
-                    if (i < 0 || !(valid & (1ull << i)))
-                        return false;
-                }
+            for (int r = Bv; r <= C; r++) {
+                int i = cidx(r);
+                if (i < 0 || (need_check && !(valid & (1ull << i))))
+                    return false;
             }
             for (int r = Bv; r <= C; r++)
                 c_read(r, valid, need);
@@ -2295,6 +2301,8 @@ struct JitCompiler {
             if ((Op)i_op(h1) != OP_JMP)
                 return nullptr;
             int64_t t = (int64_t)H + 1 + 1 + i_sj(h1);
+            if (t < 0 || t >= (int64_t)p->ncode)
+                return nullptr;
             if (t >= (int64_t)H && t <= (int64_t)B)
                 return nullptr;
             exit_target = (uint32_t)t;
@@ -2303,6 +2311,8 @@ struct JitCompiler {
             if ((Op)i_op(h1) != OP_JMPF || i_a(h1) != i_c(hi))
                 return nullptr;
             int64_t t = (int64_t)H + 1 + 1 + i_sbx(h1);
+            if (t < 0 || t >= (int64_t)p->ncode)
+                return nullptr;
             if (t >= (int64_t)H && t <= (int64_t)B)
                 return nullptr;
             exit_target = (uint32_t)t;
@@ -2389,7 +2399,7 @@ struct JitCompiler {
                 break;
             }
             case OP_CONCAT: {
-                ok = i_k(inst) && i_b(inst) <= i_c(inst) && i_c(inst) < 250;
+                ok = i_k(inst) && i_b(inst) <= i_c(inst) && i_c(inst) < 256;
                 break;
             }
             case OP_GETGLOBAL: {
@@ -2428,7 +2438,7 @@ struct JitCompiler {
         bool in_set[256] = {false};
         bool non_int_dst[256] = {false};
         auto add_set = [&](int r) {
-            if (r >= 0 && r < 250)
+            if (r >= 0 && r < 256)
                 in_set[r] = true;
         };
         for (uint32_t pc = H; pc < B; pc++) {
@@ -2475,7 +2485,7 @@ struct JitCompiler {
         }
         // 分类寄存器类型：0=int48(GPR), 1=double(XMM)
         bool reg_dbl[256] = {false};
-        for (int r = 0; r < 250; r++) {
+        for (int r = 0; r < 256; r++) {
             if (!in_set[r])
                 continue;
             if (sample_base && (uint32_t)r < p->maxstack && v_is_double(sample_base[r]))
@@ -2571,7 +2581,7 @@ struct JitCompiler {
         cache_n = 0;
         for (int r = 0; r < 256; r++)
             cache_idx[r] = -1;
-        for (int r = 0; r < 250; r++) {
+        for (int r = 0; r < 256; r++) {
             if (!in_set[r])
                 continue;
             if (non_int_dst[r])
@@ -2615,7 +2625,10 @@ struct JitCompiler {
                     if (!((vb[0] >> idx) & 1u))
                         missing |= 1ull << idx;
                 }
-                uint64_t run_m = vb[0] | (1ull << cidx(fA)) | (1ull << cidx(fB));
+                int idxB = cidx(fB);
+                if (idxB < 0)
+                    return false;
+                uint64_t run_m = vb[0] | (1ull << cidx(fA)) | (1ull << idxB);
                 vb[1] = vb[0];
                 vb[2] = run_m;
                 reach[2] = 1;
