@@ -33,8 +33,10 @@ static Value m_dict_setdefault(VM &vm, uint32_t args_base, int nargs, Handle<Dic
     Dict *d0 = methods_as_dict(vm, MSELF, "setdefault"); // 类型校验
     Value def = MNARG(2) ? MARG(2) : VAL_NONE;
     Value out = VAL_NONE;
+    if (dict_try_setdefault_fast(vm, d0, MARG(1), def, &out))
+        return out; // 无分配单次探测（命中/插入均可，无扩容需求时）
     if (dict_setdefault_plain_fast(vm, ::pyl::root_arg(vm, d0), MARG(1), def, &out))
-        return out; // 单次探测快路径（plain 键无重入）
+        return out; // 单次探测快路径（plain 键无重入，含扩容/清墓碑）
     Root<Value> pd(vm, MSELF); // 键 __hash__/__eq__ 重入：dict 与键/默认值都可能搬迁
     Root<Value> pk(vm, MARG(1));
     if (dict_get(vm, ::pyl::root_arg(vm, (Dict *)v_ptr(pd.get())), pk.get(), &out))

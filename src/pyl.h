@@ -2248,6 +2248,7 @@ bool dict_merge_plain(VM &vm, Value dst, Value src);
 // 无分配语义快路径（int48/str 键、非 generic 表；调用方保证无 GC 点/重入）：
 // 返回 0=未处理（回退慢路径）、1=命中覆盖、2=新插入；dict_try_get_fast 命中返回 true。
 int dict_try_set_fast(VM &vm, Dict *d, Value k, Value v);
+bool dict_try_setdefault_fast(VM &vm, Dict *d, Value k, Value v, Value *out);
 bool dict_try_get_fast(Dict *d, Value k, Value *out, uint32_t *ei_out = nullptr);
 bool dict_setdefault_plain_fast(VM &vm, Handle<Dict> d, Value k, Value v, Value *out);
 bool dict_pop_fast(VM &vm, Handle<Dict> d, Value k, Value *out, bool *applied);

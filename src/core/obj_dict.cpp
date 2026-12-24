@@ -133,6 +133,13 @@ uint64_t hash_plain(VM &vm, Value v) {
     }
 }
 
+static inline uint64_t dict_hash_plain_fast(VM &vm, Value k) {
+    if (v_is_int(k))
+        return mix64((uint64_t)v_int(k));
+    if (v_is_ptr(k) && v_ptr(k)->tt == T_STR)
+        return (uint64_t)str_hash_lazy((Str *)v_ptr(k));
+    return hash_plain(vm, k);
+}
 // 32 位容量上限：翻倍/`new_ecap*2` 在 >2^30 时回绕成 0 → 死循环（审计-11 M6）。
 // 5.4 亿条目（条目块 ≥4GB）实际必先 OOM；此上限只保证回绕不可达。
 static constexpr uint32_t DICT_MAX_ECAP = 0x20000000u;
@@ -725,7 +732,7 @@ static bool dict_upsert_plain(VM &vm, Handle<Dict> hd, Value k, Value v, bool ov
     if (d->ecap == 0)
         dict_rehash(vm, d, DICT_INLINE_ECAP);
     dict_guard_tombs(vm, d);
-    uint64_t h = pyl_hash(vm, k);
+    uint64_t h = dict_hash_plain_fast(vm, k);
     uint32_t mask = d->icap - 1, j = (uint32_t)h & mask;
     uint32_t first_tomb = 0xFFFFFFFFu;
     for (uint32_t n = 0; n < d->icap; n++, j = (j + 1) & mask) {
@@ -918,8 +925,9 @@ bool dict_try_get_fast(Dict *d, Value k, Value *out, uint32_t *ei_out) {
 }
 // 无分配快速写入：非 generic + int48/str 键；命中覆盖或复用墓碑/空槽插入。
 // 返回 0=未处理（需扩容/清墓碑/异型键，交回慢路径）、1=覆盖已有、2=新插入。
+// overwrite=false 且 out_val 非空：命中保留旧值并输出旧值；插入输出新值（setdefault）。
 // 不做任何 GC/重入/异常；供 VM 指令与批量复制在确认无 GC 点后调用。
-int dict_try_set_fast(VM &vm, Dict *d, Value k, Value v) {
+static int dict_try_put_fast(VM &vm, Dict *d, Value k, Value v, bool overwrite, Value *out_val) {
     if (!d || d->generic || !d->index || !d->entries || d->icap == 0 || d->ecap == 0)
         return 0;
     int kind = dict_fast_key_kind(k);
@@ -950,10 +958,14 @@ int dict_try_set_fast(VM &vm, Dict *d, Value k, Value v) {
         if (kind == 1 ? !v_is_int(ek) : !(v_is_ptr(ek) && v_ptr(ek)->tt == T_STR))
             return 0;
         if (dict_fast_eq(kind, ek, k)) {
-            d->entries[ei].v = v;
-            d->version++;
-            if (!gc_is_young_object(vm, (GCObject *)d))
-                gc_barrier_chunk(vm, (GCObject *)d, ei >> 6, v);
+            if (overwrite) {
+                d->entries[ei].v = v;
+                d->version++;
+                if (!gc_is_young_object(vm, (GCObject *)d))
+                    gc_barrier_chunk(vm, (GCObject *)d, ei >> 6, v);
+            }
+            if (out_val)
+                *out_val = d->entries[ei].v;
             return 1;
         }
     }
@@ -972,7 +984,15 @@ int dict_try_set_fast(VM &vm, Dict *d, Value k, Value v) {
         gc_barrier_chunk(vm, (GCObject *)d, chunk, k);
         gc_barrier_chunk(vm, (GCObject *)d, chunk, v);
     }
+    if (out_val)
+        *out_val = v;
     return 2;
+}
+int dict_try_set_fast(VM &vm, Dict *d, Value k, Value v) {
+    return dict_try_put_fast(vm, d, k, v, true, nullptr);
+}
+bool dict_try_setdefault_fast(VM &vm, Dict *d, Value k, Value v, Value *out) {
+    return dict_try_put_fast(vm, d, k, v, false, out) != 0;
 }
 // setdefault 快路径：单次探测，命中返回旧值 / 未命中插入默认并返回。返回 false 交回慢路径。
 bool dict_setdefault_plain_fast(VM &vm, Handle<Dict> hd, Value k, Value v, Value *out) {
@@ -1408,27 +1428,24 @@ static inline bool dict_key_copyable(Value k) {
 bool dict_clone_plain(VM &vm, Value dst, Value src) {
     if (!v_is_ptr(dst) || !v_is_ptr(src) || v_ptr(dst)->tt != T_DICT || v_ptr(src)->tt != T_DICT)
         return false;
-    Root<Value> pd(vm, dst), ps(vm, src);
-    {
-        Dict *dp = (Dict *)v_ptr(pd.get());
-        Dict *sp = (Dict *)v_ptr(ps.get());
-        if (dp == sp || dp->generic || sp->generic || dp->elive != 0 || dp->esize != 0 || dp->dead != 0)
+    Dict *dp = (Dict *)v_ptr(dst);
+    Dict *sp = (Dict *)v_ptr(src);
+    if (dp == sp || dp->generic || sp->generic || dp->elive != 0 || dp->esize != 0 || dp->dead != 0)
+        return false;
+    if (sp->elive == 0)
+        return true;
+    for (uint32_t i = 0; i < sp->esize; i++) {
+        Value k = sp->entries[i].k;
+        if (k == VAL_UNDEF)
+            continue;
+        if (!dict_key_copyable(k))
             return false;
-        if (sp->elive == 0)
-            return true;
-        for (uint32_t i = 0; i < sp->esize; i++) {
-            Value k = sp->entries[i].k;
-            if (k == VAL_UNDEF)
-                continue;
-            if (!dict_key_copyable(k))
-                return false;
-        }
     }
-    uint32_t live = ((Dict *)v_ptr(ps.get()))->elive;
-    dict_reserve(vm, ::pyl::root_arg<Dict>(vm, (Dict *)v_ptr(pd.get())), live);
+    uint32_t live = sp->elive;
+    dict_reserve(vm, ::pyl::root_arg<Dict>(vm, dp), live);
     NoGCGuard ng(vm);
-    Dict *dp = (Dict *)v_ptr(pd.get());
-    Dict *sp = (Dict *)v_ptr(ps.get());
+    dp = (Dict *)v_ptr(dst);
+    sp = (Dict *)v_ptr(src);
     if (dp->ecap == 0 || dp->icap == 0 || dp->icap < live * 2u)
         return false;
     const bool young = gc_is_young_object(vm, (GCObject *)dp);
@@ -1440,7 +1457,7 @@ bool dict_clone_plain(VM &vm, Value dst, Value src) {
         if (k == VAL_UNDEF)
             continue;
         Value v = sp->entries[i].v;
-        uint64_t h = hash_plain(vm, k);
+        uint64_t h = dict_hash_plain_fast(vm, k);
         uint32_t j = (uint32_t)h & mask;
         while (dp->index[j])
             j = (j + 1) & mask;
@@ -1465,39 +1482,38 @@ bool dict_clone_plain(VM &vm, Value dst, Value src) {
 bool dict_merge_plain(VM &vm, Value dst, Value src) {
     if (!v_is_ptr(dst) || !v_is_ptr(src) || v_ptr(dst)->tt != T_DICT || v_ptr(src)->tt != T_DICT)
         return false;
-    Root<Value> pd(vm, dst), ps(vm, src);
-    {
-        Dict *dp = (Dict *)v_ptr(pd.get());
-        Dict *sp = (Dict *)v_ptr(ps.get());
-        if (dp == sp)
-            return true;
-        if (dp->generic || sp->generic)
-            return false;
-        if (sp->elive == 0)
-            return true;
-        for (uint32_t i = 0; i < sp->esize; i++) {
-            Value k = sp->entries[i].k;
-            if (k == VAL_UNDEF)
-                continue;
-            if (!dict_key_copyable(k))
-                return false;
-        }
-        for (uint32_t i = 0; i < dp->esize; i++) {
-            Value k = dp->entries[i].k;
-            if (k == VAL_UNDEF)
-                continue;
-            if (!dict_key_copyable(k))
-                return false;
-        }
-        if (dp->elive == 0 && dp->esize == 0)
-            return dict_clone_plain(vm, dst, src);
+    Dict *dp = (Dict *)v_ptr(dst);
+    Dict *sp = (Dict *)v_ptr(src);
+    if (dp == sp)
+        return true;
+    if (dp->generic || sp->generic)
+        return false;
+    if (dp->elive == 0 && dp->esize == 0 && dp->dead == 0) {
+        if (dict_clone_plain(vm, dst, src))
+            return true; // 空目标 = 克隆（一次预检/单循环）
     }
-    uint32_t live_s = ((Dict *)v_ptr(ps.get()))->elive;
-    uint32_t needed = ((Dict *)v_ptr(pd.get()))->elive + live_s;
-    dict_reserve(vm, ::pyl::root_arg<Dict>(vm, (Dict *)v_ptr(pd.get())), needed);
+    if (sp->elive == 0)
+        return true;
+    for (uint32_t i = 0; i < sp->esize; i++) {
+        Value k = sp->entries[i].k;
+        if (k == VAL_UNDEF)
+            continue;
+        if (!dict_key_copyable(k))
+            return false;
+    }
+    for (uint32_t i = 0; i < dp->esize; i++) {
+        Value k = dp->entries[i].k;
+        if (k == VAL_UNDEF)
+            continue;
+        if (!dict_key_copyable(k))
+            return false;
+    }
+    uint32_t live_s = sp->elive;
+    uint32_t needed = dp->elive + live_s;
+    dict_reserve(vm, ::pyl::root_arg<Dict>(vm, dp), needed);
     NoGCGuard ng(vm);
-    Dict *dp = (Dict *)v_ptr(pd.get());
-    Dict *sp = (Dict *)v_ptr(ps.get());
+    dp = (Dict *)v_ptr(dst);
+    sp = (Dict *)v_ptr(src);
     if (dp->dead || dp->esize + live_s > dp->ecap) {
         uint32_t cap = dp->ecap ? dp->ecap : DICT_INLINE_ECAP;
         while (cap < needed && cap < DICT_MAX_ECAP)
@@ -1513,7 +1529,7 @@ bool dict_merge_plain(VM &vm, Value dst, Value src) {
         if (k == VAL_UNDEF)
             continue;
         Value v = sp->entries[i].v;
-        uint64_t h = hash_plain(vm, k);
+        uint64_t h = dict_hash_plain_fast(vm, k);
         uint32_t j = (uint32_t)h & mask;
         bool found = false;
         while (dp->index[j]) {
