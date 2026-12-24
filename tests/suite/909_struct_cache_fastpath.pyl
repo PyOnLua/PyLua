@@ -1,0 +1,52 @@
+# 909_struct_cache_fastpath — struct 格式解析内容缓存 + 栈缓冲 pack/unpack 快路径回归
+# 覆盖：>16 个不同格式直接映射替换、小/大格式、pack/unpack 往返、x 填充、? 真值、错误类型。
+
+import struct
+
+# 超过缓存槽数（16）的格式交替使用，验证替换后结果仍正确
+fmts = []
+for n in range(1, 24):
+    f = '<' + 'i' * n
+    fmts.append(f)
+    vals = tuple(range(n))
+    b = struct.pack(f, *vals)
+    assert len(b) == 4 * n
+    assert struct.unpack(f, b) == vals
+    assert struct.calcsize(f) == 4 * n
+# 回到最初格式（可能已被挤出），再测
+assert struct.unpack('<3i', struct.pack('<3i', 7, 8, 9)) == (7, 8, 9)
+assert struct.pack('<4s', b'ab') == b'ab\x00\x00'
+assert struct.unpack('<4s', b'ab\x00\x00') == (b'ab\x00\x00',)
+
+# 小格式栈缓冲 / 大格式 heap 路径
+bigf = '<' + 'i' * 40
+bigv = tuple(range(40))
+bigb = struct.pack(bigf, *bigv)
+assert struct.unpack(bigf, bigb) == bigv
+
+# x 填充与对齐
+assert struct.pack('<i x i', 1, 2) == b'\x01\x00\x00\x00\x00\x02\x00\x00\x00'
+assert struct.unpack('<i x i', b'\x01\x00\x00\x00\x00\x02\x00\x00\x00') == (1, 2)
+
+# ? 真值（自定义 __bool__ 可重入分配）
+class T:
+    def __bool__(self):
+        return True
+class F:
+    def __bool__(self):
+        return False
+assert struct.pack('<?x?', T(), F()) == b'\x01\x00\x00'
+assert struct.unpack('<?x?', b'\x01\x00\x00') == (True, False)
+
+# 错误仍走 struct.error
+try:
+    struct.pack('<3i', 1)
+    raise AssertionError('expected struct.error')
+except struct.error:
+    pass
+try:
+    struct.unpack('<3i', b'xx')
+    raise AssertionError('expected struct.error')
+except struct.error:
+    pass
+print('struct-cache-ok')

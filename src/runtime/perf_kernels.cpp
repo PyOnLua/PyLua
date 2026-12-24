@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <cstring>
 #include <limits>
+#include <string>
 #include <vector>
 
 namespace pyl {
@@ -723,29 +724,69 @@ static void st_pack_float(VM &vm, Value v, char code, bool big, uint8_t *dst) {
         st_write_uint(dst, bits, 2, big);
     }
 }
+// format 解析缓存：按内容直接映射（线程局部，无 GC 引用：只存格式字节与 StFmt 标量/偏移）。
+// struct.pack/unpack 高频传同一格式串（字面量）；命中免每次解析 + StItem vector 分配。
+constexpr uint32_t ST_FMT_CACHE_N = 16;
+struct StFmtCacheEntry {
+    bool valid = false;
+    uint64_t hash = 0;
+    uint32_t len = 0;
+    std::string fmt;
+    StFmt val;
+};
+static thread_local StFmtCacheEntry g_st_cache[ST_FMT_CACHE_N];
+static const StFmt *st_parse_cached(VM &vm, Value fmtv) {
+    if (!(v_is_ptr(fmtv) && v_ptr(fmtv)->tt == T_STR))
+        pyl_error(vm, EXC_TYPE, "struct format must be a string");
+    Str *fs = (Str *)v_ptr(fmtv);
+    uint64_t h = 1469598103934665603ull ^ (uint64_t)fs->len;
+    for (uint32_t i = 0; i < fs->len; i++) {
+        h ^= (uint8_t)fs->data[i];
+        h *= 1099511628211ull;
+    }
+    StFmtCacheEntry &e = g_st_cache[h & (ST_FMT_CACHE_N - 1)];
+    if (e.valid && e.hash == h && e.len == fs->len && (fs->len == 0 || memcmp(e.fmt.data(), fs->data, fs->len) == 0))
+        return &e.val;
+    e.valid = false;
+    e.hash = h;
+    e.len = fs->len;
+    e.fmt.assign(fs->data, fs->len);
+    st_parse(vm, fmtv, &e.val);
+    e.valid = true;
+    return &e.val;
+}
 static Value n_st_calcsize(VM &vm, uint32_t ab, int nargs, Handle<Dict>) {
     if (nargs < 1)
         pyl_error(vm, EXC_TYPE, "calcsize() missing argument");
-    StFmt fm;
-    st_parse(vm, PARG(0), &fm);
+    const StFmt &fm = *st_parse_cached(vm, PARG(0));
     return pyl_int(vm, (int64_t)fm.size);
 }
 static Value n_st_pack(VM &vm, uint32_t ab, int nargs, Handle<Dict>) {
     if (nargs < 1)
         pyl_error(vm, EXC_TYPE, "pack() missing format");
-    StFmt fm;
-    st_parse(vm, PARG(0), &fm);
+    const StFmt &fm = *st_parse_cached(vm, PARG(0));
     uint32_t got = (uint32_t)(nargs - 1);
     if (got != fm.nvalues)
         pyl_error(vm, EXC_VALUE, "pack expected %u items for packing (got %u)", fm.nvalues, got);
-    std::vector<uint8_t> out(fm.size, 0);
+    // 小格式用栈缓冲（免 vector 堆分配）；大格式仍走 heap vector
+    uint8_t stackbuf[64];
+    std::vector<uint8_t> heapbuf;
+    uint8_t *out = nullptr;
+    if (fm.size <= sizeof(stackbuf)) {
+        out = stackbuf;
+        if (fm.size)
+            memset(out, 0, fm.size);
+    } else {
+        heapbuf.assign(fm.size, 0);
+        out = heapbuf.data();
+    }
     uint32_t vi = 0;
     for (const StItem &it : fm.items) {
         if (it.code == 'x')
             continue;
         Value val = PARG(1 + vi);
         vi++;
-        uint8_t *dst = out.data() + it.off; // nonmoving: out 为本地 std::vector，不随 GC 搬迁
+        uint8_t *dst = out + it.off;
         switch (it.code) {
         case 's':
         case 'p': {
@@ -790,13 +831,12 @@ static Value n_st_pack(VM &vm, uint32_t ab, int nargs, Handle<Dict>) {
             break;
         }
     }
-    return v_ptrv(pyl_new_bytes(vm, out.data(), (uint32_t)out.size()));
+    return v_ptrv(pyl_new_bytes(vm, out, fm.size));
 }
 static Value st_unpack_common(VM &vm, uint32_t ab, int nargs, bool from, bool exact) {
     if (nargs < 2)
         pyl_error(vm, EXC_TYPE, "unpack() missing argument");
-    StFmt fm;
-    st_parse(vm, PARG(0), &fm);
+    const StFmt &fm = *st_parse_cached(vm, PARG(0));
     Root<Value> pb(vm, PARG(1));
     Value bv = pb.get();
     if (!(v_is_ptr(bv) && (v_ptr(bv)->tt == T_BYTES || v_ptr(bv)->tt == T_BYTEARRAY)))
@@ -816,8 +856,19 @@ static Value st_unpack_common(VM &vm, uint32_t ab, int nargs, bool from, bool ex
         pyl_error(vm, EXC_VALUE, "unpack requires a buffer of %u bytes", fm.size);
     }
     RootScope scope(vm);
+    uint32_t small_slots[16];
     std::vector<uint32_t> slots;
-    slots.reserve(fm.nvalues);
+    uint32_t nslots = 0;
+    auto slot_push = [&](uint32_t idx) {
+        if (slots.empty() && nslots < 16) {
+            small_slots[nslots] = idx;
+        } else {
+            if (slots.empty())
+                slots.assign(small_slots, small_slots + nslots);
+            slots.push_back(idx);
+        }
+        nslots++;
+    };
     for (const StItem &it : fm.items) {
         if (it.code == 'x')
             continue;
@@ -908,17 +959,18 @@ static Value st_unpack_common(VM &vm, uint32_t ab, int nargs, bool from, bool ex
             break;
         }
         }
-        slots.push_back(scope.slot(v).idx);
+        slot_push(scope.slot(v).idx);
     }
-    uint32_t n = (uint32_t)slots.size();
+    uint32_t n = nslots;
     if (n == 0)
         return v_ptrv(pyl_new_tuple(vm, nullptr, 0));
+    const uint32_t *sl = slots.empty() ? small_slots : slots.data();
     Tuple *tp = pyl_new_tuple_n(vm, n);
     Root<Tuple> rt(vm, tp);
     NoGCGuard ng(vm);
     Tuple *t = rt.raw(ng);
     for (uint32_t i = 0; i < n; i++) {
-        Value v = vm.co->roots[slots[i]];
+        Value v = vm.co->roots[sl[i]];
         t->items[i] = v;
         if (v_is_ptr(v))
             gc_barrier(vm, (GCObject *)t, v);
