@@ -1233,6 +1233,17 @@ static Value n_sum(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
             int64_t sum_out = 0;
             if (::pyl::simd::sum_int48_values(((Tuple *)seq)->items, ((Tuple *)seq)->len, (int64_t)is, &sum_out))
                 return v_int48(sum_out);
+        } else if (seq->tt == T_RANGE) {
+            Range *r = (Range *)seq;
+            uint64_t cnt = range_count(r);
+            // 等差求和闭式：cnt*(2*start+(cnt-1)*step)/2；仅 cnt<=2^32 防 __int128 溢出，越界/超 i64 回退通用循环
+            if (cnt <= (1ull << 32)) {
+                __int128 c = (__int128)cnt;
+                __int128 sum = c * (2 * (__int128)r->start + (c - 1) * (__int128)r->step) / 2;
+                __int128 tot = (__int128)is + sum;
+                if (tot >= (__int128)INT64_MIN && tot <= (__int128)INT64_MAX)
+                    return pyl_int(vm, (int64_t)tot);
+            }
         } else if (seq->tt == T_BYTES || seq->tt == T_BYTEARRAY) {
             const uint8_t *p = v_bl_data(ARG(0));
             uint32_t n = v_bl_len(ARG(0));
@@ -1244,9 +1255,14 @@ static Value n_sum(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
                 return v_int48((int64_t)tot);
         }
     }
+    const bool sum_nat = v_is_ptr(it) && v_ptr(it)->tt == T_NATITER;
     while (true) {
-        if (!pyl_iternext(vm, it, &v))
+        if (sum_nat) {
+            if (!natiter_next(vm, it, &v))
+                break;
+        } else if (!pyl_iternext(vm, it, &v)) {
             break;
+        }
         bool from_int = false; // 本轮由整数快路径回落（CPython：其后结果若已是 float，接续浮点补偿路径）
         if (mode == 1) {
             __int128 b;

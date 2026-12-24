@@ -3458,8 +3458,7 @@ static IterNextStatus iternext_status(VM &vm, Value iter, Value *out, Value *exc
     if (o->tt == T_ITER)
         return iter_builtin_next(vm, (Iter *)o, out) ? IterNextStatus::Got : IterNextStatus::Exhausted;
     if (o->tt == T_NATITER) {
-        // 本体跨多次重入（fn/谓词/子迭代器 __next__ 都跑用户代码）——Root<Value> 钉住
-        Root<Value> pi(vm, iter);
+        // natiter_next 入口自建 RootScope 钉住 self（本函数返回前不再触碰 iter/本地裸指针）
         return natiter_next(vm, iter, out) ? IterNextStatus::Got : IterNextStatus::Exhausted;
     }
     if (o->tt == T_FILE) {

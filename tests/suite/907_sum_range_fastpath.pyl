@@ -1,0 +1,41 @@
+# 907_sum_range_fastpath — sum(range) 闭式快路径 + NATITER 直调（免 iternext 包装/多余挂根）回归
+# 覆盖：正/负步长、start 实参、float start 回退、CJK/普通下 itertools 各 NATITER 消费、生成器常规路径。
+
+assert sum(range(0)) == 0
+assert sum(range(1)) == 0
+assert sum(range(10)) == 45
+assert sum(range(5, -5, -1)) == 5 + 4 + 3 + 2 + 1 + 0 - 1 - 2 - 3 - 4
+assert sum(range(1, 100, 3)) == sum([i for i in range(1, 100, 3)])
+assert sum(range(-10, 10, 2)) == sum([i for i in range(-10, 10, 2)])
+assert sum(range(100000)) == 100000 * 99999 // 2
+assert sum(range(10), 5) == 50
+assert sum(range(10), -7) == 38
+assert sum(range(10), 0.5) == 45.5
+assert sum(range(10), True) == 46
+assert sum(range(2, 2)) == 0
+
+# 逐区间与显式列表核对
+for a in (-17, -5, 0, 3, 11):
+    for b in (-9, 0, 7, 23):
+        for st in (-4, -1, 1, 3):
+            assert sum(range(a, b, st)) == sum([x for x in range(a, b, st)]), (a, b, st)
+
+import itertools
+src = list(range(12))
+assert sum(itertools.islice(itertools.count(3, 2), 20)) == sum([3 + 2 * i for i in range(20)])
+assert sum(itertools.repeat(7, 15)) == 105
+assert sum(itertools.accumulate(src)) == sum(itertools.accumulate(src))
+assert sum(itertools.chain(src, src)) == 2 * sum(src)
+assert sum(map(lambda t: sum(t), itertools.permutations(range(5)))) == sum([sum(t) for t in itertools.permutations(range(5))])
+assert sum(map(lambda t: sum(t), itertools.combinations(range(8), 3))) == sum([sum(t) for t in itertools.combinations(range(8), 3)])
+assert sum(map(lambda t: sum(t), itertools.product(range(4), repeat=2))) == sum([sum(t) for t in itertools.product(range(4), repeat=2)])
+assert sum(map(lambda x: x * x, src)) == sum([x * x for x in src])
+assert sum(filter(lambda x: x & 1, src)) == sum([x for x in src if x & 1])
+assert sum(reversed(src)) == sum(src)
+
+def gen(n):
+    for i in range(n):
+        yield i * 3
+
+assert sum(gen(50)) == 3675
+print('sum-fast-ok')
