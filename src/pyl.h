@@ -2629,6 +2629,7 @@ void pyl_fiber_executor_destroy(VM &vm); // Fiber 执行器：停止/join worker
 void rt_register_fiber_executor(VM &vm);
 void pyl_blocking_set_queue_limit(VM &vm, uint64_t limit);
 void pyl_gen_close_for_gc(VM &vm, Coroutine *co); // GC 终结：执行 finally（静默吞异常）
+void co_finalize_dead(VM &vm, Coroutine *co);
 Value pyl_arith(VM &vm, Op op, Value a, Value b);
 Value pyl_arith_inplace(VM &vm, Op op, Value a, Value b);
 Value pyl_unary(VM &vm, Op op, Value a);

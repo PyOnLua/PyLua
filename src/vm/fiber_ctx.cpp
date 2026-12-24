@@ -407,7 +407,7 @@ bool FiberContext::create(Entry fn, void *arg, size_t stack_reserve, size_t stac
     return true;
 }
 
-void FiberContext::switch_to(FiberContext &target) {
+void FiberContext::switch_to(FiberContext &target, bool is_yield) {
     if (!impl_ || !impl_->valid || !target.impl_ || !target.impl_->valid)
         return;
     FiberContextImpl &dst = *target.impl_;
@@ -422,17 +422,20 @@ void FiberContext::switch_to(FiberContext &target) {
         g_posix_start = &dst;
 #endif
     }
-    // 仅当目标没有活动等待者时登记本次调用方（首次启动或 yield 后再次 resume）；
-    // 若目标正在被其原始调用方等待（嵌套切换，如 A yield 回 P），不能覆盖 P 的 waiter。
-    if (!dst.waiter)
+    // 仅在 resume 侧登记与消费 waiter；yield 切回时不得在醒来后解引用 dst（原调用方可能已销毁）。
+    if (!is_yield && !dst.waiter)
         dst.waiter = this;
     raw_switch_to(*impl_, dst);
-    // 其他上下文切回本上下文（目标 yield 或结束）：本次等待已消费，清除目标 waiter。
-    if (dst.waiter == this)
+    if (!is_yield && dst.waiter == this)
         dst.waiter = nullptr;
-    // 恢复本上下文 OS Thread 状态并刷新栈界。
+    // 恢复本上下文 OS Thread 状态并刷新栈界（POSIX 仅主线程栈需要刷新，非主 Fiber 保持 mmap 栈界）。
     impl_->thread_state.restore_current();
+#ifdef _WIN32
     capture_stack_bounds(*impl_);
+#else
+    if (impl_->is_main)
+        capture_stack_bounds(*impl_);
+#endif
 }
 
 void FiberContext::destroy() {

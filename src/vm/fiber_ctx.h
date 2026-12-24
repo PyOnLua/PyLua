@@ -61,7 +61,7 @@ public:
 
     // 从当前上下文切到 target。目标首次切入时由 trampoline 恢复其线程状态并调用 entry。
     // 当其他上下文切回本上下文时本调用返回，并恢复本上下文的 FiberThreadState。
-    void switch_to(FiberContext &target);
+    void switch_to(FiberContext &target, bool is_yield = false);
 
     // 释放上下文/栈。禁止对当前正在运行的上下文调用；必须在非当前上下文销毁。
     void destroy();
