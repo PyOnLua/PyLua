@@ -825,7 +825,7 @@ int Codegen::gen_def(FnState *fs, Node *e, bool bind_name) {
             fs->emit(mk_iABC(OP_LIST_APPEND, dl, r, 0));
             fs->nregs = r; // 临时寄存器回收（审计-11 M10）
         }
-        fs->emit(mk_iABC(OP_SETKWDEF, dst, dl, 0));
+        fs->emit(mk_iABCk(OP_SETDEF, dst, dl, 0, 1));
         fs->nregs = dl + 1;
     }
     // 注解（PEP 649）：有注解的 def 在函数对象上挂 __annotate__(format)——求值推迟到取 __annotations__
@@ -1169,7 +1169,7 @@ int Codegen::gen_compr_inline(FnState *fs, Node *e, bool is_dict) {
     if (is_dict)
         fs->emit(mk_iABC(OP_NEWDICT, acc, 0, 0));
     else if (e->setlike)
-        fs->emit(mk_iABC(OP_NEWSET, acc, 0, 0));
+        fs->emit(mk_misc(MISC_NEWSET, acc));
     else
         fs->emit(mk_iABC(OP_NEWLIST, acc, 0, 0));
     fs->cur_line = e->kids[0]->line;
@@ -1218,7 +1218,7 @@ int Codegen::gen_compr_inline(FnState *fs, Node *e, bool is_dict) {
             break;
         }
     if (any_cap && !err.msg.size())
-        fs->emit(mk_iABC(OP_CLOSE, first_target_reg, 0, 0));
+        fs->emit(mk_misc(MISC_CLOSE, first_target_reg));
     { // 回填推导式局部变量的生效终点（区间外不可见），转存调试信息后弹出
         uint32_t end_off = fs->here();
         for (size_t i = locals_base; i < fs->locals.size(); i++) {
@@ -1297,7 +1297,7 @@ int Codegen::gen_compr(FnState *fs, Node *e) {
     else if (is_dict)
         child.emit(mk_iABC(OP_NEWDICT, acc, 0, 0));
     else if (e->setlike)
-        child.emit(mk_iABC(OP_NEWSET, acc, 0, 0));
+        child.emit(mk_misc(MISC_NEWSET, acc));
     else
         child.emit(mk_iABC(OP_NEWLIST, acc, 0, 0));
     int src0 = child.reg();
@@ -1362,12 +1362,12 @@ void Codegen::compr_loops(FnState *fs, Node *e, size_t ci, int acc, int pre_src,
                 fs->emit(mk_iABx(OP_GETGLOBAL, w, fs->kstr(fs->intern_c("__agv__"))));
                 fs->emit(mk_iABC(OP_MOVE, w + 1, r, 0));
                 fs->emit(mk_iABC(OP_CALL, w, 2, 0));
-                fs->emit(mk_iABC(OP_YIELD, w, 0, 0));
-                fs->emit(mk_iABC(OP_RESUMEVAL, r, 0, 0));
+                fs->emit(mk_misc(MISC_YIELD, w));
+                fs->emit(mk_misc(MISC_RESUMEVAL, r));
                 fs->nregs = w + 1;
             } else {
-                fs->emit(mk_iABC(OP_YIELD, r, 0, 0));
-                fs->emit(mk_iABC(OP_RESUMEVAL, r, 0, 0));
+                fs->emit(mk_misc(MISC_YIELD, r));
+                fs->emit(mk_misc(MISC_RESUMEVAL, r));
             }
             fs->flags |= PF_GENERATOR;
         } else if (e->paren_tuple) { // dict comp
@@ -1389,7 +1389,7 @@ void Codegen::compr_loops(FnState *fs, Node *e, size_t ci, int acc, int pre_src,
             int r = exp(fs, e->a);
             if (err.msg.size())
                 return;
-            fs->emit(mk_iABC(OP_SET_INSERT, acc, r, 0));
+            fs->emit(mk_misc(MISC_SET_INSERT, acc, r));
             fs->nregs = wm;
         } else {
             int wm = fs->nregs;
@@ -1450,7 +1450,7 @@ void Codegen::compr_loops(FnState *fs, Node *e, size_t ci, int acc, int pre_src,
                 fs->emit(mk_iABC(OP_MOVE, m + 2, adep, 0));
                 fs->emit(mk_iABC(OP_CALL, m, 3, 0));
                 uint32_t jdone = fs->emit(mk_iAsBx(OP_JMPT, m, 0));
-                fs->emit(mk_iABC(OP_RERAISE, adep, 0, 0));
+                fs->emit(mk_misc(MISC_RERAISE, adep));
                 fs->set_sbx(jdone, OP_JMPT, m, (int32_t)(fs->here() - jdone - 1));
                 fs->nregs = m + 1;
             }

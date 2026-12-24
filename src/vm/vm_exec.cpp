@@ -69,7 +69,6 @@ static const char *opnames[OP_COUNT] = {
     "LOADI",
     "LOADNIL",
     "LOADTRUE",
-    "LOADFALSE",
     "GETGLOBAL",
     "SETGLOBAL",
     "GETUPVAL",
@@ -89,7 +88,6 @@ static const char *opnames[OP_COUNT] = {
     "CALL",
     "CALL_LIST",
     "RETURN",
-    "CLOSE",
     "ADD",
     "SUB",
     "MUL",
@@ -120,20 +118,11 @@ static const char *opnames[OP_COUNT] = {
     "JMPT",
     "GETITER",
     "FORITER",
-    "RAISE",
-    "RERAISE",
-    "YIELD",
-    "RESUMEVAL",
-    "NEWSET",
-    "SET_INSERT",
-    "SETKWDEF",
     "ISNONE",
     "TRYGETFIELD",
-    "TRYGETTABLE",
     "TAILCALL",
     "EXTEND",
     "TOSTR",
-    "TOREPR",
     "FCMPLT",
     "FCMPLE",
     "FCMPGT",
@@ -149,7 +138,7 @@ static const char *opnames[OP_COUNT] = {
     "FORPREP",
     "FORLOOP",
     "UNPACK_SEQUENCE",
-    "UNPACK_EX",
+    "MISC",
     "FORLOOP_II",
     "FORLOOP_LIST",
     "FORLOOP_TUPLE",
@@ -164,9 +153,7 @@ static const char *opnames[OP_COUNT] = {
     "FORITER_DICT_VALUES",
     "FORITER_DICT_ITEMS",
     "FORITER_RANGE",
-    "FORITER_ENUM",
-    "FORITER_ZIP",
-    "FORITER_REVERSED",
+    "FORITER_SPEC",
     "ADDK",
     "SUBK",
     "MULK",
@@ -201,7 +188,7 @@ static constexpr uint8_t QS_KIND = 0x80u;
 static constexpr uint8_t QS_HIT_THRESHOLD = 4u;
 static constexpr uint8_t QS_DEOPT_THRESHOLD = 4u;
 static PYL_MM_NOINLINE void quicken_maybe_specialize(VM &vm, Proto *p, uint32_t pcidx, Instruction inst, Op spec_op,
-                                                     uint8_t kind) {
+                                                     uint8_t kind, int cval = -1) {
     if (!p || pcidx >= p->ncode)
         return;
     uint8_t *qs = p->quick_state;
@@ -225,7 +212,10 @@ static PYL_MM_NOINLINE void quicken_maybe_specialize(VM &vm, Proto *p, uint32_t 
     if (hit < QS_HIT_MASK)
         ++hit;
     if (hit >= QS_HIT_THRESHOLD) {
-        p->code[pcidx] = (Instruction)((inst & ~0x7Fu) | spec_op);
+        Instruction ni = (Instruction)((inst & ~0x7Fu) | spec_op);
+        if (cval >= 0) // OP_FORITER_SPEC：写入 C 子类型（保留 A/B/k）
+            ni = (Instruction)((ni & ~(0xFFu << 16)) | ((uint32_t)(cval & 0xFF) << 16));
+        p->code[pcidx] = ni;
         vm.quicken_specializations++;
         hit = 0; // 特化后失配回泛型需重新累计
     }
@@ -252,10 +242,11 @@ static PYL_MM_NOINLINE void quicken_deopt(VM &vm, Proto *p, uint32_t pcidx, Inst
     }
     qs[pcidx] = st; // hit 归零
 }
-static inline void quicken_try(VM &vm, Proto *p, uint32_t pcidx, Instruction inst, Op spec_op, uint8_t kind) {
+static inline void quicken_try(VM &vm, Proto *p, uint32_t pcidx, Instruction inst, Op spec_op, uint8_t kind,
+                               int cval = -1) {
     if (p && p->quick_state && pcidx < p->quick_cap && (p->quick_state[pcidx] & QS_SAT))
         return;
-    quicken_maybe_specialize(vm, p, pcidx, inst, spec_op, kind);
+    quicken_maybe_specialize(vm, p, pcidx, inst, spec_op, kind, cval);
 }
 
 // ---------------- 内联缓存 ----
@@ -1271,7 +1262,11 @@ static inline bool vm_iter_fast_supported(Value itv, int32_t max_steps = 1) {
 }
 
 // 迭代器类型 → 可特化 FORITER/FORLOOP 变体（OP_COUNT=不特化）。
-static inline Op vm_iter_spec_op(Value itv) {
+// OP_FORITER_SPEC 的子类型经 *sub_out 返回（0=ENUM, 1=ZIP, 2=REVERSED）。
+static constexpr uint8_t FIS_ENUM = 0, FIS_ZIP = 1, FIS_REVERSED = 2;
+static inline Op vm_iter_spec_op(Value itv, uint8_t *sub_out = nullptr) {
+    if (sub_out)
+        *sub_out = 0;
     if (!v_is_ptr(itv))
         return OP_COUNT;
     GCObject *io = v_ptr(itv);
@@ -1292,12 +1287,21 @@ static inline Op vm_iter_spec_op(Value itv) {
     }
     if (io->tt == T_NATITER) {
         NatIter *ni = (NatIter *)io;
-        if (ni->kind == 5 && ni->n == 1)
-            return OP_FORITER_ENUM;
-        if (ni->kind == 3 && ni->strict == 0 && ni->n >= 1 && ni->n <= 8)
-            return OP_FORITER_ZIP;
-        if (ni->kind == 6)
-            return OP_FORITER_REVERSED;
+        if (ni->kind == 5 && ni->n == 1) {
+            if (sub_out)
+                *sub_out = FIS_ENUM;
+            return OP_FORITER_SPEC;
+        }
+        if (ni->kind == 3 && ni->strict == 0 && ni->n >= 1 && ni->n <= 8) {
+            if (sub_out)
+                *sub_out = FIS_ZIP;
+            return OP_FORITER_SPEC;
+        }
+        if (ni->kind == 6) {
+            if (sub_out)
+                *sub_out = FIS_REVERSED;
+            return OP_FORITER_SPEC;
+        }
     }
     return OP_COUNT;
 }
@@ -1406,9 +1410,11 @@ static int vm_foriter_step_generic(VM &vm, Proto *proto, Instruction inst, Instr
     if (pyl_iternext(vm, base[i_a(inst)], &out, _b)) {
         if (allow_quicken) {
             Value *nb = vm.co->ci->base;
-            Op qop = vm_iter_spec_op(nb[i_a(inst)]);
+            uint8_t sub = 0;
+            Op qop = vm_iter_spec_op(nb[i_a(inst)], &sub);
             if (qop != OP_COUNT)
-                quicken_try(vm, proto, (uint32_t)(pc - 1 - proto->code), inst, qop, 0);
+                quicken_try(vm, proto, (uint32_t)(pc - 1 - proto->code), inst, qop, 0,
+                            qop == OP_FORITER_SPEC ? (int)sub : -1);
         }
         if (__builtin_expect(vm.mon_active != 0, 0))
             mon_branch_event(vm, proto, (uint32_t)(pc - 1 - proto->code),
@@ -1544,10 +1550,12 @@ static int vm_forloop_step_generic(VM &vm, Proto *proto, Instruction inst, Instr
     if (pyl_iternext(vm, itv, &out, _b)) {
         if (allow_quicken) {
             Value *nb = vm.co->ci->base;
-            Op qop = vm_iter_spec_op(nb[i_a(inst)]);
+            uint8_t sub = 0;
+            Op qop = vm_iter_spec_op(nb[i_a(inst)], &sub);
             if (qop != OP_COUNT)
                 quicken_try(vm, proto, (uint32_t)(pc - 1 - proto->code),
-                            (Instruction)(inst | (1u << 15)), qop, 0); // k=1：FORLOOP 特化（deopt 回 FORLOOP）
+                            (Instruction)(inst | (1u << 15)), qop, 0,
+                            qop == OP_FORITER_SPEC ? (int)sub : -1); // k=1：FORLOOP 特化（deopt 回 FORLOOP）
         }
         if (__builtin_expect(vm.mon_active != 0, 0))
             mon_branch_event(vm, proto, (uint32_t)(pc - 1 - proto->code),
@@ -1625,7 +1633,7 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
 #endif
 
 #ifdef PYL_COMPUTED_GOTO
-    static_assert(OP_COUNT == 123, "sync disp[] and 128-slot padding");
+    static_assert(OP_COUNT == 110, "sync disp[] and 128-slot padding");
 #define BAD8                                                                                                           \
     &&bad_opcode, &&bad_opcode, &&bad_opcode, &&bad_opcode, &&bad_opcode, &&bad_opcode, &&bad_opcode, &&bad_opcode
     static void *disp[128] = {
@@ -1634,7 +1642,6 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
         &&L_LOADI,
         &&L_LOADNIL,
         &&L_LOADTRUE,
-        &&L_LOADFALSE,
         &&L_GETGLOBAL,
         &&L_SETGLOBAL,
         &&L_GETUPVAL,
@@ -1654,7 +1661,6 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
         &&L_CALL,
         &&L_CALL_LIST,
         &&L_RETURN,
-        &&L_CLOSE,
         &&L_ADD,
         &&L_SUB,
         &&L_MUL,
@@ -1685,20 +1691,11 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
         &&L_JMPT,
         &&L_GETITER,
         &&L_FORITER,
-        &&L_RAISE,
-        &&L_RERAISE,
-        &&L_YIELD,
-        &&L_RESUMEVAL,
-        &&L_NEWSET,
-        &&L_SET_INSERT,
-        &&L_SETKWDEF,
         &&L_ISNONE,
         &&L_TRYGETFIELD,
-        &&L_TRYGETTABLE,
         &&L_TAILCALL,
         &&L_EXTEND,
         &&L_TOSTR,
-        &&L_TOREPR,
         &&L_FCMPLT,
         &&L_FCMPLE,
         &&L_FCMPGT,
@@ -1714,7 +1711,7 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
         &&L_FORPREP,
         &&L_FORLOOP,
         &&L_UNPACK_SEQUENCE,
-        &&L_UNPACK_EX,
+        &&L_MISC,
         &&L_FORLOOP_II,
         &&L_FORLOOP_LIST,
         &&L_FORLOOP_TUPLE,
@@ -1729,9 +1726,7 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
         &&L_FORITER_DICT_VALUES,
         &&L_FORITER_DICT_ITEMS,
         &&L_FORITER_RANGE,
-        &&L_FORITER_ENUM,
-        &&L_FORITER_ZIP,
-        &&L_FORITER_REVERSED,
+        &&L_FORITER_SPEC,
         &&L_ADDK,
         &&L_SUBK,
         &&L_MULK,
@@ -1752,7 +1747,7 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
         &&L_CALL_GLOBAL,
         &&L_CALL_PY_EXACT,
         &&L_CALL_NATIVE_FAST,
-        &&bad_opcode, &&bad_opcode, &&bad_opcode, &&bad_opcode, &&bad_opcode,
+        BAD8, BAD8, &&bad_opcode, &&bad_opcode,
     };
 #undef BAD8
 #ifndef PYL_VM_TRACE
@@ -1797,11 +1792,13 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
 #define FORITER_DEOPT()                                                                                                \
     do {                                                                                                               \
         if (i_k(inst)) { /* k=1：原指令是 FORLOOP（含数值循环状态），回退 FORLOOP 通用步进 */                          \
-            quicken_deopt(vm, proto, (uint32_t)(pc - 1 - proto->code), (Instruction)(inst & ~(1u << 15)), OP_FORLOOP); \
+            quicken_deopt(vm, proto, (uint32_t)(pc - 1 - proto->code),                                                \
+                          (Instruction)(inst & ~((1u << 15) | (0xFFu << 16))), OP_FORLOOP);                            \
             if (vm_forloop_step_generic(vm, proto, inst, pc, base, false) != 0)                                        \
                 return ExecOutcome{VAL_NONE, 1};                                                                       \
         } else {                                                                                                       \
-            quicken_deopt(vm, proto, (uint32_t)(pc - 1 - proto->code), inst, OP_FORITER);                              \
+            quicken_deopt(vm, proto, (uint32_t)(pc - 1 - proto->code), (Instruction)(inst & ~(0xFFu << 16)),           \
+                          OP_FORITER);                                                                                 \
             if (vm_foriter_step_generic(vm, proto, inst, pc, base, false) != 0)                                        \
                 return ExecOutcome{VAL_NONE, 1};                                                                       \
         }                                                                                                              \
@@ -2000,9 +1997,7 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                         base[a + i] = VAL_NONE;
                     DISPATCH_NEXT();
                 }
-                VM_CASE(LOADTRUE) R(i_a(inst)) = VAL_TRUE;
-                DISPATCH_NEXT();
-                VM_CASE(LOADFALSE) R(i_a(inst)) = VAL_FALSE;
+                VM_CASE(LOADTRUE) R(i_a(inst)) = i_k(inst) ? VAL_FALSE : VAL_TRUE;
                 DISPATCH_NEXT();
 
                 VM_CASE(GETGLOBAL) {
@@ -2773,13 +2768,14 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                     }
                     DISPATCH_NEXT();
                 }
-                VM_CASE(TOSTR) {
+                VM_CASE(TOSTR) { // k=0 str / k=1 repr
+                    bool is_repr = i_k(inst) != 0;
                     Value v = R(i_b(inst));
                     if (__builtin_expect(v == VAL_UNDEF, 0)) {
                         SAVE_PC();
                         chk_def(vm, v);
                     }
-                    if (v_is_ptr(v) && v_ptr(v)->tt == T_STR) {
+                    if (!is_repr && v_is_ptr(v) && v_ptr(v)->tt == T_STR) {
                         R(i_a(inst)) = v; // str 直通（无 GC 点）
                         DISPATCH_NEXT();
                     }
@@ -2790,27 +2786,9 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                     else if (v_is_double(v))
                         s = dbl_repr(vm, v_dbl(v));
                     else
-                        s = pyl_strvalue(vm, v); // 可重入（实例 __str__）——B 轨 dst
-                    // pyl_strvalue 后 base 可能陈旧：恒稳写（与 GETFIELD kind3 同型）
+                        s = is_repr ? pyl_repr(vm, v) : pyl_strvalue(vm, v); // 可重入（__repr__/__str__）——B 轨 dst
+                    // pyl_strvalue/pyl_repr 后 base 可能陈旧：恒稳写（与 GETFIELD kind3 同型）
                     vm.co->ci->base[i_a(inst)] = v_ptrv(s);
-                    VM_BREAK();
-                }
-                VM_CASE(TOREPR) {
-                    Value v = R(i_b(inst));
-                    if (__builtin_expect(v == VAL_UNDEF, 0)) {
-                        SAVE_PC();
-                        chk_def(vm, v);
-                    }
-                    SAVE_PC();
-                    Str *s = nullptr; // R12：创建即 nullptr
-                    if (v_is_int(v))
-                        s = int_to_str(vm, v_int(v));
-                    else if (v_is_double(v))
-                        s = dbl_repr(vm, v_dbl(v));
-                    else
-                        s = pyl_repr(vm, v); // 可重入——B 轨 dst
-                    vm.co->ci->base[i_a(inst)] = v_ptrv(s);
-
                     VM_BREAK();
                 }
                 VM_CASE(SETFIELD) {
@@ -3363,14 +3341,96 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                     gc_safepoint_blocked(vm);
                     VM_BREAK();
                 }
-                VM_CASE(NEWSET) {
-                    SAVE_PC();
-                    Set *s = pyl_new_set_tmp(vm, false);
-                    if (i_c(inst))
-                        dict_reserve(vm, ::pyl::root_arg(vm, s->items), i_c(inst)); // 字面量已知元素数
-                    R(i_a(inst)) = v_ptrv(s); // pyl_new_set 内只有分配——不搬栈，缓存 base 有效
-                    gc_safepoint_blocked(vm);
-                    VM_BREAK();
+                VM_CASE(MISC) { // 冷指令二级分派：C=子操作码（MiscSub）
+                    uint8_t sub = i_c(inst);
+                    if (sub == MISC_NEWSET) {
+                        SAVE_PC();
+                        Set *s = pyl_new_set_tmp(vm, false);
+                        if (i_b(inst))
+                            dict_reserve(vm, ::pyl::root_arg(vm, s->items), i_b(inst)); // 字面量已知元素数（原 C 移入 B）
+                        R(i_a(inst)) = v_ptrv(s); // pyl_new_set 内只有分配——不搬栈，缓存 base 有效
+                        gc_safepoint_blocked(vm);
+                        VM_BREAK();
+                    } else if (sub == MISC_SET_INSERT) {
+                        SAVE_PC();
+                        Value ev = R(i_b(inst));
+                        chk_def(vm, ev);
+                        Value sv = R(i_a(inst));
+                        if (!(v_is_ptr(sv) && v_ptr(sv)->tt == T_SET))
+                            pyl_error(vm, EXC_RUNTIME, "SET_INSERT expects set");
+                        set_add(vm, ::pyl::root_arg(vm, (Set *)v_ptr(sv)), ev);
+                        gc_safepoint_blocked(vm); // 分配 handler 尾随 safepoint（set_add 可 rehash 分配）
+                        VM_BREAK();
+                    } else if (sub == MISC_RAISE) {
+                        SAVE_PC();
+                        if (!i_k(inst)) {
+                            Value v = base[i_a(inst)];
+                            chk_def(vm, v);
+                            if (v_is_ptr(v) && v_ptr(v)->tt == T_INSTANCE && exc_is(vm, v, EXC_BASE)) {
+                                if (__builtin_expect(vm.mon_any == 0, 1)) {
+                                    uint32_t fault = (uint32_t)(pc - 1 - proto->code);
+                                    if (vm_try_land_same_frame(vm, entry_co, roots_n0, addr_root_n0, mon_cb0, v, fault,
+                                                               ci, base, proto, pc)) {
+                                        ext = 0;
+                                        VM_BREAK();
+                                    }
+                                }
+                                VM_RAISE_IN_VM_EXC(v);
+                            }
+                        }
+                        vm_op_raise(vm, inst);
+                    } else if (sub == MISC_RERAISE) {
+                        SAVE_PC();
+                        vm.mon_reraise = 1; // 调试：落点按 RERAISE 事件分发（而非 RAISE）
+                        Value ev;
+                        if (i_k(inst)) {
+                            // 裸 raise：运行期取当前活跃异常（当前帧或调用链上 except/finally 处理中的异常）
+                            ev = find_active_exc(vm);
+                            if (ev == VAL_NONE)
+                                VM_RAISE_IN_VM(EXC_RUNTIME, "No active exception to reraise");
+                        } else {
+                            ev = R(i_a(inst));
+                            chk_def(vm, ev); // 异常寄存器可能未初始化
+                        }
+                        VM_RAISE_IN_VM_EXC(ev);
+                    } else if (sub == MISC_YIELD) {
+                        SAVE_PC();
+                        Coroutine *co = vm.co;
+                        if (!co->prev || !vm.resume_top)
+                            pyl_error(vm, EXC_RUNTIME, "yield outside generator");
+                        if (vm.resume_top && vm.native_depth > vm.resume_top->native_depth)
+                            pyl_error(vm, EXC_RUNTIME, "cannot yield across a native call boundary");
+                        Value yv = R(i_a(inst));
+                        chk_def(vm, yv);
+                        if (__builtin_expect(vm.mon_any != 0, 0)) {
+                            mon_yield_event(vm, proto, (uint32_t)(pc - 1 - proto->code), yv); // 指令偏移（pc 已指向下一条）
+                            ci = vm.co->ci;
+                            base = ci->base;
+                            proto = ci->proto;
+                            yv = R(i_a(inst));
+                        }
+                        co->pc = pc;
+                        co->ci = ci;
+                        co->status = CO_SUSPENDED;
+                        // 【2026-11-22 结构化退役】gc_suspend_touch 删除
+                        co->yield_value = yv;
+                        gc_barrier(vm, (GCObject *)co, co->yield_value);
+                        co->err_flag = 0;
+                        Coroutine *caller = co->prev;
+                        caller->status = CO_RUNNING;
+                        vm.co = caller;
+                        // 正常让出：以状态码返回传递（不再走 C++ 异常展开），由 pyl_resume 统一收口。
+                        return ExecOutcome{co->yield_value, 1};
+                    } else if (sub == MISC_RESUMEVAL) {
+                        R(i_a(inst)) = vm.co->resume_arg;
+                        DISPATCH_NEXT();
+                    } else if (sub == MISC_CLOSE) {
+                        close_upvals_from(vm, base + i_a(inst));
+                        DISPATCH_NEXT();
+                    } else {
+                        SAVE_PC();
+                        pyl_error(vm, EXC_RUNTIME, "invalid bytecode: bad MISC subop %d", (int)sub);
+                    }
                 }
                 VM_CASE(DICT_INSERT) {
                     SAVE_PC();
@@ -3386,34 +3446,17 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                     gc_safepoint_blocked(vm); // 分配 handler 尾随 safepoint（dict_set 可 rehash 分配）
                     VM_BREAK();
                 }
-                VM_CASE(SET_INSERT) {
-                    SAVE_PC();
-                    Value ev = R(i_b(inst));
-                    chk_def(vm, ev);
-                    Value sv = R(i_a(inst));
-                    if (!(v_is_ptr(sv) && v_ptr(sv)->tt == T_SET))
-                        pyl_error(vm, EXC_RUNTIME, "SET_INSERT expects set");
-                    set_add(vm, ::pyl::root_arg(vm, (Set *)v_ptr(sv)), ev);
-                    gc_safepoint_blocked(vm); // 分配 handler 尾随 safepoint（set_add 可 rehash 分配）
-                    VM_BREAK();
-                }
-                VM_CASE(SETDEF) {
+                VM_CASE(SETDEF) { // k=0 位置默认表 / k=1 仅关键字默认表
                     SAVE_PC();
                     Value fnv = R(i_a(inst)), defv = R(i_b(inst));
                     if (!(v_is_ptr(fnv) && v_ptr(fnv)->tt == T_FUNCTION && v_is_ptr(defv) && v_ptr(defv)->tt == T_LIST))
-                        pyl_error(vm, EXC_RUNTIME, "SETDEF expects function and list");
+                        pyl_error(vm, EXC_RUNTIME, i_k(inst) ? "SETKWDEF expects function and list"
+                                                             : "SETDEF expects function and list");
                     Function *fn = (Function *)v_ptr(fnv);
-                    fn->defaults = (List *)v_ptr(defv);
-                    gc_barrier(vm, (GCObject *)fn, defv);
-                    DISPATCH_NEXT();
-                }
-                VM_CASE(SETKWDEF) {
-                    SAVE_PC();
-                    Value fnv = R(i_a(inst)), defv = R(i_b(inst));
-                    if (!(v_is_ptr(fnv) && v_ptr(fnv)->tt == T_FUNCTION && v_is_ptr(defv) && v_ptr(defv)->tt == T_LIST))
-                        pyl_error(vm, EXC_RUNTIME, "SETKWDEF expects function and list");
-                    Function *fn = (Function *)v_ptr(fnv);
-                    fn->kw_defaults = (List *)v_ptr(defv);
+                    if (i_k(inst))
+                        fn->kw_defaults = (List *)v_ptr(defv);
+                    else
+                        fn->defaults = (List *)v_ptr(defv);
                     gc_barrier(vm, (GCObject *)fn, defv);
                     DISPATCH_NEXT();
                 }
@@ -4067,9 +4110,6 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                     }
                     DISPATCH_NEXT();
                 }
-                VM_CASE(CLOSE) close_upvals_from(vm, base + i_a(inst));
-                DISPATCH_NEXT();
-
                 VM_CASE(ADDI) {
                     uint32_t _a = i_a(inst);
                     Value bv = base[i_a(inst)]; // A=src+dst（B 字段是 iAsBx 立即数编码的一部分）
@@ -4771,29 +4811,27 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                     R(i_a(inst)) = bv == VAL_NONE ? VAL_TRUE : VAL_FALSE;
                     DISPATCH_NEXT();
                 }
-                VM_CASE(TRYGETFIELD) { // ??. 全吞取属性：None/缺失 → None；其他异常照常上抛
+                VM_CASE(TRYGETFIELD) { // ??. 全吞读取：k=0 属性 / k=1 下标；None/缺失 → None，其他异常照抛
+                    uint32_t _a = i_a(inst);
+                    Value obj = base[i_b(inst)];
+                    if (i_k(inst)) {
+                        SAVE_PC();
+                        Value out;
+                        chk_def(vm, obj);
+                        chk_def(vm, base[i_c(inst)]);
+                        pyl_trygetitem(vm, obj, base[i_c(inst)], &out, _a); // B 轨 dst
+                        VM_BREAK();
+                    }
                     uint32_t kx = (ext << 8) | i_c(inst);
                     ext = 0; // EXTEND 高位拼低 8 位；随即清零
                     Str *name = kname_at(vm, ci, pc, proto, kx);
                     Value out;
-                    uint32_t _a = i_a(inst);
-                    Value obj = base[i_b(inst)];
                     if (__builtin_expect(obj == VAL_UNDEF, 0)) {
                         SAVE_PC();
                         chk_def(vm, obj);
                     }
                     SAVE_PC();
                     pyl_trygetattr(vm, obj, name, &out, _a); // B 轨 dst（ok?out:None）
-
-                    VM_BREAK();
-                }
-                VM_CASE(TRYGETTABLE) { // ??. 全吞取下标：缺键/越界/不可下标 → None
-                    SAVE_PC();
-                    Value out;
-                    uint32_t _a = i_a(inst);
-                    chk_def(vm, base[i_b(inst)]);
-                    chk_def(vm, base[i_c(inst)]);
-                    pyl_trygetitem(vm, base[i_b(inst)], base[i_c(inst)], &out, _a); // B 轨 dst
 
                     VM_BREAK();
                 }
@@ -5511,20 +5549,15 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                     continue;
                 }
 
-                VM_CASE(UNPACK_SEQUENCE) {
+                VM_CASE(UNPACK_SEQUENCE) { // k=0 顺序解包（C=元素数）/ k=1 星号解包（C=before|after<<4）
                     SAVE_PC();
-                    uint32_t dst = i_a(inst), n = i_c(inst);
+                    uint32_t dst = i_a(inst), c = i_c(inst);
                     Value src = base[i_b(inst)];
                     chk_def(vm, src);
-                    vm_unpack_sequence(vm, src, n, dst);
-                    VM_BREAK();
-                }
-                VM_CASE(UNPACK_EX) {
-                    SAVE_PC();
-                    uint32_t dst = i_a(inst), packed = i_c(inst);
-                    Value src = base[i_b(inst)];
-                    chk_def(vm, src);
-                    vm_unpack_ex(vm, src, packed & 0x0F, (packed >> 4) & 0x0F, dst);
+                    if (i_k(inst))
+                        vm_unpack_ex(vm, src, c & 0x0F, (c >> 4) & 0x0F, dst);
+                    else
+                        vm_unpack_sequence(vm, src, c, dst);
                     VM_BREAK();
                 }
 
@@ -5678,15 +5711,17 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                     }
                     FORITER_DEOPT();
                 }
-                VM_CASE(FORITER_ENUM) {
+                VM_CASE(FORITER_SPEC) { // C=子类型：0 ENUM / 1 ZIP / 2 REVERSED（k=1 时为 FORLOOP 特化）
                     SAVE_PC();
                     if (vm.prof)
                         prof_sample(vm);
-                    uint32_t _b = i_b(inst);
-                    Value itv = base[i_a(inst)];
-                    if (v_is_ptr(itv) && v_ptr(itv)->tt == T_NATITER) {
-                        NatIter *ni = (NatIter *)v_ptr(itv);
-                        if (ni->kind == 5 && ni->n == 1) {
+                    uint8_t sub = i_c(inst);
+                    if (sub == FIS_ENUM) {
+                        uint32_t _b = i_b(inst);
+                        Value itv = base[i_a(inst)];
+                        if (v_is_ptr(itv) && v_ptr(itv)->tt == T_NATITER) {
+                            NatIter *ni = (NatIter *)v_ptr(itv);
+                            if (ni->kind == 5 && ni->n == 1) {
                             Value inner = ni_its(ni)[0];
                             int64_t idx = ni->aux;
                             if (idx == INT64_MAX)
@@ -5716,16 +5751,12 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                         }
                     }
                     FORITER_DEOPT();
-                }
-                VM_CASE(FORITER_ZIP) {
-                    SAVE_PC();
-                    if (vm.prof)
-                        prof_sample(vm);
-                    uint32_t _b = i_b(inst);
-                    Value itv = base[i_a(inst)];
-                    if (v_is_ptr(itv) && v_ptr(itv)->tt == T_NATITER) {
-                        NatIter *ni = (NatIter *)v_ptr(itv);
-                        if (ni->kind == 3 && ni->strict == 0 && ni->n >= 1 && ni->n <= 8) {
+                    } else if (sub == FIS_ZIP) {
+                        uint32_t _b = i_b(inst);
+                        Value itv = base[i_a(inst)];
+                        if (v_is_ptr(itv) && v_ptr(itv)->tt == T_NATITER) {
+                            NatIter *ni = (NatIter *)v_ptr(itv);
+                            if (ni->kind == 3 && ni->strict == 0 && ni->n >= 1 && ni->n <= 8) {
                             bool ok = true;
                             for (int32_t j = 0; j < ni->n && ok; j++)
                                 ok = vm_iter_fast_supported(ni_its(ni)[j], ni->n);
@@ -5762,16 +5793,12 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                         }
                     }
                     FORITER_DEOPT();
-                }
-                VM_CASE(FORITER_REVERSED) {
-                    SAVE_PC();
-                    if (vm.prof)
-                        prof_sample(vm);
-                    uint32_t _b = i_b(inst);
-                    Value itv = base[i_a(inst)];
-                    if (v_is_ptr(itv) && v_ptr(itv)->tt == T_NATITER) {
-                        NatIter *ni = (NatIter *)v_ptr(itv);
-                        if (ni->kind == 6) {
+                    } else if (sub == FIS_REVERSED) {
+                        uint32_t _b = i_b(inst);
+                        Value itv = base[i_a(inst)];
+                        if (v_is_ptr(itv) && v_ptr(itv)->tt == T_NATITER) {
+                            NatIter *ni = (NatIter *)v_ptr(itv);
+                            if (ni->kind == 6) {
                             int64_t idx = ni->aux;
                             if (idx >= 0) {
                                 Value seq = ni_its(ni)[0];
@@ -5824,74 +5851,10 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                         }
                     }
                     FORITER_DEOPT();
-                }
-
-                VM_CASE(RAISE) {
-                    SAVE_PC();
-                    if (!i_k(inst)) {
-                        Value v = base[i_a(inst)];
-                        chk_def(vm, v);
-                        if (v_is_ptr(v) && v_ptr(v)->tt == T_INSTANCE && exc_is(vm, v, EXC_BASE)) {
-                            if (__builtin_expect(vm.mon_any == 0, 1)) {
-                                uint32_t fault = (uint32_t)(pc - 1 - proto->code);
-                                if (vm_try_land_same_frame(vm, entry_co, roots_n0, addr_root_n0, mon_cb0, v, fault,
-                                                           ci, base, proto, pc)) {
-                                    ext = 0;
-                                    VM_BREAK();
-                                }
-                            }
-                            VM_RAISE_IN_VM_EXC(v);
-                        }
-                    }
-                    vm_op_raise(vm, inst);
-                }
-                VM_CASE(RERAISE) {
-                    SAVE_PC();
-                    vm.mon_reraise = 1; // 调试：落点按 RERAISE 事件分发（而非 RAISE）
-                    Value ev;
-                    if (i_k(inst)) {
-                        // 裸 raise：运行期取当前活跃异常（当前帧或调用链上 except/finally 处理中的异常）
-                        ev = find_active_exc(vm);
-                        if (ev == VAL_NONE)
-                            VM_RAISE_IN_VM(EXC_RUNTIME, "No active exception to reraise");
                     } else {
-                        ev = R(i_a(inst));
-                        chk_def(vm, ev); // 异常寄存器可能未初始化
+                        pyl_error(vm, EXC_RUNTIME, "invalid bytecode: bad FORITER subtype %d", (int)sub);
                     }
-                    VM_RAISE_IN_VM_EXC(ev);
                 }
-
-                VM_CASE(YIELD) {
-                    SAVE_PC();
-                    Coroutine *co = vm.co;
-                    if (!co->prev || !vm.resume_top)
-                        pyl_error(vm, EXC_RUNTIME, "yield outside generator");
-                    if (vm.resume_top && vm.native_depth > vm.resume_top->native_depth)
-                        pyl_error(vm, EXC_RUNTIME, "cannot yield across a native call boundary");
-                    Value yv = R(i_a(inst));
-                    chk_def(vm, yv);
-                    if (__builtin_expect(vm.mon_any != 0, 0)) {
-                        mon_yield_event(vm, proto, (uint32_t)(pc - 1 - proto->code), yv); // 指令偏移（pc 已指向下一条）
-                        ci = vm.co->ci;
-                        base = ci->base;
-                        proto = ci->proto;
-                        yv = R(i_a(inst));
-                    }
-                    co->pc = pc;
-                    co->ci = ci;
-                    co->status = CO_SUSPENDED;
-                    // 【2026-11-22 结构化退役】gc_suspend_touch 删除
-                    co->yield_value = yv;
-                    gc_barrier(vm, (GCObject *)co, co->yield_value);
-                    co->err_flag = 0;
-                    Coroutine *caller = co->prev;
-                    caller->status = CO_RUNNING;
-                    vm.co = caller;
-                    // 正常让出：以状态码返回传递（不再走 C++ 异常展开），由 pyl_resume 统一收口。
-                    return ExecOutcome{co->yield_value, 1};
-                }
-                VM_CASE(RESUMEVAL) R(i_a(inst)) = vm.co->resume_arg;
-                DISPATCH_NEXT();
 
 #ifdef PYL_COMPUTED_GOTO
             bad_opcode:

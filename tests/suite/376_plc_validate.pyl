@@ -19,12 +19,13 @@ if not os.path.exists(BASE):
     os.mkdir(BASE)
 EXE = sys.executable
 
-LOADK, LOADI, LOADNIL, GETGLOBAL = 1, 2, 3, 6
-CLOSURE, CALL, RETURN = 21, 22, 24
-RAISE = 56
+LOADK, LOADI, LOADNIL, GETGLOBAL = 1, 2, 3, 5
+CLOSURE, CALL, RETURN = 20, 21, 23
+MISC = 74
+MISC_RAISE = 2
 
 
-VER_PLAIN, VER_CRYPT = 24, 25   # .plc 版本（只接受当前版本：明文 v24 / 加密 v25；其它一律拒收）
+VER_PLAIN, VER_CRYPT = 25, 26   # .plc 版本（只接受当前版本：明文 v25 / 加密 v26；其它一律拒收）
 
 
 def u32(v):
@@ -119,7 +120,7 @@ write('v_zerocode.plc', enc([], [kstr('print')], [], 1, [], 4, '<module>'))
 write('v_noup.plc', enc([iABx(CLOSURE, 0, 0), iABC(CALL, 0, 1, 0)] + MODULE_TAIL, [],
                         [enc(PRINT7, [kstr('print')], [], 0, [], 4, 'inner')], 1, [], 4,
                         '<module>'))
-write('v_depth.plc', enc([iABC(RAISE, 0, 0, 0)] + MODULE_TAIL, [kstr('print')], [], 1,
+write('v_depth.plc', enc([iABC(MISC, 0, 0, MISC_RAISE)] + MODULE_TAIL, [kstr('print')], [], 1,
                          [(0, 2, 1, 250, 2)], 4, '<module>'))
 write('v_bigint.plc', enc(PRINT_K1, [kstr('print'), kbi(0, [0xFFFFFFFF, 1])], [], 1, [], 4,
                           '<module>'))

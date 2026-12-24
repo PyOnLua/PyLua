@@ -113,7 +113,8 @@ void Codegen::store_target(FnState *fs, Node *t, int val_reg) {
             if (nbefore <= 15 && nafter <= 15 && fs->nregs + span <= 250) {
                 int base = fs->nregs;
                 fs->nregs = base + span;
-                fs->emit(mk_iABC(OP_UNPACK_EX, base, val_reg, (nbefore & 0x0F) | ((nafter & 0x0F) << 4)));
+                fs->emit(mk_iABCk(OP_UNPACK_SEQUENCE, base, val_reg,
+                                  (nbefore & 0x0F) | ((nafter & 0x0F) << 4), 1));
                 for (int i = 0; i < nbefore; i++) {
                     fs->nregs = base + span;
                     store_target(fs, t->kids[(size_t)i], base + i);
@@ -397,8 +398,8 @@ int Codegen::gen_yf_seq(FnState *fs, int dst, int src, const char *iter_helper) 
     fs->emit(mk_iABC(OP_MOVE, a + 1, it, 0));
     fs->emit(mk_iABC(OP_CALL, a, 2, 0));
     uint32_t jdone = fs->emit(mk_iAsBx(OP_JMPF, a, 0));
-    fs->emit(mk_iABC(OP_YIELD, r, 0, 0));     // 挂起值上浮（逐项产出 / Future / 嵌套链）
-    fs->emit(mk_iABC(OP_RESUMEVAL, v, 0, 0)); // 外层 send 值 / loop send 回的结果 → 转投子侧
+    fs->emit(mk_misc(MISC_YIELD, r));     // 挂起值上浮（逐项产出 / Future / 嵌套链）
+    fs->emit(mk_misc(MISC_RESUMEVAL, v)); // 外层 send 值 / loop send 回的结果 → 转投子侧
     fs->emit(mk_iJ(OP_JMP, (int32_t)(head - fs->here() - 1)));
     uint32_t end = fs->here();
     // ---- 注入异常 handler ----（临时槽用 v/r/a——均低于 depth，不得触碰异常槽） ----
@@ -413,7 +414,7 @@ int Codegen::gen_yf_seq(FnState *fs, int dst, int src, const char *iter_helper) 
     fs->emit(mk_iJ(OP_JMP, (int32_t)(post - fs->here() - 1))); // 捕获后继续 → 复用三态
     uint32_t hdead = fs->here();
     fs->set_sbx(jdead, OP_JMPF, v, (int32_t)(hdead - jdead - 1));
-    fs->emit(mk_iABC(OP_RERAISE, depth, 0, 0));
+    fs->emit(mk_misc(MISC_RERAISE, depth));
     fs->tryb.push_back({head, end, handler, (uint8_t)depth, fs->here()});
     fs->set_sbx(jdone, OP_JMPF, a, (int32_t)(fs->here() - jdone - 1));
     fs->emit(mk_iABC(OP_MOVE, dst, r, 0)); // 表达式值 = 子侧 return 值
@@ -665,7 +666,7 @@ void Codegen::stmt_core(FnState *fs, Node *n) {
                 fs->emit(mk_iABC(OP_MOVE, m + 2, adep, 0));
                 fs->emit(mk_iABC(OP_CALL, m, 3, 0));
                 uint32_t jdone2 = fs->emit(mk_iAsBx(OP_JMPT, m, 0)); // 匹配 → 耗尽
-                fs->emit(mk_iABC(OP_RERAISE, adep, 0, 0));
+                fs->emit(mk_misc(MISC_RERAISE, adep));
                 fs->set_sbx(jdone2, OP_JMPT, m, (int32_t)(fs->here() - jdone2 - 1));
                 fs->nregs = m + 1;
             }
@@ -902,7 +903,7 @@ void Codegen::stmt_core(FnState *fs, Node *n) {
         if (!n->a) {
             // 裸 raise：RERAISE k=1 由运行期取当前活跃异常（except / 异常传播中的 finally / 被调函数
             // 均可重抛；无活跃异常则 RuntimeError——CPython 同，不再编译期拒绝）。
-            fs->emit(mk_iABCk(OP_RERAISE, 0, 0, 0, 1));
+            fs->emit(mk_misc(MISC_RERAISE, 0, 0, 1));
             return;
         }
         int r = exp(fs, n->a);
@@ -912,9 +913,9 @@ void Codegen::stmt_core(FnState *fs, Node *n) {
             int rc = exp(fs, n->b); // 求值序：先 A 后 B（CPython 同）
             if (err.msg.size())
                 return;
-            fs->emit(mk_iABCk(OP_RAISE, r, rc, 0, 1));
+            fs->emit(mk_misc(MISC_RAISE, r, rc, 1));
         } else {
-            fs->emit(mk_iABC(OP_RAISE, r, 0, 0));
+            fs->emit(mk_misc(MISC_RAISE, r));
         }
         fs->nregs = base_nregs;
         return;
@@ -941,7 +942,7 @@ void Codegen::stmt_core(FnState *fs, Node *n) {
             fs->emit(mk_iABC(OP_MOVE, f + 1, m, 0));
             fs->emit(mk_iABC(OP_CALL, f, 2, 0));
         }
-        fs->emit(mk_iABC(OP_RAISE, f, 0, 0));
+        fs->emit(mk_misc(MISC_RAISE, f));
         fs->set_sbx(jok, OP_JMPT, c, (int32_t)(fs->here() - jok - 1));
         fs->nregs = base_nregs;
         return;
@@ -1428,7 +1429,7 @@ void Codegen::gen_try(FnState *fs, Node *n) {
             fs->set_sbx(j_body, OP_JMPF, (uint8_t)j_reg, (int32_t)(fs->here() - j_body - 1));
     }
     // 无匹配：重抛；finally 由外层处理器统一执行
-    fs->emit(mk_iABC(OP_RERAISE, depth, 0, 0));
+    fs->emit(mk_misc(MISC_RERAISE, depth));
     fs->exc_regs.pop_back();
     try_group_set_hend(fs, body_gid, fs->here()); // handler 区间终点（RERAISE 后合并点；else/正常路径在区间外）
     // 正常路径
@@ -1452,7 +1453,7 @@ void Codegen::gen_try(FnState *fs, Node *n) {
         emit_finally_last(fs); // except/else 抛错：执行 finally 后重抛
         if (err.msg.size())
             return;
-        fs->emit(mk_iABC(OP_RERAISE, depth, 0, 0));
+        fs->emit(mk_misc(MISC_RERAISE, depth));
         try_group_set_hend(fs, outer_gid, fs->here());
         fs->finallies.pop_back();
         fs->code[j_end] = mk_iJ(OP_JMP, (int32_t)(fs->here() - j_end - 1));
@@ -1522,7 +1523,7 @@ void Codegen::with_item(FnState *fs, Node *n, size_t idx, bool is_async) {
     fs->cur_col = n->col;
     // handler：__exit__(exc_type, exc_val, None)；真值 → 抑制（本管理器吞掉，外层不再见异常）
     int sup = depth + 1;
-    fs->emit(mk_iABC(OP_LOADFALSE, sup, 0, 0));
+    fs->emit(mk_iABCk(OP_LOADTRUE, sup, 0, 0, 1));
     fs->nregs = sup + 1;
     {
         int f2 = fs->reg();
@@ -1548,7 +1549,7 @@ void Codegen::with_item(FnState *fs, Node *n, size_t idx, bool is_async) {
     if (fs->nregs < sup + 1)
         fs->nregs = sup + 1;
     uint32_t j_ok = fs->emit(mk_iAsBx(OP_JMPT, sup, 0)); // 抑制 → 跳过重抛与正常 exit
-    fs->emit(mk_iABC(OP_RERAISE, depth, 0, 0));          // 不抑制 → 原异常上抛
+    fs->emit(mk_misc(MISC_RERAISE, depth));          // 不抑制 → 原异常上抛
     // handler 区间终点（RERAISE 属处理体内）：__exit__ 抛新异常时按此区间挂 __context__
     try_group_set_hend(fs, gid, fs->here());
     fs->code[j_after] = mk_iJ(OP_JMP, (int32_t)(fs->here() - j_after - 1));

@@ -55,13 +55,39 @@ void inst_rw(Instruction inst, uint64_t use[4], uint64_t def[4], int maxreg) {
     case OP_LOADK:
     case OP_LOADI:
     case OP_LOADTRUE:
-    case OP_LOADFALSE:
     case OP_GETGLOBAL:
     case OP_GETUPVAL:
     case OP_CLOSURE:
-    case OP_NEWSET:
-    case OP_RESUMEVAL:
         D(a);
+        break;
+    case OP_MISC:
+        switch ((MiscSub)c) {
+        case MISC_NEWSET:
+            D(a);
+            break;
+        case MISC_SET_INSERT:
+            U(a);
+            U(b);
+            break;
+        case MISC_RAISE:
+            U(a);
+            if (i_k(inst))
+                U(b);
+            break;
+        case MISC_RERAISE:
+        case MISC_YIELD:
+            U(a);
+            break;
+        case MISC_RESUMEVAL:
+            D(a);
+            break;
+        case MISC_CLOSE:
+            break;
+        default:
+            for (int r = 0; r < maxreg; r++)
+                U(r);
+            break;
+        }
         break;
     case OP_LOADNIL: {
         int cnt = b ? b : 1;
@@ -74,8 +100,13 @@ void inst_rw(Instruction inst, uint64_t use[4], uint64_t def[4], int maxreg) {
         U(a);
         break;
     case OP_GETFIELD:
+        U(b);
+        D(a);
+        break;
     case OP_TRYGETFIELD:
         U(b);
+        if (i_k(inst))
+            U(c); // k=1：C 是表键寄存器；k=0 是属性名常量低位
         D(a);
         break;
     case OP_SETFIELD:
@@ -83,7 +114,6 @@ void inst_rw(Instruction inst, uint64_t use[4], uint64_t def[4], int maxreg) {
         U(b);
         break;
     case OP_GETTABLE:
-    case OP_TRYGETTABLE:
         U(b);
         U(c);
         D(a);
@@ -118,12 +148,7 @@ void inst_rw(Instruction inst, uint64_t use[4], uint64_t def[4], int maxreg) {
         U(b);
         U(c);
         break;
-    case OP_SET_INSERT:
-        U(a);
-        U(b);
-        break;
     case OP_SETDEF:
-    case OP_SETKWDEF:
         U(a);
         U(b);
         break;
@@ -150,18 +175,8 @@ void inst_rw(Instruction inst, uint64_t use[4], uint64_t def[4], int maxreg) {
             U(a + i);
         break;
     case OP_RETURN:
-    case OP_YIELD:
         U(a);
         break;
-    case OP_RAISE:
-        U(a);
-        if (i_k(inst))
-            U(b);
-        break;
-    case OP_RERAISE:
-        U(a);
-        break;
-    case OP_CLOSE:
     case OP_JMP:
     case OP_EXTEND:
         break;
@@ -215,7 +230,6 @@ void inst_rw(Instruction inst, uint64_t use[4], uint64_t def[4], int maxreg) {
     case OP_LEN:
     case OP_ISNONE:
     case OP_TOSTR:
-    case OP_TOREPR:
     case OP_GETITER:
         U(b);
         D(a);
@@ -271,27 +285,24 @@ void inst_rw(Instruction inst, uint64_t use[4], uint64_t def[4], int maxreg) {
     case OP_FORITER_DICT_VALUES:
     case OP_FORITER_DICT_ITEMS:
     case OP_FORITER_RANGE:
-    case OP_FORITER_ENUM:
-    case OP_FORITER_ZIP:
-    case OP_FORITER_REVERSED:
+    case OP_FORITER_SPEC:
         U(a);
         D(a);
         D(b);
         break;
     case OP_UNPACK_SEQUENCE:
         U(b);
-        for (int i = 0; i < c; i++)
-            D(a + i);
+        if (i_k(inst)) {
+            int before = c & 0x0F, after = (c >> 4) & 0x0F;
+            for (int i = 0; i < before; i++)
+                D(a + i);
+            for (int j = 0; j < after; j++)
+                D(a + before + 1 + j);
+        } else {
+            for (int i = 0; i < c; i++)
+                D(a + i);
+        }
         break;
-    case OP_UNPACK_EX: {
-        int before = c & 0x0F, after = (c >> 4) & 0x0F;
-        U(b);
-        for (int i = 0; i < before; i++)
-            D(a + i);
-        for (int j = 0; j < after; j++)
-            D(a + before + 1 + j);
-        break;
-    }
     case OP_SLICE_GET:
         U(a + 1);
         U(a + 2);
@@ -406,28 +417,29 @@ bool producer_retargetable(PeepCtx &pc, Instruction inst, int *dst, int srcs[4],
     }
     case OP_LOADI:
     case OP_LOADTRUE:
-    case OP_LOADFALSE:
     case OP_GETGLOBAL:
     case OP_GETUPVAL:
     case OP_CLOSURE:
-    case OP_NEWSET:
-    case OP_RESUMEVAL:
         return true;
+    case OP_MISC:
+        return i_c(inst) == MISC_NEWSET || i_c(inst) == MISC_RESUMEVAL;
     case OP_LOADNIL:
         return i_b(inst) <= 1;
     case OP_GETFIELD:
-    case OP_TRYGETFIELD:
     case OP_NEG:
     case OP_BNOT:
     case OP_NOT:
     case OP_LEN:
     case OP_ISNONE:
     case OP_TOSTR:
-    case OP_TOREPR:
         srcs[(*nsrc)++] = i_b(inst);
         return true;
+    case OP_TRYGETFIELD:
+        srcs[(*nsrc)++] = i_b(inst);
+        if (i_k(inst))
+            srcs[(*nsrc)++] = i_c(inst); // k=1 表键寄存器
+        return true;
     case OP_GETTABLE:
-    case OP_TRYGETTABLE:
         srcs[(*nsrc)++] = i_b(inst);
         srcs[(*nsrc)++] = i_c(inst);
         return true;
@@ -521,13 +533,15 @@ void compute_liveness(PeepCtx &pc, Live &lv) {
                 } else if (op == OP_FORITER || op == OP_FORITER_LIST || op == OP_FORITER_TUPLE ||
                            op == OP_FORITER_BYTES || op == OP_FORITER_BYTEARRAY || op == OP_FORITER_DICT ||
                            op == OP_FORITER_DICT_KEYS || op == OP_FORITER_DICT_VALUES || op == OP_FORITER_DICT_ITEMS ||
-                           op == OP_FORITER_RANGE || op == OP_FORITER_ENUM || op == OP_FORITER_ZIP ||
-                           op == OP_FORITER_REVERSED || op == OP_FORLOOP || op == OP_FORLOOP_II ||
-                           op == OP_FORLOOP_LIST || op == OP_FORLOOP_TUPLE || op == OP_FCMPLT || op == OP_FCMPLE ||
-                           op == OP_FCMPGT || op == OP_FCMPGE || op == OP_FCMPEQ || op == OP_FCMPNE) {
+                           op == OP_FORITER_RANGE || op == OP_FORITER_SPEC || op == OP_FORLOOP ||
+                           op == OP_FORLOOP_II || op == OP_FORLOOP_LIST || op == OP_FORLOOP_TUPLE ||
+                           op == OP_FCMPLT || op == OP_FCMPLE || op == OP_FCMPGT || op == OP_FCMPGE ||
+                           op == OP_FCMPEQ || op == OP_FCMPNE) {
                     add_in(outm, i + 1);
                     add_in(outm, i + 2);
-                } else if (op == OP_RETURN || op == OP_RAISE || op == OP_RERAISE || op == OP_TAILCALL) {
+                } else if (op == OP_RETURN || op == OP_TAILCALL ||
+                           (op == OP_MISC && (i_c(code[(size_t)i]) == MISC_RAISE ||
+                                              i_c(code[(size_t)i]) == MISC_RERAISE))) {
                     // 无正常后继；异常边由 ex 表补
                 } else {
                     add_in(outm, i + 1);
@@ -608,16 +622,16 @@ void peephole(FnState *fs) {
             mark_target(i + 1 + i_sbx(inst));
             if (i + 1 < n0)
                 pc.leader[(size_t)i + 1] = 1;
-        } else if (op == OP_RETURN || op == OP_RAISE || op == OP_RERAISE || op == OP_TAILCALL) {
+        } else if (op == OP_RETURN || op == OP_TAILCALL ||
+                   (op == OP_MISC && (i_c(inst) == MISC_RAISE || i_c(inst) == MISC_RERAISE))) {
             if (i + 1 < n0)
                 pc.leader[(size_t)i + 1] = 1;
         } else if (op == OP_FORITER || op == OP_FORITER_LIST || op == OP_FORITER_TUPLE ||
                    op == OP_FORITER_BYTES || op == OP_FORITER_BYTEARRAY || op == OP_FORITER_DICT ||
                    op == OP_FORITER_DICT_KEYS || op == OP_FORITER_DICT_VALUES || op == OP_FORITER_DICT_ITEMS ||
-                   op == OP_FORITER_RANGE || op == OP_FORITER_ENUM || op == OP_FORITER_ZIP ||
-                   op == OP_FORITER_REVERSED || op == OP_FORLOOP || op == OP_FORLOOP_II || op == OP_FORLOOP_LIST ||
-                   op == OP_FORLOOP_TUPLE || op == OP_FCMPLT || op == OP_FCMPLE || op == OP_FCMPGT ||
-                   op == OP_FCMPGE || op == OP_FCMPEQ || op == OP_FCMPNE) {
+                   op == OP_FORITER_RANGE || op == OP_FORITER_SPEC || op == OP_FORLOOP || op == OP_FORLOOP_II ||
+                   op == OP_FORLOOP_LIST || op == OP_FORLOOP_TUPLE || op == OP_FCMPLT || op == OP_FCMPLE ||
+                   op == OP_FCMPGT || op == OP_FCMPGE || op == OP_FCMPEQ || op == OP_FCMPNE) {
             if (i + 1 < n0) {
                 pc.leader[(size_t)i + 1] = 1;
                 pc.prot[(size_t)i + 1] = 1;
@@ -730,14 +744,15 @@ void peephole(FnState *fs) {
         case OP_LOADK:
         case OP_LOADI:
         case OP_LOADTRUE:
-        case OP_LOADFALSE:
         case OP_GETGLOBAL:
         case OP_GETUPVAL:
         case OP_CLOSURE:
-        case OP_NEWSET:
-        case OP_RESUMEVAL:
         case OP_LOADNIL:
             break; // 只写，无显式读
+        case OP_MISC:
+            if (i_c(inst) != MISC_NEWSET && i_c(inst) != MISC_RESUMEVAL)
+                handled_explicit = false;
+            break;
         case OP_SETGLOBAL:
         case OP_SETUPVAL: {
             int a = i_a(inst);
@@ -745,11 +760,18 @@ void peephole(FnState *fs) {
             nw = replace_a(inst, a);
             break;
         }
-        case OP_GETFIELD:
-        case OP_TRYGETFIELD: {
+        case OP_GETFIELD: {
             int b = i_b(inst);
             rw_src(b);
             nw = mk_iABC(op, i_a(inst), b, i_c(inst)) | (inst & (1u << 15));
+            break;
+        }
+        case OP_TRYGETFIELD: {
+            int b = i_b(inst), c = i_c(inst);
+            rw_src(b);
+            if (i_k(inst))
+                rw_src(c); // k=1 表键寄存器
+            nw = mk_iABC(op, i_a(inst), b, c) | (inst & (1u << 15));
             break;
         }
         case OP_SETFIELD: {
@@ -759,8 +781,7 @@ void peephole(FnState *fs) {
             nw = mk_iABC(op, a, b, i_c(inst)) | (inst & (1u << 15));
             break;
         }
-        case OP_GETTABLE:
-        case OP_TRYGETTABLE: {
+        case OP_GETTABLE: {
             int b = i_b(inst), c = i_c(inst);
             rw_src(b);
             rw_src(c);
@@ -786,8 +807,7 @@ void peephole(FnState *fs) {
         case OP_NOT:
         case OP_LEN:
         case OP_ISNONE:
-        case OP_TOSTR:
-        case OP_TOREPR: {
+        case OP_TOSTR: {
             int b = i_b(inst);
             rw_src(b);
             nw = mk_iABC(op, i_a(inst), b, i_c(inst)) | (inst & (1u << 15));
@@ -853,7 +873,7 @@ void peephole(FnState *fs) {
             inst_rw(nw, use, def, pc.maxreg);
             invalidate_defs(def);
             // 非纯指令（可能抛异常/重入）之后清空别名：避免把源寄存器的未定义检查推迟到错误位置。
-            if (op != OP_LOADK && op != OP_LOADI && op != OP_LOADTRUE && op != OP_LOADFALSE && op != OP_LOADNIL)
+            if (op != OP_LOADK && op != OP_LOADI && op != OP_LOADTRUE && op != OP_LOADNIL)
                 clear_aliases();
         } else {
             // 隐式范围/未知：flush 别名，保守不跨该指令传播
@@ -908,7 +928,6 @@ void peephole(FnState *fs) {
         case OP_LEN:
         case OP_ISNONE:
         case OP_TOSTR:
-        case OP_TOREPR:
             if (i_a(mid) == T && i_b(mid) == T) {
                 rew = mk_iABC(mop, L, L, i_c(mid)) | (mid & (1u << 15));
                 ok = true;
@@ -936,8 +955,7 @@ void peephole(FnState *fs) {
             }
             break;
         }
-        case OP_GETFIELD:
-        case OP_TRYGETFIELD: {
+        case OP_GETFIELD: {
             int a = i_a(mid), b = i_b(mid);
             if (a == T && b == T) {
                 rew = mk_iABC(mop, L, L, i_c(mid)) | (mid & (1u << 15));
@@ -945,8 +963,24 @@ void peephole(FnState *fs) {
             }
             break;
         }
-        case OP_GETTABLE:
-        case OP_TRYGETTABLE: {
+        case OP_TRYGETFIELD: {
+            int a = i_a(mid), b = i_b(mid), c = i_c(mid);
+            if (!i_k(mid)) { // 字段形态：A=dst, B=obj, C=名字常量低位
+                if (a == T && b == T) {
+                    rew = mk_iABC(mop, L, L, c);
+                    ok = true;
+                }
+            } else if (a == T && (b == T || c == T)) { // 表键形态：A=dst, B=obj, C=key 寄存器
+                if (b == T)
+                    b = L;
+                if (c == T)
+                    c = L;
+                rew = mk_iABCk(mop, L, b, c, 1);
+                ok = true;
+            }
+            break;
+        }
+        case OP_GETTABLE: {
             int a = i_a(mid), b = i_b(mid), c = i_c(mid);
             if (a == T && (b == T || c == T)) {
                 if (b == T)

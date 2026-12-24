@@ -10,8 +10,8 @@ BASE = "build/_496_plc"
 if not os.path.exists(BASE):
     os.mkdir(BASE)
 
-VER_PLAIN = 20
-LOADNIL, CLOSURE, RETURN = 3, 21, 24
+VER_PLAIN = 25
+LOADNIL, CLOSURE, RETURN = 3, 20, 23
 
 
 def u32(v):

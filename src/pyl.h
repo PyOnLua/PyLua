@@ -73,8 +73,7 @@ enum Op : uint8_t {
     OP_LOADK,
     OP_LOADI,
     OP_LOADNIL,
-    OP_LOADTRUE,
-    OP_LOADFALSE,
+    OP_LOADTRUE, // k=0 True / k=1 False（原 OP_LOADFALSE 合并）
     OP_GETGLOBAL,
     OP_SETGLOBAL,
     OP_GETUPVAL,
@@ -89,12 +88,11 @@ enum Op : uint8_t {
     OP_NEWTUPLE,
     OP_NEWDICT,
     OP_DICT_INSERT,
-    OP_SETDEF,
+    OP_SETDEF, // k=0 位置默认表 / k=1 仅关键字默认表（原 OP_SETKWDEF 合并）
     OP_CLOSURE,
     OP_CALL,
     OP_CALL_LIST,
     OP_RETURN,
-    OP_CLOSE,
     OP_ADD,
     OP_SUB,
     OP_MUL,
@@ -125,20 +123,11 @@ enum Op : uint8_t {
     OP_JMPT,
     OP_GETITER,
     OP_FORITER,
-    OP_RAISE,
-    OP_RERAISE,
-    OP_YIELD,
-    OP_RESUMEVAL,
-    OP_NEWSET,
-    OP_SET_INSERT,
-    OP_SETKWDEF,
     OP_ISNONE,
-    OP_TRYGETFIELD,
-    OP_TRYGETTABLE,
+    OP_TRYGETFIELD, // k=0 属性名（C 为名字常量低位，受 EXTEND 高位累积）/ k=1 表键（C 为键寄存器）
     OP_TAILCALL,
     OP_EXTEND, // 属性指令名字常量下标的高位（EXTENDED_ARG 同型：ext = ext<<8 | C；紧邻前置属性指令）
-    OP_TOSTR,
-    OP_TOREPR,
+    OP_TOSTR,  // k=0 str / k=1 repr（原 OP_TOREPR 合并）
     OP_FCMPLT,
     OP_FCMPLE,
     OP_FCMPGT,
@@ -155,9 +144,11 @@ enum Op : uint8_t {
     OP_FORPREP,
     OP_FORLOOP,
     // 解包专用指令（编译器发射）：A=目标连续寄存器基址，B=源寄存器；
-    // UNPACK_SEQUENCE C=元素数；UNPACK_EX C=before | (after<<4)（各 4 位，超界回退 __unpack_ex）。
+    // k=0 顺序解包：C=元素数；k=1 星号解包：C=before | (after<<4)（各 4 位，超界回退 __unpack_ex）。
     OP_UNPACK_SEQUENCE,
-    OP_UNPACK_EX,
+    // 冷指令二级分派：C=子操作码（MiscSub，0..6），A/B/k 按子操作码解释。
+    // 收编原 NEWSET/SET_INSERT/RAISE/RERAISE/YIELD/RESUMEVAL/CLOSE（编译器正常指令，参与 .plc）。
+    OP_MISC,
     // 自适应特化变体（运行时 quickening 产物，编译器不发射、.plc 不序列化；编码与泛型同型）。
     // 仅保留循环类特化（真正内联 out-of-line 的 FORITER/FORLOOP 步进）；算术/比较/下标/LEN 的
     // 泛型 handler 已内联同样的快路径，不再另设特化操作码。见 docs/字节码规范.md §4.3。
@@ -178,9 +169,9 @@ enum Op : uint8_t {
     OP_FORITER_DICT_VALUES,
     OP_FORITER_DICT_ITEMS,
     OP_FORITER_RANGE,
-    OP_FORITER_ENUM,
-    OP_FORITER_ZIP,
-    OP_FORITER_REVERSED,
+    // 运行时 quickening 产物（不序列化）：enumerate/zip/reversed 的 FORITER 特化，
+    // C=子类型（0=ENUM, 1=ZIP, 2=REVERSED；k=1 时为 FORLOOP 特化，deopt 回 FORLOOP）。
+    OP_FORITER_SPEC,
     // 编译器窥孔优化产物（参与 .plc 序列化；编码与泛型同型）。
     // 常量运算变体：A=dst，B=左操作数寄存器，C|(k<<8)=常量池下标（0..511）。
     OP_ADDK,
@@ -208,6 +199,17 @@ enum Op : uint8_t {
     OP_COUNT
 };
 
+// OP_MISC 的 C 字段二级子操作码（0..6）；A/B/k 语义见各子操作码。
+enum MiscSub : uint8_t {
+    MISC_NEWSET = 0,    // A=dst, B=元素数预留提示（原 C，移入 B 以腾出 C）
+    MISC_SET_INSERT = 1, // A=set, B=元素
+    MISC_RAISE = 2,     // A=异常对象/类, k=1 时 B=__cause__
+    MISC_RERAISE = 3,   // A=异常对象（k=1 为裸 raise，运行期取当前活跃异常）
+    MISC_YIELD = 4,     // A=产出值
+    MISC_RESUMEVAL = 5, // A=dst = co.resume_arg
+    MISC_CLOSE = 6,     // A=起始寄存器（关闭 base+A 起 open upvalue）
+};
+
 inline uint8_t i_op(Instruction i) { return i & 0x7F; }
 inline uint8_t i_a(Instruction i) { return (i >> 7) & 0xFF; }
 inline uint8_t i_k(Instruction i) { return (i >> 15) & 1; }
@@ -226,6 +228,9 @@ constexpr Instruction mk_iABC(Op op, int a, int b, int c) {
 constexpr Instruction mk_iABCk(Op op, int a, int b, int c, int k = 1) {
     return mk_iABC(op, a, b, c) | ((Instruction)(k & 1) << 15); // k 位（bit15）
     // iABC 专用空闲位（iABx/iAsBx 的 Bx 含 bit15——两类指令编码域不交叉）。
+}
+constexpr Instruction mk_misc(MiscSub sub, int a, int b = 0, int k = 0) {
+    return mk_iABCk(OP_MISC, a, b, (int)sub, k);
 }
 constexpr Instruction mk_iABx(Op op, int a, uint32_t bx) {
     return (Instruction)op | ((a & 0xFF) << 7) | ((bx & 0x1FFFF) << 15); // Bx 与 A 不重叠（bit15 起）
@@ -2674,8 +2679,8 @@ int pyl_code_reg_bound(const Instruction *code, uint32_t n);
 
 // .plc 序列化（compiler/serial.cpp）
 #define PYL_PLC_VER_PLAIN                                                                                              \
-    24 // v24：追加编译器窥孔产物（OP_*K 常量运算 / OP_CALL_GLOBAL）；只接受当前版本（明文 v24 / 加密 v25）
-#define PYL_PLC_VER_CRYPT 25 // 同步 bump（避免旧版 VM 读取新指令/新段）
+    25 // v25：opcode 槽位回收（k 位合并 5 对 + OP_MISC 收编 7 冷指令 + FORITER_SPEC 合并）；只接受当前版本（明文 v25 / 加密 v26）
+#define PYL_PLC_VER_CRYPT 26 // 同步 bump（避免旧版 VM 读取新指令/新段）
 bool pyl_serialize(VM &vm, Proto *p, const char *path, bool plain = false, bool strip = false);
 Proto *pyl_deserialize(VM &vm, const char *path);
 Proto *pyl_deserialize_buf(VM &vm, const uint8_t *data, size_t sz, const char *origin);

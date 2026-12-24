@@ -1,0 +1,120 @@
+# 897_opcode_slot_reclaim — opcode 槽位回收回归
+# 覆盖 k 位合并（LOADTRUE/TOSTR/TRYGETFIELD/SETDEF/UNPACK_SEQUENCE）、
+# OP_MISC 7 个子操作码、FORITER_SPEC 子类型（enumerate/zip/reversed）与 deopt、
+# 以及 JIT 布尔载入（LOADTRUE k=0/1）路径。
+import sys
+
+# 1) LOADTRUE k=0/1 + 比较链布尔
+print('bool', True, False, 1 < 2, 1 > 2)
+
+# 2) TOSTR k=0/1（str / repr）
+x = 123
+print('tostr', f'{x!s}', f'{x!r}', f'{x=}')
+
+# 3) TRYGETFIELD k=0/1（??. 属性 / 下标）
+class Box:
+    def __init__(self, v):
+        self.v = v
+n = None
+b = Box(None)
+print('tryget', n??.v, b??.missing, n??.['k'], {'k': 9}??.['k'], [1, 2]??.[7])
+
+# 4) SETDEF k=0/1（位置默认 / 仅关键字默认）
+def kw(a=1, *, b=2, c=3):
+    return a, b, c
+print('setdef', kw(), kw(5), kw(b=9, c=8))
+
+# 5) UNPACK_SEQUENCE k=0/1（顺序解包 / 星号解包）
+p, q = (1, 2)
+h, *mid, t = [1, 2, 3, 4, 5]
+h2, *empty, t2 = [7, 8]
+print('unpack', p, q, h, mid, t, h2, empty, t2)
+
+# 6) OP_MISC 0/1：NEWSET（B=元素数预留提示）/ SET_INSERT
+s = {i * 2 for i in range(8)}
+s2 = {1, 2, 3}
+s2.add(4)
+print('set', sorted(s), len(s2), sorted(s2))
+
+# 7) OP_MISC 2/3：RAISE（k=1 cause）/ RERAISE（k=1 裸 raise）
+try:
+    raise ValueError('v') from KeyError('k')
+except ValueError as e:
+    print('raise', type(e).__name__, type(e.__cause__).__name__, str(e))
+try:
+    try:
+        raise RuntimeError('rr')
+    except Exception:
+        raise
+except RuntimeError as e:
+    print('reraise', type(e).__name__, str(e))
+
+# 8) OP_MISC 4/5：YIELD / RESUMEVAL（send 往返）
+def g():
+    a = yield 10
+    yield a + 1
+it = g()
+print('yield', next(it), it.send(5))
+
+# 9) 闭包/生成器基础（CLOSE/YIELD 相邻路径）
+def make_closers():
+    out = []
+    for i in range(3):
+        def f():
+            return i
+        out.append(f)
+    return [f() for f in out]
+print('close', make_closers())
+
+# 10) FORITER_SPEC 三个子类型（独立循环点，足够长以触发 quickening）
+def enum_sum(n, start=0):
+    s = 0
+    for i, v in enumerate(range(n), start):
+        s += i * v
+    return s
+
+def zip_sum(n):
+    s = 0
+    for a, b in zip(range(n), range(n)):
+        s += a + b
+    return s
+
+def rev_sum(n):
+    s = 0
+    for v in reversed(range(n)):
+        s += v
+    return s
+
+s0 = sys._ic_stats()
+print('enum', enum_sum(100), enum_sum(100, 5))
+print('zip', zip_sum(100), zip_sum(100))
+print('rev', rev_sum(100), rev_sum(100))
+s1 = sys._ic_stats()
+print('quicken', s1['quicken_specializations'] > s0['quicken_specializations'])
+
+# 11) FORITER_SPEC 失配 deopt / strict / 大整数回退 / bytes 反向
+def consume(it):
+    out = []
+    for x in it:
+        out.append(x)
+    return out
+print('deopt', consume(enumerate('xy')), consume(zip([1, 2], [3, 4])),
+      consume(reversed([5, 6])), consume(reversed(b'ab')),
+      consume(reversed(bytearray(b'cd'))))
+try:
+    for a, b in zip([1, 2], [3], strict=True):
+        pass
+except ValueError as e:
+    print('zip-strict', str(e))
+base = 1 << 50
+print('big-rev', consume(reversed(range(base, base + 3))))
+
+# 12) JIT 布尔路径（LOADTRUE k=0/1）
+acc = 0
+for i in range(200):
+    flag = True
+    if i % 3 == 0:
+        flag = False
+    if flag:
+        acc += 1
+print('jitbool', acc)

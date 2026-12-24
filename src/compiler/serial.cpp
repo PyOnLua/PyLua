@@ -224,14 +224,12 @@ static void ser_proto(Writer &w, Proto *p, bool strip) {
         case OP_FORITER_DICT_VALUES:
         case OP_FORITER_DICT_ITEMS:
         case OP_FORITER_RANGE:
-        case OP_FORITER_ENUM:
-        case OP_FORITER_ZIP:
-        case OP_FORITER_REVERSED:
-            // k=1 标记来自 FORLOOP 特化；落盘还原为对应泛型并清 k（k 不属于 FORITER/FORLOOP 编码语义）
+        case OP_FORITER_SPEC:
+            // k=1 标记来自 FORLOOP 特化；落盘还原为对应泛型并清 k/C（C 是子类型，非 FORITER/FORLOOP 语义）
             if (i_k(ci))
-                ci = (Instruction)((ci & ~(0x7Fu | (1u << 15))) | OP_FORLOOP);
+                ci = (Instruction)((ci & ~(0x7Fu | (1u << 15) | (0xFFu << 16))) | OP_FORLOOP);
             else
-                ci = (Instruction)((ci & ~0x7Fu) | OP_FORITER);
+                ci = (Instruction)((ci & ~(0x7Fu | (0xFFu << 16))) | OP_FORITER);
             break;
         case OP_CALL_PY_EXACT:
         case OP_CALL_NATIVE_FAST:
@@ -838,10 +836,18 @@ static Proto *deser_proto(VM &vm, Reader &r, int depth) {
                     return nullptr;
             }
             break;
-        case OP_YIELD:
-            if (depth == 0 || !(flags & PF_GENERATOR))
-                return nullptr;
+        case OP_MISC: {
+            uint32_t sub = i_c(inst);
+            if (sub > MISC_CLOSE)
+                return nullptr; // 非法 OP_MISC 子操作码
+            if (sub == MISC_YIELD) {
+                if (depth == 0 || !(flags & PF_GENERATOR))
+                    return nullptr;
+            } else if (sub != MISC_RAISE && sub != MISC_RERAISE && i_k(inst)) {
+                return nullptr; // 仅 RAISE/RERAISE 使用 k 位（cause / 裸 raise）
+            }
             break;
+        }
         case OP_JMP: {
             int64_t t = (int64_t)i + 1 + i_sj(inst);
             if (t < 0 || t >= (int64_t)ncode)
@@ -880,11 +886,13 @@ static Proto *deser_proto(VM &vm, Reader &r, int depth) {
     }
     if (ncode == 0)
         return nullptr;
-    Op last_op = (Op)i_op(code_at(ncode - 1));
+    Instruction last_inst = code_at(ncode - 1);
+    Op last_op = (Op)i_op(last_inst);
     // TAILCALL 不在白名单：VM 的 TAILCALL 各出口都继续取 pc+1 的下一条指令，末位 TAILCALL
     // 会读到 alloc_proto 多分配但未初始化的 ncode 槽并以堆垃圾分发任意操作码。编译器恒在
     // TAILCALL 之后补 RETURN，故合法字节码不受影响。
-    if (last_op != OP_RETURN && last_op != OP_JMP && last_op != OP_RAISE && last_op != OP_RERAISE)
+    if (last_op != OP_RETURN && last_op != OP_JMP &&
+        !(last_op == OP_MISC && (i_c(last_inst) == MISC_RAISE || i_c(last_inst) == MISC_RERAISE)))
         return nullptr;
     // 组装
     Proto *p = alloc_proto(vm, ncode, nk, nprotos, nup, npn, ntry, nkwo, nvn, nlv);

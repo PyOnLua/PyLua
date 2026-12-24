@@ -428,7 +428,7 @@ int Codegen::exp(FnState *fs, Node *e) {
     }
     case NK_False: {
         int d = fs->reg();
-        fs->emit(mk_iABC(OP_LOADFALSE, d, 0, 0));
+        fs->emit(mk_iABCk(OP_LOADTRUE, d, 0, 0, 1));
         return d;
     }
     case NK_None: {
@@ -676,7 +676,7 @@ int Codegen::exp(FnState *fs, Node *e) {
                 uint32_t j2 = fs->emit(mk_iJ(OP_JMP, 0));
                 for (uint32_t fj : false_js) // 只改偏移，保留原条件寄存器
                     fs->set_sbx(fj, OP_JMPF, i_a(fs->code[fj]), (int32_t)(fs->here() - fj - 1));
-                fs->emit(mk_iABC(OP_LOADFALSE, dst, 0, 0));
+                fs->emit(mk_iABCk(OP_LOADTRUE, dst, 0, 0, 1));
                 fs->code[j2] = mk_iJ(OP_JMP, (int32_t)(fs->here() - j2 - 1));
             }
         }
@@ -755,7 +755,7 @@ int Codegen::exp(FnState *fs, Node *e) {
             return 0;
         int dst = fs->reg();
         if (e->op == 1) { // 全吞：单指令
-            fs->emit(mk_iABC(OP_TRYGETTABLE, dst, obj, key));
+            fs->emit(mk_iABCk(OP_TRYGETFIELD, dst, obj, key, 1));
             fs->nregs = dst + 1;
             return dst;
         }
@@ -901,12 +901,12 @@ int Codegen::exp(FnState *fs, Node *e) {
             *fs->err = {e->line, "set literal too long"};
             return 0;
         }
-        fs->emit(mk_iABC(OP_NEWSET, dst, 0, (int)e->kids.size()));
+        fs->emit(mk_misc(MISC_NEWSET, dst, (int)e->kids.size()));
         for (Node *el : e->kids) {
             exp_to(fs, el, dst + 1);
             if (err.msg.size())
                 return 0;
-            fs->emit(mk_iABC(OP_SET_INSERT, dst, dst + 1, 0));
+            fs->emit(mk_misc(MISC_SET_INSERT, dst, dst + 1));
             fs->nregs = dst + 2;
         }
         return dst;
@@ -965,13 +965,13 @@ int Codegen::exp(FnState *fs, Node *e) {
             fs->emit(mk_iABx(OP_GETGLOBAL, f, fs->kstr(fs->intern_c("__agv__"))));
             fs->emit(mk_iABC(OP_MOVE, f + 1, dst, 0));
             fs->emit(mk_iABC(OP_CALL, f, 2, 0));
-            fs->emit(mk_iABC(OP_YIELD, f, 0, 0));
-            fs->emit(mk_iABC(OP_RESUMEVAL, dst, 0, 0));
+            fs->emit(mk_misc(MISC_YIELD, f));
+            fs->emit(mk_misc(MISC_RESUMEVAL, dst));
             fs->nregs = f + 1;
             return dst;
         }
-        fs->emit(mk_iABC(OP_YIELD, dst, 0, 0));
-        fs->emit(mk_iABC(OP_RESUMEVAL, dst, 0, 0));
+        fs->emit(mk_misc(MISC_YIELD, dst));
+        fs->emit(mk_misc(MISC_RESUMEVAL, dst));
         return dst;
     }
     case NK_Comp:
@@ -1223,7 +1223,7 @@ int Codegen::emit_const_value(FnState *fs, Value v) {
         return dst;
     }
     if (v == VAL_FALSE) {
-        fs->emit(mk_iABC(OP_LOADFALSE, dst, 0, 0));
+        fs->emit(mk_iABCk(OP_LOADTRUE, dst, 0, 0, 1));
         return dst;
     }
     if (v == VAL_NONE) {
@@ -1935,7 +1935,7 @@ int Codegen::gen_fspec(FnState *fs, const std::string &spec, uint32_t line, int 
                 return 0;
             if (conv == 'r') {
                 int f = fs->reg();
-                fs->emit(mk_iABC(OP_TOREPR, f, v, 0));
+                fs->emit(mk_iABCk(OP_TOSTR, f, v, 0, 1));
                 v = f;
                 fs->nregs = f + 1;
             } else if (conv == 's' || conv == 'a') {
@@ -2061,7 +2061,7 @@ int Codegen::gen_fstr(FnState *fs, Node *e) {
                 int f = fs->reg();
                 if (err.msg.size())
                     return 0;
-                fs->emit(mk_iABC(OP_TOREPR, f, v, 0));
+                fs->emit(mk_iABCk(OP_TOSTR, f, v, 0, 1));
                 v = f;
                 fs->nregs = f + 1;
             } else if (part.conv == 's' || part.conv == 'a' || (part.conv == 0 && part.spec.empty())) {
@@ -2082,7 +2082,7 @@ int Codegen::gen_fstr(FnState *fs, Node *e) {
                     int f = fs->reg();
                     if (err.msg.size())
                         return 0;
-                    fs->emit(mk_iABC(OP_TOREPR, f, v, 0)); // {y=} 自文档：repr
+                    fs->emit(mk_iABCk(OP_TOSTR, f, v, 0, 1)); // {y=} 自文档：repr
                     v = f;
                     fs->nregs = f + 1;
                 } else if (part.conv == 0) {

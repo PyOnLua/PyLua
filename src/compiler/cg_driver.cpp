@@ -14,20 +14,14 @@ int pyl_inst_reg_hi(Instruction inst) {
     case OP_LOADK:
     case OP_LOADI:
     case OP_LOADTRUE:
-    case OP_LOADFALSE:
     case OP_GETGLOBAL:
     case OP_SETGLOBAL:
     case OP_GETUPVAL:
     case OP_SETUPVAL:
     case OP_CLOSURE:
     case OP_RETURN:
-    case OP_CLOSE:
     case OP_JMPF:
     case OP_JMPT:
-    case OP_RERAISE:
-    case OP_YIELD:
-    case OP_RESUMEVAL:
-    case OP_NEWSET:
     case OP_ADDI:
     case OP_SUBI:
     case OP_MULI:
@@ -48,15 +42,34 @@ int pyl_inst_reg_hi(Instruction inst) {
     case OP_FORLOOP_TUPLE:
         return mx(a + 2, b) + 1;
     case OP_UNPACK_SEQUENCE:
-        return mx(a + c, b) + 1; // A=目标基址，B=源，C=元素数
-    case OP_UNPACK_EX: {
-        int before = c & 0x0F, after = (c >> 4) & 0x0F;
-        return mx(a + before + 1 + after, b) + 1; // A=目标基址，B=源，C=before|after<<4
+        if (i_k(inst)) { // k=1：星号解包，C=before|after<<4
+            int before = c & 0x0F, after = (c >> 4) & 0x0F;
+            return mx(a + before + 1 + after, b) + 1;
+        }
+        return mx(a + c, b) + 1; // k=0：顺序解包，A=目标基址，B=源，C=元素数
+    case OP_MISC: {
+        switch ((MiscSub)c) {
+        case MISC_NEWSET:
+            return a + 1; // B=元素数预留提示（非寄存器）
+        case MISC_SET_INSERT:
+            return mx(a, b) + 1;
+        case MISC_RAISE:
+            return (i_k(inst) ? mx(a, b) : a) + 1;
+        case MISC_RERAISE:
+        case MISC_YIELD:
+        case MISC_RESUMEVAL:
+        case MISC_CLOSE:
+        default:
+            return a + 1;
+        }
     }
+    case OP_TRYGETFIELD:
+        if (i_k(inst)) // k=1：表键形态，C=键寄存器
+            return mx(mx(a, b), c) + 1;
+        return mx(a, b) + 1; // k=0：属性名常量低位，不是寄存器
     case OP_MOVE:
     case OP_GETFIELD:
     case OP_SETFIELD:
-    case OP_TRYGETFIELD:
     case OP_NEG:
     case OP_BNOT:
     case OP_NOT:
@@ -68,12 +81,10 @@ int pyl_inst_reg_hi(Instruction inst) {
     case OP_FORITER_TUPLE:
     case OP_FORITER_BYTES:
     case OP_FORITER_BYTEARRAY:
+    case OP_FORITER_SPEC: // C=子类型（非寄存器）
     case OP_SETDEF:
-    case OP_SETKWDEF:
     case OP_LIST_APPEND:
-    case OP_SET_INSERT:
     case OP_TOSTR:
-    case OP_TOREPR:
         return mx(a, b) + 1;
     case OP_SELF:
         return mx(a + 1, b) + 1;
@@ -103,8 +114,6 @@ int pyl_inst_reg_hi(Instruction inst) {
         int minb = 1;
         return mx(a + (b > minb ? b : minb), 0);
     }
-    case OP_RAISE:
-        return (i_k(inst) ? mx(a, b) : a) + 1;
     case OP_NEWLIST:
     case OP_NEWTUPLE:
         return a + b + 1;

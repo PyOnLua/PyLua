@@ -904,7 +904,6 @@ struct JitCompiler {
         case OP_MOVE:
         case OP_LOADI:
         case OP_LOADTRUE:
-        case OP_LOADFALSE:
         case OP_LOADNIL:
         case OP_ADDI:
         case OP_SUBI:
@@ -1525,10 +1524,7 @@ struct JitCompiler {
             a.store64(RSI, (int32_t)(A * 8), RAX);
             break;
         case OP_LOADTRUE:
-            emit_store_bool((int)A, true);
-            break;
-        case OP_LOADFALSE:
-            emit_store_bool((int)A, false);
+            emit_store_bool((int)A, i_k(inst) == 0); // k=0 True / k=1 False
             break;
         case OP_LOADNIL: {
             uint32_t cnt = Bv ? Bv : 1;
@@ -2249,8 +2245,7 @@ struct JitCompiler {
             return true;
         }
         case OP_LOADTRUE:
-        case OP_LOADFALSE:
-            return cidx(A) < 0; // bool 写入不得落在缓存整型寄存器
+            return cidx(A) < 0; // bool 写入不得落在缓存整型寄存器（k=0/1 均为 bool）
         case OP_LOADNIL: {
             int cnt = Bv ? Bv : 1;
             for (int i = 0; i < cnt; i++)
@@ -2330,7 +2325,6 @@ struct JitCompiler {
             switch (op) {
             case OP_LOADI:
             case OP_LOADTRUE:
-            case OP_LOADFALSE:
             case OP_LOADNIL:
             case OP_MOVE:
             case OP_ADDI:
@@ -2476,7 +2470,7 @@ struct JitCompiler {
                 add_set(Bv);
             } else if (op == OP_NOT) {
                 non_int_dst[A] = true;
-            } else if (op == OP_LOADTRUE || op == OP_LOADFALSE) {
+            } else if (op == OP_LOADTRUE) {
                 non_int_dst[A] = true;
             } else if (op == OP_MOVE) {
                 add_set(A);
@@ -3522,10 +3516,7 @@ struct JitCompiler {
                 break;
             }
             case OP_LOADTRUE:
-                c_store_single(A, 1);
-                break;
-            case OP_LOADFALSE:
-                c_store_single(A, 2);
+                c_store_single(A, i_k(inst) ? 2 : 1); // k=0 True / k=1 False
                 break;
             case OP_LOADNIL: {
                 int cnt = Bv ? Bv : 1;

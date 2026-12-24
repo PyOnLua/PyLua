@@ -7188,10 +7188,10 @@ static uint32_t test_crc32(const uint8_t* p, size_t n) {
 
 static void test_bytecode_audit_bounds() {
   mark("[bcaudit] enter\n");
-  // H-1: pyl_inst_reg_hi 对 OP_EXTEND / OP_TOSTR / OP_TOREPR 寄存器上界
+  // H-1: pyl_inst_reg_hi 对 OP_EXTEND / OP_TOSTR（k=0 str / k=1 repr）寄存器上界
   CHECK(pyl_inst_reg_hi(mk_iABC(OP_EXTEND, 0, 0, 250)) == 0);
   CHECK(pyl_inst_reg_hi(mk_iABC(OP_TOSTR, 0, 120, 0)) == 121);
-  CHECK(pyl_inst_reg_hi(mk_iABC(OP_TOREPR, 5, 200, 0)) == 201);
+  CHECK(pyl_inst_reg_hi(mk_iABCk(OP_TOSTR, 5, 200, 0, 1)) == 201);
 
   VM* vm = vm_create();
   FILE* saved_err = vm->errout;
@@ -7258,7 +7258,7 @@ static void test_bytecode_audit_bounds() {
         }
         CHECK(hit > 0);
         if (hit > 0) {
-          uint32_t bad_inst = mk_iABC(OP_TOSTR, i_a(orig), 200, 0);
+          uint32_t bad_inst = mk_iABCk(OP_TOSTR, i_a(orig), 200, 0, i_k(orig));
           buf[hit]     = (uint8_t)(bad_inst & 0xFF);
           buf[hit + 1] = (uint8_t)((bad_inst >> 8) & 0xFF);
           buf[hit + 2] = (uint8_t)((bad_inst >> 16) & 0xFF);
