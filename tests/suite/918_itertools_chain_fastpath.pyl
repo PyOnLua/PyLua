@@ -1,0 +1,32 @@
+# 918_itertools_chain_fastpath — itertools.chain 内建 T_ITER 子源无根快路径回归
+# 覆盖：list/tuple/bytes/bytearray/range/生成器 混合串联、重复源、空源、from_iterable、耗尽切换。
+
+import itertools
+
+src = list(range(12))
+assert list(itertools.chain(src, src)) == src + src
+assert list(itertools.chain([], (1, 2), b'ab', bytearray(b'cd'), range(3), [], src[:2])) == \
+       [1, 2, 97, 98, 99, 100, 0, 1, 2, 0, 1]
+assert list(itertools.chain(itertools.repeat(5, 3), [6, 7])) == [5, 5, 5, 6, 7]
+assert list(itertools.chain.from_iterable([[1], (2, 3), b'xy'])) == [1, 2, 3, 120, 121]
+
+def g():
+    yield 8
+    yield 9
+
+assert list(itertools.chain(src[:3], g(), [10])) == [0, 1, 2, 8, 9, 10]
+it = itertools.chain([1, 2], [3])
+assert next(it) == 1 and next(it) == 2 and next(it) == 3
+try:
+    next(it)
+    raise AssertionError('expected StopIteration')
+except StopIteration:
+    pass
+
+# 串接过程中源列表变化仍按当前长度（T_ITER 语义）
+a = [1, 2]
+c = itertools.chain(a, [3])
+assert next(c) == 1
+a.append(4)
+assert next(c) == 2 and next(c) == 4 and next(c) == 3
+print('chain-fast-ok')

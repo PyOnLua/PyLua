@@ -164,6 +164,41 @@ bool itertools_natiter_next(VM &vm, Value self, Value *out) {
             return true;
         }
     }
+    if (it0->kind == IT_CHAIN) {
+        // 当前子源为 T_ITER 内建序列：直接下标取下一项（无重入/无分配，免 RootScope+pyl_iternext 分派）
+        Value cur = it0->extra;
+        if (v_is_ptr(cur) && v_ptr(cur)->tt == T_ITER) {
+            Iter *ii = (Iter *)v_ptr(cur);
+            if (v_is_ptr(ii->src)) {
+                GCObject *so = v_ptr(ii->src);
+                if (so->tt == T_LIST) {
+                    List *l = (List *)so;
+                    if (ii->pos < (int64_t)l->size) {
+                        *out = l->items[ii->pos++];
+                        return true;
+                    }
+                } else if (so->tt == T_TUPLE) {
+                    Tuple *t = (Tuple *)so;
+                    if (ii->pos < (int64_t)t->len) {
+                        *out = t->items[ii->pos++];
+                        return true;
+                    }
+                } else if (so->tt == T_BYTES) {
+                    Bytes *b = (Bytes *)so;
+                    if (ii->pos < (int64_t)b->len) {
+                        *out = v_int48((uint8_t)b->data[ii->pos++]);
+                        return true;
+                    }
+                } else if (so->tt == T_BYTEARRAY) {
+                    ByteArray *ba = (ByteArray *)so;
+                    if (ii->pos < (int64_t)ba->size) {
+                        *out = v_int48((uint8_t)ba->data[ii->pos++]);
+                        return true;
+                    }
+                }
+            }
+        }
+    }
     RootScope s(vm);
     RootScope::Slot pit = s.slot(self);
     auto IT = [&]() -> NatIter * { return (NatIter *)v_ptr(s.get(pit)); };
