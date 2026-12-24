@@ -316,7 +316,9 @@ static inline void dict_after_delete(VM &vm, Dict *d, uint32_t ei) {
         while (d->head < d->esize && d->entries[d->head].k == VAL_UNDEF)
             d->head++;
     dict_trim_tail(d);
-    if ((d->dead > d->elive && d->dead > 8) || d->elive + d->dead > d->icap / 2)
+    // 删除只产生墓碑；elive+dead 不变，不会破坏探测表负载不变式。仅清空后一次性压缩，
+    // 避免大批删除（del_add/pop）期间反复整表 rehash（CPython 亦不在删除时压缩）。
+    if (d->elive == 0 && d->dead > 8)
         dict_rehash(vm, d, d->ecap);
 }
 
@@ -715,7 +717,9 @@ static bool dict_get_plain(VM &vm, Handle<Dict> hd, Value k, Value *out, bool *a
 }
 
 // 插入或覆盖；overwrite=false 时命中不动值（dict_add_if_absent 语义）。返回 true=新插入。
-static bool dict_upsert_plain(VM &vm, Handle<Dict> hd, Value k, Value v, bool overwrite, bool *applied) {
+// out_val：命中/插入后的实际值（供 setdefault 单次探测用）。
+static bool dict_upsert_plain(VM &vm, Handle<Dict> hd, Value k, Value v, bool overwrite, bool *applied,
+                              Value *out_val = nullptr) {
     NoGCGuard ng(vm);
     Dict *d = hd.raw(ng);
     if (d->ecap == 0)
@@ -723,12 +727,16 @@ static bool dict_upsert_plain(VM &vm, Handle<Dict> hd, Value k, Value v, bool ov
     dict_guard_tombs(vm, d);
     uint64_t h = pyl_hash(vm, k);
     uint32_t mask = d->icap - 1, j = (uint32_t)h & mask;
+    uint32_t first_tomb = 0xFFFFFFFFu;
     for (uint32_t n = 0; n < d->icap; n++, j = (j + 1) & mask) {
         uint32_t s = d->index[j];
         if (!s)
             break;
-        if (s == DICT_TOMB)
+        if (s == DICT_TOMB) {
+            if (first_tomb == 0xFFFFFFFFu)
+                first_tomb = j;
             continue;
+        }
         uint32_t ei = s - 1;
         Value ek = d->entries[ei].k;
         if (ek == VAL_UNDEF)
@@ -738,11 +746,16 @@ static bool dict_upsert_plain(VM &vm, Handle<Dict> hd, Value k, Value v, bool ov
             return false;
         }
         if (ek == k || pyl_eq(vm, ek, k)) {
+            Value cur = d->entries[ei].v;
             if (overwrite) {
                 d->entries[ei].v = v;
                 d->version++;
-                gc_barrier_chunk(vm, (GCObject *)d, ei >> 6, v); // 仅标该条目所在脏块
+                if (!gc_is_young_object(vm, (GCObject *)d))
+                    gc_barrier_chunk(vm, (GCObject *)d, ei >> 6, v); // 仅标该条目所在脏块
+                cur = v;
             }
+            if (out_val)
+                *out_val = cur;
             *applied = true;
             return false;
         }
@@ -751,21 +764,28 @@ static bool dict_upsert_plain(VM &vm, Handle<Dict> hd, Value k, Value v, bool ov
         dict_rehash(vm, d, d->ecap * 2);
         mask = d->icap - 1;
         j = (uint32_t)h & mask;
+        first_tomb = 0xFFFFFFFFu;
         while (d->index[j])
             j = (j + 1) & mask;
     }
+    uint32_t ins_j = first_tomb != 0xFFFFFFFFu ? first_tomb : j;
+    if (first_tomb != 0xFFFFFFFFu && d->dead)
+        d->dead--;
     d->entries[d->esize] = {k, v};
-    d->index[j] = d->esize + 1;
+    d->index[ins_j] = d->esize + 1;
     d->esize++;
     d->elive++;
     d->key_bloom |= dict_key_bloom_bit((uint32_t)h);
     d->gen++;
     d->version++;
-    { // 新条目下标 → 脏块号（dict 按条目下标分块，同 gc_dirty_chunks_dict；esize 已 ++）
+    if (!gc_is_young_object(vm, (GCObject *)d)) {
+        // 新条目下标 → 脏块号（dict 按条目下标分块，同 gc_dirty_chunks_dict；esize 已 ++）
         const uint32_t chunk = (d->esize - 1u) >> 6;
         gc_barrier_chunk(vm, (GCObject *)d, chunk, k);
         gc_barrier_chunk(vm, (GCObject *)d, chunk, v);
     }
+    if (out_val)
+        *out_val = v;
     *applied = true;
     return true;
 }
@@ -843,6 +863,250 @@ static bool dict_del_plain(VM &vm, Handle<Dict> hd, Value k, bool *applied) {
     }
     *applied = true;
     return false;
+}
+
+static inline int dict_fast_key_kind(Value k) {
+    if (v_is_int(k))
+        return 1;
+    if (v_is_ptr(k) && v_ptr(k)->tt == T_STR)
+        return 2;
+    return 0;
+}
+static inline uint64_t dict_fast_hash(int kind, Value k) {
+    return kind == 1 ? mix64((uint64_t)v_int(k)) : (uint64_t)str_hash_lazy((Str *)v_ptr(k));
+}
+static inline bool dict_fast_eq(int kind, Value a, Value b) {
+    if (a == b)
+        return true;
+    if (kind == 1)
+        return v_is_int(a) && v_is_int(b) && v_int(a) == v_int(b);
+    return v_is_ptr(a) && v_ptr(a)->tt == T_STR && v_is_ptr(b) && v_ptr(b)->tt == T_STR &&
+           str_eq((Str *)v_ptr(a), (Str *)v_ptr(b));
+}
+// 只读快速探测：非 generic 表 + int48/str 键，所有命中键同型；命中返回 true。
+// 未命中返回 false（调用方走原路径保留 KeyError/监控/__eq__ 语义）；探测环遇异型键也返回 false 走慢路径。
+bool dict_try_get_fast(Dict *d, Value k, Value *out, uint32_t *ei_out) {
+    if (!d || d->generic || d->elive == 0 || d->icap == 0 || !d->index || !d->entries)
+        return false;
+    int kind = dict_fast_key_kind(k);
+    if (!kind)
+        return false;
+    uint64_t h = dict_fast_hash(kind, k);
+    uint32_t mask = d->icap - 1, j = (uint32_t)h & mask;
+    for (uint32_t n = 0; n < d->icap; n++, j = (j + 1) & mask) {
+        uint32_t s = d->index[j];
+        if (!s)
+            return false;
+        if (s == DICT_TOMB)
+            continue;
+        if (s - 1u >= d->esize)
+            return false;
+        uint32_t ei = s - 1u;
+        Value ek = d->entries[ei].k;
+        if (ek == VAL_UNDEF)
+            continue;
+        if (kind == 1 ? !v_is_int(ek) : !(v_is_ptr(ek) && v_ptr(ek)->tt == T_STR))
+            return false; // 异型键（bool/float/int64 等数值等价）交回通用路径
+        if (dict_fast_eq(kind, ek, k)) {
+            *out = d->entries[ei].v;
+            if (ei_out)
+                *ei_out = ei;
+            return true;
+        }
+    }
+    return false;
+}
+// 无分配快速写入：非 generic + int48/str 键；命中覆盖或复用墓碑/空槽插入。
+// 返回 0=未处理（需扩容/清墓碑/异型键，交回慢路径）、1=覆盖已有、2=新插入。
+// 不做任何 GC/重入/异常；供 VM 指令与批量复制在确认无 GC 点后调用。
+int dict_try_set_fast(VM &vm, Dict *d, Value k, Value v) {
+    if (!d || d->generic || !d->index || !d->entries || d->icap == 0 || d->ecap == 0)
+        return 0;
+    int kind = dict_fast_key_kind(k);
+    if (!kind)
+        return 0;
+    if (d->esize >= d->ecap)
+        return 0;
+    if (d->dead && d->elive + d->dead >= d->icap / 2)
+        return 0; // 墓碑将过半：让慢路径先压缩
+    uint64_t h = dict_fast_hash(kind, k);
+    uint32_t mask = d->icap - 1, j = (uint32_t)h & mask;
+    uint32_t first_tomb = 0xFFFFFFFFu;
+    for (uint32_t n = 0; n < d->icap; n++, j = (j + 1) & mask) {
+        uint32_t s = d->index[j];
+        if (!s)
+            break;
+        if (s == DICT_TOMB) {
+            if (first_tomb == 0xFFFFFFFFu)
+                first_tomb = j;
+            continue;
+        }
+        if (s - 1u >= d->esize)
+            return 0;
+        uint32_t ei = s - 1u;
+        Value ek = d->entries[ei].k;
+        if (ek == VAL_UNDEF)
+            continue;
+        if (kind == 1 ? !v_is_int(ek) : !(v_is_ptr(ek) && v_ptr(ek)->tt == T_STR))
+            return 0;
+        if (dict_fast_eq(kind, ek, k)) {
+            d->entries[ei].v = v;
+            d->version++;
+            if (!gc_is_young_object(vm, (GCObject *)d))
+                gc_barrier_chunk(vm, (GCObject *)d, ei >> 6, v);
+            return 1;
+        }
+    }
+    uint32_t ins_j = first_tomb != 0xFFFFFFFFu ? first_tomb : j;
+    if (first_tomb != 0xFFFFFFFFu && d->dead)
+        d->dead--;
+    d->entries[d->esize] = {k, v};
+    d->index[ins_j] = d->esize + 1;
+    d->esize++;
+    d->elive++;
+    d->key_bloom |= dict_key_bloom_bit((uint32_t)h);
+    d->gen++;
+    d->version++;
+    if (!gc_is_young_object(vm, (GCObject *)d)) {
+        const uint32_t chunk = (d->esize - 1u) >> 6;
+        gc_barrier_chunk(vm, (GCObject *)d, chunk, k);
+        gc_barrier_chunk(vm, (GCObject *)d, chunk, v);
+    }
+    return 2;
+}
+// setdefault 快路径：单次探测，命中返回旧值 / 未命中插入默认并返回。返回 false 交回慢路径。
+bool dict_setdefault_plain_fast(VM &vm, Handle<Dict> hd, Value k, Value v, Value *out) {
+    if (hd->generic || !dict_key_plain(k))
+        return false;
+    bool applied = false;
+    dict_upsert_plain(vm, hd, k, v, false, &applied, out);
+    return applied;
+}
+// 键弹出快路径：int48/str 键单次探测定位 index 槽并直接删除（不再二次查找/tomb 扫描）。
+// *applied=false 表示异型/重入键，交回原路径；true 时返回是否命中（未命中不改表）。
+bool dict_pop_fast(VM &vm, Handle<Dict> hd, Value k, Value *out, bool *applied) {
+    *applied = false;
+    int kind = dict_fast_key_kind(k);
+    if (!kind)
+        return false;
+    NoGCGuard ng(vm);
+    Dict *d = hd.raw(ng);
+    *applied = true;
+    if (d->elive == 0 || d->icap == 0 || !d->index || !d->entries)
+        return false;
+    uint64_t h = dict_fast_hash(kind, k);
+    uint32_t mask = d->icap - 1, j = (uint32_t)h & mask;
+    uint32_t hit_slot = 0, hit_ei = 0;
+    bool found = false;
+    for (uint32_t n = 0; n < d->icap; n++, j = (j + 1) & mask) {
+        uint32_t s = d->index[j];
+        if (!s)
+            break;
+        if (s == DICT_TOMB)
+            continue;
+        if (s - 1u >= d->esize)
+            break;
+        uint32_t ei = s - 1u;
+        Value ek = d->entries[ei].k;
+        if (ek == VAL_UNDEF)
+            continue;
+        if (kind == 1 ? !v_is_int(ek) : !(v_is_ptr(ek) && v_ptr(ek)->tt == T_STR)) {
+            *applied = false;
+            return false;
+        }
+        if (dict_fast_eq(kind, ek, k)) {
+            hit_slot = j;
+            hit_ei = ei;
+            found = true;
+            break;
+        }
+    }
+    if (!found)
+        return false;
+    *out = d->entries[hit_ei].v;
+    d->entries[hit_ei].k = VAL_UNDEF;
+    d->index[hit_slot] = DICT_TOMB;
+    d->elive--;
+    d->dead++;
+    d->gen++;
+    d->version++;
+    dict_after_delete(vm, d, hit_ei);
+    return true;
+}
+// dict.fromkeys 空 dict + list/tuple 源批量填充：int48/str 键一次预留+单循环；返回 false 不改表。
+bool dict_fill_keys_plain(VM &vm, Value dst, Value src, Value fill) {
+    if (!v_is_ptr(dst) || v_ptr(dst)->tt != T_DICT || !v_is_ptr(src))
+        return false;
+    if (v_ptr(src)->tt != T_LIST && v_ptr(src)->tt != T_TUPLE)
+        return false;
+    Dict *d0 = (Dict *)v_ptr(dst);
+    if (d0->generic || d0->esize != 0 || d0->elive != 0)
+        return false;
+    Root<Value> pd(vm, dst), ps(vm, src);
+    uint32_t n = 0;
+    {
+        GCObject *so = v_ptr(ps.get());
+        n = so->tt == T_LIST ? ((List *)so)->size : ((Tuple *)so)->len;
+        const Value *items = so->tt == T_LIST ? ((List *)so)->items : ((Tuple *)so)->items;
+        for (uint32_t i = 0; i < n; i++)
+            if (!dict_fast_key_kind(items[i]))
+                return false; // 仅支持 int48/str 键，异型交回通用循环（未改表）
+    }
+    if (n == 0)
+        return true;
+    dict_reserve(vm, ::pyl::root_arg<Dict>(vm, (Dict *)v_ptr(pd.get())), n);
+    NoGCGuard ng(vm);
+    Dict *d = (Dict *)v_ptr(pd.get());
+    if (d->ecap == 0 || d->icap == 0)
+        return false;
+    GCObject *so = v_ptr(ps.get());
+    const Value *items = so->tt == T_LIST ? ((List *)so)->items : ((Tuple *)so)->items;
+    const bool young = gc_is_young_object(vm, (GCObject *)d);
+    const uint32_t mask = d->icap - 1;
+    uint64_t kb = 0;
+    for (uint32_t i = 0; i < n; i++) {
+        Value k = items[i];
+        int kind = dict_fast_key_kind(k);
+        uint64_t h = dict_fast_hash(kind, k);
+        uint32_t j = (uint32_t)h & mask;
+        bool found = false;
+        for (uint32_t probe = 0; probe < d->icap; probe++, j = (j + 1) & mask) {
+            uint32_t s = d->index[j];
+            if (!s)
+                break;
+            if (s == DICT_TOMB)
+                continue;
+            uint32_t ei = s - 1u;
+            if (ei >= d->esize)
+                break;
+            Value ek = d->entries[ei].k;
+            if (ek == VAL_UNDEF)
+                continue;
+            if (dict_fast_eq(kind, ek, k)) {
+                d->entries[ei].v = fill;
+                if (!young)
+                    gc_barrier_chunk(vm, (GCObject *)d, ei >> 6, fill);
+                found = true;
+                break;
+            }
+        }
+        if (found)
+            continue;
+        uint32_t ei = d->esize;
+        d->entries[ei] = {k, fill};
+        d->index[j] = ei + 1;
+        d->esize++;
+        d->elive++;
+        kb |= dict_key_bloom_bit((uint32_t)h);
+        if (!young) {
+            gc_barrier_chunk(vm, (GCObject *)d, ei >> 6, k);
+            gc_barrier_chunk(vm, (GCObject *)d, ei >> 6, fill);
+        }
+    }
+    d->key_bloom |= kb;
+    d->gen++;
+    d->version++;
+    return true;
 }
 
 // 公共入口：非 generic 表 + 非重入键走快路径；字符串键直接走专用变体。
@@ -1034,8 +1298,9 @@ static void dict_set_str_impl(VM &vm, Handle<Dict> hd, Str *k, Value v) {
     Value kv = v_ptrv(k);
     if (ei >= 0) {
         d->entries[ei].v = v;
-        d->version++;                                              // 内容变更：IC 失效
-        gc_barrier_chunk(vm, (GCObject *)d, (uint32_t)ei >> 6, v); // 仅标该条目所在脏块
+        d->version++; // 内容变更：IC 失效
+        if (!gc_is_young_object(vm, (GCObject *)d))
+            gc_barrier_chunk(vm, (GCObject *)d, (uint32_t)ei >> 6, v); // 仅标该条目所在脏块
         return;
     }
     if (d->esize == d->ecap)
@@ -1054,7 +1319,7 @@ static void dict_set_str_impl(VM &vm, Handle<Dict> hd, Str *k, Value v) {
     d->key_bloom |= dict_key_bloom_bit(str_hash_lazy(k));
     d->gen++; // 新键 = 尺寸变化：进行中的迭代器失效（Python RuntimeError 语义）
     d->version++;
-    { // 新条目下标 → 脏块号（dict 按条目下标分块，同 gc_dirty_chunks_dict；esize 已 ++）
+    if (!gc_is_young_object(vm, (GCObject *)d)) { // 新条目下标 → 脏块号（esize 已 ++）
         const uint32_t chunk = (d->esize - 1u) >> 6;
         gc_barrier_chunk(vm, (GCObject *)d, chunk, kv);
         gc_barrier_chunk(vm, (GCObject *)d, chunk, v);
@@ -1147,7 +1412,7 @@ bool dict_clone_plain(VM &vm, Value dst, Value src) {
     {
         Dict *dp = (Dict *)v_ptr(pd.get());
         Dict *sp = (Dict *)v_ptr(ps.get());
-        if (dp == sp || dp->generic || sp->generic || dp->elive != 0 || dp->esize != 0)
+        if (dp == sp || dp->generic || sp->generic || dp->elive != 0 || dp->esize != 0 || dp->dead != 0)
             return false;
         if (sp->elive == 0)
             return true;
@@ -1164,8 +1429,10 @@ bool dict_clone_plain(VM &vm, Value dst, Value src) {
     NoGCGuard ng(vm);
     Dict *dp = (Dict *)v_ptr(pd.get());
     Dict *sp = (Dict *)v_ptr(ps.get());
-    if (dp->ecap == 0 || dp->icap == 0)
+    if (dp->ecap == 0 || dp->icap == 0 || dp->icap < live * 2u)
         return false;
+    const bool young = gc_is_young_object(vm, (GCObject *)dp);
+    const uint32_t mask = dp->icap - 1;
     uint32_t n = 0;
     uint64_t kb = 0;
     for (uint32_t i = 0; i < sp->esize; i++) {
@@ -1174,15 +1441,16 @@ bool dict_clone_plain(VM &vm, Value dst, Value src) {
             continue;
         Value v = sp->entries[i].v;
         uint64_t h = hash_plain(vm, k);
-        uint32_t mask = dp->icap - 1;
         uint32_t j = (uint32_t)h & mask;
         while (dp->index[j])
             j = (j + 1) & mask;
         dp->entries[n] = Entry{k, v};
         dp->index[j] = n + 1;
         kb |= dict_key_bloom_bit((uint32_t)h);
-        gc_barrier_chunk(vm, (GCObject *)dp, n >> 6, k);
-        gc_barrier_chunk(vm, (GCObject *)dp, n >> 6, v);
+        if (!young) {
+            gc_barrier_chunk(vm, (GCObject *)dp, n >> 6, k);
+            gc_barrier_chunk(vm, (GCObject *)dp, n >> 6, v);
+        }
         n++;
     }
     dp->esize = n;
@@ -1238,13 +1506,14 @@ bool dict_merge_plain(VM &vm, Value dst, Value src) {
             cap = needed;
         dict_rehash(vm, dp, cap);
     }
+    const bool young = gc_is_young_object(vm, (GCObject *)dp);
+    uint32_t mask = dp->icap - 1;
     for (uint32_t i = 0; i < sp->esize; i++) {
         Value k = sp->entries[i].k;
         if (k == VAL_UNDEF)
             continue;
         Value v = sp->entries[i].v;
         uint64_t h = hash_plain(vm, k);
-        uint32_t mask = dp->icap - 1;
         uint32_t j = (uint32_t)h & mask;
         bool found = false;
         while (dp->index[j]) {
@@ -1255,7 +1524,8 @@ bool dict_merge_plain(VM &vm, Value dst, Value src) {
                 if (ek != VAL_UNDEF && (ek == k || pyl_eq(vm, ek, k))) {
                     dp->entries[ei].v = v;
                     dp->version++;
-                    gc_barrier_chunk(vm, (GCObject *)dp, ei >> 6, v);
+                    if (!young)
+                        gc_barrier_chunk(vm, (GCObject *)dp, ei >> 6, v);
                     found = true;
                     break;
                 }
@@ -1280,8 +1550,10 @@ bool dict_merge_plain(VM &vm, Value dst, Value src) {
         dp->key_bloom |= dict_key_bloom_bit((uint32_t)h);
         dp->gen++;
         dp->version++;
-        gc_barrier_chunk(vm, (GCObject *)dp, ei >> 6, k);
-        gc_barrier_chunk(vm, (GCObject *)dp, ei >> 6, v);
+        if (!young) {
+            gc_barrier_chunk(vm, (GCObject *)dp, ei >> 6, k);
+            gc_barrier_chunk(vm, (GCObject *)dp, ei >> 6, v);
+        }
     }
     return true;
 }

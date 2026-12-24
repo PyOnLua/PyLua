@@ -30,13 +30,15 @@ static Value m_dict_items(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
 }
 static Value m_dict_setdefault(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
     MNEED(1, "setdefault");
-    methods_as_dict(vm, MSELF, "setdefault"); // 类型校验
-    Root<Value> pd(vm, MSELF);                // 键 __hash__/__eq__ 重入：dict 与键/默认值都可能搬迁
+    Dict *d0 = methods_as_dict(vm, MSELF, "setdefault"); // 类型校验
+    Value def = MNARG(2) ? MARG(2) : VAL_NONE;
+    Value out = VAL_NONE;
+    if (dict_setdefault_plain_fast(vm, ::pyl::root_arg(vm, d0), MARG(1), def, &out))
+        return out; // 单次探测快路径（plain 键无重入）
+    Root<Value> pd(vm, MSELF); // 键 __hash__/__eq__ 重入：dict 与键/默认值都可能搬迁
     Root<Value> pk(vm, MARG(1));
-    Value out;
     if (dict_get(vm, ::pyl::root_arg(vm, (Dict *)v_ptr(pd.get())), pk.get(), &out))
         return out;
-    Value def = MNARG(2) ? MARG(2) : VAL_NONE;
     Root<Value> pv(vm, def);
     dict_set(vm, ::pyl::root_arg(vm, (Dict *)v_ptr(pd.get())), pk.get(), pv.get());
     return pv.get();
@@ -123,7 +125,17 @@ static Value m_dict_update(VM &vm, uint32_t args_base, int nargs, Handle<Dict> k
 static Value m_dict_pop(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
     MNEED(1, "pop");
     Dict *d = methods_as_dict(vm, MSELF, "pop");
-    // 定位一次、按当时的下标删：原先 dict_get 取出值后 dict_del重新查找
+    bool applied = false;
+    Value out;
+    if (dict_pop_fast(vm, ::pyl::root_arg(vm, d), MARG(1), &out, &applied))
+        return out; // int48/str 键：单次探测定位 index 槽并直接删除
+    if (applied) { // 快路径确认未命中（键类型无重入）
+        if (MNARG(2))
+            return MARG(2);
+        Str *r = pyl_repr(vm, MARG(1));
+        pyl_error(vm, EXC_KEY, "%s", r->data);
+    }
+    // 异型/重入键：原路径（定位一次、按当时的下标删）
     int32_t ei = dict_find_index(vm, ::pyl::root_arg(vm, d), MARG(1)); // 本函数唯一一次用户代码
     if (ei >= 0) {
         d = methods_as_dict(vm, MSELF, "pop"); // v8：__hash__/__eq__ 可能搬走 self

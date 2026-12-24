@@ -2245,6 +2245,13 @@ bool dict_del_str(VM &vm, Handle<Dict> d, Str *k);
 // 不满足返回 false 且目标未改动（调用方回退逐项 dict_set）。dst 须为空 / 可追加。
 bool dict_clone_plain(VM &vm, Value dst, Value src);
 bool dict_merge_plain(VM &vm, Value dst, Value src);
+// 无分配语义快路径（int48/str 键、非 generic 表；调用方保证无 GC 点/重入）：
+// 返回 0=未处理（回退慢路径）、1=命中覆盖、2=新插入；dict_try_get_fast 命中返回 true。
+int dict_try_set_fast(VM &vm, Dict *d, Value k, Value v);
+bool dict_try_get_fast(Dict *d, Value k, Value *out, uint32_t *ei_out = nullptr);
+bool dict_setdefault_plain_fast(VM &vm, Handle<Dict> d, Value k, Value v, Value *out);
+bool dict_pop_fast(VM &vm, Handle<Dict> d, Value k, Value *out, bool *applied);
+bool dict_fill_keys_plain(VM &vm, Value dst, Value src, Value fill);
 // 清扫/析构路径专用：删 int 键且不做删除后整理（不 rehash、不分配、不抛错）。
 bool dict_del_int_no_rehash(VM &vm, Handle<Dict> d, int64_t k);
 int32_t dict_find_index_str(VM &vm, Handle<Dict> d, Str *k);

@@ -2914,6 +2914,13 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                         R(i_a(inst)) = t->items[idx];
                         DISPATCH_NEXT(); // tuple+int 快路径
                     }
+                    if (v_is_ptr(ov) && v_ptr(ov)->tt == T_DICT && v_is_int(kv)) {
+                        Value outv;
+                        if (dict_try_get_fast((Dict *)v_ptr(ov), kv, &outv)) {
+                            R(i_a(inst)) = outv;
+                            DISPATCH_NEXT(); // dict[int] 热读：单次探测命中，纯寄存器写
+                        }
+                    }
                     if (v_is_ptr(ov) && v_ptr(ov)->tt == T_DICT && v_is_ptr(kv) && v_ptr(kv)->tt == T_STR) {
                         Dict *d = (Dict *)v_ptr(ov);
                         Str *key = (Str *)v_ptr(kv);
@@ -2933,23 +2940,39 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                         // 精确非 generic dict[str]：先走纯探测；未命中且当前帧有 try handler 时直接本地落点 KeyError
                         if (!d->generic) {
                             Value outv;
-                            if (dict_get_str(vm, ::pyl::root_arg(vm, d), key, &outv)) {
-                                // 非 generic 的 dict_get_str 是纯 memcmp 快路径（无重入），但按统一纪律
-                                // 从寄存器槽重取 d/key 再回填 IC，避免裸指针跨调用使用的静态误报/隐患。
-                                // 注意必须先重取再写目标槽：目标寄存器 A 可能复用 B/C，先写会把字典/键覆盖掉。
+                            uint32_t ei = 0;
+                            bool hit = dict_try_get_fast(d, kv, &outv, &ei);
+                            if (!hit) {
+                                // 探测环遇异型键（如 int/float 与 str 碰撞）：交回 str 专用探测（无用户代码）
+                                if (dict_get_str(vm, ::pyl::root_arg(vm, d), key, &outv)) {
+                                    base = vm.co->ci->base;
+                                    d = (Dict *)v_ptr(base[i_b(inst)]);
+                                    key = (Str *)v_ptr(base[i_c(inst)]);
+                                    R(i_a(inst)) = outv;
+                                    int32_t ei2 = dict_find_index_str(vm, ::pyl::root_arg(vm, d), key);
+                                    if (ei2 >= 0) {
+                                        ic->key1 = ic_ptr_key((GCObject *)d);
+                                        ic->key2 = (uintptr_t)key;
+                                        ic->ver1 = d->gen;
+                                        ic->aux = (uint32_t)ei2;
+                                        ic->kind = 10;
+                                        ic_fill(vm, ic);
+                                    }
+                                    DISPATCH_NEXT();
+                                }
+                            } else {
+                                // 非 generic：单次探测命中，随后从寄存器槽重取 d/key 回填 IC 再写目标槽
+                                // （目标寄存器 A 可能复用 B/C，先写会覆盖字典/键）。
                                 base = vm.co->ci->base;
                                 d = (Dict *)v_ptr(base[i_b(inst)]);
                                 key = (Str *)v_ptr(base[i_c(inst)]);
-                                int32_t ei = dict_find_index_str(vm, ::pyl::root_arg(vm, d), key);
                                 R(i_a(inst)) = outv;
-                                if (ei >= 0) {
-                                    ic->key1 = ic_ptr_key((GCObject *)d);
-                                    ic->key2 = (uintptr_t)key;
-                                    ic->ver1 = d->gen;
-                                    ic->aux = (uint32_t)ei;
-                                    ic->kind = 10;
-                                    ic_fill(vm, ic);
-                                }
+                                ic->key1 = ic_ptr_key((GCObject *)d);
+                                ic->key2 = (uintptr_t)key;
+                                ic->ver1 = d->gen;
+                                ic->aux = ei;
+                                ic->kind = 10;
+                                ic_fill(vm, ic);
                                 DISPATCH_NEXT();
                             }
                             if (__builtin_expect(vm.mon_any == 0, 1)) {
@@ -3042,12 +3065,16 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                         gc_barrier_chunk(vm, (GCObject *)l, (uint32_t)(idx >> 6), vv);
                         DISPATCH_NEXT(); // list+int 快路径：纯寄存器/载荷写
                     }
+                    if (v_is_ptr(ov) && v_ptr(ov)->tt == T_DICT && v_is_int(kv)) {
+                        if (dict_try_set_fast(vm, (Dict *)v_ptr(ov), kv, vv) != 0)
+                            DISPATCH_NEXT(); // dict[int] 热写：单次探测覆盖/插入（无分配）
+                    }
                     if (v_is_ptr(ov) && v_ptr(ov)->tt == T_DICT && v_is_ptr(kv) && v_ptr(kv)->tt == T_STR) {
                         Dict *d = (Dict *)v_ptr(ov);
                         Str *key = (Str *)v_ptr(kv);
                         ICSlot *ic = ics_at_save(vm, ci, pc, proto, (uint32_t)(pc - 1 - proto->code));
                         // kind11：dict[str] 写槽缓存（字段同 kind10）。命中直写 + version++（保持 dict
-                        // 内容版本语义）+ 写屏障；结构变动（gen 变/条目身份不符）走 dict_set 慢路径。
+                        // 内容版本语义）+ 写屏障；结构变动（gen 变/条目身份不符）走一次性快探测。
                         if (ic_slot_live(vm, *ic) && ic->kind == 11 &&
                             ic->key1 == ic_ptr_key((GCObject *)d) && ic->key2 == (uintptr_t)key && ic->ver1 == d->gen) {
                             uint32_t ei = ic->aux;
@@ -3059,6 +3086,8 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                                 DISPATCH_NEXT();
                             }
                         }
+                        if (!d->generic && dict_try_set_fast(vm, d, kv, vv) != 0)
+                            DISPATCH_NEXT(); // dict[str] 单次探测覆盖/插入（无分配；IC 未命中时不再二次查找）
                         SAVE_PC();
                         pyl_setitem(vm, ov, kv, vv);
                         base = vm.co->ci->base;
@@ -3433,8 +3462,15 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                     }
                 }
                 VM_CASE(DICT_INSERT) {
-                    SAVE_PC();
                     Value kv = R(i_b(inst)), vv = R(i_c(inst));
+                    if (!(i_k(inst) && vv == VAL_UNDEF)) {
+                        Value dv = R(i_a(inst));
+                        // 字面量/类体插入：int48/str 键 + 非 generic + 无扩容需求时单次探测直写（无分配/无 safepoint）
+                        if (kv != VAL_UNDEF && vv != VAL_UNDEF && v_is_ptr(dv) && v_ptr(dv)->tt == T_DICT &&
+                            dict_try_set_fast(vm, (Dict *)v_ptr(dv), kv, vv) != 0)
+                            DISPATCH_NEXT();
+                    }
+                    SAVE_PC();
                     if (!(i_k(inst) && vv == VAL_UNDEF)) {
                         chk_def(vm, kv);
                         chk_def(vm, vv);

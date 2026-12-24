@@ -788,6 +788,10 @@ static Value m_dict_fromkeys(VM &vm, uint32_t args_base, int nargs, Handle<Dict>
     bool is_base = v_is_ptr(ARG(0)) && v_ptr(ARG(0)) == (GCObject *)vm.prim_types[PK_DICT];
     Value obj = is_base ? v_ptrv(pyl_new_dict(vm)) : pyl_call(vm, ARG(0), nullptr, 0);
     Root<Value> po(RootLocalTag{}, vm, obj); // obj 跨 ig.next/迭代重入需随搬迁更新
+    if (is_base && v_is_ptr(ARG(1)) &&
+        (v_ptr(ARG(1))->tt == T_LIST || v_ptr(ARG(1))->tt == T_TUPLE) &&
+        dict_fill_keys_plain(vm, po.get(), ARG(1), pf.get()))
+        return po.get(); // 已知长度 list/tuple：一次预留 + int48/str 键紧凑填充；失败未改表则走通用循环
     IterGuard ig(vm, ARG(1));
     Value k;
     while (true) {
