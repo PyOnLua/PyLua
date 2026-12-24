@@ -248,6 +248,68 @@ static bool is_union_value(VM &vm, Value v) {
 bool cls_check_rec(VM &vm, Value x, Value cls, bool sub_mode, int depth) {
     if (depth > 20) // CPython 深层嵌套元组走 RecursionError；20 层远超真实用法
         pyl_error(vm, EXC_RUNTIME, "maximum recursion depth exceeded");
+    // 快路径：第二参是类且元类就是 type（无自定义 __instancecheck__/__subclasscheck__ 钩子）。
+    // 纯 MRO/类型判定不触发 GC/用户代码，无需挂根（避免每次 isinstance 的 Root push/pop）。
+    if (v_is_ptr(cls) && v_ptr(cls)->tt == T_TYPE) {
+        Type *c = (Type *)v_ptr(cls);
+        Type *meta = c->meta ? c->meta : vm.prim_types[PK_TYPE];
+        if (meta == vm.prim_types[PK_TYPE]) {
+            if (sub_mode)
+                return v_is_ptr(x) && v_ptr(x)->tt == T_TYPE && is_subtype_of(vm, (Type *)v_ptr(x), c);
+            // 常见内建精确类型快判（子类实例是 T_INSTANCE/T_PLUGIN 等，不会误命中；bool→int 走 MRO 慢路仍为真）
+            uint8_t cpk = c->prim_kind;
+            if (cpk != 0xFF) {
+                if (!v_is_ptr(x)) {
+                    if ((cpk == PK_INT && v_is_int(x)) || (cpk == PK_FLOAT && v_is_double(x)) ||
+                        (cpk == PK_NONE && v_is_none(x)) || (cpk == PK_BOOL && v_is_bool(x)))
+                        return true;
+                } else {
+                    switch (v_ptr(x)->tt) {
+                    case T_STR:
+                        if (cpk == PK_STR)
+                            return true;
+                        break;
+                    case T_LIST:
+                        if (cpk == PK_LIST)
+                            return true;
+                        break;
+                    case T_DICT:
+                        if (cpk == PK_DICT)
+                            return true;
+                        break;
+                    case T_TUPLE:
+                        if (cpk == PK_TUPLE)
+                            return true;
+                        break;
+                    case T_RANGE:
+                        if (cpk == PK_RANGE)
+                            return true;
+                        break;
+                    case T_BYTES:
+                        if (cpk == PK_BYTES)
+                            return true;
+                        break;
+                    case T_BYTEARRAY:
+                        if (cpk == PK_BYTEARRAY)
+                            return true;
+                        break;
+                    case T_INT64:
+                    case T_BIGINT:
+                        if (cpk == PK_INT)
+                            return true;
+                        break;
+                    case T_TYPE:
+                        if (cpk == PK_TYPE)
+                            return true;
+                        break;
+                    default:
+                        break;
+                    }
+                }
+            }
+            return isinstance_impl(vm, x, cls);
+        }
+    }
     Root<Value> lpx(RootLocalTag{}, vm, x);
     if (v_is_ptr(cls) && v_ptr(cls)->tt == T_TUPLE) {
         Root<Value> pg(vm, cls);

@@ -1,0 +1,38 @@
+# 904_isinstance_fastpath — isinstance/issubclass 元类为 type 时的无根快路径回归
+# 覆盖普通类/继承/内建类型/布尔与内建子类/tuple 与 union 第二参/类对象自身；元类钩子仍走慢路径（见 430）。
+
+class A:
+    pass
+
+class B(A):
+    pass
+
+class C(B):
+    pass
+
+b = B()
+c = C()
+assert isinstance(b, A) and isinstance(c, A) and isinstance(c, B) and not isinstance(A(), B)
+assert isinstance(c, (str, A)) and isinstance(c, ((int, str), (B,)))
+assert isinstance(c, A | str) and isinstance(3, int | str) and isinstance('x', int | str)
+assert not isinstance(1.5, int | str)
+assert issubclass(C, A) and issubclass(C, (str, B)) and not issubclass(A, B)
+assert issubclass(bool, int) and isinstance(True, int) and not isinstance(1, bool)
+assert isinstance(1, int) and isinstance(1.0, float) and isinstance('s', str)
+assert isinstance(B, type) and isinstance(B(), object) and not isinstance(B, A)
+assert isinstance(C(), object) and issubclass(C, object)
+assert not isinstance(C(), (int, float, type))
+
+# 旧式自定义（meta 非 type）仍走慢路径且行为不变
+class Meta(type):
+    def __instancecheck__(cls, inst):
+        return getattr(inst, 'tag', None) == 7
+
+class M(metaclass=Meta):
+    pass
+
+class Tagged:
+    tag = 7
+
+assert isinstance(Tagged(), M) and not isinstance(object(), M)
+print('isinstance-fast-ok')
