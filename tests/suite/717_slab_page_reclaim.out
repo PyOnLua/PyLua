@@ -1,7 +1,7 @@
 peak-grown True
 page-reclaim True
 outstanding-drop True
-keep-alive 50 400
+keep-alive 50 1400
 churn-slabs True
 idle-release True
 717 ok

@@ -177,10 +177,8 @@ void list_extend_bulk(VM &vm, List *l, Value src) {
     Value *dst = l->items + base;
     memcpy(dst, sp, (size_t)n * sizeof(Value));
     l->size = base + n;
-    if (!gc_is_young_object(vm, (GCObject *)l)) {
-        for (uint32_t i = 0; i < n; i++)
-            gc_barrier_chunk(vm, (GCObject *)l, (base + i) >> 6, dst[i]);
-    }
+    for (uint32_t i = 0; i < n; i++)
+        gc_barrier_chunk(vm, (GCObject *)l, (base + i) >> 6, dst[i]);
 }
 Tuple *pyl_new_tuple(VM &vm, const Value *items, uint32_t n) {
     if (n == 0 && vm.empty_tuple)

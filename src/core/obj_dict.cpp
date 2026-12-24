@@ -138,7 +138,7 @@ static inline uint64_t dict_hash_plain_fast(VM &vm, Value k) {
         return mix64((uint64_t)v_int(k));
     if (v_is_ptr(k) && v_ptr(k)->tt == T_STR)
         return (uint64_t)str_hash_lazy((Str *)v_ptr(k));
-    return hash_plain(vm, k);
+    return pyl_hash(vm, k); // 非 int/str（含 memoryview 懒哈希/Tuple 等）必须走完整哈希语义
 }
 // 32 位容量上限：翻倍/`new_ecap*2` 在 >2^30 时回绕成 0 → 死循环（审计-11 M6）。
 // 5.4 亿条目（条目块 ≥4GB）实际必先 OOM；此上限只保证回绕不可达。
@@ -757,8 +757,7 @@ static bool dict_upsert_plain(VM &vm, Handle<Dict> hd, Value k, Value v, bool ov
             if (overwrite) {
                 d->entries[ei].v = v;
                 d->version++;
-                if (!gc_is_young_object(vm, (GCObject *)d))
-                    gc_barrier_chunk(vm, (GCObject *)d, ei >> 6, v); // 仅标该条目所在脏块
+                gc_barrier_chunk(vm, (GCObject *)d, ei >> 6, v); // 仅标该条目所在脏块
                 cur = v;
             }
             if (out_val)
@@ -785,8 +784,7 @@ static bool dict_upsert_plain(VM &vm, Handle<Dict> hd, Value k, Value v, bool ov
     d->key_bloom |= dict_key_bloom_bit((uint32_t)h);
     d->gen++;
     d->version++;
-    if (!gc_is_young_object(vm, (GCObject *)d)) {
-        // 新条目下标 → 脏块号（dict 按条目下标分块，同 gc_dirty_chunks_dict；esize 已 ++）
+    { // 新条目下标 → 脏块号（dict 按条目下标分块，同 gc_dirty_chunks_dict；esize 已 ++）
         const uint32_t chunk = (d->esize - 1u) >> 6;
         gc_barrier_chunk(vm, (GCObject *)d, chunk, k);
         gc_barrier_chunk(vm, (GCObject *)d, chunk, v);
@@ -961,8 +959,7 @@ static int dict_try_put_fast(VM &vm, Dict *d, Value k, Value v, bool overwrite, 
             if (overwrite) {
                 d->entries[ei].v = v;
                 d->version++;
-                if (!gc_is_young_object(vm, (GCObject *)d))
-                    gc_barrier_chunk(vm, (GCObject *)d, ei >> 6, v);
+                gc_barrier_chunk(vm, (GCObject *)d, ei >> 6, v);
             }
             if (out_val)
                 *out_val = d->entries[ei].v;
@@ -979,7 +976,7 @@ static int dict_try_put_fast(VM &vm, Dict *d, Value k, Value v, bool overwrite, 
     d->key_bloom |= dict_key_bloom_bit((uint32_t)h);
     d->gen++;
     d->version++;
-    if (!gc_is_young_object(vm, (GCObject *)d)) {
+    { // 新条目下标 → 脏块号（dict 按条目下标分块，同 gc_dirty_chunks_dict；esize 已 ++）
         const uint32_t chunk = (d->esize - 1u) >> 6;
         gc_barrier_chunk(vm, (GCObject *)d, chunk, k);
         gc_barrier_chunk(vm, (GCObject *)d, chunk, v);
@@ -1011,6 +1008,8 @@ bool dict_pop_fast(VM &vm, Handle<Dict> hd, Value k, Value *out, bool *applied) 
         return false;
     NoGCGuard ng(vm);
     Dict *d = hd.raw(ng);
+    if (d->generic)
+        return false;
     *applied = true;
     if (d->elive == 0 || d->icap == 0 || !d->index || !d->entries)
         return false;
@@ -1060,9 +1059,9 @@ bool dict_fill_keys_plain(VM &vm, Value dst, Value src, Value fill) {
     if (v_ptr(src)->tt != T_LIST && v_ptr(src)->tt != T_TUPLE)
         return false;
     Dict *d0 = (Dict *)v_ptr(dst);
-    if (d0->generic || d0->esize != 0 || d0->elive != 0)
+    if (d0->generic || d0->esize != 0 || d0->elive != 0 || d0->dead != 0)
         return false;
-    Root<Value> pd(vm, dst), ps(vm, src);
+    Root<Value> pd(vm, dst), ps(vm, src), pf(vm, fill);
     uint32_t n = 0;
     {
         GCObject *so = v_ptr(ps.get());
@@ -1081,8 +1080,8 @@ bool dict_fill_keys_plain(VM &vm, Value dst, Value src, Value fill) {
         return false;
     GCObject *so = v_ptr(ps.get());
     const Value *items = so->tt == T_LIST ? ((List *)so)->items : ((Tuple *)so)->items;
-    const bool young = gc_is_young_object(vm, (GCObject *)d);
     const uint32_t mask = d->icap - 1;
+    const Value fillv = pf.get();
     uint64_t kb = 0;
     for (uint32_t i = 0; i < n; i++) {
         Value k = items[i];
@@ -1103,9 +1102,8 @@ bool dict_fill_keys_plain(VM &vm, Value dst, Value src, Value fill) {
             if (ek == VAL_UNDEF)
                 continue;
             if (dict_fast_eq(kind, ek, k)) {
-                d->entries[ei].v = fill;
-                if (!young)
-                    gc_barrier_chunk(vm, (GCObject *)d, ei >> 6, fill);
+                d->entries[ei].v = fillv;
+                gc_barrier_chunk(vm, (GCObject *)d, ei >> 6, fillv);
                 found = true;
                 break;
             }
@@ -1113,15 +1111,13 @@ bool dict_fill_keys_plain(VM &vm, Value dst, Value src, Value fill) {
         if (found)
             continue;
         uint32_t ei = d->esize;
-        d->entries[ei] = {k, fill};
+        d->entries[ei] = {k, fillv};
         d->index[j] = ei + 1;
         d->esize++;
         d->elive++;
         kb |= dict_key_bloom_bit((uint32_t)h);
-        if (!young) {
-            gc_barrier_chunk(vm, (GCObject *)d, ei >> 6, k);
-            gc_barrier_chunk(vm, (GCObject *)d, ei >> 6, fill);
-        }
+        gc_barrier_chunk(vm, (GCObject *)d, ei >> 6, k);
+        gc_barrier_chunk(vm, (GCObject *)d, ei >> 6, fillv);
     }
     d->key_bloom |= kb;
     d->gen++;
@@ -1319,8 +1315,7 @@ static void dict_set_str_impl(VM &vm, Handle<Dict> hd, Str *k, Value v) {
     if (ei >= 0) {
         d->entries[ei].v = v;
         d->version++; // 内容变更：IC 失效
-        if (!gc_is_young_object(vm, (GCObject *)d))
-            gc_barrier_chunk(vm, (GCObject *)d, (uint32_t)ei >> 6, v); // 仅标该条目所在脏块
+        gc_barrier_chunk(vm, (GCObject *)d, (uint32_t)ei >> 6, v); // 仅标该条目所在脏块
         return;
     }
     if (d->esize == d->ecap)
@@ -1339,7 +1334,7 @@ static void dict_set_str_impl(VM &vm, Handle<Dict> hd, Str *k, Value v) {
     d->key_bloom |= dict_key_bloom_bit(str_hash_lazy(k));
     d->gen++; // 新键 = 尺寸变化：进行中的迭代器失效（Python RuntimeError 语义）
     d->version++;
-    if (!gc_is_young_object(vm, (GCObject *)d)) { // 新条目下标 → 脏块号（esize 已 ++）
+    { // 新条目下标 → 脏块号（dict 按条目下标分块，同 gc_dirty_chunks_dict；esize 已 ++）
         const uint32_t chunk = (d->esize - 1u) >> 6;
         gc_barrier_chunk(vm, (GCObject *)d, chunk, kv);
         gc_barrier_chunk(vm, (GCObject *)d, chunk, v);
@@ -1428,8 +1423,9 @@ static inline bool dict_key_copyable(Value k) {
 bool dict_clone_plain(VM &vm, Value dst, Value src) {
     if (!v_is_ptr(dst) || !v_is_ptr(src) || v_ptr(dst)->tt != T_DICT || v_ptr(src)->tt != T_DICT)
         return false;
-    Dict *dp = (Dict *)v_ptr(dst);
-    Dict *sp = (Dict *)v_ptr(src);
+    Root<Value> pd(vm, dst), ps(vm, src);
+    Dict *dp = (Dict *)v_ptr(pd.get());
+    Dict *sp = (Dict *)v_ptr(ps.get());
     if (dp == sp || dp->generic || sp->generic || dp->elive != 0 || dp->esize != 0 || dp->dead != 0)
         return false;
     if (sp->elive == 0)
@@ -1444,11 +1440,10 @@ bool dict_clone_plain(VM &vm, Value dst, Value src) {
     uint32_t live = sp->elive;
     dict_reserve(vm, ::pyl::root_arg<Dict>(vm, dp), live);
     NoGCGuard ng(vm);
-    dp = (Dict *)v_ptr(dst);
-    sp = (Dict *)v_ptr(src);
+    dp = (Dict *)v_ptr(pd.get());
+    sp = (Dict *)v_ptr(ps.get());
     if (dp->ecap == 0 || dp->icap == 0 || dp->icap < live * 2u)
         return false;
-    const bool young = gc_is_young_object(vm, (GCObject *)dp);
     const uint32_t mask = dp->icap - 1;
     uint32_t n = 0;
     uint64_t kb = 0;
@@ -1464,10 +1459,8 @@ bool dict_clone_plain(VM &vm, Value dst, Value src) {
         dp->entries[n] = Entry{k, v};
         dp->index[j] = n + 1;
         kb |= dict_key_bloom_bit((uint32_t)h);
-        if (!young) {
-            gc_barrier_chunk(vm, (GCObject *)dp, n >> 6, k);
-            gc_barrier_chunk(vm, (GCObject *)dp, n >> 6, v);
-        }
+        gc_barrier_chunk(vm, (GCObject *)dp, n >> 6, k);
+        gc_barrier_chunk(vm, (GCObject *)dp, n >> 6, v);
         n++;
     }
     dp->esize = n;
@@ -1482,15 +1475,20 @@ bool dict_clone_plain(VM &vm, Value dst, Value src) {
 bool dict_merge_plain(VM &vm, Value dst, Value src) {
     if (!v_is_ptr(dst) || !v_is_ptr(src) || v_ptr(dst)->tt != T_DICT || v_ptr(src)->tt != T_DICT)
         return false;
-    Dict *dp = (Dict *)v_ptr(dst);
-    Dict *sp = (Dict *)v_ptr(src);
+    Root<Value> pd(vm, dst), ps(vm, src);
+    Dict *dp = (Dict *)v_ptr(pd.get());
+    Dict *sp = (Dict *)v_ptr(ps.get());
     if (dp == sp)
         return true;
     if (dp->generic || sp->generic)
         return false;
     if (dp->elive == 0 && dp->esize == 0 && dp->dead == 0) {
-        if (dict_clone_plain(vm, dst, src))
+        if (dict_clone_plain(vm, pd.get(), ps.get()))
             return true; // 空目标 = 克隆（一次预检/单循环）
+        dp = (Dict *)v_ptr(pd.get());
+        sp = (Dict *)v_ptr(ps.get());
+        if (dp->generic || sp->generic)
+            return false;
     }
     if (sp->elive == 0)
         return true;
@@ -1512,8 +1510,8 @@ bool dict_merge_plain(VM &vm, Value dst, Value src) {
     uint32_t needed = dp->elive + live_s;
     dict_reserve(vm, ::pyl::root_arg<Dict>(vm, dp), needed);
     NoGCGuard ng(vm);
-    dp = (Dict *)v_ptr(dst);
-    sp = (Dict *)v_ptr(src);
+    dp = (Dict *)v_ptr(pd.get());
+    sp = (Dict *)v_ptr(ps.get());
     if (dp->dead || dp->esize + live_s > dp->ecap) {
         uint32_t cap = dp->ecap ? dp->ecap : DICT_INLINE_ECAP;
         while (cap < needed && cap < DICT_MAX_ECAP)
@@ -1522,7 +1520,6 @@ bool dict_merge_plain(VM &vm, Value dst, Value src) {
             cap = needed;
         dict_rehash(vm, dp, cap);
     }
-    const bool young = gc_is_young_object(vm, (GCObject *)dp);
     uint32_t mask = dp->icap - 1;
     for (uint32_t i = 0; i < sp->esize; i++) {
         Value k = sp->entries[i].k;
@@ -1540,8 +1537,7 @@ bool dict_merge_plain(VM &vm, Value dst, Value src) {
                 if (ek != VAL_UNDEF && (ek == k || pyl_eq(vm, ek, k))) {
                     dp->entries[ei].v = v;
                     dp->version++;
-                    if (!young)
-                        gc_barrier_chunk(vm, (GCObject *)dp, ei >> 6, v);
+                    gc_barrier_chunk(vm, (GCObject *)dp, ei >> 6, v);
                     found = true;
                     break;
                 }
@@ -1566,10 +1562,8 @@ bool dict_merge_plain(VM &vm, Value dst, Value src) {
         dp->key_bloom |= dict_key_bloom_bit((uint32_t)h);
         dp->gen++;
         dp->version++;
-        if (!young) {
-            gc_barrier_chunk(vm, (GCObject *)dp, ei >> 6, k);
-            gc_barrier_chunk(vm, (GCObject *)dp, ei >> 6, v);
-        }
+        gc_barrier_chunk(vm, (GCObject *)dp, ei >> 6, k);
+        gc_barrier_chunk(vm, (GCObject *)dp, ei >> 6, v);
     }
     return true;
 }

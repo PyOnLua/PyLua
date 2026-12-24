@@ -1680,46 +1680,91 @@ static Value slice_container(VM &vm, Value obj, Slice *sl) {
         // 顺手填值：结果的码点数 = 实际拷入的码点个数
         return v_ptrv(pyl_str_finalize(vm, out, w, str_bytes_are_ascii(out->data, w), ncp));
     }
+    Root<Value> pobj(vm, obj);
+    auto seq_of = [&](const Value &v, Value **items, uint32_t *len) -> bool {
+        if (!v_is_ptr(v))
+            return false;
+        GCObject *o = v_ptr(v);
+        if (o->tt == T_LIST) {
+            List *l = (List *)o;
+            *items = l->items;
+            *len = l->size;
+            return true;
+        }
+        if (o->tt == T_TUPLE) {
+            Tuple *t = (Tuple *)o;
+            *items = t->items;
+            *len = t->len;
+            return true;
+        }
+        return false;
+    };
     Value *items = nullptr; // R12：规范 §8 创建即 nullptr
-    uint32_t n;
-    if (v_is_ptr(obj) && v_ptr(obj)->tt == T_LIST) {
-        List *l = (List *)v_ptr(obj);
-        items = l->items;
-        n = l->size;
-    } else if (v_is_ptr(obj) && v_ptr(obj)->tt == T_TUPLE) {
-        Tuple *t = (Tuple *)v_ptr(obj);
-        items = t->items;
-        n = t->len;
-    } else {
-        pyl_error(vm, EXC_TYPE, "'%s' object is not sliceable", pyl_type_name(vm, obj));
-    }
+    uint32_t n = 0;
+    if (!seq_of(pobj.get(), &items, &n))
+        pyl_error(vm, EXC_TYPE, "'%s' object is not sliceable", pyl_type_name(vm, pobj.get()));
+    const bool is_tuple = v_ptr(pobj.get())->tt == T_TUPLE;
     int64_t lo, hi, st;
     slice_bounds(vm, (int64_t)n, ::pyl::root_arg(vm, sl), &lo, &hi, &st);
+    // slice_bounds 可跑分量 __index__（用户代码/GC），重新取序列载荷与当前长度
+    items = nullptr;
+    if (!seq_of(pobj.get(), &items, &n))
+        pyl_error(vm, EXC_TYPE, "'%s' object is not sliceable", pyl_type_name(vm, pobj.get()));
+    if (st > 0) {
+        if (lo < 0)
+            lo = 0;
+        if (lo > (int64_t)n)
+            lo = (int64_t)n;
+        if (hi < 0)
+            hi = 0;
+        if (hi > (int64_t)n)
+            hi = (int64_t)n;
+    } else {
+        if (lo < -1)
+            lo = -1;
+        if (lo > (int64_t)n - 1)
+            lo = (int64_t)n - 1;
+        if (hi < -1)
+            hi = -1;
+        if (hi > (int64_t)n - 1)
+            hi = (int64_t)n - 1;
+    }
     uint32_t scnt = slice_count(lo, hi, st);
     List *out = pyl_new_list_n(vm, scnt);
+    Root<List> pout(vm, out);
     uint32_t wrote = 0;
     if (scnt) {
         if (st == 1) {
-            // slice_bounds 已把 lo/hi 钳到 [0,n]；scnt = hi-lo
-            memcpy(out->items, items + lo, (size_t)scnt * sizeof(Value));
+            // 上面已把 lo/hi 钳到 [0,n]；scnt = hi-lo
+            memcpy(pout->items, items + lo, (size_t)scnt * sizeof(Value));
             wrote = scnt;
         } else {
             for (uint32_t k = 0; k < scnt; k++) {
                 int64_t i = lo + (int64_t)((__int128)k * (__int128)st);
                 if (i < 0 || i >= (int64_t)n)
                     break;
-                out->items[wrote++] = items[i];
+                pout->items[wrote++] = items[i];
             }
         }
-        out->size = wrote;
-        if (wrote && !gc_is_young_object(vm, (GCObject *)out)) {
+        pout->size = wrote;
+        if (wrote) {
+            List *ol = (List *)v_ptr(pout.value());
             for (uint32_t k = 0; k < wrote; k++)
-                gc_barrier_chunk(vm, (GCObject *)out, k >> 6, out->items[k]);
+                gc_barrier_chunk(vm, (GCObject *)ol, k >> 6, ol->items[k]);
         }
     }
-    if (v_is_ptr(obj) && v_ptr(obj)->tt == T_TUPLE)
-        return v_ptrv(pyl_new_tuple(vm, out->items, out->size));
-    return v_ptrv(out);
+    if (is_tuple) {
+        Tuple *t = pyl_new_tuple_n(vm, wrote);
+        List *ol = (List *)v_ptr(pout.value());
+        for (uint32_t k = 0; k < wrote; k++)
+            t->items[k] = ol->items[k];
+        t->len = wrote;
+        if (wrote && !gc_is_young_object(vm, (GCObject *)t))
+            for (uint32_t k = 0; k < wrote; k++)
+                gc_barrier_chunk(vm, (GCObject *)t, k >> 6, t->items[k]);
+        return v_ptrv(t);
+    }
+    return pout.value();
 }
 
 // ---------------- 切片赋值/删除（list） ----
@@ -3330,7 +3375,7 @@ static bool iter_builtin_next(VM &vm, Iter *it, Value *out) {
         if (d->gen != it->gen)
             pyl_error(vm, EXC_RUNTIME, "dictionary changed size during iteration");
         while (it->pos < (int64_t)d->esize) {
-            Entry &e = d->entries[it->pos++];
+            Entry e = d->entries[it->pos++];
             if (e.k == VAL_UNDEF)
                 continue;
             if (v->kind == 0) {
@@ -3342,6 +3387,10 @@ static bool iter_builtin_next(VM &vm, Iter *it, Value *out) {
                 t->items[0] = e.k;
                 t->items[1] = e.v;
                 t->len = 2;
+                if (!gc_is_young_object(vm, (GCObject *)t)) {
+                    gc_barrier_chunk(vm, (GCObject *)t, 0, e.k);
+                    gc_barrier_chunk(vm, (GCObject *)t, 0, e.v);
+                }
                 *out = v_ptrv(t);
             }
             return true;

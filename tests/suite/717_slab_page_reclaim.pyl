@@ -12,7 +12,14 @@ def outstanding():
 
 
 def mk(n):
-    return [list(range(8)) for _ in range(n)]   # 8 项 > 内联 4 槽 -> items 落 payload 池
+    # 追加超过内联容量：items 走 ≤512B 的外置 payload 原始块（slab 页统计）
+    out = []
+    for _ in range(n):
+        x = list(range(8))
+        for j in range(20):
+            x.append(j)
+        out.append(x)
+    return out
 
 
 # 预热：脚本自身函数与推导式的 quickening/IC 侧表（2026-12-22 起也在原始块池内）随 Proto
@@ -27,7 +34,7 @@ base_slabs = slabs()
 base_out = outstanding()
 
 # ---- 1. 峰值后仍有存活对象：空 slab 必须归还 ----
-peak = mk(20000)          # 20000*8*8B ≈ 1.25MB payload
+peak = mk(20000)          # 20000*28*8B ≈ 4.5MB payload
 peak_slabs = slabs()
 peak_out = outstanding()
 assert peak_slabs > base_slabs + 2, (base_slabs, peak_slabs)
