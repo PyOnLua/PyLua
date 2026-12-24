@@ -50,7 +50,14 @@ void lru_link_tail(LruCache *c, int32_t s) {
 }
 
 // 键构造（调用方用 Root<Value> 挂根——跨 map 插入的分配窗）
+// CPython _make_key 快路径：非 typed、无 kw、单参数且类型为 int/str 时直接以参数本身作键
+// （免建元组与 tuple 哈希；bool 不是 fasttype——True 与 1 仍分属 (?)/1 键，见 905 用例）。
 Value lru_make_key(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw, bool typed) {
+    if (!typed && nargs == 1 && !(kw && kw->elive)) {
+        Value a = vm.co->vs.slots[args_base];
+        if (v_is_int(a) || (v_is_ptr(a) && v_ptr(a)->tt == T_STR))
+            return a;
+    }
     uint32_t nkw = (kw && kw->elive) ? kw->elive : 0;
     uint32_t extra = typed ? (uint32_t)nargs + nkw : 0; // CPython：args 与 kw 值的类型都入键
     uint32_t klen = (uint32_t)nargs + (nkw ? 1 + 2 * nkw : 0) + extra;

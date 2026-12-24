@@ -1,0 +1,48 @@
+# 905_lru_key_fastpath — lru_cache 单参 int/str fasttype 直接作键（CPython _make_key 同型）回归
+# 覆盖：int/str 命中、bool 非 fasttype、tuple 键相等语义（True 与 1.0）、typed=True、多参/kwargs。
+
+import functools
+
+calls = []
+
+def f(x):
+    calls.append(x)
+    return x
+
+g = functools.lru_cache(maxsize=32)(f)
+assert g(1) == 1
+assert g(1) == 1
+assert g(True) is True
+assert g(1.0) is True          # tuple 键 (1.0,) == (True,)，命中 True 项（与 CPython 一致）
+assert g('a') == 'a'
+assert g('a') == 'a'
+assert calls == [1, True, 'a'], calls
+info = g.cache_info()
+assert info[0] == 3 and info[1] == 3 and info[3] == 3, info
+
+# 多参 / kwargs 仍走元组键
+calls2 = []
+
+def h(a, b=0):
+    calls2.append((a, b))
+    return a + b
+
+hc = functools.lru_cache(maxsize=8)(h)
+assert hc(1, 2) == 3 and hc(1, 2) == 3 and len(calls2) == 1
+assert hc(1, b=2) == 3 and len(calls2) == 2      # kwargs 与位置调用键不同（CPython 同）
+assert hc(1, b=2) == 3 and len(calls2) == 2
+assert hc(2, b=3) == 5 and len(calls2) == 3
+
+# typed=True：类型入键，1 与 1.0 分开缓存
+calls3 = []
+
+def k(x):
+    calls3.append(x)
+    return x
+
+kt = functools.lru_cache(maxsize=8, typed=True)(k)
+assert kt(1) == 1 and kt(1.0) == 1.0
+assert len(calls3) == 2
+assert kt(1) == 1 and kt(1.0) == 1.0 and len(calls3) == 2
+
+print('lru-fast-ok')
