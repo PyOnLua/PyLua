@@ -922,29 +922,37 @@ Value n_count_elements(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) { //
     Root<Dict> pm(vm, mp); // dict 跨迭代（元素 __hash__/__eq__ 可重入）挂根
     RootScope scope(vm);
     RootScope::Slot pin = scope.slot(VAL_NONE); // 累加产物槽（pyl_arith 可分配）
-    IterGuard ig(vm, ARG(1));                   // 迭代器 + 当前元素双根（元素 __hash__ 可分配）
+    Root<Value> pit(vm, pyl_getiter(vm, ARG(1))); // 仅迭代器挂根；当前元素仅慢路径才挂根
     Value k;
-    while (true) {
-        if (!ig.next(&k))
-            break;
-        Root<Value> lpk(RootLocalTag{}, vm, k); // dict_get 的用户 __hash__/__eq__ 可搬迁键：后续从槽重取
-        Value cur;
-        if (dict_get(vm, ::pyl::root_arg(vm, pm), k, &cur)) { // 1 次哈希探询
-            Value kk = lpk.get();
-            // int 计数快路径：str/int 键不会重入脚本；一次 find 后原地写 entry（通用路径仍需两次
-            // 探测——pyl_arith 的用户 __add__ 可能 rehash/删键，不能合并）。
-            bool simple_key = v_is_int(kk) || (v_is_ptr(kk) && v_ptr(kk)->tt == T_STR);
-            if (simple_key && v_is_int(cur) && v_int(cur) < INT64_MAX) {
-                int32_t ei = dict_find_index(vm, ::pyl::root_arg(vm, pm), kk);
-                if (ei >= 0) {
-                    pm->entries[ei].v = pyl_int(vm, v_int(cur) + 1);
-                    pm->version++; // 内容变更：IC 失效
-                    gc_barrier_chunk(vm, (GCObject *)v_ptr(pm.value()), (uint32_t)ei >> 6,
-                                     pm->entries[ei].v); // 仅标该条目所在脏块
+    while (pyl_iternext(vm, pit.get(), &k)) {
+        bool simple_key = v_is_int(k) || (v_is_ptr(k) && v_ptr(k)->tt == T_STR);
+        if (simple_key) {
+            // 简单键无用户 hash/__eq__：单次 find 探询直接命中（免 dict_get+find 双查 & 逐元素挂根）
+            int32_t ei = dict_find_index(vm, ::pyl::root_arg(vm, pm), k);
+            if (ei >= 0) {
+                Dict *d = (Dict *)v_ptr(pm.value());
+                Value cur = d->entries[ei].v;
+                if (v_is_int(cur) && v_int(cur) < ((1ll << 47) - 1)) {
+                    d->entries[ei].v = v_int48(v_int(cur) + 1);
+                    d->version++; // 内容变更：IC 失效
+                    gc_barrier_chunk(vm, (GCObject *)d, (uint32_t)ei >> 6, d->entries[ei].v);
                     continue;
                 }
+                Root<Value> lpk(vm, k);
+                Root<Value> pcur(RootLocalTag{}, vm, cur);
+                scope.set(pin, pyl_arith(vm, OP_ADD, pcur.get(), v_int48(1)));
+                dict_set(vm, ::pyl::root_arg(vm, pm), lpk.get(), scope.get(pin));
+                continue;
             }
-            scope.set(pin, pyl_arith(vm, OP_ADD, cur, v_int48(1))); // 值可能是任何数（mapping 累计形态）
+            Root<Value> lpk(vm, k);
+            dict_set(vm, ::pyl::root_arg(vm, pm), lpk.get(), v_int48(1));
+            continue;
+        }
+        Root<Value> lpk(RootLocalTag{}, vm, k); // dict_get 的用户 __hash__/__eq__ 可搬迁键：后续从槽重取
+        Value cur;
+        if (dict_get(vm, ::pyl::root_arg(vm, pm), lpk.get(), &cur)) {
+            Root<Value> pcur(vm, cur);
+            scope.set(pin, pyl_arith(vm, OP_ADD, pcur.get(), v_int48(1))); // 值可能是任何数（mapping 累计形态）
             dict_set(vm, ::pyl::root_arg(vm, pm), lpk.get(), scope.get(pin));
         } else {
             dict_set(vm, ::pyl::root_arg(vm, pm), lpk.get(),
