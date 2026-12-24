@@ -1,0 +1,46 @@
+# 926_zlib_crc32_pclmul — PCLMULQDQ CRC32 与标量/CPython 数值一致性回归
+# 覆盖：0..15 边界、16/32/48/64 折叠段与尾部部分块、大输入、非零初值、
+# bytearray/memoryview、gzip/zlib 压缩解压往返校验。
+
+import zlib
+
+expected = {
+    0: (0x0, 0x12345679),
+    1: (0x45d03605, 0x6c1bcbcb),
+    7: (0xef6f3b31, 0xe2f9c471),
+    8: (0x648bad8b, 0x125a7ae4),
+    15: (0x53605ee3, 0xdb64e7d1),
+    16: (0x24e8a988, 0xecb7fcb1),
+    31: (0x4745364c, 0x266a69a8),
+    32: (0xa9f48115, 0x0ef2882b),
+    47: (0x6682a229, 0x458b6687),
+    48: (0xff6682a2, 0xce2b0589),
+    63: (0xbae609d9, 0x7f445f25),
+    64: (0xffbae609, 0x4b74fa68),
+    65: (0x4a2f75d7, 0x702eea05),
+    127: (0x226e9192, 0x310cad31),
+    128: (0x68f0b719, 0x273c2777),
+    1023: (0x558ef916, 0x89a7eed0),
+    100000: (0xdcbb0f67, 0x5289ac58),
+}
+
+for n in sorted(expected):
+    data = bytes((i * 37 + 11) & 255 for i in range(n))
+    e0, e1 = expected[n]
+    assert zlib.crc32(data) & 0xffffffff == e0, (n, hex(zlib.crc32(data) & 0xffffffff), hex(e0))
+    assert zlib.crc32(data, 0x12345679) & 0xffffffff == e1, (n, hex(zlib.crc32(data, 0x12345679) & 0xffffffff), hex(e1))
+    if n >= 64:
+        assert zlib.crc32(bytearray(data)) & 0xffffffff == e0
+        mv = memoryview(data)
+        assert zlib.crc32(mv) & 0xffffffff == e0
+        assert zlib.crc32(mv, 0x12345679) & 0xffffffff == e1
+
+# zlib 压缩解压与 gzip 尾 CRC 校验路径
+for n in (0, 15, 63, 64, 1000, 100000):
+    data = bytes((i * 13 + 7) & 255 for i in range(n))
+    assert zlib.decompress(zlib.compress(data)) == data
+    gz = zlib.compress(data, 6, 31)
+    assert gz[:2] == b'\x1f\x8b'
+    assert zlib.decompress(gz, 31) == data
+
+print('zlib-crc32-pclmul-ok')

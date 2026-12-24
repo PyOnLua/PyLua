@@ -10,12 +10,18 @@
 #include <cstring>
 #include <string>
 
+#if (defined(__x86_64__) || defined(_M_X64)) && (defined(__GNUC__) || defined(__clang__))
+#define PYL_CRC32_PCLMUL 1
+#include <immintrin.h>
+#endif
+
 namespace pyl {
 
 namespace {
 
 constexpr uint64_t Z_OUT_MAX = 256ull * 1024 * 1024; // 单次解压输出上限（防线）
 static uint32_t crc32_slice8(uint32_t crc, const uint8_t *p, size_t n);
+static uint32_t crc32_hw(uint32_t crc, const uint8_t *p, size_t n);
 
 // 抛 zlib.error 实例（公共实身 pyl_throw_module_exc；printf 包装留本地）
 [[noreturn]] static void zthrow(VM &vm, const char *fmt, ...) {
@@ -190,7 +196,7 @@ static void z_gzip_decompress(VM &vm, const uint8_t *src, size_t n, std::string 
                        ((uint32_t)src[t + 3] << 24);
         uint32_t isize = (uint32_t)src[t + 4] | ((uint32_t)src[t + 5] << 8) | ((uint32_t)src[t + 6] << 16) |
                          ((uint32_t)src[t + 7] << 24);
-        if (crc != crc32_slice8(0, (const uint8_t *)body.data(), body.size()))
+        if (crc != crc32_hw(0, (const uint8_t *)body.data(), body.size()))
             fail("CRC check failed");
         if (isize != (uint32_t)body.size())
             fail("length check failed");
@@ -283,7 +289,7 @@ static Value zn_compress(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw)
     mz_uint flags = tdefl_create_comp_flags_from_zip_params(lvl, win, 0);
     z_raw_deflate_f(vm, d, dn, flags, out);
     if (gz) { // gzip 容器（RFC 1952；FLG=0、mtime=0、OS=255）
-        uint32_t crc = crc32_slice8(0, d, dn);
+        uint32_t crc = crc32_hw(0, d, dn);
         std::string gz;
         gz.push_back((char)0x1f);
         gz.push_back((char)0x8b);
@@ -380,6 +386,137 @@ static uint32_t crc32_slice8(uint32_t crc, const uint8_t *p, size_t n) {
     return c ^ 0xffffffffu;
 }
 
+#ifdef PYL_CRC32_PCLMUL
+// PCLMULQDQ 4 路折叠 CRC32（IEEE 反射多项式；zlib-ng/Intel 同源算法常数）。
+// 输入按 16 字节非对齐加载（调用方保证 ≥64 字节），尾部 0..15 字节用字节移位并入。
+static inline __m128i crc_zxor3(__m128i a, __m128i b, __m128i c) {
+    return _mm_xor_si128(_mm_xor_si128(a, b), c);
+}
+__attribute__((target("sse4.1,pclmul"))) static uint32_t crc32_pclmul(uint32_t crc, const uint8_t *src,
+                                                                       size_t len) {
+    const __m128i fold4 = _mm_set_epi32(0x00000001, 0x54442bd4, 0x00000001, (int32_t)0xc6e41596);
+    __m128i t0, t1, t2, t3;
+    __m128i c0 = _mm_cvtsi32_si128((int32_t)0x9db42487);
+    __m128i c1 = _mm_setzero_si128(), c2 = _mm_setzero_si128(), c3 = _mm_setzero_si128();
+    if (crc != 0) {
+        len -= 16;
+        t0 = _mm_loadu_si128((const __m128i *)src);
+        src += 16;
+        __m128i lo = _mm_clmulepi64_si128(c0, fold4, 0x01);
+        __m128i hi = _mm_clmulepi64_si128(c0, fold4, 0x10);
+        c0 = c1;
+        c1 = c2;
+        c2 = c3;
+        c3 = crc_zxor3(_mm_xor_si128(lo, hi), t0, _mm_cvtsi32_si128((int32_t)crc));
+    }
+    while (len >= 64) {
+        len -= 64;
+        t0 = _mm_loadu_si128((const __m128i *)src);
+        t1 = _mm_loadu_si128((const __m128i *)src + 1);
+        t2 = _mm_loadu_si128((const __m128i *)src + 2);
+        t3 = _mm_loadu_si128((const __m128i *)src + 3);
+        src += 64;
+        __m128i lo0 = _mm_clmulepi64_si128(c0, fold4, 0x01);
+        __m128i hi0 = _mm_clmulepi64_si128(c0, fold4, 0x10);
+        __m128i lo1 = _mm_clmulepi64_si128(c1, fold4, 0x01);
+        __m128i hi1 = _mm_clmulepi64_si128(c1, fold4, 0x10);
+        __m128i lo2 = _mm_clmulepi64_si128(c2, fold4, 0x01);
+        __m128i hi2 = _mm_clmulepi64_si128(c2, fold4, 0x10);
+        __m128i lo3 = _mm_clmulepi64_si128(c3, fold4, 0x01);
+        __m128i hi3 = _mm_clmulepi64_si128(c3, fold4, 0x10);
+        c0 = _mm_xor_si128(_mm_xor_si128(lo0, hi0), t0);
+        c1 = _mm_xor_si128(_mm_xor_si128(lo1, hi1), t1);
+        c2 = _mm_xor_si128(_mm_xor_si128(lo2, hi2), t2);
+        c3 = _mm_xor_si128(_mm_xor_si128(lo3, hi3), t3);
+    }
+    if (len >= 48) {
+        len -= 48;
+        t0 = _mm_loadu_si128((const __m128i *)src);
+        t1 = _mm_loadu_si128((const __m128i *)src + 1);
+        t2 = _mm_loadu_si128((const __m128i *)src + 2);
+        src += 48;
+        __m128i lo0 = _mm_clmulepi64_si128(c0, fold4, 0x01);
+        __m128i hi0 = _mm_clmulepi64_si128(c0, fold4, 0x10);
+        __m128i lo1 = _mm_clmulepi64_si128(c1, fold4, 0x01);
+        __m128i hi1 = _mm_clmulepi64_si128(c1, fold4, 0x10);
+        __m128i lo2 = _mm_clmulepi64_si128(c2, fold4, 0x01);
+        __m128i hi2 = _mm_clmulepi64_si128(c2, fold4, 0x10);
+        c0 = c3;
+        c1 = _mm_xor_si128(_mm_xor_si128(lo0, hi0), t0);
+        c2 = _mm_xor_si128(_mm_xor_si128(lo1, hi1), t1);
+        c3 = _mm_xor_si128(_mm_xor_si128(lo2, hi2), t2);
+    } else if (len >= 32) {
+        len -= 32;
+        t0 = _mm_loadu_si128((const __m128i *)src);
+        t1 = _mm_loadu_si128((const __m128i *)src + 1);
+        src += 32;
+        __m128i lo0 = _mm_clmulepi64_si128(c0, fold4, 0x01);
+        __m128i hi0 = _mm_clmulepi64_si128(c0, fold4, 0x10);
+        __m128i lo1 = _mm_clmulepi64_si128(c1, fold4, 0x01);
+        __m128i hi1 = _mm_clmulepi64_si128(c1, fold4, 0x10);
+        c0 = c2;
+        c1 = c3;
+        c2 = _mm_xor_si128(_mm_xor_si128(lo0, hi0), t0);
+        c3 = _mm_xor_si128(_mm_xor_si128(lo1, hi1), t1);
+    } else if (len >= 16) {
+        len -= 16;
+        t0 = _mm_loadu_si128((const __m128i *)src);
+        src += 16;
+        __m128i lo0 = _mm_clmulepi64_si128(c0, fold4, 0x01);
+        __m128i hi0 = _mm_clmulepi64_si128(c0, fold4, 0x10);
+        c0 = c1;
+        c1 = c2;
+        c2 = c3;
+        c3 = _mm_xor_si128(_mm_xor_si128(lo0, hi0), t0);
+    }
+    const __m128i k12 = _mm_set_epi32(0x00000001, 0x751997d0, 0x00000000, (int32_t)0xccaa009e);
+    const __m128i barrett_k =
+        _mm_set_epi32(0x00000001, (int32_t)0xdb710640, (int32_t)0xb4e5b025, (int32_t)0xf7011641);
+    __m128i lo0 = _mm_clmulepi64_si128(c0, k12, 0x01);
+    __m128i hi0 = _mm_clmulepi64_si128(c0, k12, 0x10);
+    c1 = crc_zxor3(c1, lo0, hi0);
+    __m128i lo1 = _mm_clmulepi64_si128(c1, k12, 0x01);
+    __m128i hi1 = _mm_clmulepi64_si128(c1, k12, 0x10);
+    c2 = crc_zxor3(c2, lo1, hi1);
+    __m128i lo2 = _mm_clmulepi64_si128(c2, k12, 0x01);
+    __m128i hi2 = _mm_clmulepi64_si128(c2, k12, 0x10);
+    c3 = crc_zxor3(c3, lo2, hi2);
+    if (len) {
+        const __m128i mask3 = _mm_set1_epi32((int32_t)0x80808080);
+        const __m128i seq = _mm_setr_epi8(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15);
+        __m128i shl = _mm_add_epi8(seq, _mm_set1_epi8((char)len - 16));
+        __m128i shr = _mm_xor_si128(shl, mask3);
+        __m128i overflow = _mm_shuffle_epi8(c3, shl);
+        c3 = _mm_shuffle_epi8(c3, shr);
+        __m128i part = _mm_setzero_si128();
+        memcpy(&part, src, len);
+        __m128i aligned = _mm_shuffle_epi8(part, shl);
+        c3 = _mm_xor_si128(c3, aligned);
+        __m128i ovf_low = _mm_clmulepi64_si128(overflow, k12, 0x01);
+        __m128i ovf_high = _mm_clmulepi64_si128(overflow, k12, 0x10);
+        c3 = crc_zxor3(c3, ovf_low, ovf_high);
+    }
+    // Barrett 两段归约到 32 位
+    __m128i x_tmp0 = _mm_clmulepi64_si128(c3, barrett_k, 0x00);
+    __m128i x_tmp1 = _mm_clmulepi64_si128(x_tmp0, barrett_k, 0x10);
+    x_tmp1 = _mm_blend_epi16(x_tmp1, _mm_setzero_si128(), 0xcf);
+    x_tmp0 = _mm_xor_si128(x_tmp1, c3);
+    __m128i x_res_a = _mm_clmulepi64_si128(x_tmp0, barrett_k, 0x01);
+    __m128i x_res_b = _mm_clmulepi64_si128(x_res_a, barrett_k, 0x10);
+    uint32_t out = (uint32_t)_mm_extract_epi32(x_res_b, 2);
+    return ~out;
+}
+#endif
+
+static uint32_t crc32_hw(uint32_t crc, const uint8_t *p, size_t n) {
+#ifdef PYL_CRC32_PCLMUL
+    static const bool use_pclmul = __builtin_cpu_supports("sse4.1") && __builtin_cpu_supports("pclmul");
+    if (n >= 64 && use_pclmul)
+        return crc32_pclmul(crc, p, n);
+#endif
+    return crc32_slice8(crc, p, n);
+}
+
 // crc32(data, value=0) / adler32(data, value=1)——数值与 CPython 恒等
 static Value zn_crc32(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
     if (nargs < 1)
@@ -391,7 +528,7 @@ static Value zn_crc32(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
     const uint8_t *d = nullptr; // R12：规范 §8 创建即 nullptr
     uint32_t dn;
     z_arg_bytes(vm, ARG(0), &d, &dn, "zlib.crc32");
-    return pyl_int(vm, (int64_t)crc32_slice8((uint32_t)v, d, dn));
+    return pyl_int(vm, (int64_t)crc32_hw((uint32_t)v, d, dn));
 }
 
 static Value zn_adler32(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
