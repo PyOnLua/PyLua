@@ -306,14 +306,16 @@ static int redisContextTimeoutMsec(redisContext *c, long *result)
 }
 
 static long redisPollMillis(void) {
-#ifndef _MSC_VER
+#ifndef _WIN32
     struct timespec now;
     clock_gettime(CLOCK_MONOTONIC, &now);
     return (now.tv_sec * 1000) + now.tv_nsec / 1000000;
 #else
-    FILETIME ft;
-    GetSystemTimeAsFileTime(&ft);
-    return (((long long)ft.dwHighDateTime << 32) | ft.dwLowDateTime) / 10;
+    LARGE_INTEGER freq, cnt;
+    QueryPerformanceFrequency(&freq);
+    QueryPerformanceCounter(&cnt);
+    return (long)((cnt.QuadPart / freq.QuadPart) * 1000LL +
+                  ((cnt.QuadPart % freq.QuadPart) * 1000LL) / freq.QuadPart);
 #endif
 }
 

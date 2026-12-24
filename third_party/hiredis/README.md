@@ -1,7 +1,7 @@
 # hiredis 1.5.1（vendored 最小集，供 `_redis.pil` 使用）
 
 来源：hiredis 1.5.1 发布版（BSD-3-Clause，见 `COPYING`）。
-上游源码**未修改**；`MANIFEST.sha256` 锁定本目录全部文件，`build.sh` 构建前
+唯一本地修改：`net.c` 的 `redisPollMillis()` 将 `#ifndef _MSC_VER` 改为 `#ifndef _WIN32`，Windows 下统一使用 `QueryPerformanceCounter` 单调时钟（避免 MinGW/Clang 依赖 `winpthreads` 的 `clock_gettime`）；`MANIFEST.sha256` 锁定本目录全部文件，`build.sh` 构建前
 `sha256sum -c MANIFEST.sha256` 校验，不匹配 fail-fast。
 
 ## 剪枝说明
