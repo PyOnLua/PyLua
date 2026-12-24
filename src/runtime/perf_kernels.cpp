@@ -65,6 +65,26 @@ static int64_t arg_index(VM &vm, Value v, const char *who) {
     return x;
 }
 
+// 标量比较快路（heapq/bisect 热路径）：int/double 直接比较，其余回退 pyl_cmp。
+// 返回 true 表示 c 已填（-1/0/1/2，2=NaN 无序与 pyl_cmp 同口径）。
+static inline bool scalar_cmp2(Value a, Value b, int *c) {
+    if (v_is_int(a) && v_is_int(b)) {
+        int64_t x = v_int(a), y = v_int(b);
+        *c = x < y ? -1 : x > y ? 1 : 0;
+        return true;
+    }
+    if (v_is_double(a) && v_is_double(b)) {
+        double x = v_dbl(a), y = v_dbl(b);
+        if (x != x || y != y) {
+            *c = 2;
+            return true;
+        }
+        *c = x < y ? -1 : x > y ? 1 : 0;
+        return true;
+    }
+    return false;
+}
+
 // ---------------- bisect ----------------
 static int64_t bisect_index(VM &vm, Root<Value> &pa, Root<Value> &px, int64_t lo, Root<Value> &phi, bool has_hi,
                             Root<Value> &pkey, bool right) {
@@ -76,6 +96,43 @@ static int64_t bisect_index(VM &vm, Root<Value> &pa, Root<Value> &px, int64_t lo
     else
         hi = arg_index(vm, phi.get(), "hi");
     bool use_key = !v_is_none(pkey.get());
+    // 纯 int 目标 + list/tuple 序列（无 key）：直接下标循环，全 int 元素不挂根不调 pyl_cmp；
+    // 遇非 int 元素/越界 hi 立即退回通用路径（此前无用户代码/GC，从原边界重跑同结果）。
+    if (!use_key && v_is_int(px.get())) {
+        Value av = pa.get();
+        if (v_is_ptr(av) && (v_ptr(av)->tt == T_LIST || v_ptr(av)->tt == T_TUPLE)) {
+            int64_t seqn = v_ptr(av)->tt == T_LIST ? (int64_t)((List *)v_ptr(av))->size
+                                                   : (int64_t)((Tuple *)v_ptr(av))->len;
+            if (hi <= seqn) {
+                int64_t l = lo, h = hi;
+                int64_t target = v_int(px.get());
+                bool all_int = true;
+                const Value *items = v_ptr(av)->tt == T_LIST ? ((List *)v_ptr(av))->items : ((Tuple *)v_ptr(av))->items;
+                while (l < h) {
+                    int64_t mid = l + ((h - l) >> 1);
+                    Value it = items[mid];
+                    if (!v_is_int(it)) {
+                        all_int = false;
+                        break;
+                    }
+                    int64_t v = v_int(it);
+                    if (right ? (target < v) : (v < target)) {
+                        if (right)
+                            h = mid;
+                        else
+                            l = mid + 1;
+                    } else {
+                        if (right)
+                            l = mid + 1;
+                        else
+                            h = mid;
+                    }
+                }
+                if (all_int)
+                    return l;
+            }
+        }
+    }
     Root<Value> pitem(vm, VAL_NONE), pkeyed(vm, VAL_NONE);
     while (lo < hi) {
         int64_t mid = lo + ((hi - lo) >> 1);
@@ -89,10 +146,13 @@ static int64_t bisect_index(VM &vm, Root<Value> &pa, Root<Value> &px, int64_t lo
             k = pkeyed.get();
         }
         int c;
-        if (right) // bisect_right: x < key(a[mid]) -> hi=mid
-            c = pyl_cmp(vm, px.get(), k);
-        else // bisect_left: key(a[mid]) < x -> lo=mid+1
-            c = pyl_cmp(vm, k, px.get());
+        if (right) { // bisect_right: x < key(a[mid]) -> hi=mid
+            if (!scalar_cmp2(px.get(), k, &c))
+                c = pyl_cmp(vm, px.get(), k);
+        } else { // bisect_left: key(a[mid]) < x -> lo=mid+1
+            if (!scalar_cmp2(k, px.get(), &c))
+                c = pyl_cmp(vm, k, px.get());
+        }
         if (c == -1) {
             if (right)
                 hi = mid;
@@ -233,8 +293,18 @@ static void siftdown(VM &vm, Root<Value> &h, uint32_t start, uint32_t pos) {
         if (pos >= l->size)
             return;
         uint32_t parent = (pos - 1) >> 1;
-        pitem.rebind(l->items[pos]);
-        pparent.rebind(l->items[parent]);
+        Value iv = l->items[pos], pv = l->items[parent];
+        int c;
+        if (scalar_cmp2(iv, pv, &c)) { // 标量快路：无重入/无搬迁，直接写槽免屏障/根槽
+            if (c != -1)
+                return;
+            l->items[pos] = pv;
+            l->items[parent] = iv;
+            pos = parent;
+            continue;
+        }
+        pitem.rebind(iv);
+        pparent.rebind(pv);
         if (pyl_cmp(vm, pitem.get(), pparent.get()) == -1) {
             heap_set(vm, h, pos, pparent.get());
             heap_set(vm, h, parent, pitem.get());
@@ -257,16 +327,34 @@ static void siftup(VM &vm, Root<Value> &h, uint32_t pos) {
         uint32_t c = left;
         uint32_t right = left + 1;
         if (right < n) {
-            pleft.rebind(l->items[left]);
-            pright.rebind(l->items[right]);
-            if (pyl_cmp(vm, pright.get(), pleft.get()) == -1)
-                c = right;
+            Value lv = l->items[left], rv = l->items[right];
+            int cmp;
+            if (scalar_cmp2(rv, lv, &cmp)) {
+                if (cmp == -1)
+                    c = right;
+            } else {
+                pleft.rebind(lv);
+                pright.rebind(rv);
+                if (pyl_cmp(vm, pright.get(), pleft.get()) == -1)
+                    c = right;
+            }
         }
         l = (List *)v_ptr(h.get());
         if (pos >= l->size || c >= l->size)
             return;
-        pbest.rebind(l->items[c]);
-        ppos.rebind(l->items[pos]);
+        Value best = l->items[c], cur = l->items[pos];
+        int cmp;
+        if (scalar_cmp2(best, cur, &cmp)) {
+            if (cmp == -1) {
+                l->items[pos] = best;
+                l->items[c] = cur;
+                pos = c;
+                continue;
+            }
+            return;
+        }
+        pbest.rebind(best);
+        ppos.rebind(cur);
         if (pyl_cmp(vm, pbest.get(), ppos.get()) == -1) {
             heap_set(vm, h, pos, pbest.get());
             heap_set(vm, h, c, ppos.get());
