@@ -124,29 +124,61 @@ def _deep_atomic(x):
 def _deep_list(x, memo):
     y = []
     memo[id(x)] = y
+    ap = y.append
     for a in x:
-        y.append(deepcopy(a, memo))
+        t = type(a)
+        if (a is None or t is str or t is int or t is float or t is bool or
+                t is bytes or t is type or t is range):
+            ap(a)
+        else:
+            ap(deepcopy(a, memo))
     return y
 
 
 def _deep_dict(x, memo):
     y = {}
     memo[id(x)] = y
-    for k in x:
-        y[deepcopy(k, memo)] = deepcopy(x[k], memo)
+    for k, v in x.items():
+        tk = type(k)
+        if (k is None or tk is str or tk is int or tk is float or tk is bool or
+                tk is bytes or tk is type or tk is range):
+            dk = k
+        else:
+            dk = deepcopy(k, memo)
+        tv = type(v)
+        if (v is None or tv is str or tv is int or tv is float or tv is bool or
+                tv is bytes or tv is type or tv is range):
+            dv = v
+        else:
+            dv = deepcopy(v, memo)
+        y[dk] = dv
     return y
 
 
 def _deep_set(x, memo):
     y = set()
     memo[id(x)] = y
+    add = y.add
     for a in x:
-        y.add(deepcopy(a, memo))
+        t = type(a)
+        if (a is None or t is str or t is int or t is float or t is bool or
+                t is bytes or t is type or t is range):
+            add(a)
+        else:
+            add(deepcopy(a, memo))
     return y
 
 
 def _deep_tuple(x, memo):
-    y = [deepcopy(a, memo) for a in x]
+    y = []
+    ap = y.append
+    for a in x:
+        t = type(a)
+        if (a is None or t is str or t is int or t is float or t is bool or
+                t is bytes or t is type or t is range):
+            ap(a)
+        else:
+            ap(deepcopy(a, memo))
     if id(x) in memo:
         return memo[id(x)]
     for k, j in zip(x, y):
@@ -156,10 +188,19 @@ def _deep_tuple(x, memo):
 
 
 def _deep_frozenset(x, memo):
-    y = frozenset([deepcopy(a, memo) for a in x])
+    y = []
+    ap = y.append
+    for a in x:
+        t = type(a)
+        if (a is None or t is str or t is int or t is float or t is bool or
+                t is bytes or t is type or t is range):
+            ap(a)
+        else:
+            ap(deepcopy(a, memo))
+    res = frozenset(y)
     if id(x) in memo:
         return memo[id(x)]
-    return y
+    return res
 
 
 def _deep_instance(x, memo):
@@ -169,8 +210,13 @@ def _deep_instance(x, memo):
     d = getattr(x, '__dict__', None)
     if d is not None:
         yd = y.__dict__
-        for k in d:
-            yd[k] = deepcopy(d[k], memo)
+        for k, v in d.items():
+            t = type(v)
+            if (v is None or t is str or t is int or t is float or t is bool or
+                    t is bytes or t is type or t is range):
+                yd[k] = v
+            else:
+                yd[k] = deepcopy(v, memo)
     return y
 
 
@@ -218,14 +264,15 @@ def _deep_container_sub(x, memo):
 
 
 def deepcopy(x, memo=None):
-    if _deep_atomic(x):
+    t = type(x)
+    if (x is None or t is bool or t is int or t is float or t is str or
+            t is bytes or t is type or t is range):
         return x
     if memo is None:
         memo = {}
     d = id(x)
     if d in memo:
         return memo[d]
-    t = type(x)
     if t is list:
         return _deep_list(x, memo)
     if t is dict:

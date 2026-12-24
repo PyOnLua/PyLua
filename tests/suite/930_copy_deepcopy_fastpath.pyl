@@ -1,0 +1,80 @@
+# 930_copy_deepcopy_fastpath — deepcopy 原子内联快路径回归
+# 覆盖：list/dict/set/tuple/frozenset 原子与容器混合、tuple 全原子复用、
+# 循环引用 memo、实例 attrs、__deepcopy__/dispatch 行为保持。
+
+import copy
+
+# 原子类型深拷贝返回同一对象、外层容器为新对象
+atoms = [None, True, False, 0, 1, -7, 2.5, '', 'abc', b'', b'xy', int, range(3)]
+dl = copy.deepcopy(atoms)
+assert dl is not atoms and len(dl) == len(atoms)
+for a, b in zip(atoms, dl):
+    assert a is b, (type(a), a)
+
+# 嵌套 list/dict/set/tuple
+src = [[1, 2], {'k': [3, 4], 's': 'txt', 'f': 1.5}, (5, 6), {7, 8}]
+dst = copy.deepcopy(src)
+assert dst == src and dst is not src
+assert dst[0] is not src[0] and dst[1] is not src[1]
+assert dst[1]['k'] is not src[1]['k'] and dst[1]['k'] == [3, 4]
+assert dst[2] is src[2]  # 全原子 tuple 复用
+assert dst[3] == {7, 8} and dst[3] is not src[3]
+dst[0].append(9)
+dst[1]['k'].append(10)
+assert src[0] == [1, 2] and src[1]['k'] == [3, 4]
+
+# 含可变元素的 tuple 不复用
+t2 = ([1], 2)
+dt2 = copy.deepcopy(t2)
+assert dt2 == ([1], 2) and dt2 is not t2 and dt2[0] is not t2[0]
+
+# 循环引用
+cyc = []
+cyc.append(cyc)
+dcyc = copy.deepcopy(cyc)
+assert dcyc is not cyc and dcyc[0] is dcyc
+
+d = {}
+d['self'] = d
+d['v'] = [1, 2]
+dd = copy.deepcopy(d)
+assert dd is not d and dd['self'] is dd and dd['v'] == [1, 2] and dd['v'] is not d['v']
+
+# frozenset 含原子与可变（可变不可哈希，用全原子验证）
+fs = frozenset([1, 2, 'a', (3, 4)])
+dfs = copy.deepcopy(fs)
+assert dfs == fs
+
+# 实例 __dict__ 混合原子/容器
+class Box:
+    def __init__(self):
+        self.i = 1
+        self.s = 'x'
+        self.lst = [2, 3]
+        self.d = {'k': [4]}
+
+b = Box()
+db = copy.deepcopy(b)
+assert isinstance(db, Box) and db is not b
+assert db.i == 1 and db.s == 'x' and db.lst == [2, 3] and db.d == {'k': [4]}
+assert db.lst is not b.lst and db.d is not b.d and db.d['k'] is not b.d['k']
+db.lst.append(99)
+assert b.lst == [2, 3]
+
+# __deepcopy__ 钩子
+class Hook:
+    def __init__(self, v):
+        self.v = v
+        self.called = False
+    def __deepcopy__(self, memo):
+        y = Hook(self.v + 1)
+        y.called = True
+        memo[id(self)] = y
+        return y
+h = Hook(5)
+dh = copy.deepcopy(h)
+assert dh.v == 6 and dh.called and h.v == 5
+
+# deepcopy 与 copy 基本互不影响
+assert copy.copy([1, 2]) == [1, 2]
+print('copy-deepcopy-fastpath-ok')
