@@ -1,0 +1,81 @@
+# 903_type_cache_width — Type 属性缓存扩到 16 槽 + 命中零挂根回归
+# 覆盖：超过旧 8 槽容量的属性名/dunder 交错访问、MRO 查找、负缓存与 epoch 失效。
+
+class Many:
+    a01 = 1
+    a02 = 2
+    a03 = 3
+    a04 = 4
+    a05 = 5
+    a06 = 6
+    a07 = 7
+    a08 = 8
+    a09 = 9
+    a10 = 10
+    a11 = 11
+    a12 = 12
+    a13 = 13
+    a14 = 14
+    a15 = 15
+    a16 = 16
+    a17 = 17
+    a18 = 18
+    a19 = 19
+    a20 = 20
+
+def sum_all():
+    return (Many.a01 + Many.a02 + Many.a03 + Many.a04 + Many.a05 +
+            Many.a06 + Many.a07 + Many.a08 + Many.a09 + Many.a10 +
+            Many.a11 + Many.a12 + Many.a13 + Many.a14 + Many.a15 +
+            Many.a16 + Many.a17 + Many.a18 + Many.a19 + Many.a20)
+
+assert sum_all() == 210
+assert sum_all() == 210
+
+# 交错 dunder + 普通属性，触发多个槽竞争后仍正确
+class Ops:
+    def __init__(self, v):
+        self.v = v
+    def __add__(self, o):
+        return Ops(self.v + o.v)
+    def __sub__(self, o):
+        return Ops(self.v - o.v)
+    def __mul__(self, o):
+        return Ops(self.v * o.v)
+    def __getitem__(self, i):
+        return self.v + i
+    def __len__(self):
+        return self.v
+    def __contains__(self, x):
+        return x == self.v
+    def __eq__(self, o):
+        return self.v == o.v
+    def __str__(self):
+        return 'Ops(%d)' % self.v
+
+p = Ops(7)
+q = Ops(2)
+assert (p + q).v == 9 and (p - q).v == 5 and (p * q).v == 14
+assert p[3] == 10 and len(p) == 7 and 7 in p and 8 not in p
+assert p == Ops(7) and str(p) == 'Ops(7)'
+
+# 类属性改写后 epoch 失效，新旧缓存都必须读到新值
+Many.a01 = 101
+assert Many.a01 == 101
+assert sum_all() == 310
+
+# 负缓存后补挂属性
+try:
+    Many.missing
+    raise AssertionError('expected AttributeError')
+except AttributeError:
+    pass
+Many.missing = 42
+assert Many.missing == 42
+del Many.missing
+try:
+    Many.missing
+    raise AssertionError('expected AttributeError after del')
+except AttributeError:
+    pass
+print('type-cache-ok')

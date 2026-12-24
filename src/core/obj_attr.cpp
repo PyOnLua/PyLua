@@ -265,11 +265,9 @@ static inline TypeAttrCacheEntry *type_attr_slot(Type *t, Str *name) {
 }
 
 static Value type_find_attr_cached(VM &vm, Type *t, Str *name, Type **owner_out) {
-    Root<Value> pname(vm, v_ptrv(name));
-    auto NAME = [&]() -> Str * { return (Str *)v_ptr(pname.get()); };
     uint32_t ep = vm.type_dict_epoch;
     TypeAttrCacheEntry *ce = type_attr_slot(t, name);
-    if (ep && ce->name == name && ce->epoch == ep) { // 命中（含负缓存 value==VAL_UNDEF）
+    if (ep && ce->name == name && ce->epoch == ep) { // 命中（含负缓存 value==VAL_UNDEF）：零分配零挂根
 #ifdef PYLUA_APICHECK
         gc_apicheck_value(vm, ce->value, "type_find_attr.cache", &ce->value);
 #endif
@@ -277,6 +275,9 @@ static Value type_find_attr_cached(VM &vm, Type *t, Str *name, Type **owner_out)
             *owner_out = ce->owner;
         return ce->value;
     }
+    // 未命中：MRO 扫描跨 dict_get_str（可回查/分配），名字与结果按根槽保活
+    Root<Value> pname(vm, v_ptrv(name));
+    auto NAME = [&]() -> Str * { return (Str *)v_ptr(pname.get()); };
     Value out = VAL_UNDEF;
     Type *owner = nullptr;
     for (uint32_t i = 0; i < t->nmro; i++) {

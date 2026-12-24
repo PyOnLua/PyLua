@@ -601,7 +601,7 @@ struct TypeAttrCacheEntry {
     Type *owner;
     uint32_t epoch;
 };
-constexpr int TYPE_ATTR_CACHE_SLOTS = 8;
+constexpr int TYPE_ATTR_CACHE_SLOTS = 16;
 // per-Type 描述符目标缓存（按 name 直接映射）：ORM 热路径经 IC 命中后直取
 // descr/get_fn（写路径另有 set_fn/del_fn），避免重复 MRO 查找。失效同 attr_cache：
 // vm.type_dict_epoch 一变全部作废；GC 只遍历当前代际的 Value（陈旧项可能是搬迁前地址，
