@@ -537,6 +537,201 @@ static Value mv_ctor(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
     pyl_error(vm, EXC_TYPE, "memoryview: a bytes-like object is required, not '%s'", pyl_type_name(vm, a0));
 }
 
+// ---- list/dict 构造专用快路径（迭代源为定序内建、无用户回调） ----
+static inline int dict_ctor_key_kind(Value k) {
+    if (v_is_int(k))
+        return 1;
+    if (v_is_ptr(k) && v_ptr(k)->tt == T_STR)
+        return 2;
+    return 0;
+}
+static bool list_fill_range_fast(VM &vm, Value src, Value *out) {
+    if (!v_is_ptr(src) || v_ptr(src)->tt != T_RANGE)
+        return false;
+    Root<Value> ps(vm, src);
+    Range *r = (Range *)v_ptr(ps.get());
+    uint64_t cnt = range_count(r);
+    if (cnt > 0x7FFFFFFFu) // 超大范围交回通用迭代（由分配失败按 OOM 报错）
+        return false;
+    List *nl = pyl_new_list_n(vm, (uint32_t)cnt);
+    Root<List> pl(vm, nl);
+    if (cnt) {
+        List *l = (List *)v_ptr(pl.value());
+        const bool young = gc_is_young_object(vm, (GCObject *)l);
+        for (uint32_t i = 0; i < (uint32_t)cnt; i++) {
+            int64_t iv = (int64_t)((__int128)r->start + (__int128)i * (__int128)r->step);
+            Value v = i_fits48(iv) ? v_int48(iv) : pyl_int(vm, iv);
+            l = (List *)v_ptr(pl.value());
+            l->items[i] = v;
+            if (!young)
+                gc_barrier_chunk(vm, (GCObject *)l, i >> 6, v);
+        }
+        l = (List *)v_ptr(pl.value());
+        l->size = (uint32_t)cnt;
+    }
+    *out = pl.value();
+    return true;
+}
+// enumerate / zip(非 strict) 的 list(...) 构造：内层全为 list/tuple 的 T_ITER 时直接填列表+元组。
+static bool list_fill_nat_fast(VM &vm, Value src, Value *out) {
+    if (!v_is_ptr(src) || v_ptr(src)->tt != T_NATITER)
+        return false;
+    Root<Value> ps(vm, src);
+    NatIter *ni = (NatIter *)v_ptr(ps.get());
+    if (ni->kind == 5 && ni->n == 1) {
+        Value iv = ni_its(ni)[0];
+        if (!v_is_ptr(iv) || v_ptr(iv)->tt != T_ITER)
+            return false;
+        Iter *it = (Iter *)v_ptr(iv);
+        if (!v_is_ptr(it->src))
+            return false;
+        GCObject *so = v_ptr(it->src);
+        if (so->tt != T_LIST && so->tt != T_TUPLE)
+            return false;
+        uint32_t n = so->tt == T_LIST ? ((List *)so)->size : ((Tuple *)so)->len;
+        int64_t pos = it->pos;
+        if (pos < 0 || pos > (int64_t)n)
+            return false;
+        uint64_t rem = (uint64_t)((int64_t)n - pos);
+        if (rem > 0x7FFFFFFFu || !i_fits48(ni->aux) || rem > (uint64_t)(INT64_MAX - ni->aux))
+            return false;
+        List *nl = pyl_new_list_n(vm, (uint32_t)rem);
+        Root<List> pl(vm, nl);
+        const bool young = gc_is_young_object(vm, (GCObject *)nl);
+        int64_t idx = ni->aux;
+        for (uint64_t k = 0; k < rem; k++) {
+            ni = (NatIter *)v_ptr(ps.get());
+            it = (Iter *)v_ptr(ni_its(ni)[0]);
+            so = v_ptr(it->src);
+            const Value *items = so->tt == T_LIST ? ((List *)so)->items : ((Tuple *)so)->items;
+            Tuple *t = pyl_new_tuple_n(vm, 2);
+            t->items[0] = v_int48(idx++);
+            t->items[1] = items[pos + (int64_t)k];
+            t->len = 2;
+            List *l = (List *)v_ptr(pl.value());
+            l->items[k] = v_ptrv(t);
+            if (!young)
+                gc_barrier_chunk(vm, (GCObject *)l, (uint32_t)k >> 6, l->items[k]);
+        }
+        ni = (NatIter *)v_ptr(ps.get());
+        it = (Iter *)v_ptr(ni_its(ni)[0]);
+        it->pos = (int64_t)n;
+        ni->aux += (int64_t)rem;
+        List *l = (List *)v_ptr(pl.value());
+        l->size = (uint32_t)rem;
+        *out = pl.value();
+        return true;
+    }
+    if (ni->kind == 3 && ni->strict == 0 && ni->n >= 1 && ni->n <= 8) {
+        int32_t n = ni->n;
+        uint64_t minrem = UINT64_MAX;
+        for (int32_t j = 0; j < n; j++) {
+            if (!v_is_ptr(ni_its(ni)[j]))
+                return false;
+            Value iv = ni_its(ni)[j];
+            if (v_ptr(iv)->tt != T_ITER)
+                return false;
+            Iter *it = (Iter *)v_ptr(iv);
+            if (!v_is_ptr(it->src))
+                return false;
+            GCObject *so = v_ptr(it->src);
+            if (so->tt != T_LIST && so->tt != T_TUPLE)
+                return false;
+            uint32_t len = so->tt == T_LIST ? ((List *)so)->size : ((Tuple *)so)->len;
+            if (it->pos < 0 || it->pos > (int64_t)len)
+                return false;
+            uint64_t rem = (uint64_t)((int64_t)len - it->pos);
+            if (rem < minrem)
+                minrem = rem;
+        }
+        if (minrem > 0x7FFFFFFFu)
+            return false;
+        List *nl = pyl_new_list_n(vm, (uint32_t)minrem);
+        Root<List> pl(vm, nl);
+        const bool young = gc_is_young_object(vm, (GCObject *)nl);
+        int64_t basepos[8];
+        for (int32_t j = 0; j < n; j++)
+            basepos[j] = ((Iter *)v_ptr(ni_its((NatIter *)v_ptr(ps.get()))[j]))->pos;
+        for (uint64_t k = 0; k < minrem; k++) {
+            ni = (NatIter *)v_ptr(ps.get());
+            Tuple *t = pyl_new_tuple_n(vm, (uint32_t)n);
+            for (int32_t j = 0; j < n; j++) {
+                Iter *it = (Iter *)v_ptr(ni_its(ni)[j]);
+                GCObject *so = v_ptr(it->src);
+                const Value *items = so->tt == T_LIST ? ((List *)so)->items : ((Tuple *)so)->items;
+                t->items[j] = items[basepos[j] + (int64_t)k];
+            }
+            t->len = (uint32_t)n;
+            List *l = (List *)v_ptr(pl.value());
+            l->items[k] = v_ptrv(t);
+            if (!young)
+                gc_barrier_chunk(vm, (GCObject *)l, (uint32_t)k >> 6, l->items[k]);
+        }
+        ni = (NatIter *)v_ptr(ps.get());
+        for (int32_t j = 0; j < n; j++) {
+            Iter *it = (Iter *)v_ptr(ni_its(ni)[j]);
+            it->pos = basepos[j] + (int64_t)minrem;
+        }
+        List *l = (List *)v_ptr(pl.value());
+        l->size = (uint32_t)minrem;
+        *out = pl.value();
+        return true;
+    }
+    return false;
+}
+// dict(zip(keys, vals)) 快路径：仅 2 路 zip、非 strict、内层 list/tuple、键同型 int48/str 且空字典。
+static bool dict_fill_zip_fast(VM &vm, Value zipv, Handle<Dict> d) {
+    if (!v_is_ptr(zipv) || v_ptr(zipv)->tt != T_NATITER)
+        return false;
+    NatIter *ni = (NatIter *)v_ptr(zipv);
+    if (ni->kind != 3 || ni->strict != 0 || ni->n != 2)
+        return false;
+    Value iv0 = ni_its(ni)[0], iv1 = ni_its(ni)[1];
+    if (!v_is_ptr(iv0) || v_ptr(iv0)->tt != T_ITER || !v_is_ptr(iv1) || v_ptr(iv1)->tt != T_ITER)
+        return false;
+    Iter *i0 = (Iter *)v_ptr(iv0), *i1 = (Iter *)v_ptr(iv1);
+    if (!v_is_ptr(i0->src) || !v_is_ptr(i1->src))
+        return false;
+    GCObject *s0 = v_ptr(i0->src), *s1 = v_ptr(i1->src);
+    if ((s0->tt != T_LIST && s0->tt != T_TUPLE) || (s1->tt != T_LIST && s1->tt != T_TUPLE))
+        return false;
+    uint32_t n0 = s0->tt == T_LIST ? ((List *)s0)->size : ((Tuple *)s0)->len;
+    uint32_t n1 = s1->tt == T_LIST ? ((List *)s1)->size : ((Tuple *)s1)->len;
+    if (i0->pos < 0 || i1->pos < 0 || i0->pos > (int64_t)n0 || i1->pos > (int64_t)n1)
+        return false;
+    uint64_t r0 = (uint64_t)((int64_t)n0 - i0->pos), r1 = (uint64_t)((int64_t)n1 - i1->pos);
+    uint64_t pairs = r0 < r1 ? r0 : r1;
+    if (pairs > 0x7FFFFFFFu)
+        return false;
+    Dict *dp0 = (Dict *)v_ptr(d.value());
+    if (dp0->generic || dp0->esize != 0 || dp0->elive != 0 || dp0->dead != 0)
+        return false;
+    const Value *kitems = s0->tt == T_LIST ? ((List *)s0)->items : ((Tuple *)s0)->items;
+    const Value *vitems = s1->tt == T_LIST ? ((List *)s1)->items : ((Tuple *)s1)->items;
+    int kind = 0;
+    for (uint64_t k = 0; k < pairs; k++) {
+        int kk = dict_ctor_key_kind(kitems[i0->pos + (int64_t)k]);
+        if (!kk || (kind && kk != kind))
+            return false;
+        kind = kk;
+    }
+    if (!kind)
+        return true;
+    dict_reserve(vm, d, (uint32_t)pairs);
+    Dict *dp = (Dict *)v_ptr(d.value());
+    if (dp->ecap == 0 || dp->icap == 0)
+        return false;
+    for (uint64_t k = 0; k < pairs; k++) {
+        Value key = kitems[i0->pos + (int64_t)k];
+        Value val = vitems[i1->pos + (int64_t)k];
+        if (dict_try_set_fast(vm, dp, key, val) == 0)
+            dict_set(vm, d, key, val);
+    }
+    i0->pos = n0;
+    i1->pos = n1;
+    return true;
+}
+
 static Value prim_type_call(VM &vm, Type *t, uint32_t args_base, int nargs, Handle<Dict> kw = {}) {
     Value a0 = nargs > 0 ? vm.co->vs.slots[args_base] : VAL_NONE;
     switch (t->prim_kind) {
@@ -741,32 +936,51 @@ static Value prim_type_call(VM &vm, Type *t, uint32_t args_base, int nargs, Hand
             nl->size = n;
             return v_ptrv(nl);
         }
+        if (v_is_ptr(a0) && v_ptr(a0)->tt == T_RANGE) {
+            Value outv;
+            if (list_fill_range_fast(vm, a0, &outv))
+                return outv;
+        }
+        if (v_is_ptr(a0) && v_ptr(a0)->tt == T_NATITER) {
+            Value outv;
+            if (list_fill_nat_fast(vm, a0, &outv))
+                return outv;
+        }
         if (v_is_ptr(a0) && v_ptr(a0)->tt == T_DICTVIEW) {
             Root<Value> ps(vm, a0);
             Dict *d0 = ((DictView *)v_ptr(ps.get()))->d;
-            Root<List> out(vm, pyl_new_list_n(vm, d0->elive));
-            DictView *dv = (DictView *)v_ptr(ps.get());
-            Dict *d = dv->d;
-            uint8_t kind = dv->kind;
-            for (uint32_t i = 0; i < d->esize; i++) {
-                dv = (DictView *)v_ptr(ps.get());
-                d = dv->d;
+            List *nl = pyl_new_list_n(vm, d0->elive);
+            Root<List> out(vm, nl);
+            bool young = gc_is_young_object(vm, (GCObject *)nl);
+            uint32_t wrote = 0;
+            for (uint32_t i = 0; i < d0->esize; i++) {
+                DictView *dv = (DictView *)v_ptr(ps.get());
+                Dict *d = dv->d;
                 if (i >= d->esize)
                     break;
                 Value k = d->entries[i].k;
                 if (k == VAL_UNDEF)
                     continue;
                 Value val;
-                if (kind == 0)
+                if (dv->kind == 0)
                     val = k;
-                else if (kind == 1)
+                else if (dv->kind == 1)
                     val = d->entries[i].v;
                 else {
-                    Value kv[2] = {k, d->entries[i].v};
-                    val = v_ptrv(pyl_new_tuple(vm, kv, 2));
+                    Tuple *t = pyl_new_tuple_n(vm, 2);
+                    t->items[0] = k;
+                    t->items[1] = d->entries[i].v;
+                    t->len = 2;
+                    val = v_ptrv(t);
                 }
-                list_push(vm, out, val);
+                List *l = (List *)v_ptr(out.value());
+                l->items[wrote] = val;
+                if (!young)
+                    gc_barrier_chunk(vm, (GCObject *)l, wrote >> 6, val);
+                wrote++;
             }
+            List *l = (List *)v_ptr(out.value());
+            l->size = wrote;
             return out.value();
         }
         Root<List> l(vm, pyl_new_list(vm)); // 迭代源可为生成器/实例：跨 resume 必须挂根
@@ -806,6 +1020,9 @@ static Value prim_type_call(VM &vm, Type *t, uint32_t args_base, int nargs, Hand
                     dict_set(vm, ::pyl::root_arg(vm, d), k, v);
                 }
             } else {
+                // dict(zip(str_keys/all_int_keys, vals)) 快路径：一次预留 + 直写
+                if ((!kw || kw->elive == 0) && dict_fill_zip_fast(vm, a0, d))
+                    return v_ptrv(d);
                 // dict(iterable_of_pairs)：键值对序列构造（含生成器）
                 IterGuard ig(vm, a0);
                 Root<Value> pk2(vm, VAL_NONE), pv2(vm, VAL_NONE);

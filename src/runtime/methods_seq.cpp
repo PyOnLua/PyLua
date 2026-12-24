@@ -106,6 +106,21 @@ static Value m_list_index(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
     }
     Root<Value> pe(vm, VAL_NONE);
     l = methods_as_list(vm, MSELF, "index");     // 索引转换可调 __index__ → 可能搬迁
+    // int48 目标 + 全 int48 区间：直接比较（无 pyl_eq/无重入），遇非 int 元素回退通用循环
+    if (v_is_int(MARG(1))) {
+        const int64_t needle = v_int(MARG(1));
+        int64_t lim = en < (int64_t)l->size ? en : (int64_t)l->size;
+        int64_t i = st;
+        for (; i < lim; i++) {
+            Value e = l->items[i];
+            if (!v_is_int(e))
+                break;
+            if (v_int(e) == needle)
+                return pyl_int(vm, i);
+        }
+        if (i >= lim)
+            pyl_error(vm, EXC_VALUE, "value not in list");
+    }
     for (int64_t i = st; i < en; i++) {          // nogc: 每轮只产出布尔（pyl_eq），本轮不产根
         l = methods_as_list(vm, MSELF, "index"); // pyl_eq 可能搬迁目标列表
         if ((uint32_t)i >= l->size)
@@ -121,6 +136,21 @@ static Value m_list_count(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
     MNEED(1, "count");
     (void)nargs;
     List *l = methods_as_list(vm, MSELF, "count");
+    // int48 目标 + 全 int48 列表：纯 C 计数；遇非 int 元素回退通用循环
+    if (v_is_int(MARG(1))) {
+        const int64_t needle = v_int(MARG(1));
+        uint32_t i = 0;
+        int64_t c = 0;
+        for (; i < l->size; i++) {
+            Value e = l->items[i];
+            if (!v_is_int(e))
+                break;
+            if (v_int(e) == needle)
+                c++;
+        }
+        if (i >= l->size)
+            return pyl_int(vm, c);
+    }
     Root<Value> pe(vm, VAL_NONE);
     int64_t c = 0;
     for (uint32_t i = 0;; i++) {                 // nogc: 每轮只产出布尔（pyl_eq），本轮不产根

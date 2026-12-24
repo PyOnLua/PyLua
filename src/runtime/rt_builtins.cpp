@@ -957,6 +957,73 @@ static Value n_enumerate(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw)
     s.pin(it); // getiter 可跑用户 __iter__——建 NatIter 前先挂根
     return nat_make(vm, 5, 0, VAL_NONE, VAL_NONE, 1, &it, start);
 }
+// list/tuple 同质 int48/double/str 且无 key/default：直接数组扫描（无 getiter/iternext/pyl_cmp/RootScope）。
+static bool minmax_fast_seq(Value src, bool is_max, Value *out) {
+    if (!v_is_ptr(src))
+        return false;
+    const Value *items = nullptr;
+    uint32_t n = 0;
+    if (v_ptr(src)->tt == T_LIST) {
+        List *l = (List *)v_ptr(src);
+        items = l->items;
+        n = l->size;
+    } else if (v_ptr(src)->tt == T_TUPLE) {
+        Tuple *tp = (Tuple *)v_ptr(src);
+        items = tp->items;
+        n = tp->len;
+    } else {
+        return false;
+    }
+    if (n == 0)
+        return false; // 空序列错误/default 语义由通用路径处理
+    int kind = v_is_int(items[0]) ? 1 : (v_is_double(items[0]) ? 2
+                                         : (v_is_ptr(items[0]) && v_ptr(items[0])->tt == T_STR ? 3 : 0));
+    if (!kind)
+        return false;
+    for (uint32_t i = 1; i < n; i++) {
+        if (kind == 1 && !v_is_int(items[i]))
+            return false;
+        if (kind == 2 && !v_is_double(items[i]))
+            return false;
+        if (kind == 3 && !(v_is_ptr(items[i]) && v_ptr(items[i])->tt == T_STR))
+            return false;
+    }
+    uint32_t bi = 0;
+    if (kind == 1) {
+        int64_t best = v_int(items[0]);
+        for (uint32_t i = 1; i < n; i++) {
+            int64_t v = v_int(items[i]);
+            if (is_max ? v > best : v < best) {
+                best = v;
+                bi = i;
+            }
+        }
+    } else if (kind == 2) {
+        double best = v_dbl(items[0]);
+        for (uint32_t i = 1; i < n; i++) {
+            double v = v_dbl(items[i]);
+            if (is_max ? v > best : v < best) {
+                best = v;
+                bi = i;
+            }
+        }
+    } else {
+        Str *best = (Str *)v_ptr(items[0]);
+        for (uint32_t i = 1; i < n; i++) {
+            Str *v = (Str *)v_ptr(items[i]);
+            uint32_t mn = best->len < v->len ? best->len : v->len;
+            int c = mn ? memcmp(v->data, best->data, mn) : 0;
+            bool less = c < 0 || (c == 0 && v->len < best->len);
+            bool greater = c > 0 || (c == 0 && v->len > best->len);
+            if (is_max ? greater : less) {
+                best = v;
+                bi = i;
+            }
+        }
+    }
+    *out = items[bi];
+    return true;
+}
 // min/max 共体：补 key=（按键比较、返回原值）与 default=（仅单可迭代形参——空序列返回之；多参形参给了报 TypeError）。
 static Value minmax_impl(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw, bool is_max) {
     const char *fname = is_max ? "max" : "min";
@@ -994,6 +1061,11 @@ static Value minmax_impl(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw,
         }
     }
     bool has_key = keyf != VAL_NONE;
+    if (nargs == 1 && !has_key && !has_def) {
+        Value fast_out;
+        if (minmax_fast_seq(ARG(0), is_max, &fast_out))
+            return fast_out;
+    }
     RootScope::Slot pin_best = scope.slot(VAL_NONE);  // 当前最优槽：换值不换槽
     RootScope::Slot pin_kbest = scope.slot(VAL_NONE); // 最优的键（无 key 时即 best）
     RootScope::Slot pin_v = scope.slot(VAL_NONE);     // 当前元素槽：跨 pyl_cmp / key 调用重入保活

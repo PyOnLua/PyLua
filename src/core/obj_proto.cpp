@@ -1696,12 +1696,26 @@ static Value slice_container(VM &vm, Value obj, Slice *sl) {
     int64_t lo, hi, st;
     slice_bounds(vm, (int64_t)n, ::pyl::root_arg(vm, sl), &lo, &hi, &st);
     uint32_t scnt = slice_count(lo, hi, st);
-    List *out = pyl_new_list(vm);
-    for (uint32_t k = 0; k < scnt; k++) {
-        int64_t i = lo + (int64_t)((__int128)k * (__int128)st);
-        if (i < 0 || i >= (int64_t)n)
-            break;
-        list_push(vm, out, items[i]);
+    List *out = pyl_new_list_n(vm, scnt);
+    uint32_t wrote = 0;
+    if (scnt) {
+        if (st == 1) {
+            // slice_bounds 已把 lo/hi 钳到 [0,n]；scnt = hi-lo
+            memcpy(out->items, items + lo, (size_t)scnt * sizeof(Value));
+            wrote = scnt;
+        } else {
+            for (uint32_t k = 0; k < scnt; k++) {
+                int64_t i = lo + (int64_t)((__int128)k * (__int128)st);
+                if (i < 0 || i >= (int64_t)n)
+                    break;
+                out->items[wrote++] = items[i];
+            }
+        }
+        out->size = wrote;
+        if (wrote && !gc_is_young_object(vm, (GCObject *)out)) {
+            for (uint32_t k = 0; k < wrote; k++)
+                gc_barrier_chunk(vm, (GCObject *)out, k >> 6, out->items[k]);
+        }
     }
     if (v_is_ptr(obj) && v_ptr(obj)->tt == T_TUPLE)
         return v_ptrv(pyl_new_tuple(vm, out->items, out->size));
@@ -2927,6 +2941,21 @@ bool pyl_contains(VM &vm, Value item, Value container) {
         }
         case T_LIST: {
             List *l = (List *)o;
+            // int48 列表 + int48 目标：无用户 __eq__/无分配，纯 C 比较（命中/全 int 未命中直接收口）；
+            // 遇非 int 元素（bool/float/实例等）立即交回下面的泛型路径，保 Python 相等语义。
+            if (v_is_int(item)) {
+                const int64_t needle = v_int(item);
+                uint32_t i = 0;
+                for (; i < l->size; i++) {
+                    Value e = l->items[i];
+                    if (!v_is_int(e))
+                        break;
+                    if (v_int(e) == needle)
+                        return true;
+                }
+                if (i >= l->size)
+                    return false;
+            }
             // pyl_eq 可跑用户 __eq__（可能 clear 本表并触发 GC）：元素先拷出钉住再比较；
             // 容器本身也可能被搬迁，每轮从根槽重取。
             Root<Value> pc(vm, container), pe(vm, VAL_NONE);
@@ -2942,6 +2971,20 @@ bool pyl_contains(VM &vm, Value item, Value container) {
             return false;
         }
         case T_TUPLE: {
+            Tuple *tp = (Tuple *)o;
+            if (v_is_int(item)) {
+                const int64_t needle = v_int(item);
+                uint32_t i = 0;
+                for (; i < tp->len; i++) {
+                    Value e = tp->items[i];
+                    if (!v_is_int(e))
+                        break;
+                    if (v_int(e) == needle)
+                        return true;
+                }
+                if (i >= tp->len)
+                    return false;
+            }
             Root<Value> pc(vm, container);
             for (uint32_t i = 0;; i++) { // nogc: 同上
                 Tuple *t = (Tuple *)v_ptr(pc.get());
@@ -3281,7 +3324,7 @@ static bool iter_builtin_next(VM &vm, Iter *it, Value *out) {
         }
         return false;
     }
-    case T_DICTVIEW: { // 视图迭代（keys/values/items）；src 即视图对象
+        case T_DICTVIEW: { // 视图迭代（keys/values/items）；src 即视图对象
         DictView *v = (DictView *)v_ptr(it->src);
         Dict *d = v->d;
         if (d->gen != it->gen)
@@ -3295,8 +3338,11 @@ static bool iter_builtin_next(VM &vm, Iter *it, Value *out) {
             } else if (v->kind == 1) {
                 *out = e.v;
             } else {
-                Value kv[2] = {e.k, e.v};
-                *out = v_ptrv(pyl_new_tuple(vm, kv, 2));
+                Tuple *t = pyl_new_tuple_n(vm, 2);
+                t->items[0] = e.k;
+                t->items[1] = e.v;
+                t->len = 2;
+                *out = v_ptrv(t);
             }
             return true;
         }
