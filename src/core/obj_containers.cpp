@@ -190,7 +190,7 @@ Tuple *pyl_new_tuple(VM &vm, const Value *items, uint32_t n) {
     if (n) {
         memcpy(t->items, items, n * sizeof(Value));
         // 元组可能以 OLD 出生（GCS_SWEEP/禁搬窗/超大）：拷贝后补 OLD→幼年屏障（审计-11 C2）
-        if (!gc_is_young_object(vm, (GCObject *)t))
+        if (gc_fill_barrier_needed(vm, (GCObject *)t))
             for (uint32_t i = 0; i < n; i++)
                 gc_barrier(vm, (GCObject *)t, t->items[i]);
     }

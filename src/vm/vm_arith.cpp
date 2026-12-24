@@ -625,7 +625,7 @@ static Value seq_repeat(VM &vm, Value a, int64_t n) {
                 tmp->size += (uint32_t)chunk;
             }
             // 产物可能非 young 出生（PROPAGATE 期/清扫期/禁搬/超大）：批量拷贝后统一补屏障
-            if (!gc_is_young_object(vm, (GCObject *)tmp))
+            if (gc_fill_barrier_needed(vm, (GCObject *)tmp))
                 for (uint32_t i = 0; i < tmp->size; i++)
                     gc_barrier(vm, (GCObject *)tmp, tmp->items[i]);
         }
@@ -646,7 +646,7 @@ static Value seq_repeat(VM &vm, Value a, int64_t n) {
                 memcpy(out->items + sz, out->items, (size_t)chunk * sizeof(Value));
                 sz += chunk;
             }
-            if (!gc_is_young_object(vm, (GCObject *)out))
+            if (gc_fill_barrier_needed(vm, (GCObject *)out))
                 for (uint32_t i = 0; i < out->len; i++)
                     gc_barrier(vm, (GCObject *)out, out->items[i]);
         }
@@ -843,7 +843,7 @@ Value pyl_arith(VM &vm, Op op, Value a, Value b) {
                 if (y->size)
                     memcpy(out->items + x->size, y->items, (size_t)y->size * sizeof(Value));
                 out->size = (uint32_t)tot;
-                if (!gc_is_young_object(vm, (GCObject *)out)) {
+                if (gc_fill_barrier_needed(vm, (GCObject *)out)) {
                     for (uint32_t i = 0; i < out->size; i++)
                         gc_barrier(vm, (GCObject *)out, out->items[i]);
                 }
@@ -864,7 +864,7 @@ Value pyl_arith(VM &vm, Op op, Value a, Value b) {
             if (y->len)
                 memcpy(t->items + x->len, y->items, (size_t)y->len * sizeof(Value));
             // 产物可能非 young 出生（PROPAGATE 期/清扫期/禁搬/超大）：批量拷贝后补屏障
-            if (!gc_is_young_object(vm, (GCObject *)t))
+            if (gc_fill_barrier_needed(vm, (GCObject *)t))
                 for (uint32_t i = 0; i < t->len; i++)
                     gc_barrier(vm, (GCObject *)t, t->items[i]);
             return v_ptrv(t);

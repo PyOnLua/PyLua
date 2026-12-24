@@ -1035,7 +1035,7 @@ static Value create_class_impl(VM &vm, uint32_t args_base, int nargs, Handle<Dic
         t->mro[t->nmro++] = merged[i];
     }
     // 清扫窗口内 Type 为 OLD：mro 内的幼年非搬 Type 须入记忆集（审计-11 C2）
-    if (!gc_is_young_object(vm, (GCObject *)t))
+    if (gc_fill_barrier_needed(vm, (GCObject *)t))
         for (uint32_t i = 0; i < t->nmro; i++)
             gc_barrier(vm, (GCObject *)t, v_ptrv(t->mro[i]));
     if (merged)
@@ -1049,7 +1049,7 @@ static Value create_class_impl(VM &vm, uint32_t args_base, int nargs, Handle<Dic
         t->bases[0] = vm.object_type;
     t->nbases = nb;
     // 同 mro：OLD Type 的直接基类数组（__bases__）持幼年 Type 时须登记
-    if (!gc_is_young_object(vm, (GCObject *)t))
+    if (gc_fill_barrier_needed(vm, (GCObject *)t))
         for (uint32_t i = 0; i < t->nbases; i++)
             gc_barrier(vm, (GCObject *)t, v_ptrv(t->bases[i]));
     // 类型标志轮：异常族的用户子类带 BASE_EXC_SUBCLASS 位。

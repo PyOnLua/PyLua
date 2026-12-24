@@ -1006,6 +1006,109 @@ def load_src_files():
     return src_files
 
 
+# R26（2026-12-24 容器快路径 crash 轮）：禁止用裸 gc_is_young_object 判断跳过写屏障。
+# crash 根因：已发布的年轻容器在增量 major 标记期也可能已标黑；`if (!gc_is_young_object(...))
+# { gc_barrier... }` 会跳过对白色子对象的标脏，造成漏标/提前回收。新建未发布产物如需省屏障，
+# 统一走 pyl.h 的 gc_fill_barrier_needed(vm, o)（非 young 或 major_marking 都返回 true），
+# 或在条件里显式带 major_marking()/gc_fill_barrier_needed；缓存变量 young=... 的 if (!young)
+# 守卫同样检查（同函数别名）。
+R26_BARRIER = re.compile(r"\bgc_barrier(?:_chunk|_holder)?\s*\(")
+R26_YOUNG = re.compile(r"\bgc_is_young_object\s*\(")
+R26_SAFE = re.compile(r"\b(?:major_marking|gc_fill_barrier_needed)\b")
+R26_ALIAS = re.compile(r"\b([A-Za-z_]\w*)\s*=\s*!?\s*gc_is_young_object\s*\(")
+
+
+def _strip_comments_keep_lines(text: str) -> str:
+    def repl(m):
+        return "".join("\n" if ch == "\n" else " " for ch in m.group(0))
+    text = re.sub(r"/\*.*?\*/", repl, text, flags=re.S)
+    return "\n".join(ln.split("//")[0] for ln in text.splitlines())
+
+
+def _r26_stmt(code: str, i: int):
+    n = len(code)
+    while i < n and code[i].isspace():
+        i += 1
+    if i < n and code[i] == "{":
+        j, depth = i, 0
+        while j < n:
+            if code[j] == "{":
+                depth += 1
+            elif code[j] == "}":
+                depth -= 1
+                if depth == 0:
+                    return code[i:j + 1], j + 1
+            j += 1
+        return code[i:], n
+    j, depth = i, 0
+    while j < n:
+        ch = code[j]
+        if ch in "([{":
+            depth += 1
+        elif ch in ")]}":
+            if depth == 0:
+                break
+            depth -= 1
+        elif ch == ";" and depth == 0:
+            return code[i:j + 1], j + 1
+        j += 1
+    return code[i:j], j
+
+
+def young_barrier_hits(path_name: str, text: str):
+    """R26 判定主体：返回 [(函数名, 函数体行号, 守卫原因)]。"""
+    hits = []
+    code_all = _strip_comments_keep_lines(text)
+    for header, body in split_functions(code_all):
+        fn = fn_name_of(header) or "?"
+        aliases = set(R26_ALIAS.findall(body))
+        for m in re.finditer(r"\bif\s*\(", body):
+            op = body.find("(", m.start())
+            j, depth = op, 0
+            close = -1
+            while j < len(body):
+                if body[j] == "(":
+                    depth += 1
+                elif body[j] == ")":
+                    depth -= 1
+                    if depth == 0:
+                        close = j
+                        break
+                j += 1
+            if close < 0:
+                continue
+            cond = body[op + 1:close]
+            then_body, after = _r26_stmt(body, close + 1)
+            else_body = ""
+            k = after
+            while k < len(body) and body[k].isspace():
+                k += 1
+            if re.match(r"else\b", body[k:]):
+                else_body, _ = _r26_stmt(body, k + 4)
+            if R26_SAFE.search(cond):
+                continue
+            uses_young = bool(R26_YOUNG.search(cond))
+            uses_alias = any(re.search(rf"\b{re.escape(a)}\b", cond) for a in aliases)
+            if not (uses_young or uses_alias):
+                continue
+            if R26_BARRIER.search(then_body) or R26_BARRIER.search(else_body):
+                ln = body.count("\n", 0, m.start()) + 1
+                why = "gc_is_young_object" if uses_young else "young 缓存变量"
+                hits.append((fn, ln, why))
+    return hits
+
+
+def check_young_barrier_skip(files_text):
+    fails = []
+    for path, text in files_text:
+        fname = Path(path).name
+        for fn, ln, why in young_barrier_hits(path, text):
+            fails.append(
+                f"[R26 屏障跳过门禁] {fname} {fn}(): 条件用 {why} 跳过 gc_barrier"
+                f"（函数体 L+{ln}）；须改用 gc_fill_barrier_needed 或条件含 major_marking()")
+    return fails
+
+
 def main():
     h_text = strip_comments(PYL_H.read_text(encoding="utf-8"))
     gc_text = GC_CPP.read_text(encoding="utf-8")
@@ -1073,6 +1176,8 @@ def main():
     r23 = check_native_nargs()
     # R25 T_STR 分配门禁（2026-12-22 Str 码点长度槽）：分配点集中在 string.cpp + CONCAT 链
     r25 = check_str_alloc_gate(src_files)
+    # R26 屏障跳过门禁（2026-12-24 容器快路径 crash）：禁止裸 gc_is_young_object 跳过 gc_barrier
+    r26 = check_young_barrier_skip(src_files)
     # R13（notneedpin 标记一致性）已退役（2026-11-27，用户裁定）：`// notneedpin` 标记连同
     # 分类器的标记校验、动态审计一并移除；规则编号不前移，R14 起保持原号
     try:
@@ -1098,7 +1203,7 @@ def main():
           f"R13 已退役；R14 命中 {len(r14)}{'' if R14_ENABLED else '（未启用）'}；R15 命中 {len(r15)}；"
           f"R16 命中 {len(r16)}；R17 命中 {len(r17)}；R18 命中 {len(r18)}；R19 已退役；"
           f"R20 已退役；R21 命中 {len(r21)}；R22 命中 {len(r22)}；R23 命中 {len(r23)}；"
-          f"R24 命中 {len(r24)}；R25 命中 {len(r25)}")
+          f"R24 命中 {len(r24)}；R25 命中 {len(r25)}；R26 命中 {len(r26)}")
     fails.extend(r5r6)
     fails.extend(r7)
     fails.extend(r8)
@@ -1116,6 +1221,7 @@ def main():
     fails.extend(r23)
     fails.extend(r24)
     fails.extend(r25)
+    fails.extend(r26)
 
     if fails:
         print("\n==== 未覆盖（需处置：补保护 / 豁免写理由）====")

@@ -670,7 +670,7 @@ static Value m_list_copy(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
         memcpy(out->items, l->items, (size_t)l->size * sizeof(Value));
     out->size = l->size;
     // 产物可能非 young 出生（GCS_SWEEP/禁搬窗）：批量拷贝后补 OLD→幼年屏障（审计-11 C2）
-    if (!gc_is_young_object(vm, (GCObject *)out))
+    if (gc_fill_barrier_needed(vm, (GCObject *)out))
         for (uint32_t i = 0; i < out->size; i++)
             gc_barrier(vm, (GCObject *)out, out->items[i]);
     return v_ptrv(out);

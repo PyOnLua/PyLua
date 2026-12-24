@@ -490,7 +490,7 @@ static Value nat_make(VM &vm, uint8_t kind, uint8_t strict, Value fn, Value sent
     for (int32_t i = 0; i < n; i++)
         p[i] = its[i];
     // NatIter 可能以 OLD 出生（GCS_SWEEP/禁搬窗）：fn/sentinel/extra/its 可为幼年引用（审计-11 C2）
-    if (!gc_is_young_object(vm, (GCObject *)it)) {
+    if (gc_fill_barrier_needed(vm, (GCObject *)it)) {
         gc_barrier(vm, (GCObject *)it, it->fn);
         gc_barrier(vm, (GCObject *)it, it->sentinel);
         gc_barrier(vm, (GCObject *)it, it->extra);

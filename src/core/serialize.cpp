@@ -1047,7 +1047,7 @@ struct SerDec {
             for (uint32_t k = 0; k < cnt; k++)
                 t->items[k] = dec(classes);
             t->len = cnt;
-            if (cnt && !gc_is_young_object(vm, (GCObject *)t))
+            if (cnt && gc_fill_barrier_needed(vm, (GCObject *)t))
                 for (uint32_t k = 0; k < cnt; k++)
                     gc_barrier(vm, (GCObject *)t, t->items[k]);
             r = v_ptrv(t);

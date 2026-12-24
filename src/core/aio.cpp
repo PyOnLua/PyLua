@@ -1552,7 +1552,7 @@ void pyl_aio_poll_take(VM &vm, int timeout_ms, Handle<List> hout) {
         tup->items[1] = scope.get(sst);
         tup->items[2] = scope.get(spv);
         tup->len = 3;
-        if (!gc_is_young_object(vm, (GCObject *)tup))
+        if (gc_fill_barrier_needed(vm, (GCObject *)tup))
             for (int i = 0; i < 3; i++)
                 gc_barrier(vm, (GCObject *)tup, tup->items[i]);
         RootScope::Slot stup = scope.slot(v_ptrv(tup));
