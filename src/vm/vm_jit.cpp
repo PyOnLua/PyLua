@@ -486,24 +486,22 @@ struct X64 {
 };
 
 bool jit_enabled() {
-    static int v = -1;
-    if (v < 0) {
+    static const bool v = []() {
         const char *e = getenv("PYLUA_JIT");
-#ifdef PYLUA_APICHECK
-        v = (e && e[0] == '1') ? 1 : 0;
+#if defined(PYLUA_APICHECK) || defined(PYLUA_DEBUG)
+        return (e && e[0] == '1');
 #else
-        v = (e && e[0] == '0') ? 0 : 1;
+        return !(e && e[0] == '0');
 #endif
-    }
-    return v != 0;
+    }();
+    return v;
 }
 bool jit_debug() {
-    static int v = -1;
-    if (v < 0) {
+    static const bool v = []() {
         const char *e = getenv("PYLUA_JIT_DEBUG");
-        v = (e && e[0] == '1') ? 1 : 0;
-    }
-    return v != 0;
+        return (e && e[0] == '1');
+    }();
+    return v;
 }
 
 uint8_t *alloc_exec_rw(size_t sz) {
@@ -613,6 +611,7 @@ uint8_t *arena_publish(const uint8_t *src, size_t sz, JitSlab **out_slab) {
     if (s && s->live.load(std::memory_order_acquire) == 1 && s->used > 0) {
         s->used = 0;
     }
+    bool is_new_slab = false;
     if (!s || s->used + aligned > s->cap) {
         if (s) {
             arena_release(s);
@@ -633,14 +632,19 @@ uint8_t *arena_publish(const uint8_t *src, size_t sz, JitSlab **out_slab) {
         s->used = 0;
         s->live.store(1, std::memory_order_relaxed);
         tl_jit_slab.cur = s;
-    } else {
-        if (!set_exec_rw(s->base, s->cap))
+        is_new_slab = true;
+    }
+    size_t rx_off = 0, rx_len = s->cap;
+    if (!is_new_slab) {
+        rx_off = s->used & ~size_t(4095);
+        rx_len = ((s->used + aligned + 4095) & ~size_t(4095)) - rx_off;
+        if (!set_exec_rw(s->base + rx_off, rx_len))
             return nullptr;
     }
     uint8_t *dst = s->base + s->used;
     memcpy(dst, src, sz);
-    if (!finalize_exec_rx(s->base, s->cap)) {
-        (void)finalize_exec_rx(s->base, s->cap);
+    if (!finalize_exec_rx(s->base + rx_off, rx_len)) {
+        (void)finalize_exec_rx(s->base + rx_off, rx_len);
         arena_release(s);
         tl_jit_slab.cur = nullptr;
         return nullptr;
@@ -2399,7 +2403,7 @@ struct JitCompiler {
                 break;
             }
             case OP_CONCAT: {
-                ok = i_k(inst) && i_b(inst) <= i_c(inst) && i_c(inst) < 256;
+                ok = i_k(inst) && i_b(inst) <= i_c(inst);
                 break;
             }
             case OP_GETGLOBAL: {
@@ -2534,7 +2538,7 @@ struct JitCompiler {
             Op op = (Op)i_op(inst);
             int A = i_a(inst), Bv = i_b(inst), C = i_c(inst);
             if (op == OP_FORLOOP_II) {
-                if (reg_dbl[A] || reg_dbl[A + 1] || reg_dbl[A + 2] || reg_dbl[Bv])
+                if (A + 2 >= 256 || reg_dbl[A] || reg_dbl[A + 1] || reg_dbl[A + 2] || reg_dbl[Bv])
                     return nullptr;
             } else if (op == OP_ADDI || op == OP_SUBI || op == OP_MULI || op == OP_IADDI || op == OP_ISUBI ||
                        op == OP_IMULI) {

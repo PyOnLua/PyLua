@@ -66,7 +66,7 @@ pil_want() {  # $1 = 目标 .pil 路径；0 = 需要（重新）生成，1 = 已
   fi
   return 0
 }
-OPT="-O2"; [ "$MODE" = "debug" ] && OPT="-O0 -g"
+OPT="-O2"; [ "$MODE" = "debug" ] && OPT="-O0 -g -DPYLUA_DEBUG"
 # apicheck 档（Lua -DLUA_USE_APICHECK 同型）：栈协议/GC 不变式断言族全开
 if [ "$MODE" = "apicheck" ]; then OPT="-O1 -g -DPYLUA_APICHECK"; fi
 if [ "$MODE" = "trace" ]; then OPT="-O1 -g -DPYLUA_APICHECK -DPYL_VM_TRACE"; fi  # 法证临时档（勿提交）
