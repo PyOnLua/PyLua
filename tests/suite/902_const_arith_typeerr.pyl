@@ -1,0 +1,98 @@
+# 902_const_arith_typeerr — 常量右操作数算术变体的同帧 TypeError 快路径回归
+# 覆盖 ADDK/SUBK/DIVK/IDIVK/BANDK/BORK/BXORK/SHLK/SHRK 及普通二元指令的 num/str 混合错误；
+# 校验消息、本地与跨帧 handler、合法 str 乘法/格式化不受影响。
+
+def catch(fn):
+    try:
+        fn()
+        return 'NO-ERROR'
+    except TypeError as e:
+        return '%s|%s' % (type(e).__name__, str(e))
+
+
+def const_rhs():
+    v = 7
+    rows = [
+        catch(lambda: v + 'a'),
+        catch(lambda: v - 'a'),
+        catch(lambda: v / 'a'),
+        catch(lambda: v // 'a'),
+        catch(lambda: v & 'a'),
+        catch(lambda: v | 'a'),
+        catch(lambda: v ^ 'a'),
+        catch(lambda: v << 'a'),
+        catch(lambda: v >> 'a'),
+        catch(lambda: 'a' - v),
+        catch(lambda: 'a' / v),
+        catch(lambda: 'a' & v),
+        catch(lambda: 'a' << v),
+    ]
+    for r in rows:
+        print(r)
+
+
+def same_frame():
+    out = []
+    try:
+        x = 1 + 'a'
+    except TypeError as e:
+        out.append(('addk', str(e)))
+    try:
+        x = 1 - 'a'
+    except TypeError as e:
+        out.append(('subk', str(e)))
+    try:
+        x = 1 / 'a'
+    except TypeError as e:
+        out.append(('divk', str(e)))
+    try:
+        x = 1 // 'a'
+    except TypeError as e:
+        out.append(('idivk', str(e)))
+    try:
+        x = 1 & 'a'
+    except TypeError as e:
+        out.append(('bandk', str(e)))
+    try:
+        x = 1 | 'a'
+    except TypeError as e:
+        out.append(('bork', str(e)))
+    try:
+        x = 1 ^ 'a'
+    except TypeError as e:
+        out.append(('bxork', str(e)))
+    try:
+        x = 1 << 'a'
+    except TypeError as e:
+        out.append(('shlk', str(e)))
+    try:
+        x = 1 >> 'a'
+    except TypeError as e:
+        out.append(('shrk', str(e)))
+    return out
+
+
+def inner_const_err():
+    return 1 + 'a'
+
+
+def cross_frame():
+    try:
+        return inner_const_err()
+    except TypeError as e:
+        return str(e)
+
+
+const_rhs()
+for row in same_frame():
+    print(row)
+print('cross', cross_frame())
+
+# 合法 str 运算与格式：不能被快路径误拦
+s = 'a'
+assert 2 * s == 'aa' and s * 2 == 'aa'
+assert 2 * 'ab' == 'abab' and 'ab' * 2 == 'abab'
+assert '%d' % 1 == '1'
+assert 'x=%d' % 3 == 'x=3'
+assert ('a' + s) == 'aa'
+print('valid-ok')

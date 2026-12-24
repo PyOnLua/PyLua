@@ -1869,6 +1869,21 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
         VM_RAISE_IN_VM((kind), _rbuf);                                                                                 \
     } while (0)
 
+// 数字与 str 混做不支持的二元运算：有同帧 try 时本地落点（免 C++ PylThrown 跨帧展开）。
+// 条件由调用方给出（如 MUL 的数字×str 合法、MOD 的 str%x 合法，不能套用同一判据）；使用处必须有 bv/cv。
+#define VM_LOCAL_BIN_NUM_STR_ERR(opstr, cond)                                                                          \
+    do {                                                                                                               \
+        if (__builtin_expect((cond), 0)) {                                                                             \
+            uint32_t _bfault = (uint32_t)(pc - 1 - proto->code);                                                       \
+            if (vm_local_raise_fmt(vm, entry_co, roots_n0, addr_root_n0, mon_cb0, EXC_TYPE, _bfault, ci, base, proto,  \
+                                   pc, "unsupported operand type(s) for " opstr ": '%s' and '%s'",                      \
+                                   pyl_type_name(vm, bv), pyl_type_name(vm, cv))) {                                    \
+                ext = 0;                                                                                               \
+                VM_BREAK();                                                                                            \
+            }                                                                                                          \
+        }                                                                                                              \
+    } while (0)
+
     for (;;) { // 外层重入环：异常展开后回到循环头部重新进入内层 dispatch
         try {
             if (inject_pending) {
@@ -4339,6 +4354,12 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                         DISPATCH_NEXT();
                     }
                     SAVE_PC();
+                    if (!i_k(inst) && __builtin_expect(vm.mon_any == 0, 1))
+                        VM_LOCAL_BIN_NUM_STR_ERR("-",
+                                                 ((v_is_int(bv) || v_is_double(bv)) &&
+                                                  (v_is_ptr(cv) && v_ptr(cv)->tt == T_STR)) ||
+                                                     ((v_is_int(cv) || v_is_double(cv)) &&
+                                                      (v_is_ptr(bv) && v_ptr(bv)->tt == T_STR)));
                     if (i_k(inst))
                         pyl_arith_inplace(vm, OP_SUB, bv, cv, _a);
                     else
@@ -4387,6 +4408,12 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                     if (v_is_int(bv) && v_is_int(cv) && v_int(cv) == 0)
                         VM_RAISE_IN_VM(EXC_ZERODIV, "division by zero");
                     SAVE_PC();
+                    if (!i_k(inst) && __builtin_expect(vm.mon_any == 0, 1))
+                        VM_LOCAL_BIN_NUM_STR_ERR("/",
+                                                 ((v_is_int(bv) || v_is_double(bv)) &&
+                                                  (v_is_ptr(cv) && v_ptr(cv)->tt == T_STR)) ||
+                                                     ((v_is_int(cv) || v_is_double(cv)) &&
+                                                      (v_is_ptr(bv) && v_ptr(bv)->tt == T_STR)));
                     if (i_k(inst))
                         pyl_arith_inplace(vm, OP_DIV, bv, cv, _a);
                     else
@@ -4417,6 +4444,12 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                     if (v_is_int(bv) && v_is_int(cv) && v_int(cv) == 0)
                         VM_RAISE_IN_VM(EXC_ZERODIV, "integer division or modulo by zero");
                     SAVE_PC();
+                    if (!i_k(inst) && __builtin_expect(vm.mon_any == 0, 1))
+                        VM_LOCAL_BIN_NUM_STR_ERR("//",
+                                                 ((v_is_int(bv) || v_is_double(bv)) &&
+                                                  (v_is_ptr(cv) && v_ptr(cv)->tt == T_STR)) ||
+                                                     ((v_is_int(cv) || v_is_double(cv)) &&
+                                                      (v_is_ptr(bv) && v_ptr(bv)->tt == T_STR)));
                     if (i_k(inst))
                         pyl_arith_inplace(vm, OP_IDIV, bv, cv, _a);
                     else
@@ -4484,6 +4517,12 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                         DISPATCH_NEXT();
                     }
                     SAVE_PC();
+                    if (!i_k(inst) && __builtin_expect(vm.mon_any == 0, 1))
+                        VM_LOCAL_BIN_NUM_STR_ERR("&",
+                                                 ((v_is_int(bv) || v_is_double(bv)) &&
+                                                  (v_is_ptr(cv) && v_ptr(cv)->tt == T_STR)) ||
+                                                     ((v_is_int(cv) || v_is_double(cv)) &&
+                                                      (v_is_ptr(bv) && v_ptr(bv)->tt == T_STR)));
                     if (i_k(inst))
                         pyl_arith_inplace(vm, OP_BAND, bv, cv, _a);
                     else
@@ -4498,6 +4537,12 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                         DISPATCH_NEXT();
                     }
                     SAVE_PC();
+                    if (!i_k(inst) && __builtin_expect(vm.mon_any == 0, 1))
+                        VM_LOCAL_BIN_NUM_STR_ERR("|",
+                                                 ((v_is_int(bv) || v_is_double(bv)) &&
+                                                  (v_is_ptr(cv) && v_ptr(cv)->tt == T_STR)) ||
+                                                     ((v_is_int(cv) || v_is_double(cv)) &&
+                                                      (v_is_ptr(bv) && v_ptr(bv)->tt == T_STR)));
                     if (i_k(inst))
                         pyl_arith_inplace(vm, OP_BOR, bv, cv, _a);
                     else
@@ -4512,6 +4557,12 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                         DISPATCH_NEXT();
                     }
                     SAVE_PC();
+                    if (!i_k(inst) && __builtin_expect(vm.mon_any == 0, 1))
+                        VM_LOCAL_BIN_NUM_STR_ERR("^",
+                                                 ((v_is_int(bv) || v_is_double(bv)) &&
+                                                  (v_is_ptr(cv) && v_ptr(cv)->tt == T_STR)) ||
+                                                     ((v_is_int(cv) || v_is_double(cv)) &&
+                                                      (v_is_ptr(bv) && v_ptr(bv)->tt == T_STR)));
                     if (i_k(inst))
                         pyl_arith_inplace(vm, OP_BXOR, bv, cv, _a);
                     else
@@ -4532,6 +4583,12 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                         }
                     }
                     SAVE_PC();
+                    if (!i_k(inst) && __builtin_expect(vm.mon_any == 0, 1))
+                        VM_LOCAL_BIN_NUM_STR_ERR("<<",
+                                                 ((v_is_int(bv) || v_is_double(bv)) &&
+                                                  (v_is_ptr(cv) && v_ptr(cv)->tt == T_STR)) ||
+                                                     ((v_is_int(cv) || v_is_double(cv)) &&
+                                                      (v_is_ptr(bv) && v_ptr(bv)->tt == T_STR)));
                     if (i_k(inst))
                         pyl_arith_inplace(vm, OP_SHL, bv, cv, _a);
                     else
@@ -4547,6 +4604,12 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                         DISPATCH_NEXT();
                     }
                     SAVE_PC();
+                    if (!i_k(inst) && __builtin_expect(vm.mon_any == 0, 1))
+                        VM_LOCAL_BIN_NUM_STR_ERR(">>",
+                                                 ((v_is_int(bv) || v_is_double(bv)) &&
+                                                  (v_is_ptr(cv) && v_ptr(cv)->tt == T_STR)) ||
+                                                     ((v_is_int(cv) || v_is_double(cv)) &&
+                                                      (v_is_ptr(bv) && v_ptr(bv)->tt == T_STR)));
                     if (i_k(inst))
                         pyl_arith_inplace(vm, OP_SHR, bv, cv, _a);
                     else
@@ -4567,6 +4630,12 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                         DISPATCH_NEXT();
                     }
                     SAVE_PC();
+                    if (__builtin_expect(vm.mon_any == 0, 1))
+                        VM_LOCAL_BIN_NUM_STR_ERR("+",
+                                                 ((v_is_int(bv) || v_is_double(bv)) &&
+                                                  (v_is_ptr(cv) && v_ptr(cv)->tt == T_STR)) ||
+                                                     ((v_is_int(cv) || v_is_double(cv)) &&
+                                                      (v_is_ptr(bv) && v_ptr(bv)->tt == T_STR)));
                     pyl_arith(vm, OP_ADD, bv, cv, _a);
                     VM_BREAK();
                 }
@@ -4583,6 +4652,12 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                         DISPATCH_NEXT();
                     }
                     SAVE_PC();
+                    if (__builtin_expect(vm.mon_any == 0, 1))
+                        VM_LOCAL_BIN_NUM_STR_ERR("-",
+                                                 ((v_is_int(bv) || v_is_double(bv)) &&
+                                                  (v_is_ptr(cv) && v_ptr(cv)->tt == T_STR)) ||
+                                                     ((v_is_int(cv) || v_is_double(cv)) &&
+                                                      (v_is_ptr(bv) && v_ptr(bv)->tt == T_STR)));
                     pyl_arith(vm, OP_SUB, bv, cv, _a);
                     VM_BREAK();
                 }
@@ -4619,6 +4694,12 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                     if (v_is_int(bv) && v_is_int(cv) && v_int(cv) == 0)
                         VM_RAISE_IN_VM(EXC_ZERODIV, "division by zero");
                     SAVE_PC();
+                    if (__builtin_expect(vm.mon_any == 0, 1))
+                        VM_LOCAL_BIN_NUM_STR_ERR("/",
+                                                 ((v_is_int(bv) || v_is_double(bv)) &&
+                                                  (v_is_ptr(cv) && v_ptr(cv)->tt == T_STR)) ||
+                                                     ((v_is_int(cv) || v_is_double(cv)) &&
+                                                      (v_is_ptr(bv) && v_ptr(bv)->tt == T_STR)));
                     pyl_arith(vm, OP_DIV, bv, cv, _a);
                     VM_BREAK();
                 }
@@ -4639,6 +4720,12 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                     if (v_is_int(bv) && v_is_int(cv) && v_int(cv) == 0)
                         VM_RAISE_IN_VM(EXC_ZERODIV, "integer division or modulo by zero");
                     SAVE_PC();
+                    if (__builtin_expect(vm.mon_any == 0, 1))
+                        VM_LOCAL_BIN_NUM_STR_ERR("//",
+                                                 ((v_is_int(bv) || v_is_double(bv)) &&
+                                                  (v_is_ptr(cv) && v_ptr(cv)->tt == T_STR)) ||
+                                                     ((v_is_int(cv) || v_is_double(cv)) &&
+                                                      (v_is_ptr(bv) && v_ptr(bv)->tt == T_STR)));
                     pyl_arith(vm, OP_IDIV, bv, cv, _a);
                     VM_BREAK();
                 }
@@ -4669,6 +4756,12 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                         DISPATCH_NEXT();
                     }
                     SAVE_PC();
+                    if (__builtin_expect(vm.mon_any == 0, 1))
+                        VM_LOCAL_BIN_NUM_STR_ERR("&",
+                                                 ((v_is_int(bv) || v_is_double(bv)) &&
+                                                  (v_is_ptr(cv) && v_ptr(cv)->tt == T_STR)) ||
+                                                     ((v_is_int(cv) || v_is_double(cv)) &&
+                                                      (v_is_ptr(bv) && v_ptr(bv)->tt == T_STR)));
                     pyl_arith(vm, OP_BAND, bv, cv, _a);
                     VM_BREAK();
                 }
@@ -4681,6 +4774,12 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                         DISPATCH_NEXT();
                     }
                     SAVE_PC();
+                    if (__builtin_expect(vm.mon_any == 0, 1))
+                        VM_LOCAL_BIN_NUM_STR_ERR("|",
+                                                 ((v_is_int(bv) || v_is_double(bv)) &&
+                                                  (v_is_ptr(cv) && v_ptr(cv)->tt == T_STR)) ||
+                                                     ((v_is_int(cv) || v_is_double(cv)) &&
+                                                      (v_is_ptr(bv) && v_ptr(bv)->tt == T_STR)));
                     pyl_arith(vm, OP_BOR, bv, cv, _a);
                     VM_BREAK();
                 }
@@ -4693,6 +4792,12 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                         DISPATCH_NEXT();
                     }
                     SAVE_PC();
+                    if (__builtin_expect(vm.mon_any == 0, 1))
+                        VM_LOCAL_BIN_NUM_STR_ERR("^",
+                                                 ((v_is_int(bv) || v_is_double(bv)) &&
+                                                  (v_is_ptr(cv) && v_ptr(cv)->tt == T_STR)) ||
+                                                     ((v_is_int(cv) || v_is_double(cv)) &&
+                                                      (v_is_ptr(bv) && v_ptr(bv)->tt == T_STR)));
                     pyl_arith(vm, OP_BXOR, bv, cv, _a);
                     VM_BREAK();
                 }
@@ -4711,6 +4816,12 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                         }
                     }
                     SAVE_PC();
+                    if (__builtin_expect(vm.mon_any == 0, 1))
+                        VM_LOCAL_BIN_NUM_STR_ERR("<<",
+                                                 ((v_is_int(bv) || v_is_double(bv)) &&
+                                                  (v_is_ptr(cv) && v_ptr(cv)->tt == T_STR)) ||
+                                                     ((v_is_int(cv) || v_is_double(cv)) &&
+                                                      (v_is_ptr(bv) && v_ptr(bv)->tt == T_STR)));
                     pyl_arith(vm, OP_SHL, bv, cv, _a);
                     VM_BREAK();
                 }
@@ -4724,6 +4835,12 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                         DISPATCH_NEXT();
                     }
                     SAVE_PC();
+                    if (__builtin_expect(vm.mon_any == 0, 1))
+                        VM_LOCAL_BIN_NUM_STR_ERR(">>",
+                                                 ((v_is_int(bv) || v_is_double(bv)) &&
+                                                  (v_is_ptr(cv) && v_ptr(cv)->tt == T_STR)) ||
+                                                     ((v_is_int(cv) || v_is_double(cv)) &&
+                                                      (v_is_ptr(bv) && v_ptr(bv)->tt == T_STR)));
                     pyl_arith(vm, OP_SHR, bv, cv, _a);
                     VM_BREAK();
                 }

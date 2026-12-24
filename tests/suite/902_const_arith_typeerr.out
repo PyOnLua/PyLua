@@ -1,0 +1,24 @@
+TypeError|unsupported operand type(s) for +: 'int' and 'str'
+TypeError|unsupported operand type(s) for -: 'int' and 'str'
+TypeError|unsupported operand type(s) for /: 'int' and 'str'
+TypeError|unsupported operand type(s) for //: 'int' and 'str'
+TypeError|unsupported operand type(s) for &: 'int' and 'str'
+TypeError|unsupported operand type(s) for |: 'int' and 'str'
+TypeError|unsupported operand type(s) for ^: 'int' and 'str'
+TypeError|unsupported operand type(s) for <<: 'int' and 'str'
+TypeError|unsupported operand type(s) for >>: 'int' and 'str'
+TypeError|unsupported operand type(s) for -: 'str' and 'int'
+TypeError|unsupported operand type(s) for /: 'str' and 'int'
+TypeError|unsupported operand type(s) for &: 'str' and 'int'
+TypeError|unsupported operand type(s) for <<: 'str' and 'int'
+('addk', "unsupported operand type(s) for +: 'int' and 'str'")
+('subk', "unsupported operand type(s) for -: 'int' and 'str'")
+('divk', "unsupported operand type(s) for /: 'int' and 'str'")
+('idivk', "unsupported operand type(s) for //: 'int' and 'str'")
+('bandk', "unsupported operand type(s) for &: 'int' and 'str'")
+('bork', "unsupported operand type(s) for |: 'int' and 'str'")
+('bxork', "unsupported operand type(s) for ^: 'int' and 'str'")
+('shlk', "unsupported operand type(s) for <<: 'int' and 'str'")
+('shrk', "unsupported operand type(s) for >>: 'int' and 'str'")
+cross unsupported operand type(s) for +: 'int' and 'str'
+valid-ok
