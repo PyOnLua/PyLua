@@ -68,7 +68,7 @@ static void bind_args_impl(VM &vm, uint32_t func_idx, Function *fn, uint32_t nar
         if (extra) {
             memcpy(t->items, co->vs.slots + func_idx + 1 + params, extra * sizeof(Value));
             // 超大 vararg 元组（>16KiB）或 GCS_SWEEP/禁搬窗出生即 OLD：需补 OLD→幼年屏障
-            if (!gc_is_young_object(vm, (GCObject *)t))
+            if (gc_fill_barrier_needed(vm, (GCObject *)t))
                 for (uint32_t i = 0; i < extra; i++)
                     gc_barrier(vm, (GCObject *)t, t->items[i]);
         }
@@ -591,7 +591,8 @@ static bool list_fill_nat_fast(VM &vm, Value src, Value *out) {
         if (pos < 0 || pos > (int64_t)n)
             return false;
         uint64_t rem = (uint64_t)((int64_t)n - pos);
-        if (rem > 0x7FFFFFFFu || !i_fits48(ni->aux) || rem > (uint64_t)(INT64_MAX - ni->aux))
+        if (rem > 0x7FFFFFFFu || !i_fits48(ni->aux) ||
+            (rem > 0 && (rem - 1 > (uint64_t)(INT64_MAX - ni->aux) || !i_fits48(ni->aux + (int64_t)(rem - 1)))))
             return false;
         List *nl = pyl_new_list_n(vm, (uint32_t)rem);
         Root<List> pl(vm, nl);
@@ -605,7 +606,7 @@ static bool list_fill_nat_fast(VM &vm, Value src, Value *out) {
             t->items[0] = v_int48(idx++);
             t->items[1] = items[pos + (int64_t)k];
             t->len = 2;
-            if (!gc_is_young_object(vm, (GCObject *)t)) {
+            if (gc_fill_barrier_needed(vm, (GCObject *)t)) {
                 gc_barrier_chunk(vm, (GCObject *)t, 0, t->items[0]);
                 gc_barrier_chunk(vm, (GCObject *)t, 0, t->items[1]);
             }
@@ -681,13 +682,19 @@ static bool list_fill_nat_fast(VM &vm, Value src, Value *out) {
                 t->items[j] = items[uppos[u]++];
             }
             t->len = (uint32_t)n;
-            if (!gc_is_young_object(vm, (GCObject *)t)) {
+            if (gc_fill_barrier_needed(vm, (GCObject *)t)) {
                 for (int32_t j = 0; j < n; j++)
                     gc_barrier_chunk(vm, (GCObject *)t, 0, t->items[j]);
             }
             List *l = (List *)v_ptr(pl.value());
             l->items[k] = v_ptrv(t);
             gc_barrier_chunk(vm, (GCObject *)l, (uint32_t)k >> 6, l->items[k]);
+        }
+        for (int32_t j = 0; j < n; j++) {
+            uint32_t u = (uint32_t)mapj[j];
+            if (uppos[u] >= uplen[u])
+                break;
+            uppos[u]++;
         }
         ni = (NatIter *)v_ptr(ps.get());
         for (uint32_t u = 0; u < ucnt; u++) {
@@ -739,8 +746,28 @@ static bool dict_fill_zip_fast(VM &vm, Value zipv, Handle<Dict> d) {
             return false;
         kind = kk;
     }
-    if (!kind)
+    auto advance_zip_iters = [&]() {
+        ni = (NatIter *)v_ptr(pz.get());
+        i0 = (Iter *)v_ptr(ni_its(ni)[0]);
+        i1 = (Iter *)v_ptr(ni_its(ni)[1]);
+        if (same_it) {
+            int64_t np = pos0 + (int64_t)(pairs * 2u);
+            if (np < (int64_t)n0)
+                np++; // 终止轮：第 1 路拉取成功、第 2 路耗尽
+            i0->pos = np;
+        } else {
+            int64_t np0 = pos0 + (int64_t)pairs;
+            int64_t np1 = pos1 + (int64_t)pairs;
+            if (np0 < (int64_t)n0)
+                np0++; // 终止轮：第 0 路拉取成功、第 1 路耗尽
+            i0->pos = np0;
+            i1->pos = np1;
+        }
+    };
+    if (!kind) {
+        advance_zip_iters();
         return true;
+    }
     dict_reserve(vm, d, (uint32_t)pairs);
     Dict *dp = (Dict *)v_ptr(d.value());
     if (dp->ecap == 0 || dp->icap == 0)
@@ -765,11 +792,7 @@ static bool dict_fill_zip_fast(VM &vm, Value zipv, Handle<Dict> d) {
         if (dict_try_set_fast(vm, dp, key, val) == 0)
             dict_set(vm, d, key, val);
     }
-    ni = (NatIter *)v_ptr(pz.get());
-    i0 = (Iter *)v_ptr(ni_its(ni)[0]);
-    i1 = (Iter *)v_ptr(ni_its(ni)[1]);
-    i0->pos = n0;
-    i1->pos = n1;
+    advance_zip_iters();
     return true;
 }
 
@@ -970,7 +993,7 @@ static Value prim_type_call(VM &vm, Type *t, uint32_t args_base, int nargs, Hand
             const Value *items = so->tt == T_LIST ? ((List *)so)->items : ((Tuple *)so)->items;
             if (n) {
                 memcpy(nl->items, items, (size_t)n * sizeof(Value));
-                if (!gc_is_young_object(vm, (GCObject *)nl))
+                if (gc_fill_barrier_needed(vm, (GCObject *)nl))
                     for (uint32_t i = 0; i < n; i++)
                         gc_barrier_chunk(vm, (GCObject *)nl, i >> 6, nl->items[i]);
             }
@@ -1011,7 +1034,7 @@ static Value prim_type_call(VM &vm, Type *t, uint32_t args_base, int nargs, Hand
                     t->items[0] = k;
                     t->items[1] = d->entries[i].v;
                     t->len = 2;
-                    if (!gc_is_young_object(vm, (GCObject *)t)) {
+                    if (gc_fill_barrier_needed(vm, (GCObject *)t)) {
                         gc_barrier_chunk(vm, (GCObject *)t, 0, k);
                         gc_barrier_chunk(vm, (GCObject *)t, 0, d->entries[i].v);
                     }
@@ -1118,7 +1141,7 @@ static Value prim_type_call(VM &vm, Type *t, uint32_t args_base, int nargs, Hand
             const Value *items = so->tt == T_LIST ? ((List *)so)->items : ((Tuple *)so)->items;
             memcpy(t->items, items, (size_t)n * sizeof(Value));
             t->len = n;
-            if (!gc_is_young_object(vm, (GCObject *)t))
+            if (gc_fill_barrier_needed(vm, (GCObject *)t))
                 for (uint32_t i = 0; i < n; i++)
                     gc_barrier_chunk(vm, (GCObject *)t, i >> 6, t->items[i]);
             return v_ptrv(t);

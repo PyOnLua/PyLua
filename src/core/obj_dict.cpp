@@ -147,6 +147,9 @@ static constexpr uint32_t DICT_MAX_ECAP = 0x20000000u;
 // 扩容/压缩：重建条目块与索引表。不跑用户代码（见哈希备注注）；新块建好才释放旧块——分配失败抛错时字典原样
 static inline bool dict_entries_inline(const Dict *d) { return d->entries == d->inline_entries; }
 static inline bool dict_index_inline(const Dict *d) { return d->index == d->inline_index; }
+static inline uint32_t dict_grow_cap(const Dict *d) {
+    return (d->elive * 2 >= d->ecap) ? (d->ecap * 2) : d->ecap;
+}
 static void dict_rehash(VM &vm, Dict *d, uint32_t new_ecap) {
     if (new_ecap > DICT_MAX_ECAP)
         pyl_error(vm, EXC_MEMORY, "dict too large");
@@ -472,7 +475,7 @@ restart:
     k = K();
     v = V();
     if (d->esize == d->ecap) {
-        dict_rehash(vm, d, d->ecap * 2);
+        dict_rehash(vm, d, dict_grow_cap(d));
         j = (uint32_t)h & (d->icap - 1);
         while (d->index[j])
             j = (j + 1) & (d->icap - 1);
@@ -556,7 +559,7 @@ restart:
     k = K();
     v = V();
     if (d->esize == d->ecap) {
-        dict_rehash(vm, d, d->ecap * 2);
+        dict_rehash(vm, d, dict_grow_cap(d));
         j = (uint32_t)h & (d->icap - 1);
         while (d->index[j])
             j = (j + 1) & (d->icap - 1);
@@ -767,7 +770,7 @@ static bool dict_upsert_plain(VM &vm, Handle<Dict> hd, Value k, Value v, bool ov
         }
     }
     if (d->esize == d->ecap) {
-        dict_rehash(vm, d, d->ecap * 2);
+        dict_rehash(vm, d, dict_grow_cap(d));
         mask = d->icap - 1;
         j = (uint32_t)h & mask;
         first_tomb = 0xFFFFFFFFu;
@@ -925,7 +928,8 @@ bool dict_try_get_fast(Dict *d, Value k, Value *out, uint32_t *ei_out) {
 // 返回 0=未处理（需扩容/清墓碑/异型键，交回慢路径）、1=覆盖已有、2=新插入。
 // overwrite=false 且 out_val 非空：命中保留旧值并输出旧值；插入输出新值（setdefault）。
 // 不做任何 GC/重入/异常；供 VM 指令与批量复制在确认无 GC 点后调用。
-static int dict_try_put_fast(VM &vm, Dict *d, Value k, Value v, bool overwrite, Value *out_val) {
+static int dict_try_put_fast(VM &vm, Dict *d, Value k, Value v, bool overwrite, Value *out_val,
+                             uint32_t *ei_out = nullptr) {
     if (!d || d->generic || !d->index || !d->entries || d->icap == 0 || d->ecap == 0)
         return 0;
     int kind = dict_fast_key_kind(k);
@@ -963,6 +967,8 @@ static int dict_try_put_fast(VM &vm, Dict *d, Value k, Value v, bool overwrite, 
             }
             if (out_val)
                 *out_val = d->entries[ei].v;
+            if (ei_out)
+                *ei_out = ei;
             return 1;
         }
     }
@@ -983,10 +989,12 @@ static int dict_try_put_fast(VM &vm, Dict *d, Value k, Value v, bool overwrite, 
     }
     if (out_val)
         *out_val = v;
+    if (ei_out)
+        *ei_out = d->esize - 1u;
     return 2;
 }
-int dict_try_set_fast(VM &vm, Dict *d, Value k, Value v) {
-    return dict_try_put_fast(vm, d, k, v, true, nullptr);
+int dict_try_set_fast(VM &vm, Dict *d, Value k, Value v, uint32_t *ei_out) {
+    return dict_try_put_fast(vm, d, k, v, true, nullptr, ei_out);
 }
 bool dict_try_setdefault_fast(VM &vm, Dict *d, Value k, Value v, Value *out) {
     return dict_try_put_fast(vm, d, k, v, false, out) != 0;
@@ -1023,8 +1031,10 @@ bool dict_pop_fast(VM &vm, Handle<Dict> hd, Value k, Value *out, bool *applied) 
             break;
         if (s == DICT_TOMB)
             continue;
-        if (s - 1u >= d->esize)
-            break;
+        if (s - 1u >= d->esize) {
+            *applied = false;
+            return false;
+        }
         uint32_t ei = s - 1u;
         Value ek = d->entries[ei].k;
         if (ek == VAL_UNDEF)
@@ -1319,7 +1329,7 @@ static void dict_set_str_impl(VM &vm, Handle<Dict> hd, Str *k, Value v) {
         return;
     }
     if (d->esize == d->ecap)
-        dict_rehash(vm, d, d->ecap * 2);
+        dict_rehash(vm, d, dict_grow_cap(d));
     // 落位：探测环上第一个空槽或墓碑（探测核未命中 ⇒ 环上必有）
     uint32_t j = str_hash_lazy(k) & (d->icap - 1);
     while (d->index[j] && d->index[j] != DICT_TOMB)
@@ -1482,14 +1492,8 @@ bool dict_merge_plain(VM &vm, Value dst, Value src) {
         return true;
     if (dp->generic || sp->generic)
         return false;
-    if (dp->elive == 0 && dp->esize == 0 && dp->dead == 0) {
-        if (dict_clone_plain(vm, pd.get(), ps.get()))
-            return true; // 空目标 = 克隆（一次预检/单循环）
-        dp = (Dict *)v_ptr(pd.get());
-        sp = (Dict *)v_ptr(ps.get());
-        if (dp->generic || sp->generic)
-            return false;
-    }
+    if (dp->elive == 0 && dp->esize == 0 && dp->dead == 0)
+        return dict_clone_plain(vm, pd.get(), ps.get()); // 空目标 = 克隆（一次预检/单循环）
     if (sp->elive == 0)
         return true;
     for (uint32_t i = 0; i < sp->esize; i++) {

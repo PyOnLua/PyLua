@@ -1919,6 +1919,11 @@ uint64_t gc_obj_uid_peek(VM &vm, GCObject *o);
 // 对象是否在 young（Immix）。
 bool gc_immix_owns(VM &vm, const void *p);
 inline bool gc_is_young_object(VM &vm, GCObject *o) { return vm.gc.heap && vm.gc.heap->is_young(o); }
+// 批量填充后补写屏障的统一判定：非 young 或增量 major 标记期都需要屏障（标记期已发布的
+// 年轻容器可能已标黑，跳过屏障会让白色子对象漏标被回收）。禁止裸用 !gc_is_young_object 跳过屏障。
+inline bool gc_fill_barrier_needed(VM &vm, GCObject *o) {
+    return !gc_is_young_object(vm, o) || (vm.gc.heap && vm.gc.heap->major_marking());
+}
 inline void gc_barrier(VM &vm, GCObject *holder, Value v) { // 容器写入屏障（内联快判）
     if (!v_is_ptr(v) || !holder || !vm.gc.heap)
         return;
@@ -2247,7 +2252,7 @@ bool dict_clone_plain(VM &vm, Value dst, Value src);
 bool dict_merge_plain(VM &vm, Value dst, Value src);
 // 无分配语义快路径（int48/str 键、非 generic 表；调用方保证无 GC 点/重入）：
 // 返回 0=未处理（回退慢路径）、1=命中覆盖、2=新插入；dict_try_get_fast 命中返回 true。
-int dict_try_set_fast(VM &vm, Dict *d, Value k, Value v);
+int dict_try_set_fast(VM &vm, Dict *d, Value k, Value v, uint32_t *ei_out = nullptr);
 bool dict_try_setdefault_fast(VM &vm, Dict *d, Value k, Value v, Value *out);
 bool dict_try_get_fast(Dict *d, Value k, Value *out, uint32_t *ei_out = nullptr);
 bool dict_setdefault_plain_fast(VM &vm, Handle<Dict> d, Value k, Value v, Value *out);

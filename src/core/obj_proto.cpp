@@ -1730,9 +1730,30 @@ static Value slice_container(VM &vm, Value obj, Slice *sl) {
             hi = (int64_t)n - 1;
     }
     uint32_t scnt = slice_count(lo, hi, st);
+    uint32_t wrote = 0;
+    if (is_tuple) {
+        Tuple *t = pyl_new_tuple_n(vm, scnt);
+        if (scnt) {
+            if (st == 1) {
+                memcpy(t->items, items + lo, (size_t)scnt * sizeof(Value));
+                wrote = scnt;
+            } else {
+                for (uint32_t k = 0; k < scnt; k++) {
+                    int64_t i = lo + (int64_t)((__int128)k * (__int128)st);
+                    if (i < 0 || i >= (int64_t)n)
+                        break;
+                    t->items[wrote++] = items[i];
+                }
+            }
+            t->len = wrote;
+            if (wrote && gc_fill_barrier_needed(vm, (GCObject *)t))
+                for (uint32_t k = 0; k < wrote; k++)
+                    gc_barrier_chunk(vm, (GCObject *)t, k >> 6, t->items[k]);
+        }
+        return v_ptrv(t);
+    }
     List *out = pyl_new_list_n(vm, scnt);
     Root<List> pout(vm, out);
-    uint32_t wrote = 0;
     if (scnt) {
         if (st == 1) {
             // 上面已把 lo/hi 钳到 [0,n]；scnt = hi-lo
@@ -1752,17 +1773,6 @@ static Value slice_container(VM &vm, Value obj, Slice *sl) {
             for (uint32_t k = 0; k < wrote; k++)
                 gc_barrier_chunk(vm, (GCObject *)ol, k >> 6, ol->items[k]);
         }
-    }
-    if (is_tuple) {
-        Tuple *t = pyl_new_tuple_n(vm, wrote);
-        List *ol = (List *)v_ptr(pout.value());
-        for (uint32_t k = 0; k < wrote; k++)
-            t->items[k] = ol->items[k];
-        t->len = wrote;
-        if (wrote && !gc_is_young_object(vm, (GCObject *)t))
-            for (uint32_t k = 0; k < wrote; k++)
-                gc_barrier_chunk(vm, (GCObject *)t, k >> 6, t->items[k]);
-        return v_ptrv(t);
     }
     return pout.value();
 }
@@ -3369,7 +3379,7 @@ static bool iter_builtin_next(VM &vm, Iter *it, Value *out) {
         }
         return false;
     }
-        case T_DICTVIEW: { // 视图迭代（keys/values/items）；src 即视图对象
+    case T_DICTVIEW: { // 视图迭代（keys/values/items）；src 即视图对象
         DictView *v = (DictView *)v_ptr(it->src);
         Dict *d = v->d;
         if (d->gen != it->gen)
@@ -3387,7 +3397,7 @@ static bool iter_builtin_next(VM &vm, Iter *it, Value *out) {
                 t->items[0] = e.k;
                 t->items[1] = e.v;
                 t->len = 2;
-                if (!gc_is_young_object(vm, (GCObject *)t)) {
+                if (gc_fill_barrier_needed(vm, (GCObject *)t)) {
                     gc_barrier_chunk(vm, (GCObject *)t, 0, e.k);
                     gc_barrier_chunk(vm, (GCObject *)t, 0, e.v);
                 }

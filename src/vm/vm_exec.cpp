@@ -3086,8 +3086,18 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                                 DISPATCH_NEXT();
                             }
                         }
-                        if (!d->generic && dict_try_set_fast(vm, d, kv, vv) != 0)
-                            DISPATCH_NEXT(); // dict[str] 单次探测覆盖/插入（无分配；IC 未命中时不再二次查找）
+                        if (!d->generic) {
+                            uint32_t ei = 0;
+                            if (dict_try_set_fast(vm, d, kv, vv, &ei) != 0) {
+                                ic->key1 = ic_ptr_key((GCObject *)d);
+                                ic->key2 = (uintptr_t)key;
+                                ic->ver1 = d->gen;
+                                ic->aux = ei;
+                                ic->kind = 11;
+                                ic_fill(vm, ic);
+                                DISPATCH_NEXT();
+                            }
+                        }
                         SAVE_PC();
                         pyl_setitem(vm, ov, kv, vv);
                         base = vm.co->ci->base;
@@ -3301,7 +3311,7 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                         memcpy(l->items, vm.co->ci->base + i_a(inst) + 1, n * sizeof(Value));
                         l->size = n;
                         // 列表可能以 OLD 出生（GCS_SWEEP/禁搬窗）：批量拷贝后补 OLD→幼年屏障
-                        if (!gc_is_young_object(vm, (GCObject *)l))
+                        if (gc_fill_barrier_needed(vm, (GCObject *)l))
                             for (uint32_t i = 0; i < n; i++)
                                 gc_barrier(vm, (GCObject *)l, l->items[i]);
                     }
@@ -3336,7 +3346,7 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                             chk_def(vm, vm.co->ci->base[i_a(inst) + 1 + i]);
                         memcpy(t->items, vm.co->ci->base + i_a(inst) + 1, n * sizeof(Value));
                         // 元组可能以 OLD 出生（GCS_SWEEP/禁搬窗/超大）：批量拷贝后补 OLD→幼年屏障
-                        if (!gc_is_young_object(vm, (GCObject *)t))
+                        if (gc_fill_barrier_needed(vm, (GCObject *)t))
                             for (uint32_t i = 0; i < n; i++)
                                 gc_barrier(vm, (GCObject *)t, t->items[i]);
                     }
@@ -3526,7 +3536,7 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                     }
                     // fn 可能以 OLD 出生（GCS_SWEEP/禁搬窗）：UPVAL 不可搬但可为幼年非 young 对象，
                     // 老函数持幼年 Upvalue 必须入记忆集（审计-11 C2）
-                    if (!gc_is_young_object(vm, (GCObject *)fn))
+                    if (gc_fill_barrier_needed(vm, (GCObject *)fn))
                         for (uint32_t i = 0; i < child->nupvals; i++)
                             gc_barrier(vm, (GCObject *)fn, v_ptrv(fn->upvals[i]));
                     ci->base[i_a(inst)] = v_ptrv(fn);
@@ -5706,7 +5716,7 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                             t->items[0] = e.k;
                             t->items[1] = e.v;
                             t->len = 2;
-                            if (!gc_is_young_object(vm, (GCObject *)t)) {
+                            if (gc_fill_barrier_needed(vm, (GCObject *)t)) {
                                 gc_barrier(vm, (GCObject *)t, e.k);
                                 gc_barrier(vm, (GCObject *)t, e.v);
                             }
@@ -5779,7 +5789,7 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                                 t->items[0] = v_int48(idx);
                                 t->items[1] = a;
                                 t->len = 2;
-                                if (!gc_is_young_object(vm, (GCObject *)t))
+                                if (gc_fill_barrier_needed(vm, (GCObject *)t))
                                     gc_barrier(vm, (GCObject *)t, a);
                                 nb[_b] = v_ptrv(t);
                                 FORITER_YIELD_TAIL();
@@ -5817,7 +5827,7 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                                     for (int32_t j = 0; j < n; j++)
                                         t->items[j] = vals[j];
                                     t->len = (uint32_t)n;
-                                    if (!gc_is_young_object(vm, (GCObject *)t)) {
+                                    if (gc_fill_barrier_needed(vm, (GCObject *)t)) {
                                         for (uint32_t j = 0; j < t->len; j++)
                                             gc_barrier(vm, (GCObject *)t, t->items[j]);
                                     }
