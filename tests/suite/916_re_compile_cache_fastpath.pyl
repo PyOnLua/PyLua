@@ -1,0 +1,39 @@
+# 916_re_compile_cache_fastpath — re._compile 快路径（exact str/bytes + flags=0 直接键）回归
+# 覆盖：同模式/不同 flags 缓存命中、已编 Pattern 直返、VERBOSE 归一、purge、>MAXCACHE 淘汰后仍正确。
+
+import re
+
+p1 = re.compile(r'(\d+)-(\w+)')
+p2 = re.compile(r'(\d+)-(\w+)')
+assert p1 is p2
+assert p1.match('123-abc').groups() == ('123', 'abc')
+assert re.compile(p1) is p1
+try:
+    re.compile(p1, re.I)
+    raise AssertionError('expected ValueError')
+except ValueError:
+    pass
+
+pi1 = re.compile(r'abc', re.I)
+pi2 = re.compile(r'abc', re.I)
+assert pi1 is pi2 and pi1.match('ABC') is not None
+assert re.compile(r'abc').match('ABC') is None
+assert re.compile(rb'\d+').match(b'42') is not None
+pb1 = re.compile(b'x+')
+pb2 = re.compile(b'x+')
+assert pb1 is pb2
+
+v1 = re.compile('a b   c', re.VERBOSE | re.I)
+assert v1 is re.compile('a b   c', re.I | re.VERBOSE)
+assert v1.match('abc'.replace('b', 'B')) is not None
+
+re.purge()
+p3 = re.compile(r'(\d+)-(\w+)')
+assert p3 is not p1 and p3.match('7-z').groups() == ('7', 'z')
+
+# 超过 MAXCACHE(512) 一批淘汰后仍能编译/匹配
+for i in range(560):
+    pat = re.compile('tok%d' % i)
+    assert pat.match('tok%d' % i) is not None
+assert re.compile('tok0').match('tok0') is not None
+print('re-cache-fast-ok')

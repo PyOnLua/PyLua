@@ -116,16 +116,39 @@ def _base_str(s):
 
 # module-level compatibility functions
 def _compile(pattern, flags):
-    pattern = _base_str(pattern)
-    if type(pattern) is Pattern:
-        if flags:
-            raise ValueError(
-                "cannot process flags argument with a compiled pattern")
-        return pattern
+    # 快路径：exact str/bytes 免 _base_str 的 isinstance 链；flags==0 直接以 pattern 作键（免构造元组）
+    tp = type(pattern)
+    if tp is not str and tp is not bytes:
+        if tp is Pattern:
+            if flags:
+                raise ValueError(
+                    "cannot process flags argument with a compiled pattern")
+            return pattern
+        pattern = _base_str(pattern)
+        if type(pattern) is Pattern:
+            if flags:
+                raise ValueError(
+                    "cannot process flags argument with a compiled pattern")
+            return pattern
     if flags & VERBOSE:
         pattern = _strip_verbose(pattern)
         flags = flags & ~VERBOSE
     flags = flags & ~(ASCII | UNICODE)
+    if flags == 0:
+        try:
+            p = _cache.get(pattern)
+        except TypeError:  # 不可哈希的 pattern（如 bytearray）：不缓存
+            return _re_compile(pattern, 0)
+        if p is not None:
+            return p
+        p = _re_compile(pattern, 0)
+        if len(_cache) >= MAXCACHE:
+            for k in _cache_order[:MAXCACHE // 2]:
+                del _cache[k]
+            del _cache_order[:MAXCACHE // 2]
+        _cache[pattern] = p
+        _cache_order.append(pattern)
+        return p
     key = (pattern, flags)
     p = None
     try:
