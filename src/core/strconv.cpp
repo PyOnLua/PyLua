@@ -65,6 +65,7 @@ static uint32_t int64_to_dec_buf(char *out, int64_t i) {
         out[w++] = tmp[--n];
     return w;
 }
+uint32_t pyl_i64_to_dec_buf(char *out, int64_t i) { return int64_to_dec_buf(out, i); }
 
 Str *int_to_str(VM &vm, int64_t i) {
     // 整数缓存（str(i) 热点；-16..8191）。

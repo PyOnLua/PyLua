@@ -2910,6 +2910,7 @@ Value native_register_module(VM &vm, const char *modname); // 返回 Module，�
 Str *int_to_str(VM &vm, int64_t i);
 Str *dbl_repr(VM &vm, double d);
 uint32_t dbl_repr_to(char *buf, double d);                  // 最少 64 字节缓冲；写入最短往返 repr，返回长度（不分配）
+uint32_t pyl_i64_to_dec_buf(char *out, int64_t i);          // 最少 24 字节缓冲；快速十进制整数（含负号），返回长度
 bool str_to_int64(const char *s, uint32_t n, int64_t *out); // 十进制整数
 bool str_to_double(VM &vm, const char *s, uint32_t n, double *out); // 长输入的去下划线缓冲走块分配器
 // locale 无关的 strtod：宿主 setlocale 后 '.' 可能不再是小数点（如德/法 locale），

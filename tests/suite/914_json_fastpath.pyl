@@ -1,0 +1,33 @@
+# 914_json_fastpath — JSON 纯内建树直写（免 yyjson 中间树/分隔符二遍重写）回归
+# 覆盖：字符串转义 ASCII/控制字符/CJK/代理对/ensure_ascii=False、自定义 separators、
+# 嵌套容器/空容器/tuple、数字/布尔/null/NaN，以及非 str 键/sort_keys/indent 回退路径。
+
+import json
+
+assert json.dumps('a"b\\c\n\t\x01') == '"a\\"b\\\\c\\n\\t\\u0001"'
+assert json.dumps('\b\f\r') == '"\\b\\f\\r"'
+assert json.dumps('中😀') == '"\\u4e2d\\ud83d\\ude00"'
+assert json.dumps('中😀', ensure_ascii=False) == '"中😀"'
+assert json.dumps([1, 2, 'x'], separators=(',', ':')) == '[1,2,"x"]'
+assert json.dumps([1, 2], separators=(', ', ': ')) == '[1, 2]'
+assert json.dumps({'a': 1, 'b': [True, None, 2.5]}) == '{"a": 1, "b": [true, null, 2.5]}'
+assert json.dumps({'k': 'v'}, separators=('|', '=')) == '{"k"="v"}'
+assert json.dumps([]) == '[]' and json.dumps({}) == '{}' and json.dumps(()) == '[]'
+assert json.dumps([[], {}, [1, [2]]]) == '[[], {}, [1, [2]]]'
+assert json.dumps({'a': {'b': {'c': [1, 2, 3]}}}) == '{"a": {"b": {"c": [1, 2, 3]}}}'
+assert json.dumps(1.25) == '1.25' and json.dumps(-3.5) == '-3.5'
+assert json.dumps(10 ** 20) == '100000000000000000000'
+assert json.dumps(float('nan')) == 'NaN'
+assert json.dumps(float('inf')) == 'Infinity'
+assert json.dumps(float('-inf')) == '-Infinity'
+try:
+    json.dumps([float('nan')], allow_nan=False)
+    raise AssertionError('expected ValueError')
+except ValueError:
+    pass
+
+# 回退路径：非 str 键（数字键按 str 化）、sort_keys、indent
+assert json.dumps({1: 2}) == '{"1": 2}'
+assert json.dumps({'b': 1, 'a': 2}, sort_keys=True) == '{"a": 2, "b": 1}'
+assert '\n' in json.dumps({'a': 1}, indent=2)
+print('json-fast-ok')

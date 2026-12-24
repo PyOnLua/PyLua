@@ -580,6 +580,244 @@ static yyjson_mut_val *json_to_yy_iter(VM &vm, yyjson_mut_doc *doc, Value root, 
     return retp;
 }
 
+// ---------------- 纯内建树直写（免 yyjson 中间树 + 分隔符二遍重写） ----------------
+static void jf_put(VM &vm, StrBuf &sb, const char *p, uint32_t n) { sb.put(vm, p, n); }
+static void jf_esc_str(VM &vm, StrBuf &sb, Str *s, bool escape_unicode) {
+    // 最坏输出：ensure_ascii 每字节最多 6 字符（\uXXXX），否则 1 字节原样
+    uint64_t worst = (uint64_t)s->len * 6u + 2u;
+    if (worst > 0x7FFFFFFFu)
+        pyl_error(vm, EXC_MEMORY, "json: output too large");
+    sb.need(vm, (uint32_t)worst);
+    if (sb.failed)
+        return;
+    char *o = sb.p + sb.len;
+    char *obase = o;
+    o[0] = '"';
+    o++;
+    static const char HEX[] = "0123456789abcdef";
+    const char *p = s->data, *end = p + s->len;
+    if (!escape_unicode) {
+        // 只转义 ASCII 引号/反斜杠/控制字符；其余字节（含 UTF-8 多字节）原样拷贝
+        while (p < end) {
+            unsigned char c = (unsigned char)*p++;
+            if (c == '"') {
+                o[0] = '\\';
+                o[1] = '"';
+                o += 2;
+            } else if (c == '\\') {
+                o[0] = '\\';
+                o[1] = '\\';
+                o += 2;
+            } else if (c < 0x20) {
+                o[0] = '\\';
+                switch (c) {
+                case '\b': o[1] = 'b'; o += 2; break;
+                case '\f': o[1] = 'f'; o += 2; break;
+                case '\n': o[1] = 'n'; o += 2; break;
+                case '\r': o[1] = 'r'; o += 2; break;
+                case '\t': o[1] = 't'; o += 2; break;
+                default:
+                    o[1] = 'u';
+                    o[2] = '0';
+                    o[3] = '0';
+                    o[4] = HEX[(c >> 4) & 15];
+                    o[5] = HEX[c & 15];
+                    o += 6;
+                    break;
+                }
+            } else {
+                *o++ = (char)c;
+            }
+        }
+    } else {
+        while (p < end) {
+            unsigned char c = (unsigned char)*p;
+            if (c < 0x80) {
+                p++;
+                if (c == '"') {
+                    o[0] = '\\';
+                    o[1] = '"';
+                    o += 2;
+                } else if (c == '\\') {
+                    o[0] = '\\';
+                    o[1] = '\\';
+                    o += 2;
+                } else if (c < 0x20) {
+                    o[0] = '\\';
+                    switch (c) {
+                    case '\b': o[1] = 'b'; o += 2; break;
+                    case '\f': o[1] = 'f'; o += 2; break;
+                    case '\n': o[1] = 'n'; o += 2; break;
+                    case '\r': o[1] = 'r'; o += 2; break;
+                    case '\t': o[1] = 't'; o += 2; break;
+                    default:
+                        o[1] = 'u';
+                        o[2] = '0';
+                        o[3] = '0';
+                        o[4] = HEX[(c >> 4) & 15];
+                        o[5] = HEX[c & 15];
+                        o += 6;
+                        break;
+                    }
+                } else {
+                    *o++ = (char)c;
+                }
+            } else {
+                uint32_t adv = 1;
+                uint32_t cp = pyl_utf8_decode_tolerant(p, end, &adv);
+                p += adv ? adv : 1;
+                if (cp <= 0xFFFF) {
+                    o[0] = '\\';
+                    o[1] = 'u';
+                    o[2] = HEX[(cp >> 12) & 15];
+                    o[3] = HEX[(cp >> 8) & 15];
+                    o[4] = HEX[(cp >> 4) & 15];
+                    o[5] = HEX[cp & 15];
+                    o += 6;
+                } else {
+                    uint32_t u = cp - 0x10000;
+                    uint32_t hi = 0xD800 + (u >> 10);
+                    uint32_t lo = 0xDC00 + (u & 0x3FF);
+                    o[0] = '\\'; o[1] = 'u';
+                    o[2] = HEX[(hi >> 12) & 15]; o[3] = HEX[(hi >> 8) & 15];
+                    o[4] = HEX[(hi >> 4) & 15]; o[5] = HEX[hi & 15];
+                    o[6] = '\\'; o[7] = 'u';
+                    o[8] = HEX[(lo >> 12) & 15]; o[9] = HEX[(lo >> 8) & 15];
+                    o[10] = HEX[(lo >> 4) & 15]; o[11] = HEX[lo & 15];
+                    o += 12;
+                }
+            }
+        }
+    }
+    *o++ = '"';
+    sb.len += (uint32_t)(o - obase);
+}
+// 纯内建对象树直写：不支持对象/非 str 键/NaN（allow_nan=false）时返回 false 由调用方回退
+// （异常仍按原口径抛）。不跑用户代码，无 GC 点；容器成员按下标即时读取。
+static bool json_fast_plain(VM &vm, Value root, StrBuf &sb, Str *sep_item, Str *sep_key, bool escape_unicode,
+                            bool allow_nan) {
+    struct F {
+        uint8_t kind; // 1=list/tuple 2=dict
+        Value v;
+        uint32_t idx;
+        bool first;
+    };
+    std::vector<F> st;
+    auto emit_scalar_or_open = [&](Value v) -> int { // 1=已消费（标量或空容器） 0=已压入容器帧 -1=不支持
+        if (v == VAL_NONE) {
+            jf_put(vm, sb, "null", 4);
+            return 1;
+        }
+        if (v == VAL_TRUE) {
+            jf_put(vm, sb, "true", 4);
+            return 1;
+        }
+        if (v == VAL_FALSE) {
+            jf_put(vm, sb, "false", 5);
+            return 1;
+        }
+        if (v_is_double(v)) {
+            double d = v_dbl(v);
+            if (d != d || d == HUGE_VAL || d == -HUGE_VAL) {
+                if (!allow_nan)
+                    pyl_error(vm, EXC_VALUE, "Out of range float values are not JSON compliant");
+                const char *lit = (d != d) ? "NaN" : (d == HUGE_VAL ? "Infinity" : "-Infinity");
+                jf_put(vm, sb, lit, (uint32_t)strlen(lit));
+            } else {
+                char buf[64];
+                uint32_t n = dbl_repr_to(buf, d);
+                jf_put(vm, sb, buf, n);
+            }
+            return 1;
+        }
+        int64_t iv;
+        if (v_as_int64(vm, v, &iv)) {
+            char buf[24];
+            uint32_t n = pyl_i64_to_dec_buf(buf, iv);
+            jf_put(vm, sb, buf, n);
+            return 1;
+        }
+        if (v_is_bigint(v)) {
+            Str *bs = bi_to_str(vm, (BigInt *)v_ptr(v));
+            jf_put(vm, sb, bs->data, bs->len);
+            return 1;
+        }
+        if (!v_is_ptr(v))
+            return -1;
+        GCObject *o = v_ptr(v);
+        if (o->tt == T_STR) {
+            jf_esc_str(vm, sb, (Str *)o, escape_unicode);
+            return 1;
+        }
+        if (o->tt == T_LIST || o->tt == T_TUPLE) {
+            uint32_t n = o->tt == T_LIST ? ((List *)o)->size : ((Tuple *)o)->len;
+            if (n == 0) {
+                jf_put(vm, sb, "[]", 2);
+                return 1;
+            }
+            jf_put(vm, sb, "[", 1);
+            st.push_back(F{1, v, 0, true});
+            return 0;
+        }
+        if (o->tt == T_DICT) {
+            jf_put(vm, sb, "{", 1);
+            st.push_back(F{2, v, 0, true});
+            return 0;
+        }
+        return -1;
+    };
+    int r0 = emit_scalar_or_open(root);
+    if (r0 < 0)
+        return false;
+    // 根为空容器时 emit 返回1；非空容器已压帧；若根非容器循环直接结束
+    while (!st.empty()) {
+        F &f = st.back();
+        if (f.kind == 1) {
+            GCObject *o = v_ptr(f.v);
+            if (o->tt != T_LIST && o->tt != T_TUPLE)
+                return false;
+            uint32_t n = o->tt == T_LIST ? ((List *)o)->size : ((Tuple *)o)->len;
+            if (f.idx >= n) {
+                jf_put(vm, sb, "]", 1);
+                st.pop_back();
+                continue;
+            }
+            if (!f.first)
+                jf_put(vm, sb, sep_item->data, sep_item->len);
+            f.first = false;
+            Value e = o->tt == T_LIST ? ((List *)o)->items[f.idx] : ((Tuple *)o)->items[f.idx];
+            f.idx++;
+            int r = emit_scalar_or_open(e);
+            if (r < 0)
+                return false;
+        } else {
+            GCObject *o = v_ptr(f.v);
+            if (o->tt != T_DICT)
+                return false;
+            Dict *d = (Dict *)o;
+            while (f.idx < d->esize && d->entries[f.idx].k == VAL_UNDEF)
+                f.idx++;
+            if (f.idx >= d->esize) {
+                jf_put(vm, sb, "}", 1);
+                st.pop_back();
+                continue;
+            }
+            Entry &ent = d->entries[f.idx++];
+            if (!(v_is_ptr(ent.k) && v_ptr(ent.k)->tt == T_STR))
+                return false; // 非 str 键交回原路径（strvalue/数字键/报错语义）
+            if (!f.first)
+                jf_put(vm, sb, sep_item->data, sep_item->len);
+            f.first = false;
+            jf_esc_str(vm, sb, (Str *)v_ptr(ent.k), escape_unicode);
+            jf_put(vm, sb, sep_key->data, sep_key->len);
+            int r = emit_scalar_or_open(ent.v);
+            if (r < 0)
+                return false;
+        }
+    }
+    return true;
+}
+
 // dumps(obj, *, default=None, indent=None, ensure_ascii=True, sort_keys=False) v0.11 三档
 static Value js_dumps(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
     NA1();
@@ -695,6 +933,20 @@ static Value js_dumps(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
         Value sk = v_ptrv(pyl_str_c(vm, ": "));
         psep_key.rebind(sk);
         has_sep = true;
+    }
+    // 纯内建树 + 无缩进：直接按 separators 流式写 StrBuf，免 yyjson 中间树与分隔符二遍重写；
+    // 遇不支持对象/非 str 键交回原 yyjson 路径（保持全部语义）。
+    if (!ctx.sort_keys && !indented && has_sep) {
+        bool esc_unicode = (wflg & YYJSON_WRITE_ESCAPE_UNICODE) != 0;
+        StrBuf fsb;
+        fsb.init();
+        SbGuard fsbg(vm, fsb);
+        if (json_plain_tree(vm, ARG(0)) &&
+            json_fast_plain(vm, ARG(0), fsb, (Str *)v_ptr(psep_item.get()), (Str *)v_ptr(psep_key.get()), esc_unicode,
+                            ctx.allow_nan)) {
+            Str *out = fsb.finish(vm, false);
+            return v_ptrv(out);
+        }
     }
     yyjson_alc alc = yy_alc_of(vm);
     yyjson_mut_doc *doc = yyjson_mut_doc_new(&alc);
