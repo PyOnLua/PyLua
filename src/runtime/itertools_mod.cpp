@@ -145,6 +145,25 @@ static void set_extra(VM &vm, NatIter *it, Value v) {
 
 // kind>=8 的单步推进；self 由调用方 Root<Value> 钉住（本函数自行再挂根）
 bool itertools_natiter_next(VM &vm, Value self, Value *out) {
+    NatIter *it0 = (NatIter *)v_ptr(self);
+    // 快路：无分配/无用户代码的 kind 不建 RootScope
+    if (it0->kind == IT_REPEAT) {
+        if (it0->aux == 0)
+            return false;
+        if (it0->aux > 0)
+            it0->aux--;
+        *out = it0->fn;
+        return true;
+    }
+    if (it0->kind == IT_COUNT && v_is_int(it0->fn) && v_is_int(it0->sentinel)) {
+        int64_t cur = v_int(it0->fn), step = v_int(it0->sentinel);
+        __int128 nxt = (__int128)cur + (__int128)step;
+        if (nxt >= -(__int128)(1ll << 47) && nxt <= (__int128)(1ll << 47) - 1) {
+            *out = it0->fn;
+            it0->fn = v_int48((int64_t)nxt);
+            return true;
+        }
+    }
     RootScope s(vm);
     RootScope::Slot pit = s.slot(self);
     auto IT = [&]() -> NatIter * { return (NatIter *)v_ptr(s.get(pit)); };

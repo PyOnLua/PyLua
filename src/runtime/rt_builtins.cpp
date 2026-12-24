@@ -569,6 +569,52 @@ Value pyl_natiter_new(VM &vm, uint8_t kind, uint8_t strict, Value fn, Value sent
 
 // 单步推进。self 由调用方（pyl_iternext）Root<Value> 钉住
 bool natiter_next(VM &vm, Value self, Value *out) {
+    // 零开销 kind 快路（无分配/无用户代码，免 RootScope + 根槽）：
+    //   kind>=8 → 交 itertools 原生步进（其内部按需建根，避免本层再包一层）
+    //   kind 6 反向迭代器 → list/tuple/bytes/bytearray 直接取下标
+    if (v_is_ptr(self) && v_ptr(self)->tt == T_NATITER) {
+        NatIter *it0 = (NatIter *)v_ptr(self);
+        if (it0->kind >= 8)
+            return itertools_natiter_next(vm, self, out);
+        if (it0->kind == 6) {
+            int64_t idx = it0->aux;
+            if (idx < 0)
+                return false;
+            Value seq = ni_its(it0)[0];
+            if (v_is_ptr(seq)) {
+                GCObject *so = v_ptr(seq);
+                if (so->tt == T_LIST || so->tt == T_TUPLE || so->tt == T_BYTES || so->tt == T_BYTEARRAY) {
+                    it0->aux = idx - 1;
+                    if (so->tt == T_LIST) {
+                        List *L = (List *)so;
+                        if ((uint64_t)idx < L->size)
+                            *out = L->items[idx];
+                        else
+                            return false;
+                    } else if (so->tt == T_TUPLE) {
+                        Tuple *T = (Tuple *)so;
+                        if ((uint64_t)idx < T->len)
+                            *out = T->items[idx];
+                        else
+                            return false;
+                    } else if (so->tt == T_BYTES) {
+                        Bytes *B = (Bytes *)so;
+                        if ((uint64_t)idx < B->len)
+                            *out = v_int48(B->data[idx]);
+                        else
+                            return false;
+                    } else {
+                        ByteArray *A = (ByteArray *)so;
+                        if ((uint64_t)idx < A->size)
+                            *out = v_int48(A->data[idx]);
+                        else
+                            return false;
+                    }
+                    return true;
+                }
+            }
+        }
+    }
     // 搬迁：self 本体可搬。it/its 是 C++ 裸指针，pyl_iternext/pyl_pcall/pyl_truthy/pyl_eq
     // 都是 GC 点——每轮回根槽重取（its 是变长内联数组，偏移随对象地址走，必须 ni_its(活体)）。
     RootScope s(vm);

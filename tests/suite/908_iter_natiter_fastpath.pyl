@@ -1,0 +1,34 @@
+# 908_iter_natiter_fastpath — NATITER 简单 kind 无 RootScope 快路径回归
+# 覆盖：reversed(list/tuple/bytes/bytearray/range)、repeat(n/无限+islice)、count(int/浮点/bigint 回落)。
+
+import itertools
+
+assert list(reversed([1, 2, 3])) == [3, 2, 1]
+assert list(reversed((4, 5))) == [5, 4]
+assert list(reversed(b'abc')) == [99, 98, 97]
+assert list(reversed(bytearray(b'\x01\x02'))) == [2, 1]
+assert list(reversed(range(5))) == [4, 3, 2, 1, 0]
+assert list(reversed(range(10, 0, -3))) == [1, 4, 7, 10]
+
+r = [1, 2, 3]
+it = reversed(r)
+assert next(it) == 3 and next(it) == 2 and next(it) == 1
+try:
+    next(it)
+    raise AssertionError('expected StopIteration')
+except StopIteration:
+    pass
+
+assert list(itertools.repeat('x', 3)) == ['x', 'x', 'x']
+assert list(itertools.repeat('x', 0)) == []
+assert list(itertools.islice(itertools.repeat(9), 4)) == [9, 9, 9, 9]
+assert list(itertools.islice(itertools.count(), 5)) == [0, 1, 2, 3, 4]
+assert list(itertools.islice(itertools.count(-3, 2), 4)) == [-3, -1, 1, 3]
+assert sum(itertools.islice(itertools.count(1, 1), 100)) == 5050
+
+# count 浮点/大数走慢路径仍正确
+cf = itertools.count(0.5, 0.25)
+assert [next(cf) for _ in range(3)] == [0.5, 0.75, 1.0]
+cb = itertools.count(2 ** 40, 1)
+assert [next(cb) for _ in range(3)] == [2 ** 40, 2 ** 40 + 1, 2 ** 40 + 2]
+print('iter-fast-ok')
