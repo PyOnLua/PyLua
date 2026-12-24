@@ -49,6 +49,7 @@ static void bind_args_impl(VM &vm, uint32_t func_idx, Function *fn, uint32_t nar
                   params == 1 ? "" : "s", nargs, nargs == 1 ? "was" : "were");
 
     uint32_t np = nargs < params ? nargs : params;
+    uint32_t filled = np; // 已填充位置形参数（供 kw 补齐后免缺参/默认值多轮扫描）
     // 快路径：实参恰等于位置形参，无关键字/可变/仅关键字——实参已在槽位，零拷贝。
     // 有默认值也不影响：位置实参已给全，默认值本就不会被取用（旧版在此多退一次慢路径）。
     if (nargs == params && !kw && nkwp == 0 && !p->is_vararg && !p->has_kwargs && p->nkwonly == 0) {
@@ -153,7 +154,10 @@ static void bind_args_impl(VM &vm, uint32_t func_idx, Function *fn, uint32_t nar
                             pyl_error(vm, EXC_TYPE, "%s() got multiple values for argument '%s'",
                                       p->qualname ? p->qualname->data : (p->name ? p->name->data : "<function>"),
                                       name->data);
+                        bool was_undef = co->vs.slots[fb + j] == VAL_UNDEF;
                         co->vs.slots[fb + j] = vv;
+                        if (was_undef)
+                            filled++;
                         matched = true;
                         break;
                     }
@@ -177,6 +181,33 @@ static void bind_args_impl(VM &vm, uint32_t func_idx, Function *fn, uint32_t nar
                               p->qualname ? p->qualname->data : (p->name ? p->name->data : "<function>"), name->data);
                 }
             }
+        }
+    }
+    // 全部位置/仅位置形参已填满（典型：f(a, b=, c=) 用关键字补齐）/ 仅位置实参 + 默认值补齐：
+    // 立即清尾窗返回，跳过下方要求/仅关键字缺失复查与默认值补填的多轮扫描。
+    if (!p->is_vararg && !p->has_kwargs && p->nkwonly == 0) {
+        bool done = filled == params;
+        bool no_kw = !kw && nkwp == 0;
+        if (!done && no_kw && filled < params) {
+            Function *fnow = FN();
+            List *defs = fnow ? fnow->defaults : nullptr;
+            uint32_t ndef = defs ? defs->size : 0;
+            uint32_t req = params > ndef ? params - ndef : 0;
+            if (filled >= req) {
+                // 仅位置实参连续填前 filled 个槽；其余必填已被覆盖，仅缺尾部默认参数
+                if (ndef) {
+                    uint32_t start = ndef >= params ? 0 : params - ndef;
+                    for (uint32_t i = start; i < params; i++)
+                        if (co->vs.slots[fb + i] == VAL_UNDEF)
+                            co->vs.slots[fb + i] = defs->items[i - start];
+                }
+                done = true;
+            }
+        }
+        if (done) {
+            for (uint32_t i = params; i < p->maxstack; i++)
+                co->vs.slots[fb + i] = VAL_UNDEF;
+            return;
         }
     }
     // 无默认值可补的位置形参缺失报 TypeError（有默认的槽位由下方取用 defaults 填上）
