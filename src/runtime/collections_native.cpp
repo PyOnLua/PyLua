@@ -718,6 +718,17 @@ Value pyl_defaultdict_missing(VM &vm, Value self, Value key) {
 }
 
 Value pyl_defaultdict_getitem(VM &vm, Value self, Value key) {
+    // 命中快路：原生 defaultdict + 简单键（int/str）非 generic 底层字典——无用户 hash/GC，免挂根与
+    // dd_of/子类分派；未命中再落入通用路径走 __missing__/工厂。
+    if (v_is_ptr(self) && v_ptr(self)->tt == T_DEFAULTDICT) {
+        DefaultDict *dd0 = (DefaultDict *)v_ptr(self);
+        if (dd0->d && !dd0->d->generic &&
+            (v_is_int(key) || (v_is_ptr(key) && v_ptr(key)->tt == T_STR))) {
+            Value out;
+            if (dict_get(vm, ::pyl::root_arg(vm, dd0->d), key, &out))
+                return out;
+        }
+    }
     Root<Value> pself(vm, self);
     Root<Value> pkey(vm, key);
     DefaultDict *dd = dd_of(vm, pself.get(), "__getitem__");

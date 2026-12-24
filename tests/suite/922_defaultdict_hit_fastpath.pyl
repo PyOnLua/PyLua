@@ -1,0 +1,36 @@
+# 922_defaultdict_hit_fastpath — defaultdict 原生类型简单键命中快路径回归
+# 覆盖：默认工厂(list/dict/set)、已有键直取、字符串键、子类覆盖 __missing__、默认 None 报错。
+
+from collections import defaultdict
+
+dd = defaultdict(list)
+assert dd[1] == [] and dd[1] is dd[1]
+dd[2].append(9)
+assert dd[2] == [9]
+assert dd['x'] == [] and dd[3] == []
+dd[4] = ['pre']
+assert dd[4] == ['pre']
+
+dd2 = defaultdict(dict)
+assert dd2['a'] == {} and dd2['a'] is dd2['a']
+dd2['b']['k'] = 2
+assert dd2['b'] == {'k': 2}
+dd3 = defaultdict(set)
+assert dd3[1] == set() and dd3[1] is dd3[1]
+
+class MyDD(defaultdict):
+    def __missing__(self, key):
+        v = ('miss', key)
+        self[key] = v
+        return v
+
+md = MyDD(list)
+assert md[5] == ('miss', 5) and md[5] == ('miss', 5)
+
+dn = defaultdict(None)
+try:
+    dn['x']
+    raise AssertionError('expected KeyError')
+except KeyError as e:
+    assert 'x' in str(e)
+print('defaultdict-fast-ok')
