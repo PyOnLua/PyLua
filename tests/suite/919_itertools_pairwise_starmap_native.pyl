@@ -1,0 +1,49 @@
+# 919_itertools_pairwise_starmap_native — pairwise/starmap 原生 NATITER 快路径回归
+# 覆盖：空/单元素/多元素/生成器/无适配器、starmap tuple/list/range/字符串/generator/异常传播。
+
+import itertools
+
+assert list(itertools.pairwise([])) == []
+assert list(itertools.pairwise([7])) == []
+assert list(itertools.pairwise([1, 2, 3, 4])) == [(1, 2), (2, 3), (3, 4)]
+assert list(itertools.pairwise('abc')) == [('a', 'b'), ('b', 'c')]
+assert list(itertools.pairwise(range(4))) == [(0, 1), (1, 2), (2, 3)]
+
+def g():
+    yield 10
+    yield 20
+    yield 30
+assert list(itertools.pairwise(g())) == [(10, 20), (20, 30)]
+it = itertools.pairwise([1, 2, 3])
+assert next(it) == (1, 2) and next(it) == (2, 3)
+try:
+    next(it)
+    raise AssertionError('expected StopIteration')
+except StopIteration:
+    pass
+
+def add(a, b):
+    return a + b
+
+assert list(itertools.starmap(add, [(1, 2), (3, 4)])) == [3, 7]
+assert list(itertools.starmap(add, [[1, 2], [3, 4]])) == [3, 7]
+assert list(itertools.starmap(lambda a, b: a * b, [(2, 3), (4, 5)])) == [6, 20]
+
+def three(a, b, c):
+    return a * 100 + b * 10 + c
+assert list(itertools.starmap(three, [(1, 2, 3), [4, 5, 6]])) == [123, 456]
+assert list(itertools.starmap(lambda a, b: a + b, iter([(1, 4), (2, 5)]))) == [5, 7]
+# 每个元素可为任意可迭代（字符串/range/生成器）：解包为参数
+assert list(itertools.starmap(lambda a, b: b, ['xy', 'ab'])) == ['y', 'b']
+assert list(itertools.starmap(lambda a, b: a + b, [range(2), range(2, 4)])) == [1, 5]
+assert list(itertools.starmap(lambda: 2, [(), [], iter(())])) == [2, 2, 2]
+assert list(itertools.starmap(add, [])) == []
+
+def boom():
+    raise ValueError('inner')
+try:
+    list(itertools.starmap(lambda a: boom(), [(1,)]))
+    raise AssertionError('expected ValueError')
+except ValueError as e:
+    assert str(e) == 'inner'
+print('itertools-native-ok')

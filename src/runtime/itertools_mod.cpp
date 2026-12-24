@@ -28,6 +28,8 @@ enum {
     IT_COMBINATIONS = 15,
     IT_COMBINATIONS_R = 16,
     IT_PRODUCT = 17,
+    IT_PAIRWISE = 18,
+    IT_STARMAP = 19,
 };
 
 static bool kw_get(VM &vm, Handle<Dict> kw, const char *name, Value *out) {
@@ -468,6 +470,78 @@ bool itertools_natiter_next(VM &vm, Value self, Value *out) {
         *out = tuple_from_pools(vm, s, pit, st, n);
         return true;
     }
+    case IT_PAIRWISE: {
+        RootScope::Slot ssrc = s.slot(ITS()[0]);
+        RootScope::Slot sprev = s.slot(it->extra);
+        if (it->strict == 0) {
+            Value x;
+            if (!pyl_iternext(vm, s.get(ssrc), &x))
+                return false;
+            s.set(sprev, x);
+            it = IT();
+            set_extra(vm, it, s.get(sprev));
+            it->strict = 1;
+        }
+        Value y;
+        if (!pyl_iternext(vm, s.get(ssrc), &y))
+            return false;
+        RootScope::Slot sy = s.slot(y);
+        Value vals[2] = {s.get(sprev), s.get(sy)};
+        it = IT();
+        set_extra(vm, it, s.get(sy));
+        *out = v_ptrv(pyl_new_tuple(vm, vals, 2));
+        return true;
+    }
+    case IT_STARMAP: {
+        RootScope::Slot ssrc = s.slot(ITS()[0]);
+        Value item;
+        if (!pyl_iternext(vm, s.get(ssrc), &item))
+            return false;
+        RootScope::Slot sitem = s.slot(item);
+        std::vector<RootScope::Slot> argv;
+        int32_t direct_n = 0;
+        Value itv = s.get(sitem);
+        if (v_is_ptr(itv) && v_ptr(itv)->tt == T_TUPLE) {
+            direct_n = (int32_t)((Tuple *)v_ptr(itv))->len;
+            argv.reserve((size_t)direct_n);
+            for (int32_t i = 0; i < direct_n; i++) {
+                itv = s.get(sitem);
+                argv.push_back(s.slot(((Tuple *)v_ptr(itv))->items[i]));
+            }
+        } else if (v_is_ptr(itv) && v_ptr(itv)->tt == T_LIST) {
+            direct_n = (int32_t)((List *)v_ptr(itv))->size;
+            argv.reserve((size_t)direct_n);
+            for (int32_t i = 0; i < direct_n; i++) {
+                itv = s.get(sitem);
+                argv.push_back(s.slot(((List *)v_ptr(itv))->items[i]));
+            }
+        } else {
+            Value sub = pyl_getiter(vm, s.get(sitem));
+            RootScope::Slot ssub = s.slot(sub);
+            for (;;) {
+                Value a;
+                if (!pyl_iternext(vm, s.get(ssub), &a))
+                    break;
+                argv.push_back(s.slot(a));
+                if (argv.size() > 1000000)
+                    pyl_error(vm, EXC_RUNTIME, "starmap too many arguments");
+            }
+        }
+        size_t n = argv.size();
+        std::vector<Value> args(n);
+        for (size_t i = 0; i < n; i++)
+            args[i] = s.get(argv[i]);
+        it = IT();
+        Value r;
+        int rc = pyl_pcall(vm, it->fn, args.empty() ? nullptr : args.data(), (uint32_t)n, &r);
+        if (rc) {
+            if (exc_is(vm, r, EXC_STOPITER))
+                return false;
+            pyl_throw(vm, r);
+        }
+        *out = r;
+        return true;
+    }
     default:
         return false;
     }
@@ -823,6 +897,27 @@ static Value n_product(VM &vm, uint32_t ab, int nargs, Handle<Dict> kw) {
     return v;
 }
 
+static Value n_pairwise(VM &vm, uint32_t ab, int nargs, Handle<Dict>) {
+    if (nargs < 1)
+        pyl_error(vm, EXC_TYPE, "pairwise() missing argument");
+    RootScope s(vm);
+    Value src = pyl_getiter(vm, PARG(0));
+    RootScope::Slot ss = s.slot(src);
+    Value sv = s.get(ss);
+    return pyl_natiter_new(vm, IT_PAIRWISE, 0, VAL_NONE, VAL_NONE, 1, &sv, 0);
+}
+
+static Value n_starmap(VM &vm, uint32_t ab, int nargs, Handle<Dict>) {
+    if (nargs < 2)
+        pyl_error(vm, EXC_TYPE, "starmap() missing argument");
+    RootScope s(vm);
+    RootScope::Slot sfn = s.slot(PARG(0));
+    Value src = pyl_getiter(vm, PARG(1));
+    RootScope::Slot ss = s.slot(src);
+    Value sv = s.get(ss);
+    return pyl_natiter_new(vm, IT_STARMAP, 0, s.get(sfn), VAL_NONE, 1, &sv, 0);
+}
+
 } // namespace
 
 void rt_register_itertools_kernels(VM &vm) {
@@ -837,6 +932,8 @@ void rt_register_itertools_kernels(VM &vm) {
     stdlib_mod_fn(vm, m, "combinations", n_combinations);
     stdlib_mod_fn(vm, m, "combinations_with_replacement", n_combinations_r);
     stdlib_mod_fn(vm, m, "product", n_product);
+    stdlib_mod_fn(vm, m, "pairwise", n_pairwise);
+    stdlib_mod_fn(vm, m, "starmap", n_starmap);
 }
 
 } // namespace pyl

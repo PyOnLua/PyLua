@@ -3,7 +3,8 @@ import weakref
 import _itertools as _it
 
 from _itertools import (count, islice, repeat, accumulate, permutations,
-                        combinations, combinations_with_replacement, product)
+                        combinations, combinations_with_replacement, product,
+                        pairwise, starmap)
 
 
 class chain:
@@ -72,10 +73,7 @@ def zip_longest(*its, fillvalue=None):
         if not active:
             return
         yield tuple(vals)
-def starmap(func, it):
-    """解包映射：对每个 args 产出 func(*args)。"""
-    for args in it:
-        yield func(*args)
+# starmap / pairwise 由 _itertools 原生内核提供（见顶部 from _itertools import）
 
 def groupby(it, key=None):
     """分组（急切物化实现——与 CPython 惰性组的差异：组可重复访问、
@@ -152,15 +150,8 @@ def tee(it, n=2):
         sh[3].append(weakref.ref(t))  # 弱引用分支：丢弃一个 tee 后缓冲可继续裁剪且不成环
     return ts
 
+# pairwise 原生实现见 _itertools（顶部导入），保留 _PAIRWISE_SENTINEL 兼容旧引用
 _PAIRWISE_SENTINEL = []   # 私有哨兵（语言内建无 object 名）
-
-def pairwise(it):
-    """相邻对序列 (x0,x1), (x1,x2), …。"""
-    prev = _PAIRWISE_SENTINEL
-    for x in it:
-        if prev is not _PAIRWISE_SENTINEL:
-            yield (prev, x)
-        prev = x
 
 def batched(it, n, *, strict=False):
     """CPython 3.12+：依次切 n 长批；strict 时末批不足报错。"""
