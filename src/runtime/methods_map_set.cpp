@@ -236,6 +236,8 @@ static Value m_set_add(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
     (void)nargs;
     Set *s = as_set(vm, MSELF, "add");
     set_check_mutable(vm, s, "add");
+    if (dict_try_set_fast(vm, s->items, MARG(1), VAL_NONE) != 0)
+        return VAL_NONE; // int48/str 键、容量足够：无分配无重入，免 Root
     set_add(vm, ::pyl::root_arg(vm, s), MARG(1));
     return VAL_NONE;
 }
@@ -255,6 +257,9 @@ static Value m_set_discard(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) 
     (void)nargs;
     Set *s = as_set(vm, MSELF, "discard");
     set_check_mutable(vm, s, "discard");
+    bool found = false;
+    if (dict_try_del_fast(vm, s->items, MARG(1), &found))
+        return VAL_NONE;
     dict_del(vm, ::pyl::root_arg(vm, s->items), MARG(1));
     return VAL_NONE;
 }

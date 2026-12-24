@@ -895,7 +895,89 @@ Value pyl_arith(VM &vm, Op op, Value a, Value b) {
         Root<Value> pa(vm, a), pb(vm, b);
         auto X = [&]() -> Set * { return (Set *)v_ptr(pa.get()); };
         auto Y = [&]() -> Set * { return (Set *)v_ptr(pb.get()); };
-        Root<Set> out(vm, pyl_new_set(vm, ((Set *)v_ptr(a))->frozen != 0));
+        Root<Set> out(vm, pyl_new_set(vm, ((Set *)v_ptr(pa.get()))->frozen != 0));
+        // int48/str 同型键快路径：一次预留 + 无根/无搬运插入/查询（集合基准主路径）。
+        {
+            int kx = 0, ky = 0;
+            if (dict_keys_homogeneous_fast(X()->items, &kx) && dict_keys_homogeneous_fast(Y()->items, &ky) &&
+                (kx == 0 || ky == 0 || kx == ky)) {
+                uint32_t nx = X()->items->elive, ny = Y()->items->elive;
+                uint32_t need = 0;
+                if (op == OP_BOR)
+                    need = nx + ny;
+                else if (op == OP_BAND)
+                    need = nx < ny ? nx : ny;
+                else if (op == OP_SUB)
+                    need = nx;
+                else
+                    need = nx + ny;
+                if (need)
+                    dict_reserve(vm, ::pyl::root_arg<Dict>(vm, out->items), need);
+                Dict *od = out->items;
+                bool cap_ok = need == 0 || (od->ecap >= need && (uint64_t)od->icap >= (uint64_t)need * 2u);
+                bool failed = false;
+                if (cap_ok) {
+                    NoGCGuard ng(vm);
+                    Value vo;
+                    if (op == OP_BOR) {
+                        for (int pass = 0; pass < 2 && !failed; pass++) {
+                            Set *s = pass == 0 ? X() : Y();
+                            for (uint32_t i = 0; i < s->items->esize; i++) {
+                                Value k = s->items->entries[i].k;
+                                if (k == VAL_UNDEF)
+                                    continue;
+                                if (dict_try_set_fast(vm, od, k, VAL_NONE) == 0) {
+                                    failed = true;
+                                    break;
+                                }
+                            }
+                        }
+                    } else if (op == OP_BAND) {
+                        for (uint32_t i = 0; i < X()->items->esize && !failed; i++) {
+                            Value k = X()->items->entries[i].k;
+                            if (k == VAL_UNDEF)
+                                continue;
+                            if (dict_try_get_fast(Y()->items, k, &vo)) {
+                                if (dict_try_set_fast(vm, od, k, VAL_NONE) == 0)
+                                    failed = true;
+                            }
+                        }
+                    } else if (op == OP_SUB) {
+                        for (uint32_t i = 0; i < X()->items->esize && !failed; i++) {
+                            Value k = X()->items->entries[i].k;
+                            if (k == VAL_UNDEF)
+                                continue;
+                            if (!dict_try_get_fast(Y()->items, k, &vo)) {
+                                if (dict_try_set_fast(vm, od, k, VAL_NONE) == 0)
+                                    failed = true;
+                            }
+                        }
+                    } else { // OP_BXOR
+                        for (uint32_t i = 0; i < X()->items->esize && !failed; i++) {
+                            Value k = X()->items->entries[i].k;
+                            if (k == VAL_UNDEF)
+                                continue;
+                            if (!dict_try_get_fast(Y()->items, k, &vo))
+                                if (dict_try_set_fast(vm, od, k, VAL_NONE) == 0)
+                                    failed = true;
+                        }
+                        for (uint32_t i = 0; i < Y()->items->esize && !failed; i++) {
+                            Value k = Y()->items->entries[i].k;
+                            if (k == VAL_UNDEF)
+                                continue;
+                            if (!dict_try_get_fast(X()->items, k, &vo))
+                                if (dict_try_set_fast(vm, od, k, VAL_NONE) == 0)
+                                    failed = true;
+                        }
+                    }
+                } else {
+                    failed = true;
+                }
+                if (!failed)
+                    return v_ptrv(out);
+                out.set(pyl_new_set(vm, ((Set *)v_ptr(pa.get()))->frozen != 0)); // 中途失败：重置后走通用循环
+            }
+        }
         Value vo;
         switch (op) {
         case OP_BOR:

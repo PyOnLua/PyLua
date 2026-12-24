@@ -1,0 +1,113 @@
+# 900_set_fastpaths —— set int/str 快速路径（含/增/删/二元运算/构造/list/全量回落）语义回归
+import gc
+
+# ---- 成员/增删：int 与 str，跨 SwissTable 阈值 ----
+for n in (0, 1, 5, 16, 100, 1000):
+    s = set()
+    for i in range(n):
+        s.add(i)
+    assert len(s) == n
+    for i in range(n):
+        assert i in s
+    assert -1 not in s and n not in s
+    assert s == set(range(n))
+    # discard/remove 一半
+    for i in range(0, n, 2):
+        s.discard(i)
+    for i in range(0, n, 2):
+        assert i not in s
+    for i in range(1, n, 2):
+        assert i in s
+    s.discard(n + 10)  # 不存在：静默
+print("int-set-ok")
+
+for n in (5, 100):
+    keys = ["k%d" % i for i in range(n)]
+    s = set()
+    for k in keys:
+        s.add(k)
+    assert len(s) == n
+    for k in keys:
+        assert k in s
+    miss = ["x" + k for k in keys]
+    for k in miss:
+        assert k not in s
+    s.discard(keys[0])
+    assert keys[0] not in s
+    assert set(keys[1:]) == s
+print("str-set-ok")
+
+# ---- 构造：list/tuple/set 源、去重、混合类型回落 ----
+lst = list(range(1000)) + list(range(500))
+s = set(lst)
+assert len(s) == 1000 and s == set(range(1000))
+assert sorted(list(s)) == list(range(1000))
+assert sorted(list(set(tuple(lst)))) == list(range(1000))
+assert set() == set([])
+mixed = [1, "a", 2, "b", (1, 2), 1]
+sm = set(mixed)
+assert len(sm) == 5 and 1 in sm and "a" in sm and (1, 2) in sm
+assert sm == set(mixed)
+assert set(sm) == sm
+f = frozenset(sm)
+assert f == sm
+assert len(f) == len(sm)
+try:
+    f.add(9)
+    raise AssertionError("expected AttributeError")
+except AttributeError:
+    pass
+print("ctor-ok")
+
+# ---- 二元运算：int/str 同型快路径 + 空集 + 混合回落 ----
+a = set(range(1000))
+b = set(range(500, 1500))
+assert (a | b) == set(range(1500))
+assert (a & b) == set(range(500, 1000))
+assert (a - b) == set(range(500))
+assert (b - a) == set(range(1000, 1500))
+assert (a ^ b) == (set(range(500)) | set(range(1000, 1500)))
+assert (a | set()) == a and (set() | a) == a
+assert (a & set()) == set() and (set() & a) == set()
+assert (a - set()) == a and (set() - a) == set()
+assert (a ^ set()) == a and (set() ^ a) == a
+sa = {"a", "b", "c"}
+sb = {"b", "c", "d"}
+assert (sa | sb) == {"a", "b", "c", "d"}
+assert (sa & sb) == {"b", "c"}
+assert (sa - sb) == {"a"}
+assert (sa ^ sb) == {"a", "d"}
+assert len(sa | sb) == 4
+print("ops-ok")
+
+# ---- 自定义 __hash__/__eq__ 对象（非 int/str 键）：逐项回落路径仍正确 ----
+class K:
+    def __init__(self, v):
+        self.v = v
+    def __hash__(self):
+        return hash(self.v) % 7
+    def __eq__(self, other):
+        return isinstance(other, K) and self.v == other.v
+
+
+ks = set(K(i) for i in range(40))
+assert len(ks) == 40
+for i in range(40):
+    assert K(i) in ks
+assert K(99) not in ks
+kt = set(K(i) for i in range(20, 60))
+assert len(ks | kt) == 60
+assert len(ks & kt) == 20
+assert len(ks - kt) == 20
+ks.discard(K(3))
+assert K(3) not in ks and len(ks) == 39
+print("custom-ok")
+
+# ---- GC：大集合/临时集合跨回收仍正确 ----
+big = set(range(20000))
+gc.collect()
+assert len(big) == 20000 and 19999 in big and 20000 not in big
+nxt = (big | set(range(15000, 30000)))
+gc.collect()
+assert len(nxt) == 30000 and sorted(list(nxt)) == list(range(30000))
+print("900 ok")

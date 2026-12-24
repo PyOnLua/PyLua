@@ -3397,8 +3397,13 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                         Value sv = R(i_a(inst));
                         if (!(v_is_ptr(sv) && v_ptr(sv)->tt == T_SET))
                             pyl_error(vm, EXC_RUNTIME, "SET_INSERT expects set");
-                        set_add(vm, ::pyl::root_arg(vm, (Set *)v_ptr(sv)), ev);
-                        gc_safepoint_blocked(vm); // 分配 handler 尾随 safepoint（set_add 可 rehash 分配）
+                        Set *ss = (Set *)v_ptr(sv);
+                        if (!ss->frozen && dict_try_set_fast(vm, ss->items, ev, VAL_NONE) != 0) {
+                            // 快路径无分配/无重入：不触发分配 handler 尾部 safepoint（下一条分配指令仍会轮询）
+                        } else {
+                            set_add(vm, ::pyl::root_arg(vm, (Set *)v_ptr(sv)), ev);
+                            gc_safepoint_blocked(vm); // 分配 handler 尾随 safepoint（set_add 可 rehash 分配）
+                        }
                         VM_BREAK();
                     } else if (sub == MISC_RAISE) {
                         SAVE_PC();

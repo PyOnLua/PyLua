@@ -1000,6 +1000,24 @@ static Value prim_type_call(VM &vm, Type *t, uint32_t args_base, int nargs, Hand
             nl->size = n;
             return v_ptrv(nl);
         }
+        if (v_is_ptr(a0) && v_ptr(a0)->tt == T_SET) {
+            Root<Value> ps(vm, a0);
+            uint32_t cnt = ((Set *)v_ptr(ps.get()))->items->elive;
+            List *nl = pyl_new_list_n(vm, cnt);
+            Set *s0 = (Set *)v_ptr(ps.get());
+            Dict *d0 = s0->items;
+            uint32_t w = 0;
+            for (uint32_t i = 0; i < d0->esize; i++) {
+                Value k = d0->entries[i].k;
+                if (k != VAL_UNDEF)
+                    nl->items[w++] = k;
+            }
+            nl->size = w;
+            if (w && gc_fill_barrier_needed(vm, (GCObject *)nl))
+                for (uint32_t i = 0; i < w; i++)
+                    gc_barrier_chunk(vm, (GCObject *)nl, i >> 6, nl->items[i]);
+            return v_ptrv(nl);
+        }
         if (v_is_ptr(a0) && v_ptr(a0)->tt == T_RANGE) {
             Value outv;
             if (list_fill_range_fast(vm, a0, &outv))
@@ -1160,12 +1178,48 @@ static Value prim_type_call(VM &vm, Type *t, uint32_t args_base, int nargs, Hand
         bool frozen = t == vm.frozenset_type;
         Root<Set> s(vm, pyl_new_set(vm, frozen)); // L3：构造窗守卫化
         if (nargs > 0) {                          // 构造期直接写键表（绕过 frozen 写保护）
-            IterGuard ig(vm, a0);
-            Value out;
-            while (true) {
-                if (!ig.next(&out))
-                    break;
-                dict_set(vm, ::pyl::root_arg(vm, s->items), out, VAL_NONE);
+            bool done = false;
+            Root<Value> psrc(vm, a0);
+            GCObject *so = v_is_ptr(psrc.get()) ? v_ptr(psrc.get()) : nullptr;
+            if (so && (so->tt == T_LIST || so->tt == T_TUPLE)) {
+                uint32_t n = so->tt == T_LIST ? ((List *)so)->size : ((Tuple *)so)->len;
+                const Value *items = so->tt == T_LIST ? ((List *)so)->items : ((Tuple *)so)->items;
+                int same_kind = 0;
+                bool plain = true;
+                for (uint32_t i = 0; i < n; i++) {
+                    int k = v_is_int(items[i]) ? 1 : (v_is_ptr(items[i]) && v_ptr(items[i])->tt == T_STR ? 2 : 0);
+                    if (!k || (same_kind && k != same_kind)) {
+                        plain = false;
+                        break;
+                    }
+                    same_kind = k;
+                }
+                if (plain) {
+                    if (n) {
+                        dict_reserve(vm, ::pyl::root_arg<Dict>(vm, s->items), n);
+                        NoGCGuard ng(vm);
+                        so = v_ptr(psrc.get());
+                        items = so->tt == T_LIST ? ((List *)so)->items : ((Tuple *)so)->items;
+                        bool ok = true;
+                        for (uint32_t i = 0; i < n; i++)
+                            if (dict_try_set_fast(vm, s->items, items[i], VAL_NONE) == 0) {
+                                ok = false;
+                                break;
+                            }
+                        done = ok; // 中途失败时 partial 表可被下方通用循环重复插入（set 幂等）
+                    } else {
+                        done = true;
+                    }
+                }
+            }
+            if (!done) {
+                IterGuard ig(vm, psrc.get());
+                Value out;
+                while (true) {
+                    if (!ig.next(&out))
+                        break;
+                    dict_set(vm, ::pyl::root_arg(vm, s->items), out, VAL_NONE);
+                }
             }
         }
         return v_ptrv(s);

@@ -2921,6 +2921,12 @@ uint64_t pyl_len(VM &vm, Value v) {
 bool pyl_contains(VM &vm, Value item, Value container) {
     PYL_APICHECK_VALUE(vm, item, "pyl_contains.item");
     PYL_APICHECK_VALUE(vm, container, "pyl_contains.container");
+    // 集合成员快路径：int48/str 键、非 generic 表，无分配/无重入 → 免 Root/Handle 包装。
+    if (v_is_ptr(container) && v_ptr(container)->tt == T_SET) {
+        bool found = false;
+        if (dict_try_has_fast(((Set *)v_ptr(container))->items, item, &found))
+            return found;
+    }
     Root<Value> lp_item(RootLocalTag{}, vm, item), lp_cont(RootLocalTag{}, vm, container);
     if (v_is_ptr(container)) {
         GCObject *o = v_ptr(container);

@@ -2279,6 +2279,11 @@ bool dict_merge_plain(VM &vm, Value dst, Value src);
 int dict_try_set_fast(VM &vm, Dict *d, Value k, Value v, uint32_t *ei_out = nullptr);
 bool dict_try_setdefault_fast(VM &vm, Dict *d, Value k, Value v, Value *out);
 bool dict_try_get_fast(Dict *d, Value k, Value *out, uint32_t *ei_out = nullptr);
+// 集合/成员快路径：has 返回 true=已判定（*found），false=回落；del 同；键限 int48/str 且表非 generic。
+bool dict_try_has_fast(Dict *d, Value k, bool *found);
+bool dict_try_del_fast(VM &vm, Dict *d, Value k, bool *found);
+// 全部活键是否同型快速键（1=int48, 2=str, 0=空表）；非 generic 且无重入/异型键返回 true。
+bool dict_keys_homogeneous_fast(const Dict *d, int *kind);
 bool dict_setdefault_plain_fast(VM &vm, Handle<Dict> d, Value k, Value v, Value *out);
 bool dict_pop_fast(VM &vm, Handle<Dict> d, Value k, Value *out, bool *applied);
 bool dict_fill_keys_plain(VM &vm, Value dst, Value src, Value fill);

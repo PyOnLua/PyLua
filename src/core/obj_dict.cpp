@@ -970,6 +970,139 @@ bool dict_try_get_fast(Dict *d, Value k, Value *out, uint32_t *ei_out) {
     }
     return false;
 }
+// 集合/成员存在性快路径（int48/str 键、非 generic、同型键）：1=已判定（*found），0=回落通用路径。
+bool dict_try_has_fast(Dict *d, Value k, bool *found) {
+    *found = false;
+    if (!d || d->generic)
+        return false;
+    int kind = dict_fast_key_kind(k);
+    if (!kind)
+        return false;
+    if (d->elive == 0 || d->icap == 0 || !d->index || !d->entries)
+        return true;
+    uint64_t h = dict_fast_hash(kind, k);
+    uint32_t mask = d->icap - 1;
+    if (uint8_t *ctrl = dict_ctrl(d)) {
+        uint8_t tag = dict_h2((uint32_t)h);
+        uint32_t pos = (uint32_t)h & mask;
+        for (uint32_t g = 0; g < d->icap; g += 16, pos = (pos + 16) & mask) {
+            uint16_t matches = ::pyl::simd::swiss_match_tag(ctrl + pos, tag);
+            while (matches) {
+                uint32_t bit = (uint32_t)__builtin_ctz(matches);
+                uint32_t j = (pos + bit) & mask;
+                uint32_t s = d->index[j];
+                if (s && s != DICT_TOMB) {
+                    if (s - 1u >= d->esize)
+                        return false;
+                    uint32_t ei = s - 1u;
+                    Value ek = d->entries[ei].k;
+                    if (ek != VAL_UNDEF) {
+                        if (kind == 1 ? !v_is_int(ek) : !(v_is_ptr(ek) && v_ptr(ek)->tt == T_STR))
+                            return false; // 异型键交回通用路径
+                        if (dict_fast_eq(kind, ek, k)) {
+                            *found = true;
+                            return true;
+                        }
+                    }
+                }
+                matches &= matches - 1u;
+            }
+            if (::pyl::simd::swiss_match_empty(ctrl + pos))
+                return true;
+        }
+        return true;
+    }
+    uint32_t j = (uint32_t)h & mask;
+    for (uint32_t n = 0; n < d->icap; n++, j = (j + 1) & mask) {
+        uint32_t s = d->index[j];
+        if (!s)
+            return true;
+        if (s == DICT_TOMB)
+            continue;
+        if (s - 1u >= d->esize)
+            return false;
+        uint32_t ei = s - 1u;
+        Value ek = d->entries[ei].k;
+        if (ek == VAL_UNDEF)
+            continue;
+        if (kind == 1 ? !v_is_int(ek) : !(v_is_ptr(ek) && v_ptr(ek)->tt == T_STR))
+            return false;
+        if (dict_fast_eq(kind, ek, k)) {
+            *found = true;
+            return true;
+        }
+    }
+    return true;
+}
+
+// 判断字典/集合的全部活键是否同一快速键型（1=int48, 2=str；0=空表）；非 generic 且无异型/重入键时返回 true。
+bool dict_keys_homogeneous_fast(const Dict *d, int *kind) {
+    *kind = 0;
+    if (!d || d->generic)
+        return false;
+    int kk = 0;
+    for (uint32_t i = 0; i < d->esize; i++) {
+        Value k = d->entries[i].k;
+        if (k == VAL_UNDEF)
+            continue;
+        int t = dict_fast_key_kind(k);
+        if (!t)
+            return false;
+        if (kk == 0)
+            kk = t;
+        else if (kk != t)
+            return false;
+    }
+    *kind = kk;
+    return true;
+}
+
+// 集合/字典元素删除快路径（int48/str 键）：true=已处理（*found=是否命中；未命中不改表），false=回落通用路径。
+// 仅当删除后不会触发 dict_rehash（elive==0 && dead>8）时才走快路径（无分配/无 GC 点）。
+bool dict_try_del_fast(VM &vm, Dict *d, Value k, bool *found) {
+    *found = false;
+    if (!d || d->generic)
+        return false;
+    int kind = dict_fast_key_kind(k);
+    if (!kind)
+        return false;
+    if (d->elive == 0 || d->icap == 0 || !d->index || !d->entries)
+        return true;
+    if (d->elive == 1 && d->dead >= 8)
+        return false; // 删完会触发 dict_rehash（分配点）——交回带 Root 的慢路径
+    uint64_t h = dict_fast_hash(kind, k);
+    uint32_t mask = d->icap - 1;
+    uint32_t j = (uint32_t)h & mask;
+    for (uint32_t n = 0; n < d->icap; n++, j = (j + 1) & mask) {
+        uint32_t s = d->index[j];
+        if (!s)
+            return true; // 未命中
+        if (s == DICT_TOMB)
+            continue;
+        if (s - 1u >= d->esize)
+            return false;
+        uint32_t ei = s - 1u;
+        Value ek = d->entries[ei].k;
+        if (ek == VAL_UNDEF)
+            continue;
+        if (kind == 1 ? !v_is_int(ek) : !(v_is_ptr(ek) && v_ptr(ek)->tt == T_STR))
+            return false;
+        if (dict_fast_eq(kind, ek, k)) {
+            d->entries[ei].k = VAL_UNDEF;
+            d->index[j] = DICT_TOMB;
+            dict_ctrl_set(dict_ctrl(d), d->icap, j, DICT_CTRL_DELETED);
+            d->elive--;
+            d->dead++;
+            d->gen++;
+            d->version++;
+            dict_after_delete(vm, d, ei);
+            *found = true;
+            return true;
+        }
+    }
+    return true;
+}
+
 // 无分配快速写入：非 generic + int48/str 键；命中覆盖或复用墓碑/空槽插入。
 // 返回 0=未处理（需扩容/清墓碑/异型键，交回慢路径）、1=覆盖已有、2=新插入。
 // overwrite=false 且 out_val 非空：命中保留旧值并输出旧值；插入输出新值（setdefault）。
