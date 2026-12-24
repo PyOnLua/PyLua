@@ -390,9 +390,10 @@ int Codegen::gen_yf_seq(FnState *fs, int dst, int src, const char *iter_helper) 
     int depth = a + 1; // 异常槽：[depth, maxstack) 全为本表达式死临时（it 低于 depth 存活）
     fs->nregs = depth + 1;
     uint32_t head = fs->here();
-    fs->kname_op(OP_GETFIELD, r, it, fs->intern_c("send"));
-    fs->emit(mk_iABC(OP_MOVE, r + 1, v, 0)); // Bound 方法：self 已绑，唯一实参 = v（首轮 None）
-    fs->emit(mk_iABC(OP_CALL, r, 2, 0));     // 子生成器/协程异常照常穿透
+    fs->emit(mk_iABx(OP_GETGLOBAL, r, fs->kstr(fs->intern_c("__yf_send"))));
+    fs->emit(mk_iABC(OP_MOVE, r + 1, it, 0));
+    fs->emit(mk_iABC(OP_MOVE, r + 2, v, 0)); // 两个实参：r+1=子迭代器，r+2=send 值（深度槽暂用后由 __co_alive 复用）
+    fs->emit(mk_iABC(OP_CALL, r, 3, 0));     // 子生成器/协程异常照常穿透
     uint32_t post = fs->here();
     fs->emit(mk_iABx(OP_GETGLOBAL, a, fs->kstr(fs->intern_c("__co_alive"))));
     fs->emit(mk_iABC(OP_MOVE, a + 1, it, 0));

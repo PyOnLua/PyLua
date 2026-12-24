@@ -32,6 +32,25 @@ static Value n_co_alive(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
         pyl_error(vm, EXC_TYPE, "__co_alive expects a coroutine");
     return ((Coroutine *)v_ptr(v))->status != CO_DEAD ? VAL_TRUE : VAL_FALSE;
 }
+// __yf_send(it, v)：yield from 委托步进。子迭代器是 Coroutine 时直接 pyl_resume（免每次
+// GETFIELD it.send 绑方法对象+属性查找）；自定义 send 对象回退通用属性查找调用。
+static Value n_yf_send(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
+    NARGC(nargs, 2);
+    Value it = ARG(0);
+    if (v_is_ptr(it) && v_ptr(it)->tt == T_COROUTINE) {
+        Coroutine *co = (Coroutine *)v_ptr(it);
+        bool err = false;
+        Value r = pyl_resume(vm, co, ARG(1), &err);
+        if (err)
+            pyl_throw(vm, r);
+        return r;
+    }
+    Root<Value> pit(vm, it), pv(vm, ARG(1));
+    Value f = pyl_getattr(vm, pit.get(), pyl_str_c(vm, "send"));
+    Root<Value> pf(vm, f);
+    Value args[1] = {pv.get()};
+    return pyl_call(vm, pf.get(), args, 1);
+}
 
 // ---------------- async socket 底座 natives ----
 static Value aio_socket(VM &vm, uint32_t, int, Handle<Dict>) { return pyl_int(vm, pyl_aio_socket(vm)); }
@@ -907,6 +926,7 @@ void rt_reg_async_match(VM &vm) {
     rt_reg_native(vm, "__match_posattr", mn_match_posattr);
     rt_reg_native(vm, "__await_iter", n_await_iter);
     rt_reg_native(vm, "__co_alive", n_co_alive);
+    rt_reg_native(vm, "__yf_send", n_yf_send);
     rt_reg_native(vm, "__net_socket", aio_socket);
     rt_reg_native(vm, "__net_listen", aio_listen);
     rt_reg_native(vm, "__net_port", aio_port);
