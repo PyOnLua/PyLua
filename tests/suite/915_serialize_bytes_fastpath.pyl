@@ -1,0 +1,23 @@
+# 915_serialize_bytes_fastpath — serialize.dumps 顶层 bytes/bytearray 单次分配直写回归
+# 覆盖：空/小/大/非 ASCII 载荷往返、bytes/bytearray、长度 LEB 边界、与序列化流格式一致。
+
+import serialize
+
+for raw in (b'', b'a', b'hello world', bytes(range(256)) * 3,
+            bytes((i * 17) & 255 for i in range(70000)), bytearray(b'xyz'), bytearray(b'') ):
+    blob = serialize.dumps(raw)
+    assert isinstance(blob, bytes)
+    assert blob[0] == 4
+    exp_tag = 0x09 if isinstance(raw, bytes) else 0x0A
+    assert blob[1] == exp_tag, (type(raw), blob[:4])
+    got = serialize.loads(blob)
+    assert got == raw and type(got) is type(raw), (len(raw), type(got))
+    # 与单元素列表中的同对象编码结构一致（载荷段再次验证）
+    x = serialize.loads(serialize.dumps([raw]))[0]
+    assert x == raw
+
+# 长度 LEB 边界：127/128/16383/16384
+for n in (127, 128, 16383, 16384):
+    raw = bytes([n & 255]) * n
+    assert serialize.loads(serialize.dumps(raw)) == raw
+print('serialize-bytes-fast-ok')

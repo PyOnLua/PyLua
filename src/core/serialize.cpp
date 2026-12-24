@@ -1121,6 +1121,39 @@ static Dict *ser_registry(VM &vm); // 定义见下
 Value pyl_ser_dumps(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
     if (nargs != 1)
         pyl_error(vm, EXC_TYPE, "dumps() takes exactly one argument");
+    // 顶层 bytes/bytearray 直接一次分配最终 Bytes 并写头+载荷（免 SerEnc/StrBuf 增长与二次拷贝）
+    {
+        Value sv = SR_ARG(0);
+        if (v_is_ptr(sv) && (v_ptr(sv)->tt == T_BYTES || v_ptr(sv)->tt == T_BYTEARRAY)) {
+            uint32_t len = v_bl_len(sv);
+            char hdr[10];
+            uint32_t hn = 0;
+            uint32_t x = len;
+            do {
+                uint8_t y = (uint8_t)(x & 0x7F);
+                x >>= 7;
+                if (x)
+                    y |= 0x80;
+                hdr[hn++] = (char)y;
+            } while (x);
+            uint64_t total = 1u + 1u + (uint64_t)hn + (uint64_t)len;
+            if (total <= 0xFFFFFFFFull) {
+                Bytes *out = (Bytes *)gc_alloc_nozero(vm, T_BYTES, sizeof(Bytes) + (uint32_t)total);
+                out->hash = 0;
+                out->len = (uint32_t)total;
+                uint8_t *p = (uint8_t *)out->data;
+                Value sv2 = SR_ARG(0); // 分配可触发 GC：从栈槽重取（参数槽是根）
+                const uint8_t *src = v_bl_data(sv2);
+                uint8_t tag = v_ptr(sv2)->tt == T_BYTES ? (uint8_t)ST_BYTES : (uint8_t)ST_BYTEARRAY;
+                p[0] = 0x04;
+                p[1] = tag;
+                memcpy(p + 2, hdr, hn);
+                if (len)
+                    memcpy(p + 2 + hn, src, len);
+                return v_ptrv(out);
+            }
+        }
+    }
     vm.gc.freeze++;
     // 【审计 P1 2026-11-22】__getstate__ 可抛用户异常；缓冲由 SerEnc 析构释放。
     SerEnc e(vm);
