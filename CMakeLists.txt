@@ -145,7 +145,7 @@ endif()
 # ---- src/mm 子系统库（pylua_mm / mm_smoke）----
 # src/mm 已编入 pylua_core（PYL_SRC 递归含 src/*.cpp）；此目标供 tests/mm_smoke
 # 单独链接，与主内核共用同一套头文件（value.h 为值层单一来源）。
-file(GLOB_RECURSE PYL_MM_SRC CONFIGURE_DEPENDS src/mm/*.cpp)
+file(GLOB_RECURSE PYL_MM_SRC CONFIGURE_DEPENDS src/mm/*.cpp src/simd/*.cpp)
 add_library(pylua_mm STATIC ${PYL_MM_SRC})
 target_include_directories(pylua_mm PUBLIC ${CMAKE_SOURCE_DIR}/src)
 target_compile_features(pylua_mm PUBLIC cxx_std_20)

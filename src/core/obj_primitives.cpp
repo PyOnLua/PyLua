@@ -85,9 +85,14 @@ uint32_t utf8_decode(const char *p, const char *end, uint32_t *adv) { return pyl
 static uint32_t str_cplen_slow(Str *s) {
     if (s->h.marked & GC_ASCII)
         return s->len; // 建串时已判位：全 ASCII → 字节数==码点数
-    // ASCII 快路径：8 字节 SWAR 并行检测高位字节（常见热点）
     uint32_t n = s->len;
     const char *p = s->data;
+    if (n >= 32) {
+        size_t cp = 0;
+        if (::pyl::simd::validate_and_count_utf8(p, n, &cp))
+            return (uint32_t)cp;
+    }
+    // ASCII 快路径：8 字节 SWAR 并行检测高位字节（常见热点）
     uint32_t i = 0;
     while (i + 8 <= n) {
         uint64_t w;

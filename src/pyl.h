@@ -17,6 +17,7 @@
 #include "host/pylua_ext.h"
 #include "mm/gc.h"    // mm::Heap：唯一 GC 内核（三色 + 增量 major）
 #include "mm/value.h" // 值层单一来源（与 src/mm 共用一份定义）
+#include "simd/simd.h"
 #include "vm/fiber_ctx.h"
 
 namespace pyl {
@@ -1457,8 +1458,10 @@ constexpr uint16_t GC_PINNED = mm::OBJ_PINNED;
 constexpr uint16_t GC_EPOCH_SHIFT = mm::OBJ_EPOCH_SHIFT;
 constexpr uint16_t GC_EPOCH_MASK = mm::OBJ_EPOCH_MASK;
 constexpr uint16_t GC_OLD = mm::OBJ_OLD;
-// 8 字节块快扫：任一字节高位即非 ASCII。
+// 8 字节块快扫（<16 B 内联标量；>=16 B 走 SIMD 向量检测）：任一字节高位即非 ASCII。
 inline bool str_bytes_are_ascii(const char *p, uint32_t n) {
+    if (n >= 16)
+        return ::pyl::simd::is_ascii(p, n);
     uint32_t i = 0;
     for (; i + 8 <= n; i += 8) {
         uint64_t w;

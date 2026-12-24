@@ -6,6 +6,7 @@
 #include <cstring>
 #include <unordered_set>
 
+#include "../simd/simd.h"
 #include "conservative.h"
 
 namespace pyl::mm {
@@ -836,9 +837,21 @@ void Heap::visit_object_cb(void *ctx, GCObject **slot) {
 void Heap::visit_values_cb(void *ctx, Value *slots, uint32_t count) {
     Heap *h = static_cast<Heap *>(ctx);
     h->traced_slot_bytes_ += static_cast<size_t>(count) * sizeof(Value);
-    for (uint32_t i = 0; i < count; ++i) {
-        if (v_is_ptr(slots[i]))
-            h->mark_value(&slots[i]);
+    if (count < 16) {
+        for (uint32_t i = 0; i < count; ++i) {
+            if (v_is_ptr(slots[i]))
+                h->mark_value(&slots[i]);
+        }
+        return;
+    }
+    constexpr uint32_t kChunk = 128;
+    uint32_t idx[kChunk];
+    for (uint32_t base = 0; base < count; base += kChunk) {
+        const uint32_t n = (count - base < kChunk) ? (count - base) : kChunk;
+        const size_t hits = ::pyl::simd::scan_tagged_ptrs(
+            slots + base, n, ~box::PAYLOAD, box::TAG_PTR << 48, idx, kChunk);
+        for (size_t k = 0; k < hits; ++k)
+            h->mark_value(&slots[base + idx[k]]);
     }
 }
 

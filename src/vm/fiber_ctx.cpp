@@ -33,6 +33,12 @@
 #define PYL_FIBER_X86_FPU 0
 #endif
 
+#if (defined(__aarch64__) || defined(_M_ARM64)) && !defined(_MSC_VER)
+#define PYL_FIBER_ARM64_FPU 1
+#else
+#define PYL_FIBER_ARM64_FPU 0
+#endif
+
 #if defined(__SANITIZE_ADDRESS__)
 #define PYL_FIBER_ASAN 1
 #elif defined(__has_feature)
@@ -54,7 +60,13 @@ extern "C" void __sanitizer_finish_switch_fiber(void *fake_stack_save, const voi
 namespace pyl {
 
 // ---------------------------------------------------------------------------
-// FiberThreadState
+// FiberThreadState（跨平台 ABI SIMD/FPU 状态隔离）：
+//   * Win64：CreateFiberEx / ConvertThreadToFiberEx 带 FIBER_FLAG_FLOAT_SWITCH 时，
+//     SwitchToFiber 自动保存/恢复 XMM6-15 非易失寄存器、MXCSR 与 x87 状态；此处额外
+//     显式保存/恢复 MXCSR/x87_cw 以覆盖非 FLOAT_SWITCH 或首次启动路径。
+//   * POSIX (x86-64 / AArch64)：swapcontext 按平台 ABI 保存/恢复被调用者保存的 SIMD/FP
+//     寄存器（x86-64 XMM / AArch64 v8-v15 低 64 位）与 FP 控制字；此处额外显式保存/恢复
+//     AArch64 的 FPCR/FPSR，确保舍入模式与异常标志在 Fiber 间严格隔离。
 // ---------------------------------------------------------------------------
 void FiberThreadState::capture_current() {
     saved_errno = errno;
@@ -68,6 +80,14 @@ void FiberThreadState::capture_current() {
     __asm__ __volatile__("fnstcw %0" : "=m"(cw));
     mxcsr = mx;
     x87_cw = cw;
+    has_fp = 1;
+#elif PYL_FIBER_ARM64_FPU
+    uint64_t cr = 0;
+    uint64_t sr = 0;
+    __asm__ __volatile__("mrs %0, fpcr" : "=r"(cr));
+    __asm__ __volatile__("mrs %0, fpsr" : "=r"(sr));
+    fpcr = cr;
+    fpsr = sr;
     has_fp = 1;
 #else
     has_fp = 0;
@@ -85,6 +105,13 @@ void FiberThreadState::restore_current() const {
         uint16_t cw = x87_cw;
         __asm__ __volatile__("ldmxcsr %0" : : "m"(mx));
         __asm__ __volatile__("fldcw %0" : : "m"(cw));
+    }
+#elif PYL_FIBER_ARM64_FPU
+    if (has_fp) {
+        uint64_t cr = fpcr;
+        uint64_t sr = fpsr;
+        __asm__ __volatile__("msr fpcr, %0" : : "r"(cr));
+        __asm__ __volatile__("msr fpsr, %0" : : "r"(sr));
     }
 #endif
 }

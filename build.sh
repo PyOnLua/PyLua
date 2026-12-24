@@ -155,7 +155,7 @@ if [ "$MODE" = "mm" ] || [ "$MODE" = "mm-apicheck" ]; then
     *) MM_LIBS="-lpthread" ;;
   esac
   mkdir -p build
-  "$CXX" $MM_CXXFLAGS -Isrc -Isrc/mm tests/mm_smoke.cpp src/mm/*.cpp -o build/mm_smoke.exe $MM_LIBS
+  "$CXX" $MM_CXXFLAGS -Isrc -Isrc/mm tests/mm_smoke.cpp src/mm/*.cpp src/simd/*.cpp -o build/mm_smoke.exe $MM_LIBS
   ./build/mm_smoke.exe
   echo "== OK: mm smoke ($MODE) =="
   exit 0

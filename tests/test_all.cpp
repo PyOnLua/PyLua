@@ -9157,6 +9157,235 @@ static void test_fiber_event_payload_owner() {
   mark("[fevp] done\n");
 }
 
+#if defined(__x86_64__) || defined(_M_X64) || defined(__aarch64__) || defined(_M_ARM64)
+struct SimdFiberStateCtx {
+  FiberContext* main_ctx = nullptr;
+  FiberContext* child_ctx = nullptr;
+  bool child_saw_changed = false;
+  bool child_retained_after_yield = false;
+};
+
+static void simd_fiber_fp_entry(void* arg) {
+  auto* ctx = static_cast<SimdFiberStateCtx*>(arg);
+#if (defined(__x86_64__) || defined(_M_X64)) && !defined(_MSC_VER)
+  uint32_t mx = 0;
+  __asm__ __volatile__("stmxcsr %0" : "=m"(mx));
+  const uint32_t mod = mx | 0x8000u; // FTZ (Flush-To-Zero)
+  __asm__ __volatile__("ldmxcsr %0" : : "m"(mod));
+  uint32_t chk1 = 0;
+  __asm__ __volatile__("stmxcsr %0" : "=m"(chk1));
+  ctx->child_saw_changed = ((chk1 & 0x8000u) != 0);
+  ctx->child_ctx->switch_to(*ctx->main_ctx, true);
+  uint32_t chk2 = 0;
+  __asm__ __volatile__("stmxcsr %0" : "=m"(chk2));
+  ctx->child_retained_after_yield = ((chk2 & 0x8000u) != 0);
+  __asm__ __volatile__("ldmxcsr %0" : : "m"(mx));
+#elif defined(__aarch64__) && !defined(_MSC_VER)
+  uint64_t cr = 0;
+  __asm__ __volatile__("mrs %0, fpcr" : "=r"(cr));
+  const uint64_t mod = cr ^ (1ull << 24); // FZ bit
+  __asm__ __volatile__("msr fpcr, %0" : : "r"(mod));
+  uint64_t chk1 = 0;
+  __asm__ __volatile__("mrs %0, fpcr" : "=r"(chk1));
+  ctx->child_saw_changed = (chk1 == mod);
+  ctx->child_ctx->switch_to(*ctx->main_ctx, true);
+  uint64_t chk2 = 0;
+  __asm__ __volatile__("mrs %0, fpcr" : "=r"(chk2));
+  ctx->child_retained_after_yield = (chk2 == mod);
+  __asm__ __volatile__("msr fpcr, %0" : : "r"(cr));
+#else
+  ctx->child_saw_changed = true;
+  ctx->child_ctx->switch_to(*ctx->main_ctx, true);
+  ctx->child_retained_after_yield = true;
+#endif
+}
+#endif
+
+static void test_simd_backends() {
+  using namespace ::pyl::simd;
+  const uint32_t feats = cpu_features();
+  const Backend def_b = active_backend();
+  printf("[simd] features=0x%x active=%s\n", feats, backend_name(def_b));
+  CHECK(backend_supported(Backend::Scalar));
+  CHECK(backend_supported(def_b));
+#if defined(__x86_64__) || defined(_M_X64)
+  CHECK(has_feature(FEAT_SSE2));
+  CHECK(backend_supported(Backend::SSE2));
+#elif defined(__aarch64__) || defined(_M_ARM64)
+  CHECK(has_feature(FEAT_NEON));
+  CHECK(backend_supported(Backend::NEON));
+#endif
+
+  const Backend all_backends[] = {
+      Backend::Scalar, Backend::SSE2, Backend::AVX2, Backend::AVX512,
+      Backend::NEON, Backend::SVE, Backend::SVE2,
+  };
+
+  for (Backend b : all_backends) {
+    if (!backend_supported(b))
+      continue;
+    CHECK(set_forced_backend(b));
+    CHECK(active_backend() == b);
+
+    // 1) is_ascii & find_first_nonascii（长度 0..257，非 ASCII 置于 0..70）
+    for (size_t n = 0; n <= 257; ++n) {
+      std::string buf(n, 'A');
+      CHECK(is_ascii(buf.data(), n));
+      CHECK(find_first_nonascii(buf.data(), n) == n);
+      if (n > 0) {
+        size_t pos = (n - 1) % 71;
+        if (pos < n) {
+          buf[pos] = (char)0x80;
+          CHECK(!is_ascii(buf.data(), n));
+          CHECK(find_first_nonascii(buf.data(), n) == pos);
+        }
+      }
+    }
+
+    // 2) UTF-8 合法串（1/2/3/4 字节 + 边界码点）与向量边界偏移（0..70, 128, 256）
+    const char* samples[] = {
+        "",
+        "hello world",
+        "caf\xC3\xA9",                                   // 2B: U+00E9
+        "\xC2\x80\xDF\xBF",                             // 2B 边界: U+0080, U+07FF
+        "\xE0\xA0\x80\xED\x9F\xBF\xEE\x80\x80\xEF\xBF\xBF", // 3B 边界: U+0800, U+D7FF, U+E000, U+FFFF
+        "\xF0\x90\x80\x80\xF4\x8F\xBF\xBF",             // 4B 边界: U+10000, U+10FFFF
+        "\xE4\xB8\xAD\xE6\x96\x87\xF0\x9F\x9A\x80!",    // 中文 + emoji + ASCII
+    };
+    const size_t expected_cps[] = {0, 11, 4, 2, 4, 2, 4};
+    for (size_t si = 0; si < sizeof(samples) / sizeof(samples[0]); ++si) {
+      const char* s = samples[si];
+      size_t slen = strlen(s);
+      size_t scp = expected_cps[si];
+      for (size_t prefix = 0; prefix <= 70; ++prefix) {
+        std::string v = std::string(prefix, 'x') + std::string(s, slen) + "y";
+        size_t cp = 999999;
+        CHECK(validate_utf8(v.data(), v.size()));
+        CHECK(count_utf8_codepoints(v.data(), v.size()) == prefix + scp + 1);
+        CHECK(validate_and_count_utf8(v.data(), v.size(), &cp));
+        CHECK(cp == prefix + scp + 1);
+      }
+    }
+    // 长混合串（跨 128/256 字节边界）
+    {
+      std::string big;
+      size_t big_cp = 0;
+      for (int k = 0; k < 40; ++k) {
+        big += "abc\xC3\xA9\xE4\xB8\xAD\xF0\x9F\x9A\x80";
+        big_cp += 6;
+      }
+      size_t cp = 0;
+      CHECK(validate_utf8(big.data(), big.size()));
+      CHECK(count_utf8_codepoints(big.data(), big.size()) == big_cp);
+      CHECK(validate_and_count_utf8(big.data(), big.size(), &cp) && cp == big_cp);
+    }
+
+    // 3) 非法 UTF-8 全类拒绝（孤连续字节、过长 2/3/4B、代理区、越界、截断）
+    const char* bads[] = {
+        "\x80", "\xBF",
+        "\xC0\x80", "\xC1\xBF",                         // overlong 2B
+        "\xE0\x80\x80", "\xE0\x9F\xBF",                 // overlong 3B
+        "\xED\xA0\x80", "\xED\xBF\xBF",                 // surrogates U+D800..U+DFFF
+        "\xF0\x80\x80\x80", "\xF0\x8F\xBF\xBF",         // overlong 4B
+        "\xF4\x90\x80\x80", "\xF5\x80\x80\x80",         // > U+10FFFF
+        "\xC2", "\xE4\xB8", "\xF0\x9F\x9A",             // truncated
+        "\xE4\xB8" "a", "\xF0\x9F" "a\x80",             // interrupted
+    };
+    for (const char* bad : bads) {
+      size_t blen = strlen(bad);
+      for (size_t prefix : {size_t(0), size_t(15), size_t(16), size_t(31), size_t(32), size_t(63), size_t(64)}) {
+        std::string inv = std::string(prefix, 'a') + std::string(bad, blen);
+        size_t cp = 777;
+        CHECK(!validate_utf8(inv.data(), inv.size()));
+        CHECK(!validate_and_count_utf8(inv.data(), inv.size(), &cp));
+        CHECK(cp == 777);
+      }
+    }
+
+    // 4) find_byte / rfind_byte / count_byte（含 NUL 与 0xFF）
+    for (size_t n = 0; n <= 257; n += 17) {
+      std::string buf(n, 'z');
+      CHECK(find_byte(buf.data(), n, (uint8_t)'Q') == -1);
+      CHECK(rfind_byte(buf.data(), n, (uint8_t)'Q') == -1);
+      CHECK(count_byte(buf.data(), n, (uint8_t)'Q') == 0);
+      if (n >= 5) {
+        buf[1] = '\0';
+        buf[n / 2] = '\0';
+        buf[n - 2] = '\0';
+        CHECK(find_byte(buf.data(), n, 0) == 1);
+        CHECK(rfind_byte(buf.data(), n, 0) == (ptrdiff_t)(n - 2));
+        CHECK(count_byte(buf.data(), n, 0) == 3);
+      }
+    }
+
+    // 5) scan_tagged_ptrs（混合 NaN-boxing Value 槽位，长度 0..300）
+    for (size_t n : {size_t(0), size_t(1), size_t(7), size_t(16), size_t(33), size_t(128), size_t(259)}) {
+      std::vector<uint64_t> vals(n);
+      std::vector<uint32_t> expected;
+      for (size_t i = 0; i < n; ++i) {
+        if (i % 5 == 0) {
+          vals[i] = (::pyl::mm::box::TAG_PTR << 48) | (0x1000ull + i * 16);
+          expected.push_back((uint32_t)i);
+        } else if (i % 5 == 1) {
+          vals[i] = ::pyl::mm::v_int48((int64_t)i - 50);
+        } else if (i % 5 == 2) {
+          vals[i] = ::pyl::mm::v_dblv(3.14 * (double)i);
+        } else if (i % 5 == 3) {
+          vals[i] = ::pyl::mm::VAL_NONE;
+        } else {
+          vals[i] = ::pyl::mm::box::TAG_NAN << 48;
+        }
+      }
+      std::vector<uint32_t> got(n + 8, 0);
+      size_t hits = scan_tagged_ptrs(vals.data(), n, ~::pyl::mm::box::PAYLOAD,
+                                     ::pyl::mm::box::TAG_PTR << 48, got.data(), got.size());
+      CHECK(hits == expected.size());
+      for (size_t k = 0; k < hits; ++k)
+        CHECK(got[k] == expected[k]);
+    }
+  }
+  clear_forced_backend();
+  CHECK(active_backend() == def_b);
+
+#if defined(__x86_64__) || defined(_M_X64) || defined(__aarch64__) || defined(_M_ARM64)
+  // 6) Fiber 切换 SIMD/FPU 控制寄存器隔离验证
+  {
+    FiberContext main_ctx;
+    FiberContext child_ctx;
+    CHECK(main_ctx.init_as_main());
+    SimdFiberStateCtx fctx{&main_ctx, &child_ctx, false, false};
+    CHECK(child_ctx.create(simd_fiber_fp_entry, &fctx, 0, 0, true));
+#if (defined(__x86_64__) || defined(_M_X64)) && !defined(_MSC_VER)
+    uint32_t before_mx = 0;
+    __asm__ __volatile__("stmxcsr %0" : "=m"(before_mx));
+    main_ctx.switch_to(child_ctx);
+    uint32_t mid_mx = 0;
+    __asm__ __volatile__("stmxcsr %0" : "=m"(mid_mx));
+    CHECK(mid_mx == before_mx);
+    main_ctx.switch_to(child_ctx);
+    uint32_t after_mx = 0;
+    __asm__ __volatile__("stmxcsr %0" : "=m"(after_mx));
+    CHECK(after_mx == before_mx);
+#elif defined(__aarch64__) && !defined(_MSC_VER)
+    uint64_t before_cr = 0;
+    __asm__ __volatile__("mrs %0, fpcr" : "=r"(before_cr));
+    main_ctx.switch_to(child_ctx);
+    uint64_t mid_cr = 0;
+    __asm__ __volatile__("mrs %0, fpcr" : "=r"(mid_cr));
+    CHECK(mid_cr == before_cr);
+    main_ctx.switch_to(child_ctx);
+    uint64_t after_cr = 0;
+    __asm__ __volatile__("mrs %0, fpcr" : "=r"(after_cr));
+    CHECK(after_cr == before_cr);
+#endif
+    CHECK(fctx.child_saw_changed);
+    CHECK(fctx.child_retained_after_yield);
+    child_ctx.destroy();
+    main_ctx.destroy();
+  }
+#endif
+}
+
 int main(int argc, char** argv) {
   setvbuf(stdout, nullptr, _IONBF, 0);
   setvbuf(stderr, nullptr, _IONBF, 0);  // 2026-11-25：重定向到文件时 fprintf(stderr) 有缓冲，崩溃前的用例名会丢
@@ -9346,6 +9575,7 @@ int main(int argc, char** argv) {
     {"new_object_fail_cleanup", test_new_object_fail_cleanup},
     {"new_object_protected_fail", test_new_object_protected_fail},
     {"sys_exit", test_sys_exit},
+    {"simd_backends", test_simd_backends},
   };
   int ran_tests = 0;
   for (const Entry& e : T) {

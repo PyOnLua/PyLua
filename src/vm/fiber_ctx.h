@@ -24,6 +24,8 @@ struct FiberThreadState {
 #endif
     uint32_t mxcsr = 0;
     uint16_t x87_cw = 0;
+    uint64_t fpcr = 0;
+    uint64_t fpsr = 0;
     uint8_t has_fp = 0;
 
     // 捕获/恢复当前 OS Thread 状态。

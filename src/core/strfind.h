@@ -2,6 +2,7 @@
 #ifndef PYL_STRFIND_H
 #define PYL_STRFIND_H
 
+#include "../simd/simd.h"
 #include <stdint.h>
 #include <string.h>
 
@@ -27,21 +28,18 @@ inline constexpr int FAST_RSEARCH = 2;
 
 // find_char：单字符正向。
 inline int64_t find_char(const char *s, int64_t n, char ch) {
-    constexpr int64_t MEMCHR_CUT_OFF = 40;
-    if (n > MEMCHR_CUT_OFF && ch != '\0') {
-        const void *p = memchr(s, (uint8_t)ch, (size_t)n);
-        if (p)
-            return (const char *)p - s;
-        return -1;
-    }
+    if (n >= 32)
+        return ::pyl::simd::find_byte(s, (size_t)n, (uint8_t)ch);
     for (int64_t i = 0; i < n; i++)
         if (s[i] == ch)
             return i;
     return -1;
 }
 
-// rfind_char：单字符反向。Windows CRT 无 memrchr，按 CPython 无 HAVE_MEMRCHR的尾循环形态直译。
+// rfind_char：单字符反向。
 inline int64_t rfind_char(const char *s, int64_t n, char ch) {
+    if (n >= 16)
+        return ::pyl::simd::rfind_byte(s, (size_t)n, (uint8_t)ch);
     for (int64_t i = n - 1; i >= 0; i--)
         if (s[i] == ch)
             return i;
@@ -60,8 +58,10 @@ inline int64_t count_char(const char *s, int64_t n, char p0, int64_t maxcount) {
     return count;
 }
 
-// 无上限特化：循环体无早出口，编译器可向量化（CPython 同型拆分动机）。
+// 无上限特化：循环体无早出口，长串走 SIMD，短串编译器可向量化。
 inline int64_t count_char_no_maxcount(const char *s, int64_t n, char p0) {
+    if (n >= 32)
+        return (int64_t)::pyl::simd::count_byte(s, (size_t)n, (uint8_t)p0);
     int64_t count = 0;
     for (int64_t i = 0; i < n; i++)
         if (s[i] == p0)

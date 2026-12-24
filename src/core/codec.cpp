@@ -1461,27 +1461,15 @@ static Bytes *enc_ascii_latin(VM &vm, Str *s, bool latin, Str *encName, ErrMode 
 
 // 首个 ≥0x80 字节的下标（无则 n）
 static uint32_t find_first_nonascii(const uint8_t *p, uint32_t n) {
-    const size_t mask = (size_t)0x8080808080808080ull;
-    uint32_t i = 0;
-    while (i + sizeof(size_t) <= n) {
-        size_t u;
-        memcpy(&u, p + i, sizeof(size_t));
-        if (u & mask) {
-            for (uint32_t k = 0; k < (uint32_t)sizeof(size_t); k++)
-                if (p[i + k] & 0x80)
-                    return i + k;
-        }
-        i += (uint32_t)sizeof(size_t);
-    }
-    while (i < n && !(p[i] & 0x80))
-        i++;
-    return i;
+    return (uint32_t)::pyl::simd::find_first_nonascii((const char *)p, n);
 }
 
 static Str *dec_utf8_strict(VM &vm, const uint8_t *p, uint32_t n, Str *encName, ErrMode em) {
     uint32_t a = find_first_nonascii(p, n);
     if (a == n)
         return pyl_str_raw(vm, (const char *)p, n); // 纯 ASCII 快路径
+    if (::pyl::simd::validate_utf8((const char *)p + a, n - a))
+        return pyl_str_raw(vm, (const char *)p, n); // 合法 UTF-8 零拷贝校验快路径
     StrBuf sb;
     sb.init();
     SbGuard gsb(vm, sb); // put/收尾分配可 OOM 长跳：登记兜底（长跳时 free_buf）
