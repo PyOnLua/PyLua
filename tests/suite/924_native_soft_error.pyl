@@ -1,0 +1,64 @@
+# 924_native_soft_error — 原生内建错误非抛出登记 + VM 统一落点回归
+# 覆盖：int/float 转换错误、str/bytes index、list/tuple index/remove；
+# 同帧 except/finally、跨帧回溯、map/生成器/尾调用/静态调用路径。
+
+def check(fn, exc_type, needle):
+    try:
+        fn()
+    except exc_type as e:
+        assert needle in str(e), (type(e).__name__, str(e))
+    else:
+        raise AssertionError('expected ' + exc_type.__name__)
+
+check(lambda: int('x'), ValueError, "invalid literal")
+check(lambda: int('9', 8), ValueError, "base 8")
+check(lambda: int('1', 99), ValueError, "base must be")
+check(lambda: int(1, 10), TypeError, "non-string")
+check(lambda: float('x'), ValueError, "could not convert")
+check(lambda: float([]), TypeError, "float() argument")
+check(lambda: 'abc'.index('z'), ValueError, "substring not found")
+check(lambda: 'abc'.rindex('z'), ValueError, "substring not found")
+check(lambda: b'abc'.index(b'z'), ValueError, "substring not found")
+check(lambda: b'abc'.rindex(b'z'), ValueError, "substring not found")
+check(lambda: [1, 2].index(9), ValueError, "value not in list")
+check(lambda: [1, 2].remove(9), ValueError, "list.remove")
+check(lambda: (1, 2).index(9), ValueError, "tuple.index")
+
+# 同帧 finally 必须执行，且外层可捕获
+log = []
+def with_finally():
+    try:
+        try:
+            int('x')
+        finally:
+            log.append('fin')
+    except ValueError:
+        log.append('caught')
+with_finally()
+assert log == ['fin', 'caught'], log
+
+# 跨帧回溯：错误在 inner 产生，在 outer 捕获
+def inner():
+    int('x')
+    return 1
+def outer():
+    try:
+        inner()
+    except ValueError as e:
+        return 'ok:' + str(e.args[0])
+assert outer().startswith('ok:invalid literal')
+
+# map / 生成器 / 尾调用 / C++ 调用边界传播
+check(lambda: list(map(int, ['1', 'x'])), ValueError, "invalid literal")
+check(lambda: sum(int(c) for c in ['1', 'x']), ValueError, "invalid literal")
+def tail():
+    return int('x')
+check(tail, ValueError, "invalid literal")
+
+# 正常转换不受影响
+assert int('12') == 12 and int('ff', 16) == 255 and int('-7') == -7
+assert float('1.5') == 1.5
+assert 'abcabc'.index('bc') == 1 and 'abcabc'.rindex('bc') == 4
+assert b'abc'.index(b'b') == 1
+assert [3, 4, 5].index(4) == 1 and (7, 8).index(8) == 1
+print('native-soft-error-ok')

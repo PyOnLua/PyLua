@@ -911,13 +911,13 @@ static Value m_bl_rfind(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
 static Value m_bl_index(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
     Value r = m_bl_find(vm, args_base, nargs, Handle<Dict>());
     if (v_int(r) < 0)
-        pyl_error(vm, EXC_VALUE, "substring not found");
+        return pyl_error_soft(vm, EXC_VALUE, "substring not found");
     return r;
 }
 static Value m_bl_rindex(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
     Value r = m_bl_rfind(vm, args_base, nargs, Handle<Dict>());
     if (v_int(r) < 0)
-        pyl_error(vm, EXC_VALUE, "substring not found");
+        return pyl_error_soft(vm, EXC_VALUE, "substring not found");
     return r;
 }
 static Value m_bl_count(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {

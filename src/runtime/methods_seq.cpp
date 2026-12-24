@@ -127,7 +127,7 @@ static Value m_list_index(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
                 return pyl_int(vm, i);
         }
         if (i >= lim)
-            pyl_error(vm, EXC_VALUE, "value not in list");
+            return pyl_error_soft(vm, EXC_VALUE, "value not in list");
     }
     for (int64_t i = st; i < en; i++) {          // nogc: 每轮只产出布尔（pyl_eq），本轮不产根
         l = methods_as_list(vm, MSELF, "index"); // pyl_eq 可能搬迁目标列表
@@ -138,7 +138,7 @@ static Value m_list_index(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
         if (pyl_eq(vm, elem, MARG(1)))
             return pyl_int(vm, i);
     }
-    pyl_error(vm, EXC_VALUE, "value not in list");
+    return pyl_error_soft(vm, EXC_VALUE, "value not in list");
 }
 static Value m_list_count(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
     MNEED(1, "count");
@@ -199,7 +199,7 @@ static Value m_list_remove(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) 
             return VAL_NONE;
         }
     }
-    pyl_error(vm, EXC_VALUE, "list.remove(x): x not in list");
+    return pyl_error_soft(vm, EXC_VALUE, "list.remove(x): x not in list");
 }
 static Value m_list_reverse(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
     (void)nargs;
@@ -723,7 +723,7 @@ static Value m_tuple_index(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) 
         if (pyl_eq(vm, t->items[i], MARG(1)))
             return pyl_int(vm, i);
     }
-    pyl_error(vm, EXC_VALUE, "tuple.index(x): x not in tuple");
+    return pyl_error_soft(vm, EXC_VALUE, "tuple.index(x): x not in tuple");
 }
 static Value m_tuple_count(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
     MNEED(1, "count");

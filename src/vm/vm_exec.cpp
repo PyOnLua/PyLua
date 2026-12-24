@@ -792,7 +792,7 @@ static bool vm_local_handler_covers(Proto *p, uint32_t fault) {
 // 避免一次 C++ PylThrown 抛出/捕获展开（语义与 unwind_find 命中当前帧分支一致）。
 static bool vm_try_land_same_frame(VM &vm, Coroutine *entry_co, uint32_t roots_n0, uint32_t addr_root_n0,
                                    uint32_t mon_cb0, Value exc, uint32_t fault, Frame *&ci, Value *&base,
-                                   Proto *&proto, Instruction *&pc) {
+                                   Proto *&proto, Instruction *&pc, bool already_prepared = false) {
     Proto *p = ci->proto;
     if (!p || fault >= p->ncode)
         return false;
@@ -808,8 +808,10 @@ static bool vm_try_land_same_frame(VM &vm, Coroutine *entry_co, uint32_t roots_n
         return false;
     const uint32_t handler = tb->handler;
     const uint8_t depth = tb->depth;
-    vm.throw_count++;
-    pyl_prepare_throw(vm, exc);
+    if (!already_prepared) {
+        vm.throw_count++;
+        pyl_prepare_throw(vm, exc);
+    }
     pyl_addr_root_land(vm, addr_root_n0);
     if (vm.mon)
         vm.mon->in_cb_mask = mon_cb0;
@@ -886,6 +888,22 @@ static bool vm_raise_in_vm_msg(VM &vm, ExcKind kind, const char *msg, Frame *&ci
     return vm_raise_in_vm_exc(vm, exc, ci, base, proto, pc, entry_ci, entry_co, roots_n0, addr_root_n0, mon_cb0,
                               pause_depth0);
 }
+// 原生调用返回/抛错后统一落点：先试当前帧同帧快路径，否则走完整回溯；异常已由 pyl_throw/pyl_error_soft prepare。
+static bool vm_land_current_error(VM &vm, Frame *entry_ci, Coroutine *entry_co, uint32_t roots_n0,
+                                  uint32_t addr_root_n0, uint32_t mon_cb0, uint32_t pause_depth0, Frame *&ci,
+                                  Value *&base, Proto *&proto, Instruction *&pc) {
+    ci = vm.co->ci;
+    base = ci->base;
+    proto = ci->proto;
+    if (!proto || !proto->code)
+        return false;
+    uint32_t fault = (pc > proto->code) ? (uint32_t)(pc - 1 - proto->code) : 0;
+    if (vm_try_land_same_frame(vm, entry_co, roots_n0, addr_root_n0, mon_cb0, vm.err, fault, ci, base, proto, pc,
+                               true))
+        return true;
+    return vm_handle_exception_landing(vm, entry_ci, entry_co, roots_n0, addr_root_n0, mon_cb0, pause_depth0, true,
+                                       ci, base, proto, pc);
+}
 
 __attribute__((noinline)) static int vm_op_tailcall(VM &vm, Instruction inst, Instruction *pc) {
     // 畸形字节码：B=0 会让 nargs-1 无符号下溢（审计-11 L2）
@@ -957,6 +975,8 @@ __attribute__((noinline)) static int vm_op_tailcall(VM &vm, Instruction inst, In
             nr = pyl_native_fast_invoke(vm, (Native *)fo, fi + 1, (int)nargs, kw);
         }
         co->roots_n = roots0;
+        if (__builtin_expect(vm.err_pending, 0))
+            throw PylThrown{};
         co->vs.slots[fi] = nr;
         if (co->vs.top > co->ci->frame_top)
             stack_shrink_top(co, co->ci->frame_top);
@@ -966,6 +986,8 @@ __attribute__((noinline)) static int vm_op_tailcall(VM &vm, Instruction inst, In
     if (fo->tt == T_FUNCTION && !((((Function *)fo)->p->flags) & PF_GENERATOR)) {
         if (__builtin_expect(vm.mon_active != 0, 0)) {
             int mrc = precall(vm, fi, nargs, kw);
+            if (__builtin_expect(vm.err_pending, 0))
+                throw PylThrown{};
             if (mrc == PRE_PY_FRAME)
                 return 1;
             gc_safepoint_blocked(vm);
@@ -1868,6 +1890,27 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
             _rbuf[sizeof(_rbuf) - 1] = 0;                                                                              \
         VM_RAISE_IN_VM((kind), _rbuf);                                                                                 \
     } while (0)
+
+// 原生调用边界捕获 PylThrown：直接在当前帧走 VM 异常落点，避免 C++ 展开穿过整个 pylV_execute 大帧。
+// 调用点先 `bool _vm_landed = false;`，try 结束后由本宏完成落点分支（catch 内不间接 goto）。
+// catch 点必须在所有局部 RAII 作用域之外；返回路径析构照常执行。
+#define VM_CATCH_PYLTHROWN()                                                                                           \
+    catch (const PylThrown &) {                                                                                        \
+        _vm_landed = vm_land_current_error(vm, entry_ci, entry_co, roots_n0, addr_root_n0, mon_cb0, pause_depth0, ci,  \
+                                           base, proto, pc);                                                           \
+        if (!_vm_landed)                                                                                               \
+            return ExecOutcome{vm.err, 0};                                                                             \
+    }                                                                                                                  \
+    if (__builtin_expect(vm.err_pending && !_vm_landed, 0)) {                                                          \
+        _vm_landed = vm_land_current_error(vm, entry_ci, entry_co, roots_n0, addr_root_n0, mon_cb0, pause_depth0, ci,  \
+                                           base, proto, pc);                                                           \
+        if (!_vm_landed)                                                                                               \
+            return ExecOutcome{vm.err, 0};                                                                             \
+    }                                                                                                                  \
+    if (_vm_landed) {                                                                                                  \
+        ext = 0;                                                                                                       \
+        VM_BREAK();                                                                                                    \
+    }
 
 // 数字与 str 混做不支持的二元运算：有同帧 try 时本地落点（免 C++ PylThrown 跨帧展开）。
 // 条件由调用方给出（如 MUL 的数字×str 合法、MOD 的 str%x 合法，不能套用同一判据）；使用处必须有 bv/cv。
@@ -3640,7 +3683,10 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                     if (noself_skip)
                         vm.co->vs.slots[fi + 1] = vm.co->vs.slots[fi];
                     co_ = v_ptr(vm.co->vs.slots[fi]);
-                    vm_call_native_fast_store(vm, (Native *)co_, fi, arg_off, eff_nargs);
+                    bool _vm_landed = false;
+                    try {
+                        vm_call_native_fast_store(vm, (Native *)co_, fi, arg_off, eff_nargs);
+                    } VM_CATCH_PYLTHROWN()
                     if (vm.co->vs.top > vm.co->ci->frame_top)
                         stack_shrink_top(vm.co, vm.co->ci->frame_top);
                     gc_safepoint_blocked(vm);
@@ -3693,8 +3739,12 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                             vm.co->vs.slots[fi + 1] = vm.co->vs.slots[fi]; // NativeFn 约定：slots[args_base - 1] == callee
                         co_ = v_ptr(vm.co->vs.slots[fi]);
                         uint32_t roots0 = vm.co->roots_n;
-                        Value r = pyl_native_fast_invoke(vm, (Native *)co_, fi + arg_off, (int)eff_nargs,
-                                                         Handle<Dict>());
+                        Value r;
+                        bool _vm_landed = false;
+                        try {
+                            r = pyl_native_fast_invoke(vm, (Native *)co_, fi + arg_off, (int)eff_nargs,
+                                                       Handle<Dict>());
+                        } VM_CATCH_PYLTHROWN()
                         vm.co->roots_n = roots0;
                         vm.co->vs.slots[fi] = r;
                         if (vm.co->vs.top > vm.co->ci->frame_top)
@@ -3769,7 +3819,11 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                             if (vm.co->vs.top < fi + nargs + 2)
                                 stack_raise_top(vm.co, fi + nargs + 2, fi + 1 + nargs);
                             uint32_t roots0 = vm.co->roots_n;
-                            Value r = pyl_native_fast_invoke(vm, (Native *)co_, fi + 1, (int)nargs, Handle<Dict>());
+                            Value r;
+                            bool _vm_landed = false;
+                            try {
+                                r = pyl_native_fast_invoke(vm, (Native *)co_, fi + 1, (int)nargs, Handle<Dict>());
+                            } VM_CATCH_PYLTHROWN()
                             vm.co->roots_n = roots0;
                             vm.co->vs.slots[fi] = r;
                             if (vm.co->vs.top > vm.co->ci->frame_top)
@@ -3853,8 +3907,12 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                                     vm.co->vs.slots[fi + 1] = b->self;
                                     vm.co->vs.slots[fi] = b->func;
                                     uint32_t roots0 = vm.co->roots_n;
-                                    Value r = pyl_native_fast_invoke(vm, (Native *)f2, fi + 1, (int)nargs + 1,
-                                                                     Handle<Dict>());
+                                    Value r;
+                                    bool _vm_landed = false;
+                                    try {
+                                        r = pyl_native_fast_invoke(vm, (Native *)f2, fi + 1, (int)nargs + 1,
+                                                                   Handle<Dict>());
+                                    } VM_CATCH_PYLTHROWN()
                                     vm.co->roots_n = roots0;
                                     vm.co->vs.slots[fi] = r;
                                     if (vm.co->vs.top > vm.co->ci->frame_top)
@@ -3941,8 +3999,12 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                                     }
                                     vm.co->vs.slots[fi] = pt->fn;
                                     uint32_t roots0 = vm.co->roots_n;
-                                    Value r = pyl_native_fast_invoke(vm, (Native *)f2, fi + 1, (int)total,
-                                                                     Handle<Dict>());
+                                    Value r;
+                                    bool _vm_landed = false;
+                                    try {
+                                        r = pyl_native_fast_invoke(vm, (Native *)f2, fi + 1, (int)total,
+                                                                   Handle<Dict>());
+                                    } VM_CATCH_PYLTHROWN()
                                     vm.co->roots_n = roots0;
                                     vm.co->vs.slots[fi] = r;
                                     if (vm.co->vs.top > vm.co->ci->frame_top)
@@ -3957,7 +4019,11 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                             }
                         }
                     }
-                    int pre_rc = precall(vm, fi, nargs, Handle<Dict>());
+                    int pre_rc;
+                    bool _vm_landed = false;
+                    try {
+                        pre_rc = precall(vm, fi, nargs, Handle<Dict>());
+                    } VM_CATCH_PYLTHROWN()
                     if (pre_rc == PRE_PY_FRAME) {
                         ci = vm.co->ci;
                         base = ci->base;
@@ -3976,7 +4042,11 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                 }
                 VM_CASE(CALL_LIST) {
                     SAVE_PC();
-                    int pre_rc = vm_op_call_list(vm, inst, pc);
+                    int pre_rc;
+                    bool _vm_landed = false;
+                    try {
+                        pre_rc = vm_op_call_list(vm, inst, pc);
+                    } VM_CATCH_PYLTHROWN()
                     if (pre_rc == PRE_PY_FRAME) {
                         ci = vm.co->ci;
                         base = ci->base;
@@ -4050,7 +4120,8 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                         }
                     }
                     int pre_rc = 0;
-                    {
+                    bool _vm_landed = false;
+                    try {
                         Root<Dict> kwr(vm, nkwp ? v_ptrv(pyl_new_dict(vm)) : VAL_NONE);
                         if (nkwp) {
                             for (uint32_t i = 0; i < nkwp; i++) {
@@ -4062,7 +4133,7 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                             }
                         }
                         pre_rc = precall(vm, fi, npos, kwr.handle());
-                    }
+                    } VM_CATCH_PYLTHROWN()
                     if (pre_rc == PRE_PY_FRAME) {
                         ci = vm.co->ci;
                         base = ci->base;

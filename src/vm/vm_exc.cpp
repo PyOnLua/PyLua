@@ -201,6 +201,21 @@ Value pyl_make_exc(VM &vm, ExcKind kind, const char *msg) {
     pyl_throw(vm, pyl_make_exc(vm, kind, buf));
 }
 
+Value pyl_error_soft(VM &vm, ExcKind kind, const char *fmt, ...) {
+    char buf[512];
+    va_list ap;
+    va_start(ap, fmt);
+    int n = vsnprintf(buf, sizeof(buf), fmt, ap);
+    va_end(ap);
+    if (n < 0)
+        n = 0;
+    if (n >= (int)sizeof(buf))
+        n = (int)sizeof(buf) - 1;
+    vm.throw_count++;
+    pyl_prepare_throw(vm, pyl_make_exc(vm, kind, buf));
+    return VAL_UNDEF;
+}
+
 // OSError 带 errno 抛出。
 [[noreturn]] void pyl_os_error(VM &vm, int eno, Str *filename) {
     ExcKind kind = EXC_IO;

@@ -885,22 +885,24 @@ static Value prim_type_call(VM &vm, Type *t, uint32_t args_base, int nargs, Hand
             return pyl_int(vm, 0);
         if (nargs >= 2 || base_kw != VAL_UNDEF) { // int(str, base=)
             if (nargs > 2 || (nargs >= 2 && base_kw != VAL_UNDEF))
-                pyl_error(vm, EXC_TYPE, "int() got multiple values for argument 'base'");
+                return pyl_error_soft(vm, EXC_TYPE, "int() got multiple values for argument 'base'");
             if (nargs < 1)
-                pyl_error(vm, EXC_TYPE, "int() missing string argument");
+                return pyl_error_soft(vm, EXC_TYPE, "int() missing string argument");
             if (!(v_is_ptr(a0) && v_ptr(a0)->tt == T_STR))
-                pyl_error(vm, EXC_TYPE, "int() can't convert non-string with explicit base");
+                return pyl_error_soft(vm, EXC_TYPE, "int() can't convert non-string with explicit base");
             Value bv = base_kw != VAL_UNDEF ? base_kw : vm.co->vs.slots[args_base + 1];
             int64_t base = 0;
             if (!v_as_int64(vm, bv, &base))
-                pyl_error(vm, EXC_TYPE, "'%s' object cannot be interpreted as an integer", pyl_type_name(vm, bv));
+                return pyl_error_soft(vm, EXC_TYPE, "'%s' object cannot be interpreted as an integer",
+                                      pyl_type_name(vm, bv));
             if (base != 0 && (base < 2 || base > 36))
-                pyl_error(vm, EXC_VALUE, "int() base must be >= 2 and <= 36, or 0");
+                return pyl_error_soft(vm, EXC_VALUE, "int() base must be >= 2 and <= 36, or 0");
             Str *s = (Str *)v_ptr(a0);
             bool ok = false;
             BigInt *b = bi_from_int_literal(vm, s->data, s->len, (int)base, &ok);
             if (!ok)
-                pyl_error(vm, EXC_VALUE, "invalid literal for int() with base %lld: '%s'", (long long)base, s->data);
+                return pyl_error_soft(vm, EXC_VALUE, "invalid literal for int() with base %lld: '%s'", (long long)base,
+                                      s->data);
             return bi_canonical(vm, b);
         }
         if (v_is_int(a0))
@@ -915,7 +917,7 @@ static Value prim_type_call(VM &vm, Type *t, uint32_t args_base, int nargs, Hand
         if (v_is_double(a0)) {
             double d = v_dbl(a0);
             if (d != d || d >= 9.2e18 || d <= -9.2e18)
-                pyl_error(vm, EXC_OVERFLOW, "cannot convert float to int");
+                return pyl_error_soft(vm, EXC_OVERFLOW, "cannot convert float to int");
             return pyl_int(vm, (int64_t)d); // 截断向零（CPython 语义）
         }
         if (v_is_ptr(a0) && v_ptr(a0)->tt == T_STR) {
@@ -927,7 +929,7 @@ static Value prim_type_call(VM &vm, Type *t, uint32_t args_base, int nargs, Hand
             BigInt *b = bi_from_dec(vm, s->data, s->len, &ok);
             if (ok)
                 return bi_canonical(vm, b);
-            pyl_error(vm, EXC_VALUE, "invalid literal for int() with base 10: '%s'", s->data);
+            return pyl_error_soft(vm, EXC_VALUE, "invalid literal for int() with base 10: '%s'", s->data);
         }
         if (v_is_ptr(a0) && v_ptr(a0)->tt == T_INSTANCE) {
             Instance *in = (Instance *)v_ptr(a0);
@@ -938,7 +940,8 @@ static Value prim_type_call(VM &vm, Type *t, uint32_t args_base, int nargs, Hand
             if (f != VAL_UNDEF)
                 return pyl_call(vm, f, &self, 1);
         }
-        pyl_error(vm, EXC_TYPE, "int() argument must be a number or a string, not '%s'", pyl_type_name(vm, a0));
+        return pyl_error_soft(vm, EXC_TYPE, "int() argument must be a number or a string, not '%s'",
+                              pyl_type_name(vm, a0));
     }
     case PK_FLOAT: {
         if (nargs == 0)
@@ -952,7 +955,7 @@ static Value prim_type_call(VM &vm, Type *t, uint32_t args_base, int nargs, Hand
             double d;
             if (str_to_double(vm, s->data, s->len, &d))
                 return v_dblv(d);
-            pyl_error(vm, EXC_VALUE, "could not convert string to float: '%s'", s->data);
+            return pyl_error_soft(vm, EXC_VALUE, "could not convert string to float: '%s'", s->data);
         }
         if (v_is_bigint(a0)) // 超 1.8e308 抛 OverflowError（bi_to_double）
             return v_dblv(bi_to_double(vm, (BigInt *)v_ptr(a0)));
@@ -968,7 +971,8 @@ static Value prim_type_call(VM &vm, Type *t, uint32_t args_base, int nargs, Hand
             if (f != VAL_UNDEF)
                 return pyl_call(vm, f, &self, 1);
         }
-        pyl_error(vm, EXC_TYPE, "float() argument must be a number or a string, not '%s'", pyl_type_name(vm, a0));
+        return pyl_error_soft(vm, EXC_TYPE, "float() argument must be a number or a string, not '%s'",
+                              pyl_type_name(vm, a0));
     }
     case PK_STR:
         if (nargs == 0)

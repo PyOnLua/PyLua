@@ -2634,6 +2634,9 @@ Value pyl_create_class_as(VM &vm, Value meta, uint32_t args_base, int nargs, Han
 [[noreturn]] void pyl_throw(VM &vm, Value exc);
 void pyl_set_pending_error(VM &vm, Value exc); // 非抛出投递（C 插件边界用）
 [[noreturn]] void pyl_error(VM &vm, ExcKind kind, const char *fmt, ...) __attribute__((format(printf, 3, 4)));
+// 非抛出错误：登记 err/err_pending 后返回 VAL_UNDEF；调用方须立即向上返回错误状态，
+// VM 调用点在 native/precall 返回后检查 vm.err_pending 统一落点。
+Value pyl_error_soft(VM &vm, ExcKind kind, const char *fmt, ...) __attribute__((format(printf, 3, 4)));
 // 预置 MemoryError 单例直抛
 [[noreturn]] void pyl_throw_oom(VM &vm, size_t size);
 // 关键区禁 GC：disable 计数加一
