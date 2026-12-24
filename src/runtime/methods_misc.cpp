@@ -1176,12 +1176,14 @@ void reg_static_native(VM &vm, Type *t, const char *name, NativeFn fn) {
 
 void rt_register_collections_native(VM &vm);
 void rt_register_functools_native(VM &vm);
+void rt_register_io_native(VM &vm);
 
 void rt_register_methods(VM &vm) {
     methods_reg_str(vm);
     methods_reg_seq(vm);
     methods_reg_map_set(vm);
     methods_reg_bytes_io(vm);
+    rt_register_io_native(vm);
     rt_register_collections_native(vm);
     rt_register_functools_native(vm);
     rt_register_datetime_native(vm);

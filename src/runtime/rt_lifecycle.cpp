@@ -565,6 +565,8 @@ VM *vm_create(void *(*alloc_fn_param)(void *, void *, size_t, size_t), void *all
     vm->prim_types[PK_DEFAULTDICT] = new_prim_type(*vm, "defaultdict", PK_DEFAULTDICT);
     vm->prim_types[PK_TIMEDELTA] = new_prim_type(*vm, "timedelta", PK_TIMEDELTA);
     vm->prim_types[PK_DATETIME] = new_prim_type(*vm, "datetime", PK_DATETIME);
+    vm->prim_types[PK_STRINGIO] = new_prim_type(*vm, "StringIO", PK_STRINGIO);
+    vm->prim_types[PK_BYTESIO] = new_prim_type(*vm, "BytesIO", PK_BYTESIO);
     // 带所属模块的内建类型（CPython：repr 是 <class 're.Pattern'>、__module__ 是 're'）
     static const struct {
         PrimKind k;
@@ -572,7 +574,8 @@ VM *vm_create(void *(*alloc_fn_param)(void *, void *, size_t, size_t), void *all
     } OWNED[] = {{PK_REGEX, "re"},       {PK_REMATCH, "re"},      {PK_DECIMAL, "decimal"},
                  {PK_DECCTX, "decimal"}, {PK_WEAKREF, "weakref"}, {PK_SHARED, "thread_shared"},
                  {PK_PARTIAL, "functools"}, {PK_DEQUE, "collections"}, {PK_DEFAULTDICT, "collections"},
-                 {PK_TIMEDELTA, "datetime"}, {PK_DATETIME, "datetime"}};
+                 {PK_TIMEDELTA, "datetime"}, {PK_DATETIME, "datetime"}, {PK_STRINGIO, "io"},
+                 {PK_BYTESIO, "io"}};
     for (const auto &e : OWNED)
         dict_set_str(*vm, ::pyl::root_arg(*vm, vm->prim_types[e.k]->dict), pyl_str_c(*vm, "__module__"),
                      v_ptrv(pyl_str_c(*vm, e.mod)));
@@ -648,6 +651,7 @@ VM *vm_create(void *(*alloc_fn_param)(void *, void *, size_t, size_t), void *all
                 {PK_WEAKREF, 23810},       {PK_METHOD, 22914},       {PK_MEMVIEW, 20770},     {PK_ARRAY, 22304},
                 {PK_SHARED, 20770},        {PK_MAP, 546050},         {PK_FILTER, 546050},     {PK_ZIP, 546050},
                 {PK_CALLABLEITER, 545154}, {PK_PARTIAL, 20738},      {PK_DEQUE, 20738},       {PK_DEFAULTDICT, 21762},
+                {PK_STRINGIO, 22272},      {PK_BYTESIO, 22272},
             };
             for (const auto &e : TF_VALUE) {
                 Type *t = vm->prim_types[e.k];

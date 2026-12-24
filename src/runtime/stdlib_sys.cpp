@@ -1130,6 +1130,15 @@ void rt_register_stdlib(VM &vm) {
                      v_ptrv(vm.prim_types[PK_DEFAULTDICT]));
     }
 
+    {
+        // io.StringIO / io.BytesIO 原生缓冲（stdlib/io.pyl 前端转发）
+        Module *iom = stdlib_new_module(vm, "_io");
+        dict_set_str(vm, ::pyl::root_arg(vm, iom->globals), pyl_str_c(vm, "StringIO"),
+                     v_ptrv(vm.prim_types[PK_STRINGIO]));
+        dict_set_str(vm, ::pyl::root_arg(vm, iom->globals), pyl_str_c(vm, "BytesIO"),
+                     v_ptrv(vm.prim_types[PK_BYTESIO]));
+    }
+
     Module *gcm = stdlib_new_module(vm, "gc");
     stdlib_mod_fn(vm, gcm, "collect", gc_collect);
     stdlib_mod_fn(vm, gcm, "collect_minor", gc_collect_minor);

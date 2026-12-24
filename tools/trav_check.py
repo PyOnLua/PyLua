@@ -91,6 +91,8 @@ TAG_STRUCT = {
     "T_SHARED": "SharedObj",  # thread_shared 轮：region 数据在 GC 堆外，句柄无 GC 子引用（trav_none）
     "T_TIMEDELTA": "TimeDelta",  # datetime 原生值对象：__int128 标量（trav_none）
     "T_DATETIME": "DateTime",    # datetime 原生值对象：tzinfo（gc_trav_datetime）
+    "T_STRINGIO": "StringIo",    # io.StringIO 原生缓冲：外部 uint32_t 缓冲非 GC 引用（trav_none）
+    "T_BYTESIO": "BytesIo",      # io.BytesIO 原生缓冲：外部 uint8_t 缓冲非 GC 引用（trav_none）
 }
 
 # 有意不 traverse 的 (结构体, 字段) → 理由。新增豁免必须写理由（复核用）。

@@ -1,0 +1,149 @@
+# 928_io_native — 原生 StringIO/BytesIO 语义回归
+# 覆盖：码点下标读写/非 ASCII、seek 越界写零填充、truncate/readline/readlines/
+# writelines/迭代、BytesIO 覆盖写、closed/上下文、memoryview/bytearray 输入与错误路径。
+
+import io
+
+# ---- StringIO 码点语义 ----
+s = io.StringIO('a中b')
+assert s.tell() == 0 and s.readable() and s.writable() and s.seekable()
+assert s.read(2) == 'a中' and s.tell() == 2
+assert s.read() == 'b' and s.tell() == 3
+assert s.read() == '' and s.read(2) == ''
+assert s.getvalue() == 'a中b'
+s.seek(1)
+assert s.write('文') == 1
+assert s.getvalue() == 'a文b' and s.tell() == 2
+s.seek(0)
+assert s.readline() == 'a文b'
+assert s.readline() == ''
+
+s2 = io.StringIO('line1\nline2\nline3')
+assert s2.readlines() == ['line1\n', 'line2\n', 'line3']
+s2.seek(0)
+assert [x for x in s2] == ['line1\n', 'line2\n', 'line3']
+s3 = io.StringIO()
+s3.writelines(['x\n', 'y\n'])
+assert s3.getvalue() == 'x\ny\n'
+s3.seek(0)
+assert s3.readline(2) == 'x\n'
+assert s3.tell() == 2
+
+# seek 越界后写：按当前实现补 NUL
+sp = io.StringIO('ab')
+sp.seek(4)
+sp.write('Z')
+assert sp.getvalue() == 'ab\x00\x00Z'
+assert sp.tell() == 5
+assert sp.seek(0, io.SEEK_END) == 5
+assert sp.seek(-2, io.SEEK_CUR) == 3
+sp.seek(0)
+assert sp.read(4) == 'ab\x00\x00'
+
+# truncate：缩短、超过当前长不扩展、返回目标值
+st = io.StringIO('abcdef')
+st.seek(2)
+assert st.truncate() == 2 and st.getvalue() == 'ab'
+assert st.truncate(10) == 10 and st.getvalue() == 'ab'
+assert st.truncate(1) == 1 and st.getvalue() == 'a'
+for bad in (-1,):
+    try:
+        st.truncate(bad)
+        raise AssertionError('expected ValueError')
+    except ValueError:
+        pass
+try:
+    st.seek(-1)
+    raise AssertionError('expected ValueError')
+except ValueError:
+    pass
+try:
+    st.seek(0, 9)
+    raise AssertionError('expected ValueError')
+except ValueError:
+    pass
+
+# 初始化校验与非字符串写入
+assert io.StringIO(None).getvalue() == ''
+for x in (b'abc', 123):
+    try:
+        io.StringIO(x)
+        raise AssertionError('expected TypeError')
+    except TypeError:
+        pass
+sw = io.StringIO()
+try:
+    sw.write(123)
+    raise AssertionError('expected TypeError')
+except TypeError:
+    pass
+
+# 关闭 / 上下文 / fileno
+sc = io.StringIO('q')
+assert sc.closed is False
+with sc as ctx:
+    assert ctx is sc
+assert sc.closed is True
+for op in (lambda: sc.read(), lambda: sc.getvalue(), lambda: sc.write('x'),
+           lambda: sc.readline(), lambda: sc.tell(), lambda: sc.seek(0),
+           lambda: sc.truncate(0), lambda: sc.flush()):
+    try:
+        op()
+        raise AssertionError('expected ValueError')
+    except ValueError:
+        pass
+try:
+    io.StringIO().fileno()
+    raise AssertionError('expected IOError')
+except IOError:
+    pass
+
+# ---- BytesIO ----
+b = io.BytesIO(b'a\x00b\nc')
+assert b.read(3) == b'a\x00b' and b.tell() == 3
+assert b.readline() == b'\n'
+assert b.readline() == b'c'
+b.seek(0)
+assert b.read() == b'a\x00b\nc'
+b.seek(1)
+assert b.write(b'XY') == 2
+assert b.getvalue() == b'aXY\nc' and b.tell() == 3
+b.seek(0)
+assert b.readlines() == [b'aXY\n', b'c']
+b.seek(0)
+assert [x for x in b] == [b'aXY\n', b'c']
+
+b2 = io.BytesIO(bytearray(b'abcdef'))
+b2.seek(2)
+b2.write(memoryview(b'ZZ'))
+assert b2.getvalue() == b'abZZef'
+b2.seek(0)
+assert b2.read(2) == b'ab'
+b2.seek(10)
+b2.write(b'Q')
+assert b2.getvalue() == b'abZZef\x00\x00\x00\x00Q'
+assert b2.truncate(4) == 4 and b2.getvalue() == b'abZZ'
+assert b2.truncate(20) == 20 and b2.getvalue() == b'abZZ'
+b3 = io.BytesIO()
+b3.writelines([b'a', b'\n', b'b'])
+assert b3.getvalue() == b'a\nb'
+for x in ('abc', 5):
+    try:
+        io.BytesIO(x)
+        raise AssertionError('expected TypeError')
+    except TypeError:
+        pass
+try:
+    b3.write('x')
+    raise AssertionError('expected TypeError')
+except TypeError:
+    pass
+b4 = io.BytesIO(b'xy')
+b4.close()
+assert b4.closed is True
+try:
+    b4.read()
+    raise AssertionError('expected ValueError')
+except ValueError:
+    pass
+print('io-native-ok')

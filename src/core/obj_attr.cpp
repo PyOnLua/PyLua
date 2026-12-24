@@ -44,6 +44,10 @@ static PrimKind prim_kind(VM &vm, Value v) {
         return PK_TIMEDELTA;
     case T_DATETIME:
         return PK_DATETIME;
+    case T_STRINGIO:
+        return PK_STRINGIO;
+    case T_BYTESIO:
+        return PK_BYTESIO;
     case T_FRAME:
         return PK_FRAME;
     case T_INT64:
@@ -166,6 +170,10 @@ const char *pyl_type_name(VM &vm, Value v) {
         return "timedelta";
     case T_DATETIME:
         return "datetime";
+    case T_STRINGIO:
+        return "StringIO";
+    case T_BYTESIO:
+        return "BytesIO";
     case T_INT64:
         return "int";
     case T_BIGINT:
@@ -2916,6 +2924,12 @@ static Value pyl_getattr_impl(VM &vm, Value obj, Str *name, bool use_getattr, bo
     if (v_is_ptr(obj) && (v_ptr(obj)->tt == T_TIMEDELTA || v_ptr(obj)->tt == T_DATETIME)) {
         Value dv;
         if (pyl_dt_getattr(vm, obj, name, &dv))
+            return dv;
+        name = NAME();
+    }
+    if (v_is_ptr(obj) && (v_ptr(obj)->tt == T_STRINGIO || v_ptr(obj)->tt == T_BYTESIO)) {
+        Value dv;
+        if (pyl_io_getattr(vm, obj, name, &dv))
             return dv;
         name = NAME();
     }

@@ -293,6 +293,8 @@ enum TypeTag : uint8_t {
     T_DEFAULTDICT, // collections.defaultdict 原生字典（尾部追加；collections_native.cpp）
     T_TIMEDELTA,   // datetime.timedelta 原生值对象（尾部追加；datetime_core.cpp）
     T_DATETIME,    // datetime.datetime 原生值对象（尾部追加；datetime_core.cpp）
+    T_STRINGIO,    // io.StringIO 原生文本缓冲（尾部追加；io_native.cpp）
+    T_BYTESIO,     // io.BytesIO 原生字节缓冲（尾部追加；io_native.cpp）
     T_COUNT
 };
 static_assert(sizeof(TypeTag) == 1, "TypeTag 必须是单字节（与 GCObject::tt 一致）");
@@ -890,6 +892,20 @@ struct DateTime {
     uint32_t microsecond;
     Value tzinfo;
 };
+// io.StringIO/BytesIO 原生缓冲：码点/字节连续区 + 读写位置；底层内存由 io_native.cpp 管理。
+struct StringIo {
+    GCObject h;
+    uint32_t *cp;
+    uint32_t len, cap, pos;
+    uint8_t closed;
+    uint8_t ascii;
+};
+struct BytesIo {
+    GCObject h;
+    uint8_t *data;
+    uint32_t len, cap, pos;
+    uint8_t closed;
+};
 // 文件对象（open）：fp 归属本对象
 struct File {
     GCObject h;
@@ -1107,6 +1123,8 @@ enum PrimKind : uint8_t {
     PK_DEFAULTDICT, // collections.defaultdict 原生类型（尾部追加）
     PK_TIMEDELTA,   // datetime.timedelta 原生值类型（尾部追加）
     PK_DATETIME,    // datetime.datetime 原生值类型（尾部追加）
+    PK_STRINGIO,    // io.StringIO 原生文本缓冲（尾部追加）
+    PK_BYTESIO,     // io.BytesIO 原生字节缓冲（尾部追加）
     PK_MAX
 };
 
@@ -2863,6 +2881,12 @@ Str *pyl_timedelta_str(VM &vm, Value v);
 bool pyl_dt_getattr(VM &vm, Value obj, Str *name, Value *out);
 bool pyl_dt_mk_t(VM &vm, Value obj, Value *out);
 void rt_register_datetime_native(VM &vm);
+// io.StringIO / io.BytesIO 原生缓冲（io_native.cpp）
+Value pyl_stringio_new(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw);
+Value pyl_bytesio_new(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw);
+bool pyl_io_getattr(VM &vm, Value obj, Str *name, Value *out);
+bool pyl_io_next_line(VM &vm, Value obj, Value *line);
+void rt_register_io_native(VM &vm);
 Value pyl_timedelta_abs(VM &vm, Value v);
 Value pyl_timedelta_neg(VM &vm, Value v);
 // 内部字节入口（不进脚本 API）：编码缓冲所有权交调用方（malloc/free）；loads 直接解析外部字节。

@@ -3246,6 +3246,8 @@ Value pyl_getiter(VM &vm, Value v) {
             return v_ptrv(it);
         }
         case T_FILE: // 文件即自身迭代器（耗尽语义同 Python）
+        case T_STRINGIO:
+        case T_BYTESIO:
         case T_COROUTINE:
             return v; // 生成器即迭代器
         case T_MEMVIEW: { // 视图迭代（本次轮）：released/0 维/ND/不支持格式 → iter 时报
@@ -3460,6 +3462,14 @@ static IterNextStatus iternext_status(VM &vm, Value iter, Value *out, Value *exc
     if (o->tt == T_NATITER) {
         // natiter_next 入口自建 RootScope 钉住 self（本函数返回前不再触碰 iter/本地裸指针）
         return natiter_next(vm, iter, out) ? IterNextStatus::Got : IterNextStatus::Exhausted;
+    }
+    if (o->tt == T_STRINGIO || o->tt == T_BYTESIO) {
+        Value line;
+        if (pyl_io_next_line(vm, iter, &line)) {
+            *out = line;
+            return IterNextStatus::Got;
+        }
+        return IterNextStatus::Exhausted;
     }
     if (o->tt == T_FILE) {
         Value line = file_readline_value(vm, (File *)o); // 按模式版——binary 产 bytes、enc 解码

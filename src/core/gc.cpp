@@ -733,6 +733,20 @@ static void gc_trav_datetime(mm::Heap &, GCObject *o, mm::SlotVisitor &v) {
     DateTime *d = (DateTime *)o;
     gc_mark_value(v, &d->tzinfo);
 }
+static void gc_free_stringio(VM &, GCObject *o) {
+    StringIo *s = (StringIo *)o;
+    if (s->cp)
+        std::free(s->cp);
+    s->cp = nullptr;
+    s->len = s->cap = s->pos = 0;
+}
+static void gc_free_bytesio(VM &, GCObject *o) {
+    BytesIo *b = (BytesIo *)o;
+    if (b->data)
+        std::free(b->data);
+    b->data = nullptr;
+    b->len = b->cap = b->pos = 0;
+}
 static void gc_trav_set(mm::Heap &heap, GCObject *o, mm::SlotVisitor &v) {
     // 判空化：pyl_new_set 先清 items 再建内层 dict——半建 Set（items==nullptr、内层 dict
     // 未建）被回收扫到时这里会遇到空指针
@@ -1557,6 +1571,8 @@ static void gc_register_builtins_static() {
     gc_register_type(T_DEFAULTDICT, "defaultdict", gc_trav_defaultdict, gc_free_none);
     gc_register_type(T_TIMEDELTA, "timedelta", gc_trav_none, gc_free_none);
     gc_register_type(T_DATETIME, "datetime", gc_trav_datetime, gc_free_none);
+    gc_register_type(T_STRINGIO, "stringio", gc_trav_none, gc_free_stringio);
+    gc_register_type(T_BYTESIO, "bytesio", gc_trav_none, gc_free_bytesio);
 }
 
 static void gc_ensure_registry() {

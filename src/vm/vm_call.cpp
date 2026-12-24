@@ -1276,6 +1276,10 @@ static Value prim_type_call(VM &vm, Type *t, uint32_t args_base, int nargs, Hand
         return pyl_timedelta_new(vm, args_base, nargs, kw);
     case PK_DATETIME:
         return pyl_datetime_new(vm, args_base, nargs, kw);
+    case PK_STRINGIO:
+        return pyl_stringio_new(vm, args_base, nargs, kw);
+    case PK_BYTESIO:
+        return pyl_bytesio_new(vm, args_base, nargs, kw);
     case PK_SLICE: { // slice([start,] stop[, step])：类对象暴露后的构造承接（原 reg_native("slice")，
                      // range/type 同病理同修）。槽位原样存（3.12+ 不收窄：None=缺省，其余任意值——
                      // 使用期才在 slice_bounds 解包；step 0 亦使用期报）
