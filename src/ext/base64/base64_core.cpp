@@ -18,6 +18,15 @@
 #include <stdlib.h>
 #include <string.h>
 
+#if defined(__x86_64__) || defined(_M_X64)
+#include <immintrin.h>
+#if !defined(_MSC_VER)
+#include <cpuid.h>
+#endif
+#elif defined(__aarch64__) || defined(_M_ARM64)
+#include <arm_neon.h>
+#endif
+
 // 插件内部失败统一走 C++ 异常：raise* 只登记 pending，函数入口单一 catch 返回 PYL_UNDEF
 struct ExtFail {};
 
@@ -133,6 +142,136 @@ static void need_args(const pyl_ApiV1 *api, pyl_vm *vm, int least, const char *s
 
 static size_t b64_enc_len(size_t n) { return (n + 2) / 3 * 4; }
 
+#if defined(__x86_64__) && !defined(_MSC_VER)
+static bool b64_has_avx2() noexcept {
+    static int cached = -1;
+    if (cached >= 0)
+        return cached != 0;
+    uint32_t eax = 0, ebx = 0, ecx = 0, edx = 0;
+    if (!__get_cpuid(1, &eax, &ebx, &ecx, &edx)) {
+        cached = 0;
+        return false;
+    }
+    if ((ecx & ((1u << 27) | (1u << 28))) != ((1u << 27) | (1u << 28))) {
+        cached = 0;
+        return false;
+    }
+    uint32_t xlo = 0, xhi = 0;
+    __asm__ __volatile__("xgetbv" : "=a"(xlo), "=d"(xhi) : "c"(0));
+    if ((xlo & 6u) != 6u) {
+        cached = 0;
+        return false;
+    }
+    if (!__get_cpuid_count(7, 0, &eax, &ebx, &ecx, &edx)) {
+        cached = 0;
+        return false;
+    }
+    cached = (ebx & (1u << 5)) ? 1 : 0;
+    return cached != 0;
+}
+
+__attribute__((target("avx2")))
+static size_t b64_enc_avx2(const uint8_t *d, size_t n, const uint8_t *alt, uint8_t *o) noexcept {
+    if (n < 32)
+        return 0;
+    const int8_t c62 = alt ? (int8_t)(alt[0] - 62) : (int8_t)('+' - 62);
+    const int8_t c63 = alt ? (int8_t)(alt[1] - 63) : (int8_t)('/' - 63);
+    const __m256i shuf = _mm256_setr_epi8(
+        5, 4, 6, 5, 8, 7, 9, 8, 11, 10, 12, 11, 14, 13, 15, 14,
+        5, 4, 6, 5, 8, 7, 9, 8, 11, 10, 12, 11, 14, 13, 15, 14);
+    const __m256i lut = _mm256_setr_epi8(
+        71, -4, -4, -4, -4, -4, -4, -4, -4, -4, -4, c62, c63, 65, 0, 0,
+        71, -4, -4, -4, -4, -4, -4, -4, -4, -4, -4, c62, c63, 65, 0, 0);
+    const __m256i mask0 = _mm256_set1_epi32(0x0FC0FC00);
+    const __m256i mul0 = _mm256_set1_epi32(0x04000040);
+    const __m256i mask1 = _mm256_set1_epi32(0x003F03F0);
+    const __m256i mul1 = _mm256_set1_epi32(0x01000010);
+    const __m256i k51 = _mm256_set1_epi8(51);
+    const __m256i k26 = _mm256_set1_epi8(26);
+    const __m256i k13 = _mm256_set1_epi8(13);
+
+    // 首 6 字节标量，确保每次从 d + i - 4 读取 32 字节（含 24 有效字节）不越界
+    size_t i = 0;
+    size_t w = 0;
+    for (int k = 0; k < 2; ++k) {
+        uint32_t v = ((uint32_t)d[i] << 16) | ((uint32_t)d[i + 1] << 8) | d[i + 2];
+        o[w++] = (uint8_t)KB64[(v >> 18) & 63];
+        o[w++] = (uint8_t)KB64[(v >> 12) & 63];
+        o[w++] = (uint8_t)KB64[(v >> 6) & 63];
+        o[w++] = (uint8_t)KB64[v & 63];
+        if (alt) {
+            if (((v >> 18) & 63) >= 62) o[w - 4] = alt[((v >> 18) & 63) - 62];
+            if (((v >> 12) & 63) >= 62) o[w - 3] = alt[((v >> 12) & 63) - 62];
+            if (((v >> 6) & 63) >= 62) o[w - 2] = alt[((v >> 6) & 63) - 62];
+            if ((v & 63) >= 62) o[w - 1] = alt[(v & 63) - 62];
+        }
+        i += 3;
+    }
+    for (; i + 28 <= n; i += 24, w += 32) {
+        __m128i lo12 = _mm_loadu_si128(reinterpret_cast<const __m128i *>(d + i - 4));
+        __m128i hi12 = _mm_loadu_si128(reinterpret_cast<const __m128i *>(d + i + 8));
+        __m256i in = _mm256_set_m128i(hi12, lo12);
+        __m256i v = _mm256_shuffle_epi8(in, shuf);
+        __m256i t0 = _mm256_mulhi_epu16(_mm256_and_si256(v, mask0), mul0);
+        __m256i t1 = _mm256_mullo_epi16(_mm256_and_si256(v, mask1), mul1);
+        __m256i idx = _mm256_or_si256(t0, t1);
+        __m256i res = _mm256_subs_epu8(idx, k51);
+        __m256i less = _mm256_and_si256(_mm256_cmpgt_epi8(k26, idx), k13);
+        res = _mm256_add_epi8(res, less);
+        __m256i ascii = _mm256_add_epi8(idx, _mm256_shuffle_epi8(lut, res));
+        _mm256_storeu_si256(reinterpret_cast<__m256i *>(o + w), ascii);
+    }
+    return i;
+}
+
+__attribute__((target("avx2")))
+static size_t b64_dec_avx2(const uint8_t *d, size_t n, uint8_t *o, size_t outn) noexcept {
+    if (n < 32 || outn < 32)
+        return 0;
+    const __m256i lo_lut = _mm256_setr_epi8(
+        0x14, 0x1C, 0x1C, 0x1C, 0x1C, 0x1C, 0x1C, 0x1C,
+        0x1C, 0x1C, 0x18, 0x0A, 0x08, 0x08, 0x08, 0x09,
+        0x14, 0x1C, 0x1C, 0x1C, 0x1C, 0x1C, 0x1C, 0x1C,
+        0x1C, 0x1C, 0x18, 0x0A, 0x08, 0x08, 0x08, 0x09);
+    const __m256i hi_lut = _mm256_setr_epi8(
+        0x00, 0x00, 0x03, 0x04, 0x08, 0x10, 0x08, 0x10,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x03, 0x04, 0x08, 0x10, 0x08, 0x10,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00);
+    const __m256i roll_lut = _mm256_setr_epi8(
+        0, 0, 19, 4, -65, -65, -71, -71, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 19, 4, -65, -65, -71, -71, 0, 0, 0, 0, 0, 0, 0, 0);
+    const __m256i mask_0f = _mm256_set1_epi8(0x0F);
+    const __m256i k_slash = _mm256_set1_epi8('/');
+    const __m256i k_3 = _mm256_set1_epi8(3);
+    const __m256i mul_merge = _mm256_set1_epi32(0x01400140);
+    const __m256i mul_pack = _mm256_set1_epi32(0x00011000);
+    const __m256i pack_shuf = _mm256_setr_epi8(
+        2, 1, 0, 6, 5, 4, 10, 9, 8, 14, 13, 12, -1, -1, -1, -1,
+        2, 1, 0, 6, 5, 4, 10, 9, 8, 14, 13, 12, -1, -1, -1, -1);
+    const __m256i perm = _mm256_setr_epi32(0, 1, 2, 4, 5, 6, 3, 7);
+
+    size_t i = 0;
+    size_t w = 0;
+    for (; i + 32 <= n && w + 32 <= outn; i += 32, w += 24) {
+        __m256i v = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(d + i));
+        __m256i lo = _mm256_and_si256(v, mask_0f);
+        __m256i hi = _mm256_and_si256(_mm256_srli_epi16(v, 4), mask_0f);
+        __m256i chk = _mm256_and_si256(_mm256_shuffle_epi8(lo_lut, lo), _mm256_shuffle_epi8(hi_lut, hi));
+        if (_mm256_movemask_epi8(_mm256_cmpeq_epi8(chk, _mm256_setzero_si256())) != 0)
+            break;
+        __m256i roll = _mm256_sub_epi8(_mm256_shuffle_epi8(roll_lut, hi),
+                                       _mm256_and_si256(_mm256_cmpeq_epi8(v, k_slash), k_3));
+        __m256i idx = _mm256_add_epi8(v, roll);
+        __m256i m0 = _mm256_maddubs_epi16(idx, mul_merge);
+        __m256i m1 = _mm256_madd_epi16(m0, mul_pack);
+        __m256i packed = _mm256_permutevar8x32_epi32(_mm256_shuffle_epi8(m1, pack_shuf), perm);
+        _mm256_storeu_si256(reinterpret_cast<__m256i *>(o + w), packed);
+    }
+    return i;
+}
+#endif
+
 // 标准表 + '=' 填充；altchars（2 字节）替换表尾 62/63 位（urlsafe 等）
 static void b64_enc(const uint8_t *d, size_t n, const uint8_t *alt, uint8_t *o) {
     char tab[64];
@@ -142,6 +281,12 @@ static void b64_enc(const uint8_t *d, size_t n, const uint8_t *alt, uint8_t *o) 
         tab[63] = (char)alt[1];
     }
     size_t i = 0;
+#if defined(__x86_64__) && !defined(_MSC_VER)
+    if (n >= 32 && b64_has_avx2()) {
+        i = b64_enc_avx2(d, n, alt, o);
+        o += (i / 3) * 4;
+    }
+#endif
     for (; i + 3 <= n; i += 3) {
         uint32_t w = ((uint32_t)d[i] << 16) | ((uint32_t)d[i + 1] << 8) | d[i + 2];
         *o++ = (uint8_t)tab[(w >> 18) & 63];
@@ -223,11 +368,18 @@ static size_t b64_count(const pyl_ApiV1 *api, pyl_vm *vm, const uint8_t *d, size
 }
 
 // 第二遍：按 6 位累积直写。填充符与垃圾字符跳过（第一遍已校验过）
-static void b64_write(const uint8_t *d, size_t n, const uint8_t *tab, uint8_t *o, size_t outn) {
+static void b64_write(const uint8_t *d, size_t n, const uint8_t *tab, const uint8_t *alt, uint8_t *o, size_t outn) {
     uint32_t acc = 0;
     int bits = 0;
     size_t w = 0;
-    for (size_t i = 0; i < n && w < outn; i++) {
+    size_t i = 0;
+#if defined(__x86_64__) && !defined(_MSC_VER)
+    if (!alt && n >= 32 && outn == (n / 4) * 3 && (n & 3) == 0 && b64_has_avx2()) {
+        i = b64_dec_avx2(d, n, o, outn);
+        w = (i / 4) * 3;
+    }
+#endif
+    for (; i < n && w < outn; i++) {
         uint8_t ch = d[i];
         if (ch == '=')
             continue;
@@ -612,7 +764,7 @@ static pyl_value f_b64_decode(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int
     b64_dec_tab(tab, altp);
     size_t outn = b64_count(api, vm, d, n, tab, strict);
     OutBuf out(outn);
-    b64_write(d, n, tab, out.base, outn);
+    b64_write(d, n, tab, altp, out.base, outn);
     return finish(api, vm, out, outn);
 }
 EXT_ENTRY_CATCH(api, vm, base64)

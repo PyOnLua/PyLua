@@ -414,6 +414,25 @@ struct Dict {
 };
 // 64-bit 2-bit bloom mask from 32-bit key hash (for O(1) method-IC negative lookup on Instance::attrs)
 inline uint64_t dict_key_bloom_bit(uint32_t h) { return (1ull << (h & 63u)) | (1ull << ((h >> 6) & 63u)); }
+// SwissTable 16-byte SIMD control group helpers (attached to external d->index when icap >= 16)
+inline constexpr uint8_t DICT_CTRL_EMPTY = 0x80u;
+inline constexpr uint8_t DICT_CTRL_DELETED = 0xFEu;
+inline size_t dict_index_bytes(uint32_t icap) {
+    return (icap >= 16) ? ((size_t)icap * sizeof(uint32_t) + icap + 16) : ((size_t)icap * sizeof(uint32_t));
+}
+inline uint8_t *dict_ctrl(const Dict *d) {
+    return (d->index && d->index != d->inline_index && d->icap >= 16)
+               ? reinterpret_cast<uint8_t *>(d->index + d->icap)
+               : nullptr;
+}
+inline uint8_t dict_h2(uint32_t h) { return (uint8_t)((h >> 25) & 0x7Fu); }
+inline void dict_ctrl_set(uint8_t *ctrl, uint32_t icap, uint32_t j, uint8_t tag) {
+    if (!ctrl)
+        return;
+    ctrl[j] = tag;
+    if (j < 16)
+        ctrl[icap + j] = tag;
+}
 // version：内容版本（set/del ++），内联缓存失效依据
 struct Tuple {
     GCObject h;
@@ -2116,6 +2135,8 @@ int64_t arg_maxsplit(VM &vm, uint32_t args_base, int nargs, int which);
 // encode/decode 公共取参：encoding/errors 位置 + kw 双通道（methods.cpp；str/bytes 共用）
 void codec_args(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw, Str *self_name, Value *enc, Value *errs);
 inline uint32_t str_hash(const char *p, uint32_t n) {
+    if (n >= 32)
+        return ::pyl::simd::hash_bytes(p, n);
     uint64_t h = 1469598103934665603ull;
     for (uint32_t i = 0; i < n; i++) {
         h ^= (uint8_t)p[i];

@@ -472,6 +472,9 @@ inline int64_t fastsearch(const char *s, int64_t n, const char *p, int64_t m, in
     }
 
     if (mode != FAST_RSEARCH) {
+        if (mode == FAST_SEARCH && m >= 2 && m <= 64 && n >= 64) {
+            return ::pyl::simd::find_substr(s, (size_t)n, p, (size_t)m);
+        }
         if (n < 2500 || (m < 100 && n < 30000) || m < 6 || needle_short_by_cps(p, m)) {
             return default_find(s, n, p, m, maxcount, mode);
         } else if ((m >> 2) * 3 < (n >> 2)) {

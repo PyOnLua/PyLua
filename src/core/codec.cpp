@@ -1282,6 +1282,19 @@ static void put32(StrBuf &sb, VM &vm, uint32_t v, bool be) {
 }
 
 static Bytes *enc_utf16(VM &vm, Str *s, bool be, bool bom) {
+    if ((s->h.marked & GC_ASCII) && s->len >= 16) {
+        const size_t off = bom ? 2 : 0;
+        const size_t total = off + (size_t)s->len * 2;
+        Bytes *r = (Bytes *)gc_alloc(vm, T_BYTES, sizeof(Bytes) + total);
+        r->len = (uint32_t)total;
+        r->hash = 0;
+        if (bom) {
+            r->data[0] = be ? (char)0xFE : (char)0xFF;
+            r->data[1] = be ? (char)0xFF : (char)0xFE;
+        }
+        ::pyl::simd::utf8_to_utf16_ascii(s->data, s->len, (uint16_t *)(r->data + off), be);
+        return r;
+    }
     StrBuf sb;
     sb.init();
     SbGuard gsb(vm, sb); // put/收尾分配可 OOM 长跳：登记兜底（长跳时 free_buf）
@@ -1305,6 +1318,22 @@ static Bytes *enc_utf16(VM &vm, Str *s, bool be, bool bom) {
 }
 
 static Bytes *enc_utf32(VM &vm, Str *s, bool be, bool bom) {
+    if ((s->h.marked & GC_ASCII) && s->len >= 16) {
+        const size_t off = bom ? 4 : 0;
+        const size_t total = off + (size_t)s->len * 4;
+        Bytes *r = (Bytes *)gc_alloc(vm, T_BYTES, sizeof(Bytes) + total);
+        r->len = (uint32_t)total;
+        r->hash = 0;
+        if (bom) {
+            if (be) {
+                r->data[0] = 0; r->data[1] = 0; r->data[2] = (char)0xFE; r->data[3] = (char)0xFF;
+            } else {
+                r->data[0] = (char)0xFF; r->data[1] = (char)0xFE; r->data[2] = 0; r->data[3] = 0;
+            }
+        }
+        ::pyl::simd::utf8_to_utf32_ascii(s->data, s->len, (uint32_t *)(r->data + off), be);
+        return r;
+    }
     StrBuf sb;
     sb.init();
     SbGuard gsb(vm, sb); // put/收尾分配可 OOM 长跳：登记兜底（长跳时 free_buf）
@@ -1338,6 +1367,18 @@ static Str *dec_utf16(VM &vm, const uint8_t *p, uint32_t n, bool be, bool allowB
         return be ? (uint32_t)((p[at] << 8) | p[at + 1]) : (uint32_t)((p[at + 1] << 8) | p[at]);
     };
     while (i + 1 < n) {
+        if (!be && n - i >= 32) {
+            char tmp[256];
+            uint32_t avail_units = (n - i) / 2;
+            if (avail_units > 256)
+                avail_units = 256;
+            size_t got = ::pyl::simd::utf16_to_utf8_ascii((const uint16_t *)(p + i), avail_units, tmp, false);
+            if (got > 0) {
+                sb.put(vm, tmp, (uint32_t)got);
+                i += (uint32_t)got * 2;
+                continue;
+            }
+        }
         uint32_t u = u16(i);
         if (u >= 0xD800 && u <= 0xDBFF) {
             if (i + 3 < n) {
@@ -1579,10 +1620,20 @@ Str *pyl_codec_decode(VM &vm, const uint8_t *p, uint32_t n, Str *enc, Str *error
         return dec_utf32(vm, p, n, true, false, enc, em);
     case ENC_ASCII:
     case ENC_LATIN1: {
+        bool latin = es.kind == ENC_LATIN1;
+        if (latin && n >= 16) {
+            StrBuf sb;
+            sb.init();
+            SbGuard gsb(vm, sb);
+            sb.need(vm, n * 2);
+            size_t out_n = ::pyl::simd::latin1_to_utf8(p, n, sb.p);
+            Str *r = pyl_str_raw(vm, sb.p, (uint32_t)out_n);
+            sb.free_buf(vm);
+            return r;
+        }
         StrBuf sb;
         sb.init();
         SbGuard gsb(vm, sb);
-        bool latin = es.kind == ENC_LATIN1;
         for (uint32_t i = 0; i < n; i++) {
             if (p[i] < 0x80 || latin)
                 utf8_put(sb, vm, p[i]);

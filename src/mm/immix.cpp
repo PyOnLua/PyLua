@@ -6,6 +6,7 @@
 #include <cstdlib>
 #endif
 
+#include "../simd/simd.h"
 #include "gc.h"
 #include "old_space.h"
 
@@ -328,19 +329,12 @@ bool ImmixSpace::block_has_alloc_bit(const ImmixBlock *b, uint32_t offset) noexc
 }
 
 bool ImmixSpace::block_is_empty(const ImmixBlock *b) noexcept {
-    for (uint32_t i = 0; i < 32; ++i) {
-        if (b->alloc_bits[i] != 0)
-            return false;
-    }
-    return true;
+    return ::pyl::simd::is_all_zero_u64(b->alloc_bits, 32);
 }
 
 bool ImmixSpace::block_has_free_line(const ImmixBlock *b) noexcept {
-    for (uint32_t i = static_cast<uint32_t>(kFirstUsableLine); i < static_cast<uint32_t>(kLinesPerBlock); ++i) {
-        if (b->line_mark[i] == kLineFree)
-            return true;
-    }
-    return false;
+    return ::pyl::simd::find_byte(reinterpret_cast<const char *>(b->line_mark + kFirstUsableLine),
+                                  kLinesPerBlock - kFirstUsableLine, kLineFree) >= 0;
 }
 
 void ImmixSpace::update_block_class(ImmixBlock *b, uint32_t old_flags) noexcept {

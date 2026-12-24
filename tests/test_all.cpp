@@ -9343,6 +9343,163 @@ static void test_simd_backends() {
       for (size_t k = 0; k < hits; ++k)
         CHECK(got[k] == expected[k]);
     }
+
+    // 6) ASCII 大小写转换与字符类判定（长度 0..130）
+    CHECK(!ascii_all_digits("", 0) && !ascii_all_alpha("", 0) &&
+          !ascii_all_alnum("", 0) && !ascii_all_space("", 0));
+    for (size_t n : {size_t(1), size_t(15), size_t(16), size_t(31), size_t(32), size_t(64), size_t(130)}) {
+      std::string src(n, 'a');
+      std::string exp_up(n, 'A');
+      std::string exp_lo(n, 'a');
+      if (n >= 5) {
+        src[1] = 'Z'; src[n / 2] = '0'; src[n - 1] = (char)0xC3;
+        exp_up[1] = 'Z'; exp_up[n / 2] = '0'; exp_up[n - 1] = (char)0xC3;
+        exp_lo[1] = 'z'; exp_lo[n / 2] = '0'; exp_lo[n - 1] = (char)0xC3;
+      }
+      std::string out_up(n, '\0'), out_lo(n, '\0');
+      ascii_to_upper(src.data(), out_up.data(), n);
+      ascii_to_lower(src.data(), out_lo.data(), n);
+      CHECK(out_up == exp_up && out_lo == exp_lo);
+
+      std::string digs(n, '7');
+      CHECK(ascii_all_digits(digs.data(), n));
+      CHECK(ascii_all_alnum(digs.data(), n));
+      CHECK(!ascii_all_alpha(digs.data(), n));
+      digs[n / 2] = 'x';
+      CHECK(!ascii_all_digits(digs.data(), n));
+      CHECK(ascii_all_alnum(digs.data(), n));
+
+      std::string al(n, 'k');
+      if (n >= 2) al[n - 1] = 'M';
+      CHECK(ascii_all_alpha(al.data(), n));
+      CHECK(ascii_all_alnum(al.data(), n));
+      al[0] = ' ';
+      CHECK(!ascii_all_alpha(al.data(), n));
+      CHECK(!ascii_all_alnum(al.data(), n));
+
+      std::string sp(n, ' ');
+      if (n >= 3) { sp[0] = '\t'; sp[n - 1] = '\n'; }
+      CHECK(ascii_all_space(sp.data(), n));
+      sp[n / 2] = 'a';
+      CHECK(!ascii_all_space(sp.data(), n));
+    }
+
+    // 7) find_substr（2..64 字节子串）
+    for (size_t m : {size_t(2), size_t(5), size_t(16), size_t(33), size_t(64)}) {
+      std::string needle(m, 'b');
+      needle[0] = 'X';
+      needle[m - 1] = 'Y';
+      for (size_t n : {size_t(0), m - 1, m, m + 17, size_t(129), size_t(257)}) {
+        std::string hay(n, 'a');
+        CHECK(find_substr(hay.data(), n, needle.data(), m) == -1);
+        if (n >= m) {
+          size_t pos = (n > m) ? (n - m) / 2 : 0;
+          memcpy(hay.data() + pos, needle.data(), m);
+          CHECK(find_substr(hay.data(), n, needle.data(), m) == (ptrdiff_t)pos);
+        }
+      }
+    }
+
+    // 8) UTF-8 <-> UTF-16 / UTF-32 / Latin-1 编码转换
+    {
+      std::string src(70, 'A');
+      src[65] = (char)0xC3;
+      std::vector<uint16_t> u16(70, 0);
+      std::vector<uint32_t> u32(70, 0);
+      CHECK(utf8_to_utf16_ascii(src.data(), src.size(), u16.data(), false) == 65);
+      CHECK(u16[0] == 'A' && u16[64] == 'A');
+      CHECK(utf8_to_utf32_ascii(src.data(), src.size(), u32.data(), false) == 65);
+      CHECK(u32[0] == 'A' && u32[64] == 'A');
+      std::string back(70, '\0');
+      u16[65] = 0x00E9;
+      CHECK(utf16_to_utf8_ascii(u16.data(), 70, back.data(), false) == 65);
+      CHECK(memcmp(back.data(), src.data(), 65) == 0);
+      // BE
+      CHECK(utf8_to_utf16_ascii(src.data(), 32, u16.data(), true) == 32);
+      CHECK(u16[0] == (uint16_t)('A' << 8));
+      CHECK(utf16_to_utf8_ascii(u16.data(), 32, back.data(), true) == 32);
+      CHECK(back[0] == 'A' && back[31] == 'A');
+      // Latin-1
+      uint8_t lat[70];
+      for (size_t i = 0; i < 70; ++i) lat[i] = (i < 64) ? (uint8_t)('a' + (i % 26)) : (uint8_t)0xE9;
+      char lat_out[140];
+      size_t lw = latin1_to_utf8(lat, 70, lat_out);
+      CHECK(lw == 64 + 6 * 2);
+      CHECK(lat_out[64] == (char)0xC3 && lat_out[65] == (char)0xA9);
+    }
+
+    // 9) hash_bytes（跨后端比特一致，与 Scalar 逐长度对比）
+    {
+      set_forced_backend(Backend::Scalar);
+      std::vector<uint32_t> scalar_hashes;
+      const size_t lens[] = {0, 1, 15, 31, 32, 33, 63, 64, 129, 257};
+      for (size_t n : lens) {
+        std::string buf(n, '\0');
+        for (size_t i = 0; i < n; ++i) buf[i] = (char)((i * 131 + 17) & 0xFF);
+        scalar_hashes.push_back(hash_bytes(buf.data(), n));
+      }
+      set_forced_backend(b);
+      for (size_t li = 0; li < sizeof(lens) / sizeof(lens[0]); ++li) {
+        size_t n = lens[li];
+        std::string buf(n, '\0');
+        for (size_t i = 0; i < n; ++i) buf[i] = (char)((i * 131 + 17) & 0xFF);
+        CHECK(hash_bytes(buf.data(), n) == scalar_hashes[li]);
+      }
+    }
+
+    // 10) is_all_zero_u64
+    for (size_t n : {size_t(0), size_t(1), size_t(4), size_t(32), size_t(65)}) {
+      std::vector<uint64_t> z(n, 0);
+      CHECK(is_all_zero_u64(z.data(), n));
+      if (n > 0) {
+        z[n - 1] = 1;
+        CHECK(!is_all_zero_u64(z.data(), n));
+      }
+    }
+
+    // 11) sum_int48_values / find_u64_tagged / count_u64_tagged
+    {
+      std::vector<uint64_t> nums(70);
+      int64_t exp_sum = 10;
+      for (size_t i = 0; i < 70; ++i) {
+        int64_t v = (int64_t)i - 20;
+        nums[i] = ::pyl::mm::v_int48(v);
+        exp_sum += v;
+      }
+      int64_t got_sum = 0;
+      CHECK(sum_int48_values(nums.data(), nums.size(), 10, &got_sum) && got_sum == exp_sum);
+      size_t stopped = 0;
+      CHECK(find_u64_tagged(nums.data(), nums.size(), ~::pyl::mm::box::PAYLOAD,
+                            ::pyl::mm::box::TAG_INT << 48, ::pyl::mm::v_int48(45), &stopped) == 65);
+      CHECK(find_u64_tagged(nums.data(), nums.size(), ~::pyl::mm::box::PAYLOAD,
+                            ::pyl::mm::box::TAG_INT << 48, ::pyl::mm::v_int48(999), &stopped) == -1 && stopped == 70);
+      size_t cnt = 0;
+      CHECK(count_u64_tagged(nums.data(), nums.size(), ~::pyl::mm::box::PAYLOAD,
+                             ::pyl::mm::box::TAG_INT << 48, ::pyl::mm::v_int48(0), &cnt) && cnt == 1);
+      // 混合非 int48 回退
+      nums[33] = ::pyl::mm::VAL_NONE;
+      CHECK(!sum_int48_values(nums.data(), nums.size(), 0, &got_sum));
+      CHECK(find_u64_tagged(nums.data(), nums.size(), ~::pyl::mm::box::PAYLOAD,
+                            ::pyl::mm::box::TAG_INT << 48, ::pyl::mm::v_int48(45), &stopped) == -1 && stopped == 33);
+      CHECK(!count_u64_tagged(nums.data(), nums.size(), ~::pyl::mm::box::PAYLOAD,
+                              ::pyl::mm::box::TAG_INT << 48, ::pyl::mm::v_int48(0), &cnt));
+      // int48 溢出回退
+      std::vector<uint64_t> ov(10, ::pyl::mm::v_int48((1ll << 46)));
+      CHECK(!sum_int48_values(ov.data(), ov.size(), 0, &got_sum));
+    }
+
+    // 12) swiss_match_tag / swiss_match_empty & find_any_of_4
+    {
+      uint8_t ctrl[16] = {0x12, 0x80, 0xFE, 0x12, 0x05, 0x80, 0x7F, 0x12,
+                          0x80, 0x00, 0xFE, 0x12, 0x34, 0x56, 0x78, 0x80};
+      CHECK(swiss_match_tag(ctrl, 0x12) == ((1u << 0) | (1u << 3) | (1u << 7) | (1u << 11)));
+      CHECK(swiss_match_empty(ctrl) == ((1u << 1) | (1u << 5) | (1u << 8) | (1u << 15)));
+
+      std::string lex(100, 'a');
+      CHECK(find_any_of_4(lex.data(), 100, '"', '\\', '\n', '\r') == 100);
+      lex[67] = '\\';
+      CHECK(find_any_of_4(lex.data(), 100, '"', '\\', '\n', '\r') == 67);
+    }
   }
   clear_forced_backend();
   CHECK(active_backend() == def_b);

@@ -278,4 +278,53 @@ size_t scan_tagged_ptrs(const uint64_t *values, size_t count, uint64_t tag_mask,
     return active_ops()->scan_tagged_ptrs(values, count, tag_mask, tag_val, out_indices, out_cap);
 }
 
+void ascii_to_lower(const char *src, char *dst, size_t n) noexcept { active_ops()->ascii_to_lower(src, dst, n); }
+void ascii_to_upper(const char *src, char *dst, size_t n) noexcept { active_ops()->ascii_to_upper(src, dst, n); }
+bool ascii_all_digits(const char *p, size_t n) noexcept { return active_ops()->ascii_all_digits(p, n); }
+bool ascii_all_alpha(const char *p, size_t n) noexcept { return active_ops()->ascii_all_alpha(p, n); }
+bool ascii_all_alnum(const char *p, size_t n) noexcept { return active_ops()->ascii_all_alnum(p, n); }
+bool ascii_all_space(const char *p, size_t n) noexcept { return active_ops()->ascii_all_space(p, n); }
+
+ptrdiff_t find_substr(const char *haystack, size_t n, const char *needle, size_t m) noexcept {
+    return active_ops()->find_substr(haystack, n, needle, m);
+}
+
+size_t utf8_to_utf16_ascii(const char *src, size_t n, uint16_t *dst, bool big_endian) noexcept {
+    return active_ops()->utf8_to_utf16_ascii(src, n, dst, big_endian);
+}
+size_t utf16_to_utf8_ascii(const uint16_t *src, size_t n_units, char *dst, bool big_endian) noexcept {
+    return active_ops()->utf16_to_utf8_ascii(src, n_units, dst, big_endian);
+}
+size_t utf8_to_utf32_ascii(const char *src, size_t n, uint32_t *dst, bool big_endian) noexcept {
+    return active_ops()->utf8_to_utf32_ascii(src, n, dst, big_endian);
+}
+size_t latin1_to_utf8(const uint8_t *src, size_t n, char *dst) noexcept {
+    return active_ops()->latin1_to_utf8(src, n, dst);
+}
+
+uint32_t hash_bytes(const char *p, size_t n) noexcept { return active_ops()->hash_bytes(p, n); }
+
+bool is_all_zero_u64(const uint64_t *p, size_t count) noexcept { return active_ops()->is_all_zero_u64(p, count); }
+
+bool sum_int48_values(const uint64_t *values, size_t count, int64_t init, int64_t *out_sum) noexcept {
+    return active_ops()->sum_int48_values(values, count, init, out_sum);
+}
+ptrdiff_t find_u64_tagged(const uint64_t *values, size_t count, uint64_t tag_mask, uint64_t tag_val,
+                          uint64_t target, size_t *out_stopped_at) noexcept {
+    return active_ops()->find_u64_tagged(values, count, tag_mask, tag_val, target, out_stopped_at);
+}
+bool count_u64_tagged(const uint64_t *values, size_t count, uint64_t tag_mask, uint64_t tag_val,
+                      uint64_t target, size_t *out_count) noexcept {
+    return active_ops()->count_u64_tagged(values, count, tag_mask, tag_val, target, out_count);
+}
+
+uint16_t swiss_match_tag(const uint8_t *ctrl16, uint8_t tag) noexcept {
+    return active_ops()->swiss_match_tag(ctrl16, tag);
+}
+uint16_t swiss_match_empty(const uint8_t *ctrl16) noexcept { return active_ops()->swiss_match_empty(ctrl16); }
+
+size_t find_any_of_4(const char *p, size_t n, uint8_t c0, uint8_t c1, uint8_t c2, uint8_t c3) noexcept {
+    return active_ops()->find_any_of_4(p, n, c0, c1, c2, c3);
+}
+
 } // namespace pyl::simd

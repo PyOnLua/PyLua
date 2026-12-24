@@ -1,6 +1,7 @@
 // obj_dict.cpp — Dict 紧凑条目、开放寻址索引与字符串键快路径
 
 #include "object_internal.h"
+#include <string>
 
 namespace pyl {
 
@@ -176,8 +177,8 @@ static void dict_rehash(VM &vm, Dict *d, uint32_t new_ecap) {
     while ((uint64_t)nicap < nicap_need)
         nicap <<= 1;
     const size_t ne_bytes = dict_entries_bytes(new_ecap, d->generic != 0);
-    const size_t ni_bytes = (size_t)nicap * sizeof(uint32_t);
     const bool new_inline = !d->generic && new_ecap <= DICT_INLINE_ECAP && nicap <= DICT_INLINE_ICAP;
+    const size_t ni_bytes = new_inline ? ((size_t)nicap * sizeof(uint32_t)) : dict_index_bytes(nicap);
     Entry *ne = nullptr;
     uint32_t *ni = nullptr;
     if (new_inline) {
@@ -196,7 +197,10 @@ static void dict_rehash(VM &vm, Dict *d, uint32_t new_ecap) {
         }
     }
     uint64_t *nm = d->generic ? (uint64_t *)(ne + new_ecap) : nullptr;
-    memset(ni, 0, ni_bytes);
+    memset(ni, 0, (size_t)nicap * sizeof(uint32_t));
+    uint8_t *nctrl = (!new_inline && nicap >= 16) ? reinterpret_cast<uint8_t *>(ni + nicap) : nullptr;
+    if (nctrl)
+        memset(nctrl, DICT_CTRL_EMPTY, (size_t)nicap + 16);
     uint32_t n = 0;
     uint64_t kb = 0;
     for (uint32_t i = 0; i < d->esize; i++) {
@@ -212,10 +216,11 @@ static void dict_rehash(VM &vm, Dict *d, uint32_t new_ecap) {
         while (ni[j])
             j = (j + 1) & (nicap - 1);
         ni[j] = n + 1;
+        dict_ctrl_set(nctrl, nicap, j, dict_h2((uint32_t)h));
         n++;
     }
     const size_t old_e_b = (oe && !old_e_inline) ? dict_entries_bytes(old_ecap, d->generic != 0) : 0;
-    const size_t old_i_b = (oi && !old_i_inline) ? (size_t)old_icap * sizeof(uint32_t) : 0;
+    const size_t old_i_b = (oi && !old_i_inline) ? dict_index_bytes(old_icap) : 0;
     const size_t old_b = old_e_b + old_i_b;
     if (oe && !old_e_inline && oe != ne)
         gc_block_free(vm, oe, old_e_b);
@@ -266,7 +271,7 @@ void dict_clear(VM &vm, Handle<Dict> hd) {
     const bool e_inline = d->entries && dict_entries_inline(d);
     const bool i_inline = d->index && dict_index_inline(d);
     const size_t eb = (d->entries && !e_inline) ? dict_entries_bytes(d->ecap, d->generic != 0) : 0;
-    const size_t ib = (d->index && !i_inline) ? (size_t)d->icap * sizeof(uint32_t) : 0;
+    const size_t ib = (d->index && !i_inline) ? dict_index_bytes(d->icap) : 0;
     gc_payload_sub(vm, eb + ib);
     if (d->entries && !e_inline)
         gc_block_free(vm, d->entries, eb);
@@ -289,6 +294,7 @@ static bool dict_tomb_slot(VM &vm, Dict *d, uint32_t ei) {
         for (uint32_t j = 0; j < d->icap; j++)
             if (d->index[j] == ei + 1) {
                 d->index[j] = DICT_TOMB;
+                dict_ctrl_set(dict_ctrl(d), d->icap, j, DICT_CTRL_DELETED);
                 return true;
             }
         return false;
@@ -301,6 +307,7 @@ static bool dict_tomb_slot(VM &vm, Dict *d, uint32_t ei) {
         uint32_t s = d->index[j];
         if (s == ei + 1) {
             d->index[j] = DICT_TOMB;
+            dict_ctrl_set(dict_ctrl(d), d->icap, j, DICT_CTRL_DELETED);
             return true;
         }
         if (!s)
@@ -310,6 +317,7 @@ static bool dict_tomb_slot(VM &vm, Dict *d, uint32_t ei) {
     for (j = 0; j < d->icap; j++) // 兜底：全表找指向本条目的索引槽
         if (d->index[j] == ei + 1) {
             d->index[j] = DICT_TOMB;
+            dict_ctrl_set(dict_ctrl(d), d->icap, j, DICT_CTRL_DELETED);
             return true;
         }
     return false;
@@ -487,6 +495,7 @@ restart:
     if (d->generic)
         dict_memo(d)[d->esize] = h; // 备注键：记下入表时的哈希（非备注键的位不读）
     d->index[j] = d->esize + 1;
+    dict_ctrl_set(dict_ctrl(d), d->icap, j, dict_h2((uint32_t)h));
     d->esize++;
     d->elive++;
     d->key_bloom |= dict_key_bloom_bit((uint32_t)h);
@@ -571,6 +580,7 @@ restart:
     if (d->generic)
         dict_memo(d)[d->esize] = h; // 备注键：记下入表时的哈希（非备注键的位不读）
     d->index[j] = d->esize + 1;
+    dict_ctrl_set(dict_ctrl(d), d->icap, j, dict_h2((uint32_t)h));
     d->esize++;
     d->elive++;
     d->key_bloom |= dict_key_bloom_bit((uint32_t)h);
@@ -662,6 +672,7 @@ restart:
                         goto restart;
                     d->entries[ei].k = VAL_UNDEF; // 死槽（迭代时跳过；rehash 时压缩）
                     d->index[j] = DICT_TOMB;
+                    dict_ctrl_set(dict_ctrl(d), d->icap, j, DICT_CTRL_DELETED);
                     d->elive--;
                     d->dead++;
                     d->gen++;
@@ -782,6 +793,7 @@ static bool dict_upsert_plain(VM &vm, Handle<Dict> hd, Value k, Value v, bool ov
         d->dead--;
     d->entries[d->esize] = {k, v};
     d->index[ins_j] = d->esize + 1;
+    dict_ctrl_set(dict_ctrl(d), d->icap, ins_j, dict_h2((uint32_t)h));
     d->esize++;
     d->elive++;
     d->key_bloom |= dict_key_bloom_bit((uint32_t)h);
@@ -860,6 +872,7 @@ static bool dict_del_plain(VM &vm, Handle<Dict> hd, Value k, bool *applied) {
         if (ek == k || pyl_eq(vm, ek, k)) {
             d->entries[ei].k = VAL_UNDEF;
             d->index[j] = DICT_TOMB;
+            dict_ctrl_set(dict_ctrl(d), d->icap, j, DICT_CTRL_DELETED);
             d->elive--;
             d->dead++;
             d->gen++;
@@ -900,7 +913,40 @@ bool dict_try_get_fast(Dict *d, Value k, Value *out, uint32_t *ei_out) {
     if (!kind)
         return false;
     uint64_t h = dict_fast_hash(kind, k);
-    uint32_t mask = d->icap - 1, j = (uint32_t)h & mask;
+    uint32_t mask = d->icap - 1;
+    if (uint8_t *ctrl = dict_ctrl(d)) {
+        uint8_t tag = dict_h2((uint32_t)h);
+        uint32_t pos = (uint32_t)h & mask;
+        for (uint32_t g = 0; g < d->icap; g += 16, pos = (pos + 16) & mask) {
+            uint16_t matches = ::pyl::simd::swiss_match_tag(ctrl + pos, tag);
+            while (matches) {
+                uint32_t bit = (uint32_t)__builtin_ctz(matches);
+                uint32_t j = (pos + bit) & mask;
+                uint32_t s = d->index[j];
+                if (s && s != DICT_TOMB) {
+                    if (s - 1u >= d->esize)
+                        return false;
+                    uint32_t ei = s - 1u;
+                    Value ek = d->entries[ei].k;
+                    if (ek != VAL_UNDEF) {
+                        if (kind == 1 ? !v_is_int(ek) : !(v_is_ptr(ek) && v_ptr(ek)->tt == T_STR))
+                            return false;
+                        if (dict_fast_eq(kind, ek, k)) {
+                            *out = d->entries[ei].v;
+                            if (ei_out)
+                                *ei_out = ei;
+                            return true;
+                        }
+                    }
+                }
+                matches &= matches - 1u;
+            }
+            if (::pyl::simd::swiss_match_empty(ctrl + pos))
+                return false;
+        }
+        return false;
+    }
+    uint32_t j = (uint32_t)h & mask;
     for (uint32_t n = 0; n < d->icap; n++, j = (j + 1) & mask) {
         uint32_t s = d->index[j];
         if (!s)
@@ -940,7 +986,8 @@ static int dict_try_put_fast(VM &vm, Dict *d, Value k, Value v, bool overwrite, 
     if (d->dead && d->elive + d->dead >= d->icap / 2)
         return 0; // 墓碑将过半：让慢路径先压缩
     uint64_t h = dict_fast_hash(kind, k);
-    uint32_t mask = d->icap - 1, j = (uint32_t)h & mask;
+    uint32_t mask = d->icap - 1;
+    uint32_t j = (uint32_t)h & mask;
     uint32_t first_tomb = 0xFFFFFFFFu;
     for (uint32_t n = 0; n < d->icap; n++, j = (j + 1) & mask) {
         uint32_t s = d->index[j];
@@ -977,6 +1024,7 @@ static int dict_try_put_fast(VM &vm, Dict *d, Value k, Value v, bool overwrite, 
         d->dead--;
     d->entries[d->esize] = {k, v};
     d->index[ins_j] = d->esize + 1;
+    dict_ctrl_set(dict_ctrl(d), d->icap, ins_j, dict_h2((uint32_t)h));
     d->esize++;
     d->elive++;
     d->key_bloom |= dict_key_bloom_bit((uint32_t)h);
@@ -1022,7 +1070,8 @@ bool dict_pop_fast(VM &vm, Handle<Dict> hd, Value k, Value *out, bool *applied) 
     if (d->elive == 0 || d->icap == 0 || !d->index || !d->entries)
         return false;
     uint64_t h = dict_fast_hash(kind, k);
-    uint32_t mask = d->icap - 1, j = (uint32_t)h & mask;
+    uint32_t mask = d->icap - 1;
+    uint32_t j = (uint32_t)h & mask;
     uint32_t hit_slot = 0, hit_ei = 0;
     bool found = false;
     for (uint32_t n = 0; n < d->icap; n++, j = (j + 1) & mask) {
@@ -1055,6 +1104,7 @@ bool dict_pop_fast(VM &vm, Handle<Dict> hd, Value k, Value *out, bool *applied) 
     *out = d->entries[hit_ei].v;
     d->entries[hit_ei].k = VAL_UNDEF;
     d->index[hit_slot] = DICT_TOMB;
+    dict_ctrl_set(dict_ctrl(d), d->icap, hit_slot, DICT_CTRL_DELETED);
     d->elive--;
     d->dead++;
     d->gen++;
@@ -1123,6 +1173,7 @@ bool dict_fill_keys_plain(VM &vm, Value dst, Value src, Value fill) {
         uint32_t ei = d->esize;
         d->entries[ei] = {k, fillv};
         d->index[j] = ei + 1;
+        dict_ctrl_set(dict_ctrl(d), d->icap, j, dict_h2((uint32_t)h));
         d->esize++;
         d->elive++;
         kb |= dict_key_bloom_bit((uint32_t)h);
@@ -1205,7 +1256,36 @@ bool dict_del(VM &vm, Handle<Dict> hd, Value k) {
 static int32_t dict_probe_str(VM &vm, Dict *d, Str *k, uint32_t *slot) {
     if (d->elive == 0)
         return -1;
-    uint32_t j = str_hash_lazy(k) & (d->icap - 1);
+    const uint32_t hv = str_hash_lazy(k);
+    const uint32_t mask = d->icap - 1;
+    if (uint8_t *ctrl = dict_ctrl(d)) {
+        const uint8_t tag = dict_h2(hv);
+        uint32_t pos = hv & mask;
+        for (uint32_t g = 0; g < d->icap; g += 16, pos = (pos + 16) & mask) {
+            uint16_t matches = ::pyl::simd::swiss_match_tag(ctrl + pos, tag);
+            while (matches) {
+                uint32_t bit = (uint32_t)__builtin_ctz(matches);
+                uint32_t j = (pos + bit) & mask;
+                uint32_t s = d->index[j];
+                if (s && s != DICT_TOMB) {
+                    uint32_t ei = s - 1;
+                    Value ek = d->entries[ei].k;
+                    if (v_is_ptr(ek)) {
+                        GCObject *o = v_ptr(ek);
+                        if (o->tt == T_STR && str_eq((Str *)o, k)) {
+                            *slot = j;
+                            return (int32_t)ei;
+                        }
+                    }
+                }
+                matches &= matches - 1u;
+            }
+            if (::pyl::simd::swiss_match_empty(ctrl + pos))
+                return -1;
+        }
+        return -1;
+    }
+    uint32_t j = hv & mask;
     while (d->index[j]) {
         if (d->index[j] != DICT_TOMB) {
             uint32_t ei = d->index[j] - 1;
@@ -1218,7 +1298,7 @@ static int32_t dict_probe_str(VM &vm, Dict *d, Str *k, uint32_t *slot) {
                 }
             }
         }
-        j = (j + 1) & (d->icap - 1);
+        j = (j + 1) & mask;
     }
     return -1;
 }
@@ -1252,23 +1332,46 @@ static bool dict_probe_str_parts(Dict *d, const char *a, uint32_t an, bool has_s
                                  uint32_t bn, Value *out) {
     if (!d || d->elive == 0 || !d->index)
         return false;
-    uint64_t h = 1469598103934665603ull;
-    auto put = [&](const char *p, uint32_t n) {
-        for (uint32_t i = 0; i < n; i++) {
-            h ^= (uint8_t)p[i];
+    uint64_t total = (uint64_t)an + (has_sep ? 1 : 0) + bn;
+    uint32_t hv = 0;
+    if (total < 32) {
+        uint64_t h = 1469598103934665603ull;
+        auto put = [&](const char *p, uint32_t n) {
+            for (uint32_t i = 0; i < n; i++) {
+                h ^= (uint8_t)p[i];
+                h *= 1099511628211ull;
+            }
+        };
+        put(a, an);
+        if (has_sep) {
+            h ^= (uint8_t)sep;
             h *= 1099511628211ull;
         }
-    };
-    put(a, an);
-    if (has_sep) {
-        h ^= (uint8_t)sep;
-        h *= 1099511628211ull;
+        put(b, bn);
+        hv = (uint32_t)(h ^ (h >> 32));
+    } else if (total <= 256) {
+        char tmp[256];
+        if (an)
+            memcpy(tmp, a, an);
+        uint32_t off = an;
+        if (has_sep)
+            tmp[off++] = sep;
+        if (bn)
+            memcpy(tmp + off, b, bn);
+        hv = str_hash(tmp, (uint32_t)total);
+    } else {
+        std::string tmp;
+        tmp.reserve((size_t)total);
+        if (an)
+            tmp.append(a, an);
+        if (has_sep)
+            tmp.push_back(sep);
+        if (bn)
+            tmp.append(b, bn);
+        hv = str_hash(tmp.data(), (uint32_t)total);
     }
-    put(b, bn);
-    uint32_t hv = (uint32_t)(h ^ (h >> 32));
     uint32_t mask = d->icap - 1;
     uint32_t j = hv & mask;
-    uint64_t total = (uint64_t)an + (has_sep ? 1 : 0) + bn;
     while (d->index[j]) {
         if (d->index[j] != DICT_TOMB) {
             Entry &e = d->entries[d->index[j] - 1];
@@ -1339,6 +1442,7 @@ static void dict_set_str_impl(VM &vm, Handle<Dict> hd, Str *k, Value v) {
         d->dead--;
     d->entries[d->esize] = {kv, v}; // 键是 str：非备注键，不写备注区
     d->index[j] = d->esize + 1;
+    dict_ctrl_set(dict_ctrl(d), d->icap, j, dict_h2(str_hash_lazy(k)));
     d->esize++;
     d->elive++;
     d->key_bloom |= dict_key_bloom_bit(str_hash_lazy(k));
@@ -1371,6 +1475,7 @@ bool dict_del_str(VM &vm, Handle<Dict> hd, Str *k) {
         return false;
     d->entries[ei].k = VAL_UNDEF; // 死槽（迭代时跳过；rehash 时压缩）
     d->index[slot] = DICT_TOMB;
+    dict_ctrl_set(dict_ctrl(d), d->icap, slot, DICT_CTRL_DELETED);
     d->elive--;
     d->dead++;
     d->gen++;
@@ -1404,6 +1509,7 @@ bool dict_del_int_no_rehash(VM &vm, Handle<Dict> hd, int64_t k) {
         if (pyl_eq(vm, ek, kv)) {
             d->entries[ei].k = VAL_UNDEF;
             d->index[j] = DICT_TOMB;
+            dict_ctrl_set(dict_ctrl(d), d->icap, j, DICT_CTRL_DELETED);
             d->elive--;
             d->dead++;
             d->gen++;
@@ -1468,6 +1574,7 @@ bool dict_clone_plain(VM &vm, Value dst, Value src) {
             j = (j + 1) & mask;
         dp->entries[n] = Entry{k, v};
         dp->index[j] = n + 1;
+        dict_ctrl_set(dict_ctrl(dp), dp->icap, j, dict_h2((uint32_t)h));
         kb |= dict_key_bloom_bit((uint32_t)h);
         gc_barrier_chunk(vm, (GCObject *)dp, n >> 6, k);
         gc_barrier_chunk(vm, (GCObject *)dp, n >> 6, v);
@@ -1561,6 +1668,7 @@ bool dict_merge_plain(VM &vm, Value dst, Value src) {
         uint32_t ei = dp->esize;
         dp->entries[ei] = Entry{k, v};
         dp->index[j] = ei + 1;
+        dict_ctrl_set(dict_ctrl(dp), dp->icap, j, dict_h2((uint32_t)h));
         dp->esize++;
         dp->elive++;
         dp->key_bloom |= dict_key_bloom_bit((uint32_t)h);

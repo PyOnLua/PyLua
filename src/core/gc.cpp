@@ -987,7 +987,7 @@ static void gc_free_dict(VM &vm, GCObject *o) {
     const bool e_inline = d->entries && d->entries == d->inline_entries;
     const bool i_inline = d->index && d->index == d->inline_index;
     size_t eb = (d->entries && !e_inline) ? (size_t)d->ecap * (sizeof(Entry) + (d->generic ? sizeof(uint64_t) : 0)) : 0;
-    size_t ib = (d->index && !i_inline) ? (size_t)d->icap * sizeof(uint32_t) : 0;
+    size_t ib = (d->index && !i_inline) ? dict_index_bytes(d->icap) : 0;
     gc_payload_sub(vm, eb + ib);
     if (!e_inline)
         gc_block_free(vm, d->entries, eb);

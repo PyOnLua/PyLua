@@ -15,9 +15,14 @@ Lexer::Lexer(VM &v, const char *s, uint32_t n, const char *name)
     }
     line_starts.reserve(64);
     line_starts.push_back(col_origin);
-    for (uint32_t i = col_origin; i < n; i++)
-        if (s[i] == '\n')
-            line_starts.push_back(i + 1);
+    for (uint32_t i = col_origin; i < n;) {
+        ptrdiff_t rel = ::pyl::simd::find_byte(s + i, n - i, '\n');
+        if (rel < 0)
+            break;
+        uint32_t nl = i + (uint32_t)rel;
+        line_starts.push_back(nl + 1);
+        i = nl + 1;
+    }
 }
 
 // 当前列号（1 基）：行首表增量前进（token 顺序 lex 时 pos 单调；缩进回看不出时退回二分）
@@ -74,8 +79,8 @@ void Lexer::handle_indentation(std::vector<Token> &out) {
             continue;
         } // 空行
         if (c == '#') {
-            while (peekc() != -1 && peekc() != '\n')
-                pos++;
+            ptrdiff_t rel = ::pyl::simd::find_byte(src + pos, len - pos, '\n');
+            pos = (rel < 0) ? len : (pos + (uint32_t)rel);
             continue; // 注释行 → 视为空行重来（pos 已推进）
         }
         // 实内容行
@@ -767,6 +772,13 @@ bool Lexer::lex_string(Token &t, bool raw, bool fstr, bool byts) {
     if (fstr)
         return lex_fstring_inner(t.fparts, quote, triple, raw);
     while (true) {
+        if (pos < len) {
+            size_t run = ::pyl::simd::find_any_of_4(src + pos, len - pos, (uint8_t)quote, '\\', '\n', '\r');
+            if (run > 0) {
+                buf.append(src + pos, run);
+                pos += (uint32_t)run;
+            }
+        }
         int c = getc_();
         if (c == -1 || (!triple && c == '\n')) {
             err = {line, "unterminated string literal"};

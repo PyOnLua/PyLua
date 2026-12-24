@@ -111,6 +111,14 @@ static Value m_list_index(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
         const int64_t needle = v_int(MARG(1));
         int64_t lim = en < (int64_t)l->size ? en : (int64_t)l->size;
         int64_t i = st;
+        if (lim - st >= 16) {
+            size_t stopped = 0;
+            ptrdiff_t hit = ::pyl::simd::find_u64_tagged(
+                l->items + st, (size_t)(lim - st), ~mm::box::PAYLOAD, mm::box::TAG_INT << 48, MARG(1), &stopped);
+            if (hit >= 0)
+                return pyl_int(vm, st + hit);
+            i = st + (int64_t)stopped;
+        }
         for (; i < lim; i++) {
             Value e = l->items[i];
             if (!v_is_int(e))
@@ -138,6 +146,12 @@ static Value m_list_count(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
     List *l = methods_as_list(vm, MSELF, "count");
     // int48 目标 + 全 int48 列表：纯 C 计数；遇非 int 元素回退通用循环
     if (v_is_int(MARG(1))) {
+        if (l->size >= 16) {
+            size_t cnt = 0;
+            if (::pyl::simd::count_u64_tagged(
+                    l->items, l->size, ~mm::box::PAYLOAD, mm::box::TAG_INT << 48, MARG(1), &cnt))
+                return pyl_int(vm, (int64_t)cnt);
+        }
         const int64_t needle = v_int(MARG(1));
         uint32_t i = 0;
         int64_t c = 0;

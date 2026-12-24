@@ -964,18 +964,27 @@ static Value m_bl_upper(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
     if (v_ptr(self)->tt == T_BYTEARRAY) {
         ByteArray *b = pyl_new_bytearray(vm, d, n);
         uint8_t *p = b->data;
-        for (uint32_t i = 0; i < n; i++)
-            if (p[i] >= 'a' && p[i] <= 'z')
-                p[i] = (uint8_t)(p[i] - 32);
+        if (n >= 16) {
+            ::pyl::simd::ascii_to_upper((const char *)p, (char *)p, n);
+        } else {
+            for (uint32_t i = 0; i < n; i++)
+                if (p[i] >= 'a' && p[i] <= 'z')
+                    p[i] = (uint8_t)(p[i] - 32);
+        }
         return v_ptrv(b);
     }
     Bytes *out = (Bytes *)gc_alloc(vm, T_BYTES, sizeof(Bytes) + n);
     out->len = n;
     out->hash = 0;
+    d = v_bl_data(MSELF);
     uint8_t *p = (uint8_t *)out->data;
-    for (uint32_t i = 0; i < n; i++) {
-        uint8_t c = d[i];
-        p[i] = (c >= 'a' && c <= 'z') ? (uint8_t)(c - 32) : c;
+    if (n >= 16) {
+        ::pyl::simd::ascii_to_upper((const char *)d, (char *)p, n);
+    } else {
+        for (uint32_t i = 0; i < n; i++) {
+            uint8_t c = d[i];
+            p[i] = (c >= 'a' && c <= 'z') ? (uint8_t)(c - 32) : c;
+        }
     }
     return v_ptrv(out);
 }
@@ -988,18 +997,27 @@ static Value m_bl_lower(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
     if (v_ptr(self)->tt == T_BYTEARRAY) {
         ByteArray *b = pyl_new_bytearray(vm, d, n);
         uint8_t *p = b->data;
-        for (uint32_t i = 0; i < n; i++)
-            if (p[i] >= 'A' && p[i] <= 'Z')
-                p[i] = (uint8_t)(p[i] + 32);
+        if (n >= 16) {
+            ::pyl::simd::ascii_to_lower((const char *)p, (char *)p, n);
+        } else {
+            for (uint32_t i = 0; i < n; i++)
+                if (p[i] >= 'A' && p[i] <= 'Z')
+                    p[i] = (uint8_t)(p[i] + 32);
+        }
         return v_ptrv(b);
     }
     Bytes *out = (Bytes *)gc_alloc(vm, T_BYTES, sizeof(Bytes) + n);
     out->len = n;
     out->hash = 0;
+    d = v_bl_data(MSELF);
     uint8_t *p = (uint8_t *)out->data;
-    for (uint32_t i = 0; i < n; i++) {
-        uint8_t c = d[i];
-        p[i] = (c >= 'A' && c <= 'Z') ? (uint8_t)(c + 32) : c;
+    if (n >= 16) {
+        ::pyl::simd::ascii_to_lower((const char *)d, (char *)p, n);
+    } else {
+        for (uint32_t i = 0; i < n; i++) {
+            uint8_t c = d[i];
+            p[i] = (c >= 'A' && c <= 'Z') ? (uint8_t)(c + 32) : c;
+        }
     }
     return v_ptrv(out);
 }

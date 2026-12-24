@@ -77,4 +77,41 @@ size_t count_byte(const char *p, size_t n, uint8_t ch) noexcept;
 size_t scan_tagged_ptrs(const uint64_t *values, size_t count, uint64_t tag_mask, uint64_t tag_val,
                         uint32_t *out_indices, size_t out_cap) noexcept;
 
+// ---- ASCII 大小写转换与字符类判定 ----
+void ascii_to_lower(const char *src, char *dst, size_t n) noexcept;
+void ascii_to_upper(const char *src, char *dst, size_t n) noexcept;
+bool ascii_all_digits(const char *p, size_t n) noexcept;
+bool ascii_all_alpha(const char *p, size_t n) noexcept;
+bool ascii_all_alnum(const char *p, size_t n) noexcept;
+bool ascii_all_space(const char *p, size_t n) noexcept;
+
+// ---- 多字节子串搜索（m >= 2）----
+ptrdiff_t find_substr(const char *haystack, size_t n, const char *needle, size_t m) noexcept;
+
+// ---- UTF-8 <-> UTF-16 / UTF-32 / Latin-1 编码转换快路径 ----
+size_t utf8_to_utf16_ascii(const char *src, size_t n, uint16_t *dst, bool big_endian) noexcept;
+size_t utf16_to_utf8_ascii(const uint16_t *src, size_t n_units, char *dst, bool big_endian) noexcept;
+size_t utf8_to_utf32_ascii(const char *src, size_t n, uint32_t *dst, bool big_endian) noexcept;
+size_t latin1_to_utf8(const uint8_t *src, size_t n, char *dst) noexcept;
+
+// ---- 确定性块哈希（n < 32 与 FNV-1a 一致；n >= 32 跨后端比特一致）----
+uint32_t hash_bytes(const char *p, size_t n) noexcept;
+
+// ---- Immix GC 位图全零检测 ----
+bool is_all_zero_u64(const uint64_t *p, size_t count) noexcept;
+
+// ---- 同质 int48 / NaN-Boxed 数组批量原语 ----
+bool sum_int48_values(const uint64_t *values, size_t count, int64_t init, int64_t *out_sum) noexcept;
+ptrdiff_t find_u64_tagged(const uint64_t *values, size_t count, uint64_t tag_mask, uint64_t tag_val,
+                          uint64_t target, size_t *out_stopped_at) noexcept;
+bool count_u64_tagged(const uint64_t *values, size_t count, uint64_t tag_mask, uint64_t tag_val,
+                      uint64_t target, size_t *out_count) noexcept;
+
+// ---- SwissTable 16 字节控制组匹配 ----
+uint16_t swiss_match_tag(const uint8_t *ctrl16, uint8_t tag) noexcept;
+uint16_t swiss_match_empty(const uint8_t *ctrl16) noexcept;
+
+// ---- 词法分析器 4 字符多分隔符扫描 ----
+size_t find_any_of_4(const char *p, size_t n, uint8_t c0, uint8_t c1, uint8_t c2, uint8_t c3) noexcept;
+
 } // namespace pyl::simd

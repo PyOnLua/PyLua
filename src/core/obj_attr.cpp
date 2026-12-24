@@ -354,6 +354,32 @@ static bool dict_has_str_readonly(const Dict *d, Str *name, uint32_t kh) {
         return false;
     if (!d->generic && d->index && d->icap > 0) {
         uint32_t mask = d->icap - 1;
+        if (uint8_t *ctrl = dict_ctrl(d)) {
+            uint8_t tag = dict_h2(kh);
+            uint32_t pos = kh & mask;
+            for (uint32_t g = 0; g < d->icap; g += 16, pos = (pos + 16) & mask) {
+                uint16_t matches = ::pyl::simd::swiss_match_tag(ctrl + pos, tag);
+                while (matches) {
+                    uint32_t bit = (uint32_t)__builtin_ctz(matches);
+                    uint32_t j = (pos + bit) & mask;
+                    uint32_t s = d->index[j];
+                    if (s && s != DICT_TOMB) {
+                        const Entry &e = d->entries[s - 1];
+                        if (v_is_ptr(e.k) && v_ptr(e.k)->tt == T_STR) {
+                            Str *key = (Str *)v_ptr(e.k);
+                            if (key == name || (key->len == name->len && str_hash_lazy(key) == kh &&
+                                                (name->len == 0 || memcmp(key->data, name->data, name->len) == 0))) {
+                                return e.v != VAL_UNDEF;
+                            }
+                        }
+                    }
+                    matches &= matches - 1u;
+                }
+                if (::pyl::simd::swiss_match_empty(ctrl + pos))
+                    return false;
+            }
+            return false;
+        }
         uint32_t j = kh & mask;
         while (d->index[j]) {
             if (d->index[j] != DICT_TOMB) {

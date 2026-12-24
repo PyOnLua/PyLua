@@ -113,9 +113,16 @@ static Str* str_map_case_ascii(VM& vm, Str* s, int kind) {
   Str* out = pyl_str_alloc(vm, n, false); // ASCII 源 + ASCII 映射：结果必是 ASCII，无码点长度槽
   uint8_t* d = (uint8_t*)out->data;
   if (kind <= 1) {
-    const uint8_t* t = ascii_tabs.map[kind];
-    for (uint32_t i = 0; i < n; i++)
-      d[i] = t[p[i]];
+    if (n >= 16) {
+      if (kind == 0)
+        ::pyl::simd::ascii_to_upper((const char*)p, (char*)d, n);
+      else
+        ::pyl::simd::ascii_to_lower((const char*)p, (char*)d, n);
+    } else {
+      const uint8_t* t = ascii_tabs.map[kind];
+      for (uint32_t i = 0; i < n; i++)
+        d[i] = t[p[i]];
+    }
   } else if (kind == 2) { // title：词首（前一字符非 cased）取 title 映射，词内取 lower，其余原样
     bool prev_cased = false;
     for (uint32_t i = 0; i < n; i++) {
@@ -1121,6 +1128,15 @@ static Value m_str_isXX(VM& vm, uint32_t args_base, int nargs, Dict*, int which)
     if (which == 4 && !any_up) return VAL_FALSE;   // 仅 Lt 等无 Lu：isupper False
     if (which == 5 && !any_low) return VAL_FALSE;
     return ok ? VAL_TRUE : VAL_FALSE;
+  }
+  if (which <= 3 && s->len >= 16) {
+    switch (which) {
+      case 0: return ::pyl::simd::ascii_all_digits(s->data, s->len) ? VAL_TRUE : VAL_FALSE;
+      case 1: return ::pyl::simd::ascii_all_alpha(s->data, s->len) ? VAL_TRUE : VAL_FALSE;
+      case 2: return ::pyl::simd::ascii_all_alnum(s->data, s->len) ? VAL_TRUE : VAL_FALSE;
+      case 3: return ::pyl::simd::ascii_all_space(s->data, s->len) ? VAL_TRUE : VAL_FALSE;
+      default: break;
+    }
   }
   bool ok = true;
   for (uint32_t i = 0; i < s->len && ok; i++) {

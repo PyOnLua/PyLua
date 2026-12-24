@@ -1161,6 +1161,18 @@ static Value n_sum(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
     int mode = v_is_int(acc) ? 1 : (v_is_double(acc) ? 2 : 0);
     __int128 is = mode == 1 ? v_int(acc) : 0;
     double hi = mode == 2 ? v_dbl(acc) : 0.0, lo = 0.0; // CompensatedSum：hi 累加值、lo 丢失低位补偿
+    if (mode == 1 && v_is_ptr(ARG(0))) {
+        GCObject *seq = v_ptr(ARG(0));
+        if (seq->tt == T_LIST && ((List *)seq)->size >= 32) {
+            int64_t sum_out = 0;
+            if (::pyl::simd::sum_int48_values(((List *)seq)->items, ((List *)seq)->size, (int64_t)is, &sum_out))
+                return v_int48(sum_out);
+        } else if (seq->tt == T_TUPLE && ((Tuple *)seq)->len >= 32) {
+            int64_t sum_out = 0;
+            if (::pyl::simd::sum_int48_values(((Tuple *)seq)->items, ((Tuple *)seq)->len, (int64_t)is, &sum_out))
+                return v_int48(sum_out);
+        }
+    }
     while (true) {
         if (!pyl_iternext(vm, it, &v))
             break;
