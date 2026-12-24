@@ -393,7 +393,11 @@ bool tb_attach_frames(VM &vm, const TbFrame *frames, uint32_t n) {
         return false;
     // 重抛：既有未物化惰性帧与新的展开帧拼接（旧在前、新在后），不覆盖丢帧。
     const uint32_t old_n = (ex->tb_lazy && ex->tb_frames) ? ex->tb_n : 0;
-    const uint32_t total = old_n + n;
+    constexpr uint32_t kMaxTbFrames = 4096u;
+    if (old_n >= kMaxTbFrames)
+        return true;
+    const uint32_t add_n = (n > kMaxTbFrames - old_n) ? (kMaxTbFrames - old_n) : n;
+    const uint32_t total = old_n + add_n;
     TbFrame *old_frames = ex->tb_frames;
     const bool old_inline = old_frames == ex->tb_inline;
     TbFrame *arr = nullptr;
@@ -404,9 +408,9 @@ bool tb_attach_frames(VM &vm, const TbFrame *frames, uint32_t n) {
         if (!arr)
             return false;
     }
-    if (old_n)
+    if (old_n && arr != old_frames)
         memcpy(arr, old_frames, (size_t)old_n * sizeof(TbFrame));
-    memcpy(arr + old_n, frames, (size_t)n * sizeof(TbFrame));
+    memcpy(arr + old_n, frames, (size_t)add_n * sizeof(TbFrame));
     // 重抛：已物化的 __traceback__ 文本保存在 prefix，物化时前置拼接。
     if (!old_n && ex->tb_prefix == VAL_NONE) {
         Value tv = VAL_NONE;

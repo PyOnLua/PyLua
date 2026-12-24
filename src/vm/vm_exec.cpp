@@ -535,6 +535,7 @@ static PYL_MM_NOINLINE Value vm_get_global_slow(VM &vm, Frame *&ci, Value *&base
     if (env_generic) {
         bool got = dict_get_str(vm, ::pyl::root_arg(vm, env), name, &out);
         base = ci->base;
+        name = kname(vm, proto, bx);
         if (got)
             return out;
     } else if (env) {
@@ -563,6 +564,7 @@ static PYL_MM_NOINLINE Value vm_get_global_slow(VM &vm, Frame *&ci, Value *&base
         }
     } else if (dict_get_str(vm, ::pyl::root_arg(vm, vm.builtins), name, &out)) {
         base = vm.co->ci->base;
+        name = kname(vm, proto, bx);
         env = (Dict *)v_ptr(*((Function *)v_ptr(*ci->func))->upvals[0]->slot);
         if (env) {
             ic->key1 = ic_ptr_key((GCObject *)env);
@@ -575,6 +577,7 @@ static PYL_MM_NOINLINE Value vm_get_global_slow(VM &vm, Frame *&ci, Value *&base
             gc_barrier(vm, (GCObject *)proto, out);
         }
     } else {
+        name = kname(vm, proto, bx);
         pyl_error(vm, EXC_NAME, "name '%s' is not defined", name->data);
     }
     return out;
@@ -1237,7 +1240,7 @@ static inline int vm_fast_iter_next(Value itv, Value *out) {
         return -1;
     }
 }
-static inline bool vm_iter_fast_supported(Value itv) {
+static inline bool vm_iter_fast_supported(Value itv, int32_t max_steps = 1) {
     if (!v_is_ptr(itv) || v_ptr(itv)->tt != T_ITER)
         return false;
     Iter *it = (Iter *)v_ptr(itv);
@@ -1252,9 +1255,15 @@ static inline bool vm_iter_fast_supported(Value itv) {
         return true;
     case T_RANGE: {
         Range *r = (Range *)src;
-        __int128 v = (__int128)r->start + (__int128)it->pos * (__int128)r->step;
-        bool done = r->step > 0 ? v >= (__int128)r->stop : v <= (__int128)r->stop;
-        return done || i_fits48((int64_t)v);
+        for (int32_t s = 0; s < max_steps; s++) {
+            __int128 v = (__int128)r->start + (__int128)(it->pos + s) * (__int128)r->step;
+            bool done = r->step > 0 ? v >= (__int128)r->stop : v <= (__int128)r->stop;
+            if (done)
+                break;
+            if (!i_fits48((int64_t)v))
+                return false;
+        }
+        return true;
     }
     default:
         return false;
@@ -2030,6 +2039,7 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                     if (env_generic) {
                         bool got = dict_get_str(vm, ::pyl::root_arg(vm, env), name, &out);
                         base = ci->base;
+                        name = (Str *)v_ptr(proto->k[i_bx(inst)]);
                         if (got) {
                             R(i_a(inst)) = out;
                             continue;
@@ -2065,6 +2075,7 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                         // env 可为空（upvals[0] 未绑定字典）：上方查找已按空处理，回填 IC 也必须跳过，
                         // 否则 ic_ptr_key/env->version 直接解引用空指针。
                         base = vm.co->ci->base;
+                        name = (Str *)v_ptr(proto->k[i_bx(inst)]);
                         env = (Dict *)v_ptr(*((Function *)v_ptr(*ci->func))->upvals[0]->slot);
                         if (env) {
                             ic->key1 = ic_ptr_key((GCObject *)env);
@@ -2078,6 +2089,7 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                         }
                         R(i_a(inst)) = out;
                     } else {
+                        name = (Str *)v_ptr(proto->k[i_bx(inst)]);
                         pyl_error(vm, EXC_NAME, "name '%s' is not defined", name->data);
                     }
                     continue;
@@ -2150,6 +2162,7 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                         pyl_error(vm, EXC_NAME, "name '%s' is not defined", name->data); // upvals[0] 未绑定字典
                     dict_set_str(vm, ::pyl::root_arg(vm, env), name, val);
                     base = vm.co->ci->base; // dict_set_str 走既有键时常规路径不重入；泛型键 __eq__ 可重入，恒稳重取
+                    name = (Str *)v_ptr(proto->k[i_bx(inst)]);
                     fn = (Function *)v_ptr(*ci->func);
                     env = (Dict *)v_ptr(*fn->upvals[0]->slot);
                     if (env && !env->generic && env->esize <= 0xFFFF) {
@@ -2367,12 +2380,14 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                     // 上方 inst_attrs_miss_str（generic attrs）可能已重入搬迁：寄存器槽是 obj 的唯一真相
                     base = vm.co->ci->base;
                     obj = base[i_b(inst)];
+                    name = (Str *)v_ptr(proto->k[kx]);
                     SAVE_PC();
                     Value raw;
                     int kind = pyl_lookup_attr(vm, obj, name, &raw);
-                    // pyl_lookup_attr 可重入（attrs generic 的键 __eq__）：base/obj 须重取后再写回
+                    // pyl_lookup_attr 可重入（attrs generic 的键 __eq__）：base/obj/name 须重取后再写回
                     base = vm.co->ci->base;
                     obj = base[i_b(inst)];
+                    name = (Str *)v_ptr(proto->k[kx]);
                     // 指纹/版本必须以重入后的现地址重算：fp_v/ver_attrs 是裸地址/代内版本，旧值配上
                     // 新 ic_addr_epoch 回填会让下一次同址新对象假命中（错值/错方法/写错槽）。
                     if (v_is_ptr(obj)) {
@@ -2466,6 +2481,7 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                             int32_t ei =
                                 dict_find_index_str(vm, ::pyl::root_arg(vm, ((Instance *)v_ptr(obj))->attrs), name);
                             // generic attrs 的键 __eq__ 可重入搬迁：raw 的真相已写入寄存器槽（上方已存）
+                            name = (Str *)v_ptr(proto->k[kx]);
                             raw = vm.co->ci->base[i_a(inst)];
                             if (ei >= 0) {
                                 ic->key1 = fp_v;
@@ -2536,6 +2552,7 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                                         Value r = pyl_call(vm, getf, args, 3);
                                         base = vm.co->ci->base; // 描述符可搬栈
                                         obj = base[i_b(inst)];
+                                        name = (Str *)v_ptr(proto->k[kx]);
                                         vm.co->ci->base[i_a(inst)] = r;
                                         if (vm.type_dict_epoch == ep0 && v_is_ptr(obj) &&
                                             v_ptr(obj)->tt == T_INSTANCE && ((Instance *)v_ptr(obj))->type == td) {
@@ -2552,8 +2569,10 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                                 }
                             }
                         }
-                        if (!filled)
+                        if (!filled) {
+                            name = (Str *)v_ptr(proto->k[kx]);
                             pyl_getattr(vm, obj, name, i_a(inst)); // 慢路径（含异常），不缓存——B 轨 dst 写回
+                        }
                     }
 
                     base = vm.co->ci->base; // pyl_lookup_attr/pyl_getattr 可能搬栈
@@ -3171,15 +3190,17 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                             break;
                         }
                     }
-                    // 上方判断链可能已重入搬迁；进入慢路径前把 base/obj 重取到现态
+                    // 上方判断链可能已重入搬迁；进入慢路径前把 base/obj/name 重取到现态
                     base = vm.co->ci->base;
                     obj = base[i_b(inst)];
+                    name = (Str *)v_ptr(proto->k[kx]);
                     SAVE_PC();
                     Value raw;
                     int kind = pyl_lookup_attr(vm, obj, name, &raw);
-                    // pyl_lookup_attr 可重入（attrs generic 的键 __eq__）：写回/绑定前重取 base 与 obj
+                    // pyl_lookup_attr 可重入（attrs generic 的键 __eq__）：写回/绑定前重取 base、obj 与 name
                     base = vm.co->ci->base;
                     obj = base[i_b(inst)];
+                    name = (Str *)v_ptr(proto->k[kx]);
                     // 指纹/版本按重入后的现地址重算（同 GETFIELD：旧键 + 新地址代际 = 假命中）
                     if (v_is_ptr(obj)) {
                         GCObject *o2 = v_ptr(obj);
@@ -5707,7 +5728,7 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                         if (ni->kind == 3 && ni->strict == 0 && ni->n >= 1 && ni->n <= 8) {
                             bool ok = true;
                             for (int32_t j = 0; j < ni->n && ok; j++)
-                                ok = vm_iter_fast_supported(ni_its(ni)[j]);
+                                ok = vm_iter_fast_supported(ni_its(ni)[j], ni->n);
                             if (ok) {
                                 int32_t n = ni->n;
                                 Tuple *t = pyl_new_tuple_n(vm, (uint32_t)n);

@@ -569,7 +569,7 @@ static Value seq_repeat(VM &vm, Value a, int64_t n) {
         Bytes *out = (Bytes *)gc_alloc(vm, T_BYTES, sizeof(Bytes) + (size_t)total);
         out->len = (uint32_t)total;
         out->hash = 0;
-        if (len) { // 自前缀倍增：与 T_STR 分支同法，避免按次数调用 memcpy
+        if (total) { // 自前缀倍增：与 T_STR 分支同法，避免按次数调用 memcpy
             memcpy(out->data, v_bl_data(a), (size_t)len);
             uint64_t sz = len;
             while (sz < total) {
@@ -602,7 +602,7 @@ static Value seq_repeat(VM &vm, Value a, int64_t n) {
         const uint64_t cps = ascii ? 0 : (uint64_t)pyl_str_cplen_vm(vm, s) * (uint64_t)n;
         // 定长直建 + 自前缀倍增拷贝（同上方 bytes 分支）；原经 StrBuf 逐次 put，每段一次调用
         Str *out = pyl_str_alloc(vm, (uint32_t)total, !ascii);
-        if (len) {
+        if (total) {
             memcpy(out->data, s->data, (size_t)len);
             uint64_t sz = len;
             while (sz < total) {

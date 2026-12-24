@@ -1214,7 +1214,8 @@ int precall(VM &vm, uint32_t func_idx, uint32_t nargs, Handle<Dict> kw, uint32_t
             instv = v_ptrv(in);
             co->vs.slots[func_idx] = instv;
         }
-        Value init = type_find_attr(vm, t, pyl_rstr(vm, RID_INIT));
+        Type *inst_t = ((Instance *)v_ptr(instv))->type;
+        Value init = type_find_attr(vm, inst_t, pyl_rstr(vm, RID_INIT));
         if (init != VAL_UNDEF) {
             // __init__(self, ...)：实例作为首参
             stack_grow(vm, co, func_idx + nargs + 3);
@@ -1303,8 +1304,8 @@ int precall(VM &vm, uint32_t func_idx, uint32_t nargs, Handle<Dict> kw, uint32_t
                                 Value sargs[2] = {cur_self, owner};
                                 resolved = pyl_call(vm, gw->a, sargs, 2);
                             } else if (gw->kind == W_CLASSMETHOD) {
-                                Value cargs[4] = {v_ptrv(ct), cur_c, cur_self, owner};
-                                resolved = pyl_call(vm, gw->a, cargs, 4);
+                                Value cargs[3] = {v_ptrv(ct), cur_self, owner};
+                                resolved = pyl_call(vm, gw->a, cargs, 3);
                             } else {
                                 Value gargs[3] = {cur_c, cur_self, owner};
                                 resolved = pyl_call(vm, gfn, gargs, 3);
@@ -1363,6 +1364,7 @@ int pyl_call_status(VM &vm, Value f, Value *args, uint32_t nargs, Handle<Dict> k
     ReentryGuard reentry_guard(vm, "pyl_call_kw", false);
     Coroutine *co = vm.co;
     uint32_t top = co->vs.top;
+    uint32_t roots0 = co->roots_n;
     // 「传不钉」契约：从进入本函数到下方 stack_raise_top 之间不得有任何重入（脚本执行/GC）——f
     // 与全部实参在那之后才成根。
 #ifdef PYLUA_APICHECK
@@ -1422,6 +1424,7 @@ int pyl_call_status(VM &vm, Value f, Value *args, uint32_t nargs, Handle<Dict> k
         }
         if (co->vs.top > top)
             stack_shrink_top(co, top);
+        co->roots_n = roots0;
         *out = vm.err;
         return 1;
     }
