@@ -148,6 +148,9 @@ def _strftime(fmt, y, mo, d, h, mi, s, us, tz):
     # 这里保持 Python 约定。
     tup = (y, mo, d, h, mi, s, (days + 3) % 7,
            days - _days_from_civil(y, 1, 1) + 1, -1)
+    # 常见格式（无脚本层专属 %f/%z/%Z）直接一次交 libc/原生 strftime，免逐字符 Python 扫描拼接
+    if '%f' not in fmt and '%z' not in fmt and '%Z' not in fmt:
+        return _time.strftime(fmt, tup)
     out = ''
     seg = ''
     i = 0

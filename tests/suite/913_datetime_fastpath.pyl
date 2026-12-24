@@ -1,0 +1,26 @@
+# 913_datetime_fastpath — datetime/timedelta 原生字段直读 + 常见 strftime 直通 libc 回归
+# 覆盖：dt+timedelta 后字段读取、基本 strftime（无 %f/%z/%Z 快路径）、特殊指令回退、%f/%z、timedelta 字段。
+
+import datetime
+
+dt = datetime.datetime(2026, 12, 21, 13, 45, 0)
+assert dt.year == 2026 and dt.month == 12 and dt.day == 21
+assert dt.hour == 13 and dt.minute == 45 and dt.second == 0 and dt.microsecond == 0
+d2 = dt + datetime.timedelta(days=1, hours=2, minutes=3, seconds=4)
+assert (d2.year, d2.month, d2.day, d2.hour, d2.minute, d2.second) == (2026, 12, 22, 15, 48, 4)
+assert dt.strftime('%Y-%m-%d %H:%M:%S') == '2026-12-21 13:45:00'
+assert dt.strftime('prefix-%Y/%m/%d-suffix') == 'prefix-2026/12/21-suffix'
+assert dt.strftime('%% %Y') == '% 2026'
+assert dt.strftime('%H:%M').endswith(':45')
+
+dt2 = datetime.datetime(2026, 1, 2, 3, 4, 5, 123456)
+assert dt2.strftime('%Y-%m-%d %H:%M:%S.%f') == '2026-01-02 03:04:05.123456'
+assert dt2.strftime('%f|%Y') == '123456|2026'
+tz = datetime.timezone.utc
+dt3 = datetime.datetime(2026, 1, 2, 3, 4, 5, tzinfo=tz)
+assert dt3.strftime('%Y-%m-%dT%H:%M:%S%z') == '2026-01-02T03:04:05+0000'
+assert dt3.tzinfo is tz
+
+td = datetime.timedelta(days=-2, seconds=12345, microseconds=6789)
+assert (td.days, td.seconds, td.microseconds) == (-2, 12345, 6789)
+print('datetime-fast-ok')

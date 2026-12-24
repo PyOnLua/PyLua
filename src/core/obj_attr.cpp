@@ -2410,6 +2410,15 @@ Value pyl_code_from_proto(VM &vm, Proto *p) {
 // CPython PyObject_GenericGetAttr 同型；描述符/property 的 AttributeError 原样上抛）。
 static Value pyl_getattr_impl(VM &vm, Value obj, Str *name, bool use_getattr, bool use_getattribute) {
     PYL_APICHECK_VALUE(vm, obj, "pyl_getattr.obj");
+    // datetime/timedelta 原生字段直读（year/month/day/days/...）：无自定义属性钩子，免挂根/类型查找
+    if (v_is_ptr(obj)) {
+        uint8_t ott = v_ptr(obj)->tt;
+        if (ott == T_DATETIME || ott == T_TIMEDELTA) {
+            Value dv;
+            if (pyl_dt_getattr(vm, obj, name, &dv))
+                return dv;
+        }
+    }
     Root<Value> pname(vm, v_ptrv(name)); // 慢路径跨回调未挂根 name 可被 Major/Minor GC 回收或搬迁（L3/W6b）
     auto NAME = [&]() -> Str * { return (Str *)v_ptr(pname.get()); };
     // super 代理
