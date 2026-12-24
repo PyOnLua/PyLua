@@ -1,0 +1,40 @@
+# 931_call_kw_fastpath — CALL_KW 小关键字对栈拷贝 + 纯 **kwargs 绑定快路径回归
+# 覆盖：纯 **kw（空/若干/12 个）、混合位置+*args+**kw、关键字默认值、非字符串关键字报错。
+
+def pure(**kw):
+    return len(kw), kw
+
+assert pure() == (0, {})
+assert pure(a=1, b=2, c=3) == (3, {'a': 1, 'b': 2, 'c': 3})
+assert pure(z='s', a=[1, 2], m=None) == (3, {'z': 's', 'a': [1, 2], 'm': None})
+assert pure(k0=0, k1=1, k2=2, k3=3, k4=4, k5=5, k6=6, k7=7, k8=8, k9=9, k10=10, k11=11) == (
+    12, {'k0': 0, 'k1': 1, 'k2': 2, 'k3': 3, 'k4': 4, 'k5': 5, 'k6': 6,
+         'k7': 7, 'k8': 8, 'k9': 9, 'k10': 10, 'k11': 11})
+try:
+    pure(**{1: 'x'})
+    raise AssertionError('expected TypeError')
+except TypeError as e:
+    assert 'keywords must be strings' in str(e)
+
+def mixed(a, *args, **kw):
+    return a, args, kw
+
+assert mixed(1) == (1, (), {})
+assert mixed(1, 2, 3, x=4, y=5) == (1, (2, 3), {'x': 4, 'y': 5})
+assert mixed(a=9, q='v') == (9, (), {'q': 'v'})
+
+def with_defaults(a, b=10, c=20):
+    return a + b + c
+
+assert with_defaults(1) == 31
+assert with_defaults(1, b=2, c=3) == 6
+assert with_defaults(1, c=5) == 16
+
+# 关键字值可为容器且多次调用互不串值
+buf = []
+for i in range(50):
+    n, kw = pure(v=[i], i=i)
+    assert n == 2 and kw['v'] == [i] and kw['i'] == i
+    buf.append(kw['v'])
+assert len(buf) == 50 and buf[0] == [0] and buf[-1] == [49]
+print('call-kw-fastpath-ok')

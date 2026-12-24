@@ -57,6 +57,25 @@ static void bind_args_impl(VM &vm, uint32_t func_idx, Function *fn, uint32_t nar
             co->vs.slots[fb + i] = VAL_UNDEF;
         return;
     }
+    // 纯 **kwargs 函数（如 def f(**kw)）：只建字典+直填字符串键，免参数匹配/缺参/默认值各轮扫描
+    if (params == 0 && nargs == 0 && !p->is_vararg && p->has_kwargs && p->nkwonly == 0) {
+        const uint32_t kcnt = kw_count();
+        Root<Dict> kd(vm, pyl_new_dict(vm));
+        co->vs.slots[fb] = kd.value();
+        if (kcnt)
+            dict_reserve(vm, kd.handle(), kcnt);
+        for (uint32_t i = 0; i < kcnt; i++) {
+            Value kk, vv;
+            if (!kw_at(i, &kk, &vv))
+                continue;
+            if (!(v_is_ptr(kk) && v_ptr(kk)->tt == T_STR))
+                pyl_error(vm, EXC_TYPE, "keywords must be strings");
+            dict_set_str(vm, kd.handle(), (Str *)v_ptr(kk), vv);
+        }
+        for (uint32_t i = 1; i < p->maxstack; i++)
+            co->vs.slots[fb + i] = VAL_UNDEF;
+        return;
+    }
     uint32_t firstfree;
     if (p->is_vararg) {
         uint32_t extra = nargs > params ? nargs - params : 0;

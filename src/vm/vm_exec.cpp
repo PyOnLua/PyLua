@@ -4133,13 +4133,22 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                             callee = vm.co->vs.slots[fi];
                             fn = (Function *)v_ptr(callee);
                             int kw_rc = 0;
-                            {
+                            if (nkwp <= 8) {
+                                // 小型 kw 对就地拷到 C++ 栈：绑定到 Python 帧期间无 GC 点/无用户代码，
+                                // 免 RootScope 逐对 pin（值只作副本传给 bind_args，不跨重入）。
+                                Value kwbuf[16];
+                                for (uint32_t i = 0; i < nkwp; i++) {
+                                    kwbuf[2 * i] = vm.co->vs.slots[fi + 1 + C + 2 * i];
+                                    kwbuf[2 * i + 1] = vm.co->vs.slots[fi + 2 + C + 2 * i];
+                                }
+                                kw_rc = push_pyframe_kwvec(vm, fi, fn, npos, nkwp ? kwbuf : nullptr, nkwp, false);
+                            } else {
                                 RootScope kwscope(vm);
                                 for (uint32_t i = 0; i < nkwp; i++) {
                                     kwscope.pin(vm.co->vs.slots[fi + 1 + C + 2 * i]);
                                     kwscope.pin(vm.co->vs.slots[fi + 2 + C + 2 * i]);
                                 }
-                                const Value *kwpairs = nkwp ? kwscope.co->roots + kwscope.wm : nullptr;
+                                const Value *kwpairs = kwscope.co->roots + kwscope.wm;
                                 kw_rc = push_pyframe_kwvec(vm, fi, fn, npos, kwpairs, nkwp, false);
                             }
                             if (kw_rc == PRE_PY_FRAME) {
