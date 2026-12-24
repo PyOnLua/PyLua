@@ -1508,7 +1508,7 @@ static uint32_t find_first_nonascii(const uint8_t *p, uint32_t n) {
 static Str *dec_utf8_strict(VM &vm, const uint8_t *p, uint32_t n, Str *encName, ErrMode em) {
     uint32_t a = find_first_nonascii(p, n);
     if (a == n)
-        return pyl_str_raw(vm, (const char *)p, n); // 纯 ASCII 快路径
+        return pyl_str_new_ascii(vm, (const char *)p, n); // 纯 ASCII 快路径：免二次 ASCII 扫描
     if (::pyl::simd::validate_utf8((const char *)p + a, n - a))
         return pyl_str_raw(vm, (const char *)p, n); // 合法 UTF-8 零拷贝校验快路径
     StrBuf sb;
@@ -1621,6 +1621,11 @@ Str *pyl_codec_decode(VM &vm, const uint8_t *p, uint32_t n, Str *enc, Str *error
     case ENC_ASCII:
     case ENC_LATIN1: {
         bool latin = es.kind == ENC_LATIN1;
+        if (!latin) {
+            uint32_t a = find_first_nonascii(p, n);
+            if (a == n)
+                return pyl_str_new_ascii(vm, (const char *)p, n); // 纯 ASCII 快路径
+        }
         if (latin && n >= 16) {
             StrBuf sb;
             sb.init();

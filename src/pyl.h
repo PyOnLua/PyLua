@@ -1904,6 +1904,7 @@ inline void *gc_alloc(VM &vm, TypeTag tt, size_t size) {
 }
 void *gc_alloc_tmp(VM &vm, TypeTag tt, size_t size); // 同 gc_alloc；_tmp 仅表达“立即写回”意图
 void *gc_alloc_old(VM &vm, TypeTag tt, size_t size); // 非移动老年代出生（长期裸指针缓存对象）
+void *gc_alloc_nozero(VM &vm, TypeTag tt, size_t size); // 大对象免清零（调用方立即完整覆写载荷）
 // Heap 生命周期（vm_create/vm_destroy 调用）。
 void gc_heap_create(VM &vm, size_t immix_chunk_bytes);
 void gc_heap_destroy(VM &vm);
@@ -2087,6 +2088,7 @@ void gc_registry_init();
 
 Str *pyl_str_new(VM &vm, const char *p, uint32_t n, bool intern = false);
 Str *pyl_str_raw(VM &vm, const char *p, uint32_t n); // 运行期临时串：不驻留
+Str *pyl_str_new_ascii(VM &vm, const char *p, uint32_t n); // 已知纯 ASCII 快建（跳过 ASCII 扫描）
 // 定长直建（两段式）：alloc 按最终字节数分配未填内容的 Str；调用方紧接着写满 data[0..n) 再调
 // finalize 收尾（返回值才是结果：单字节 ASCII 回落常驻单例）。两步之间不得有分配/重入点。
 // may_non_ascii：结果是否可能含非 ASCII 字节（= 要不要尾部码点长度槽）。只有在输入能证明结果
@@ -2322,7 +2324,7 @@ bool pyl_uni_id_continue(uint32_t cp); // XID_Continue（非 ASCII；后续字�
 // ---------------- bytes / bytearray ----
 // 高频构造点内联：调用方直接展开 gc_alloc（其内再内联 Heap 小对象快路径）
 inline Bytes *pyl_new_bytes(VM &vm, const void *p, uint32_t n) {
-    Bytes *b = (Bytes *)gc_alloc(vm, T_BYTES, sizeof(Bytes) + n);
+    Bytes *b = (Bytes *)gc_alloc_nozero(vm, T_BYTES, sizeof(Bytes) + n);
     b->hash = 0;
     b->len = n;
     if (n)

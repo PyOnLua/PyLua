@@ -172,7 +172,7 @@ Str *pyl_str_new(VM &vm, const char *p, uint32_t n, bool intern) {
         return s;
     }
     const bool ascii = str_bytes_are_ascii(p, n);
-    Str *s = (Str *)gc_alloc(vm, T_STR, pyl_str_alloc_size(n, !ascii));
+    Str *s = (Str *)gc_alloc_nozero(vm, T_STR, pyl_str_alloc_size(n, !ascii));
     s->hash = hash; // 0 = 尚未计算；不置 GC_HASH_OK，首次 str_hash_lazy 时补算
     if (ascii)
         s->h.marked |= GC_ASCII;
@@ -180,6 +180,8 @@ Str *pyl_str_new(VM &vm, const char *p, uint32_t n, bool intern) {
     if (n)
         memcpy(s->data, p, n);
     s->data[n] = 0;
+    if (!ascii)
+        pyl_str_cp_slot_set(s, 0); // 免清零分配：尾部码点长度槽显式置 0（懒计算）
     str_char_store(vm, s);
     return s;
 }
@@ -188,10 +190,14 @@ Str *pyl_str_new(VM &vm, const char *p, uint32_t n, bool intern) {
 // pyl_str_finalize 收尾。两步之间不得有分配/重入点——分配即无根对象，半建窗内 len=0 视为空串。
 // 用于总长已知的拼接/repeat/join/大小写映射：免 StrBuf 临时块与二次拷贝，也不做建串哈希。
 Str *pyl_str_alloc(VM &vm, uint32_t n, bool may_non_ascii) {
-    Str *s = (Str *)gc_alloc(vm, T_STR, pyl_str_alloc_size(n, may_non_ascii));
+    Str *s = (Str *)gc_alloc_nozero(vm, T_STR, pyl_str_alloc_size(n, may_non_ascii));
     s->hash = 0;
     s->len = 0;
     s->data[0] = 0;
+    if (may_non_ascii) { // 免清零分配：尾部码点长度槽显式置 0（finalize 可覆盖为调用方提示值）
+        uint32_t zero = 0;
+        memcpy(s->data + (size_t)n + 1, &zero, sizeof(zero));
+    }
 #ifdef PYLUA_APICHECK
     if (!may_non_ascii)
         s->h.flags |= STR_DBG_NO_CP_SLOT;
@@ -247,13 +253,53 @@ uint32_t pyl_str_cp_to_byte(Str *s, uint32_t cps) {
     return bo;
 }
 
+// 已知纯 ASCII 的运行期临时串：跳过 str_bytes_are_ascii 扫描，但保持与 pyl_str_new 相同的
+// 标识符形自动驻留判据（split/str 结果里的短词命中驻留池，避免重复分配；非 ASCII 源不得调用）。
+Str *pyl_str_new_ascii(VM &vm, const char *p, uint32_t n) {
+    if (Str *c = str_char_cached(vm, p, n))
+        return c;
+    if (vm.str_intern_all ? n <= 40 : str_ident_like(p, n)) {
+        uint32_t hash = str_hash(p, n);
+        if (Str *s = strtab_find(vm, hash, p, n)) {
+            gc_revive_interned_str(vm, s);
+            str_char_store(vm, s);
+            return s;
+        }
+        if (vm.strtab_cap == 0 || (uint64_t)vm.strtab_used * 4 >= (uint64_t)vm.strtab_cap * 3)
+            strtab_grow(vm);
+        Str *s = (Str *)gc_alloc_old(vm, T_STR, pyl_str_alloc_size(n, false));
+        s->hash = hash;
+        s->h.marked |= GC_HASH_OK | GC_ASCII | GC_INTERNED;
+        s->len = n;
+        if (n)
+            memcpy(s->data, p, n);
+        s->data[n] = 0;
+        uint32_t j = strtab_probe(vm, hash);
+        while (vm.strtab[j])
+            j = (j + 1) & (vm.strtab_cap - 1);
+        vm.strtab[j] = s;
+        vm.strtab_used++;
+        str_char_store(vm, s);
+        return s;
+    }
+    Str *s = (Str *)gc_alloc_nozero(vm, T_STR, pyl_str_alloc_size(n, false));
+    s->hash = 0;
+    s->h.marked |= GC_ASCII;
+    s->len = n;
+    if (n)
+        memcpy(s->data, p, n);
+    s->data[n] = 0;
+    str_char_store(vm, s);
+    return s;
+}
+
 // 运行期临时串（拼接/format 产物）：不驻留、不查池——直建（≤40B 强制驻留会撑爆驻留池）。
 // 单字节 ASCII 例外：仍走常驻单例，否则迭代/拼小段会产生非规范副本。
 Str *pyl_str_raw(VM &vm, const char *p, uint32_t n) {
     if (Str *c = str_char_cached(vm, p, n))
         return c;
     const bool ascii = str_bytes_are_ascii(p, n); // 先判 ASCII 再分配（非 ASCII 带尾部码点长度槽）
-    Str *s = (Str *)gc_alloc(vm, T_STR, pyl_str_alloc_size(n, !ascii));
+    Str *s = (Str *)gc_alloc_nozero(vm, T_STR, pyl_str_alloc_size(n, !ascii));
     s->hash = 0;
     s->len = n;
     if (ascii)
@@ -261,6 +307,8 @@ Str *pyl_str_raw(VM &vm, const char *p, uint32_t n) {
     if (n)
         memcpy(s->data, p, n);
     s->data[n] = 0;
+    if (!ascii)
+        pyl_str_cp_slot_set(s, 0); // 免清零分配：尾部码点长度槽显式置 0（懒计算）
     str_char_store(vm, s);
     return s;
 }

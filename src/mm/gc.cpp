@@ -426,6 +426,41 @@ GCObject *Heap::allocate_old(TypeTag tt, size_t size) {
     return obj;
 }
 
+GCObject *Heap::try_allocate_nozero(TypeTag tt, size_t size) noexcept {
+    if (size < sizeof(GCObject))
+        size = sizeof(GCObject);
+    if (size > 0xFFFFFFFFu)
+        return nullptr;
+    size = align_up(size, kObjectAlign);
+    if (size > 0xFFFFFFFFu)
+        return nullptr;
+    const TypeDescriptor &td = type_of(tt);
+    const bool force_old =
+        cfg_.disable_young || (td.flags & (kTypeNonMoving | kTypeLargeOnly)) != 0 ||
+        size > cfg_.large_object_threshold;
+    if (!force_old)
+        return try_allocate(tt, size); // 小对象仍走年轻代清零热路径
+    GCObject *obj = old_.allocate(tt, size, false); // 免清零：调用方立即完整覆写
+    if (!obj)
+        return nullptr;
+    uint16_t flags = static_cast<uint16_t>(current_white_ | OBJ_OLD | OBJ_AGE_OLD);
+    if (td.flags & kTypeFinalizable)
+        flags |= OBJ_FINALIZABLE;
+    obj->flags = 0; // 免清零路径：未登记标志位必须为 0（正常路径由 allocator memset 保证）
+    obj->marked = flags;
+    step_debt_ += size;
+    if (phase_ == Phase::MajorSweep)
+        sweep_window_alloc_ += obj->size;
+    alloc_bytes_total_ += obj->size;
+    register_remembered(obj);
+    register_old_weak(obj);
+    if (is_finalizer_candidate(obj))
+        register_old_finalizable(obj);
+    if (eval_breaker_hint_)
+        *eval_breaker_hint_ = 1;
+    return obj;
+}
+
 GCObject *Heap::try_allocate_old(TypeTag tt, size_t size) noexcept {
     if (size < sizeof(GCObject))
         size = sizeof(GCObject);

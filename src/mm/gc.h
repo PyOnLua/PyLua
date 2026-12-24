@@ -201,6 +201,9 @@ class Heap {
         return allocate_impl(tt, size);
     }
     [[nodiscard]] GCObject *try_allocate_old(TypeTag tt, size_t size) noexcept;
+    // 大对象（走老年代 original page）免清零分配：调用方保证立即完整覆写对象载荷与头字段。
+    // 小对象/年轻代仍回落清零路径（调用方无需区分尺寸）。
+    [[nodiscard]] GCObject *try_allocate_nozero(TypeTag tt, size_t size) noexcept;
 
     // ---- 原始块（引擎 payload；非 GC 对象）----
     // 走 OldSpace 的原始块页；不触发 GC、不清零。超出接管范围（> OldSpace::kRawMaxBytes）或

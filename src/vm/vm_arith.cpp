@@ -566,7 +566,7 @@ static Value seq_repeat(VM &vm, Value a, int64_t n) {
     const uint64_t total = len * (uint64_t)n; // 此时 len * n ≤ LIMIT
     switch (o->tt) {
     case T_BYTES: {
-        Bytes *out = (Bytes *)gc_alloc(vm, T_BYTES, sizeof(Bytes) + (size_t)total);
+        Bytes *out = (Bytes *)gc_alloc_nozero(vm, T_BYTES, sizeof(Bytes) + (size_t)total);
         out->len = (uint32_t)total;
         out->hash = 0;
         if (total) { // 自前缀倍增：与 T_STR 分支同法，避免按次数调用 memcpy
@@ -634,7 +634,7 @@ static Value seq_repeat(VM &vm, Value a, int64_t n) {
     case T_TUPLE: {
         // 直接建结果元组（原经临时 list 逐元素 push 再拷入元组）；倍增拷贝同上
         Tuple *t = (Tuple *)o;
-        Tuple *out = (Tuple *)gc_alloc(vm, T_TUPLE, sizeof(Tuple) + (size_t)total * sizeof(Value));
+        Tuple *out = (Tuple *)gc_alloc_nozero(vm, T_TUPLE, sizeof(Tuple) + (size_t)total * sizeof(Value));
         out->len = (uint32_t)total;
         out->hash_ok = 0;
         out->hash = 0;
@@ -855,7 +855,7 @@ Value pyl_arith(VM &vm, Op op, Value a, Value b) {
             uint64_t tot = (uint64_t)x->len + (uint64_t)y->len;
             if (tot > 0x7FFFFFFFu)
                 pyl_error(vm, EXC_OVERFLOW, "tuple concat overflow");
-            Tuple *t = (Tuple *)gc_alloc(vm, T_TUPLE, sizeof(Tuple) + (size_t)tot * sizeof(Value));
+            Tuple *t = (Tuple *)gc_alloc_nozero(vm, T_TUPLE, sizeof(Tuple) + (size_t)tot * sizeof(Value));
             t->len = (uint32_t)tot;
             t->hash_ok = 0;
             t->hash = 0;

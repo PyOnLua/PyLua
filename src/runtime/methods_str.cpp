@@ -299,6 +299,7 @@ static Str* strip_impl(VM& vm, uint32_t args_base, int nargs, int mode) {
     if (mode & 2) while (e > b && isws(s->data[e - 1])) e--;
   }
   (void)nargs;
+  if (s->h.marked & GC_ASCII) return pyl_str_new_ascii(vm, s->data + b, e - b);
   return pyl_str_new(vm, s->data + b, e - b, false);
 }
 static Value m_str_strip(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
@@ -315,12 +316,16 @@ static Value m_str_rstrip(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw
 }
 // 分隔符切分（sep 版）带 maxsplit：-1 = 不限；达上限后余段整体入列
 static void split_by_sep(VM& vm, List* out, Str* s, Str* sep, int64_t maxsplit) {
+  const bool ascii = (s->h.marked & GC_ASCII) != 0;
+  auto mk = [&](const char* p, uint32_t n) -> Value {
+    return ascii ? v_ptrv(pyl_str_new_ascii(vm, p, n)) : v_ptrv(pyl_str_new(vm, p, n, false));
+  };
   uint32_t start = 0;
   int64_t cuts = 0;
   while (true) {
     if (maxsplit >= 0 && cuts >= maxsplit) {
       if (start <= s->len)
-        list_push(vm, out, v_ptrv(pyl_str_new(vm, s->data + start, s->len - start, false)));
+        list_push(vm, out, mk(s->data + start, s->len - start));
       return;
     }
     int64_t found = strfind::fastsearch(s->data + start, (int64_t)s->len - (int64_t)start,
@@ -328,10 +333,10 @@ static void split_by_sep(VM& vm, List* out, Str* s, Str* sep, int64_t maxsplit) 
                                         strfind::FAST_SEARCH);
     if (found >= 0) found += start;
     if (found < 0) {
-      list_push(vm, out, v_ptrv(pyl_str_new(vm, s->data + start, s->len - start, false)));
+      list_push(vm, out, mk(s->data + start, s->len - start));
       return;
     }
-    list_push(vm, out, v_ptrv(pyl_str_new(vm, s->data + start, (uint32_t)found - start, false)));
+    list_push(vm, out, mk(s->data + start, (uint32_t)found - start));
     start = (uint32_t)found + sep->len;
     cuts++;
   }
@@ -339,6 +344,10 @@ static void split_by_sep(VM& vm, List* out, Str* s, Str* sep, int64_t maxsplit) 
 static void split_ws(VM& vm, List* out, Str* s, int64_t maxsplit) {
   auto isws = [](char c) { return c == ' ' || c == '\t' || c == '\n' || c == '\r' ||
                                   c == '\v' || c == '\f'; };
+  const bool ascii = (s->h.marked & GC_ASCII) != 0;
+  auto mk = [&](const char* p, uint32_t n) -> Value {
+    return ascii ? v_ptrv(pyl_str_new_ascii(vm, p, n)) : v_ptrv(pyl_str_new(vm, p, n, false));
+  };
   uint32_t i = 0;
   int64_t cuts = 0;
   while (i < s->len) {
@@ -348,11 +357,11 @@ static void split_ws(VM& vm, List* out, Str* s, int64_t maxsplit) {
     if (maxsplit >= 0 && cuts >= maxsplit) {
       // CPython：余段只去前导空白，尾部空白保留（'a b   '.split(None,1) → ['a','b   ']）
       if (st < s->len)
-        list_push(vm, out, v_ptrv(pyl_str_new(vm, s->data + st, s->len - st, false)));
+        list_push(vm, out, mk(s->data + st, s->len - st));
       return;
     }
     while (i < s->len && !isws(s->data[i])) i++;
-    list_push(vm, out, v_ptrv(pyl_str_new(vm, s->data + st, i - st, false)));
+    list_push(vm, out, mk(s->data + st, i - st));
     cuts++;
   }
 }
@@ -596,6 +605,33 @@ static Value m_str_splitlines(VM& vm, uint32_t args_base, int nargs, Handle<Dict
   Root<Str> ps(vm, methods_as_str(vm, MSELF, "splitlines"));
   bool keep = keepv != VAL_UNDEF && pyl_truthy(vm, keepv);
   Root<List> out(vm, pyl_new_list(vm));
+  if (ps->h.marked & GC_ASCII) { // 纯 ASCII 快路径：字节扫描 + 免 ASCII 复扫
+    const char* d = ps->data;
+    uint32_t n = ps->len, start = 0, i = 0;
+    while (i < n) {
+      char c = d[i];
+      bool boundary = c == '\n' || c == '\r' || c == '\v' || c == '\f' ||
+                      c == 0x1c || c == 0x1d || c == 0x1e;
+      if (!boundary) { i++; continue; }
+      uint32_t end = i, next = i + 1;
+      if (c == '\r' && next < n && d[next] == '\n') next++;
+      if (keep) {
+        uint32_t tot = (end - start) + (next - i);
+        Str* ln = pyl_str_alloc(vm, tot, false);
+        if (end > start) memcpy(ln->data, d + start, end - start);
+        memcpy(ln->data + (end - start), d + i, next - i);
+        list_push(vm, out, v_ptrv(pyl_str_finalize(vm, ln, tot, true)));
+      } else {
+        list_push(vm, out, v_ptrv(pyl_str_new_ascii(vm, d + start, end - start)));
+      }
+      start = next;
+      i = next;
+      d = ps->data; // list_push 分配不触发 GC，但保持与根槽一致的稳健写法
+    }
+    if (start < ps->len)
+      list_push(vm, out, v_ptrv(pyl_str_new_ascii(vm, ps->data + start, ps->len - start)));
+    return out.value();
+  }
   uint32_t start = 0, i = 0;
   while (i < ps->len) {
     uint32_t adv = 1;
@@ -664,6 +700,23 @@ static Value m_str_replace(VM& vm, uint32_t args_base, int nargs, Handle<Dict> k
   } else {
     uint64_t shrink = (uint64_t)matches * (uint64_t)(-delta);
     total = shrink >= s->len ? 0 : (uint64_t)s->len - shrink;
+  }
+  bool out_ascii = (s->h.marked & GC_ASCII) && (to->h.marked & GC_ASCII);
+  if (out_ascii) { // ASCII 快路径：直写定长结果串，免 StrBuf 逐段 put 与末尾 ASCII 复扫
+    Str* out = pyl_str_alloc(vm, (uint32_t)total, false);
+    uint32_t w = 0, i = 0;
+    for (int64_t done = 0; done < matches; done++) {
+      int64_t hit = strfind::fastsearch(s->data + i, (int64_t)s->len - (int64_t)i,
+                                        from->data, (int64_t)from->len, INT64_MAX,
+                                        strfind::FAST_SEARCH);
+      int64_t b = i + hit;
+      uint32_t seg = (uint32_t)(b - i);
+      if (seg) { memcpy(out->data + w, s->data + i, seg); w += seg; }
+      if (to->len) { memcpy(out->data + w, to->data, to->len); w += to->len; }
+      i = (uint32_t)(b + from->len);
+    }
+    if (s->len > i) { memcpy(out->data + w, s->data + i, s->len - i); w += s->len - i; }
+    return v_ptrv(pyl_str_finalize(vm, out, w, true));
   }
   StrBuf sb;
   sb.init();

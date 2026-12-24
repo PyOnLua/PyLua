@@ -1533,7 +1533,7 @@ static Value slice_container(VM &vm, Value obj, Slice *sl) {
         uint32_t cnt = slice_count(lo, hi, st);
         const uint8_t *src = v_bl_data(obj);
         if (v_ptr(obj)->tt == T_BYTES) {
-            Bytes *out = (Bytes *)gc_alloc(vm, T_BYTES, sizeof(Bytes) + cnt);
+            Bytes *out = (Bytes *)gc_alloc_nozero(vm, T_BYTES, sizeof(Bytes) + cnt);
             out->len = cnt;
             out->hash = 0;
             if (cnt) {
@@ -1563,7 +1563,8 @@ static Value slice_container(VM &vm, Value obj, Slice *sl) {
     }
     if (v_is_ptr(obj) && v_ptr(obj)->tt == T_STR) {
         Str *s = (Str *)v_ptr(obj);
-        uint32_t cplen = pyl_str_cplen_vm(vm, s);
+        const bool ascii_src = (s->h.marked & GC_ASCII) != 0;
+        uint32_t cplen = ascii_src ? s->len : pyl_str_cplen_vm(vm, s);
         int64_t lo, hi, st;
         slice_bounds(vm, (int64_t)cplen, ::pyl::root_arg(vm, sl), &lo, &hi, &st);
         if (st == 1) {
@@ -1572,6 +1573,8 @@ static Value slice_container(VM &vm, Value obj, Slice *sl) {
                 return v_ptrv(pyl_str_new(vm, "", 0, false)); // b[5:2]：lo>hi 时 hi-lo 为负，直接空串
             // 顺手填值：连续切片的码点数 = hi-lo（slice_bounds 已把 lo/hi 钳到 [0, cplen]）
             auto sub = [&](const char *q, uint32_t nb) -> Value {
+                if (ascii_src)
+                    return v_ptrv(pyl_str_new_ascii(vm, q, nb));
                 Str *r = pyl_str_new(vm, q, nb, false);
                 pyl_str_cp_hint(r, (uint32_t)(hi - lo));
                 return v_ptrv(r);

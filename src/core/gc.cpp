@@ -1868,6 +1868,19 @@ void *gc_alloc_slow(VM &vm, TypeTag tt, size_t size) {
 
 void *gc_alloc_tmp(VM &vm, TypeTag tt, size_t size) { return gc_alloc(vm, tt, size); }
 
+// 大对象免清零分配（Str/Bytes/Tuple 等构造器立即完整覆写载荷；小对象回落清零路径）。
+void *gc_alloc_nozero(VM &vm, TypeTag tt, size_t size) {
+    if (!vm.gc.heap)
+        return nullptr;
+    if (PYL_MM_LIKELY(tt != T_MEMVIEW)) {
+        GCObject *o = vm.gc.heap->try_allocate_nozero((mm::TypeTag)tt, size);
+        if (PYL_MM_LIKELY(o != nullptr))
+            return o;
+        gc_alloc_oom_slow(vm, size);
+    }
+    return gc_alloc_slow(vm, tt, size);
+}
+
 void *gc_alloc_old(VM &vm, TypeTag tt, size_t size) {
     if (!vm.gc.heap)
         return nullptr;

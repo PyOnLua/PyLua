@@ -1171,6 +1171,15 @@ static Value n_sum(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
             int64_t sum_out = 0;
             if (::pyl::simd::sum_int48_values(((Tuple *)seq)->items, ((Tuple *)seq)->len, (int64_t)is, &sum_out))
                 return v_int48(sum_out);
+        } else if (seq->tt == T_BYTES || seq->tt == T_BYTEARRAY) {
+            const uint8_t *p = v_bl_data(ARG(0));
+            uint32_t n = v_bl_len(ARG(0));
+            int64_t s = 0;
+            for (uint32_t i = 0; i < n; i++)
+                s += p[i];
+            __int128 tot = is + (__int128)s;
+            if (tot >= -( (__int128)1 << 47 ) && tot <= ( (__int128)1 << 47 ) - 1)
+                return v_int48((int64_t)tot);
         }
     }
     while (true) {

@@ -183,7 +183,7 @@ void list_extend_bulk(VM &vm, List *l, Value src) {
 Tuple *pyl_new_tuple(VM &vm, const Value *items, uint32_t n) {
     if (n == 0 && vm.empty_tuple)
         return vm.empty_tuple; // 全局只读单例（CPython 同型）
-    Tuple *t = (Tuple *)gc_alloc(vm, T_TUPLE, sizeof(Tuple) + n * sizeof(Value));
+    Tuple *t = (Tuple *)gc_alloc_nozero(vm, T_TUPLE, sizeof(Tuple) + n * sizeof(Value));
     t->len = n;
     t->hash_ok = 0;
     t->hash = 0;
@@ -201,7 +201,7 @@ Tuple *pyl_new_tuple(VM &vm, const Value *items, uint32_t n) {
 Tuple *pyl_new_tuple_n(VM &vm, uint32_t n) {
     if (n == 0 && vm.empty_tuple)
         return vm.empty_tuple;
-    Tuple *t = (Tuple *)gc_alloc(vm, T_TUPLE, sizeof(Tuple) + (size_t)n * sizeof(Value));
+    Tuple *t = (Tuple *)gc_alloc_nozero(vm, T_TUPLE, sizeof(Tuple) + (size_t)n * sizeof(Value));
     t->len = 0;
     t->hash_ok = 0;
     t->hash = 0;

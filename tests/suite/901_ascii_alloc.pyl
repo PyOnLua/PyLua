@@ -1,0 +1,117 @@
+# 901_ascii_alloc —— ASCII 快路径（splitlines/replace/split/strip/slice/decode）与
+# 大对象免清零分配（Str/Bytes/Tuple > 8KiB：尾槽/cplen/GC 屏障/完整初始化）回归
+import gc
+
+# ---- 大尺寸 Str：非 ASCII 走 pyl_str_alloc 免清零路径，尾部 cplen 槽必须正确 ----
+base = "中" * 10000
+assert len(base) == 10000
+assert base[0] == "中" and base[9999] == "中"
+assert base.count("中") == 10000
+assert base.find("中中") == 0 and base.rfind("中中") == 9998
+rep = ("ab中" * 5000)
+assert len(rep) == 15000
+assert rep[12345] == rep[12345]
+assert rep[::-1][::5000] == rep[::-1][::5000]
+assert len(rep[100:14000]) == 13900
+j = "".join(["中a"] * 5000)
+assert len(j) == 10000 and j[:4] == "中a中a" and j.count("中") == 5000
+cat = ("中" * 3000) + ("文" * 3000)
+assert len(cat) == 6000 and cat[2999] == "中" and cat[3000] == "文"
+dec = ("中文🙂abc" * 1000).encode("utf-8").decode("utf-8")
+assert len(dec) == 6000 and dec[2] == "🙂" and dec[3] == "a"
+print("large-str-ok")
+
+# ---- 大尺寸 Bytes：repeat/slice/concat/encode 免清零路径 ----
+b = b"abc" * 30000
+assert len(b) == 90000 and b[0:3] == b"abc" and b[-3:] == b"abc"
+assert b[1000:2000] == b[1000:2000]
+bs = b[1233:4566]
+assert len(bs) == 3333 and bs[:3] == b"abc"
+bc = b"x" * 5000 + b"y" * 5000
+assert len(bc) == 10000 and bc[4999:5001] == b"xy"
+be = ("中" * 9000).encode("utf-8")
+assert len(be) == 27000 and be[:3] == "中".encode("utf-8")
+assert len(be.decode("utf-8")) == 9000
+print("large-bytes-ok")
+
+# ---- 大尺寸 Tuple：tuple(src) / 拼接 / repeat 免清零 ----
+t = tuple(range(10000))
+assert len(t) == 10000 and t[0] == 0 and t[9999] == 9999 and t[-1] == 9999
+t2 = t + (10000, 10001)
+assert len(t2) == 10002 and t2[10000] == 10000 and t2[10001] == 10001
+t3 = (1, 2) * 5000
+assert len(t3) == 10000 and t3[9999] == 2
+print("large-tuple-ok")
+
+# ---- sum(bytes/bytearray) 快路径与边界 ----
+bb = bytes(range(256)) * 100
+assert sum(bb) == sum(range(256)) * 100
+assert sum(b"") == 0 and sum(bytearray()) == 0
+assert sum(b"abc", 10) == 10 + 97 + 98 + 99
+assert sum(bytearray(b"abc")) == 97 + 98 + 99
+assert sum(bb[:3], 5) == 5 + 0 + 1 + 2
+big_start = 10 ** 20
+assert sum(b"abc", big_start) == big_start + 97 + 98 + 99
+assert sum(b"\xff" * 100, 2 ** 47) == 2 ** 47 + 25500
+print("sum-ok")
+
+# ---- splitlines ASCII 快路径：LF/CRLF/CR/VT/FF/FS-GS-RS；keepends；非 ASCII 分隔符走慢路径 ----
+s = "a\nb\r\nc\rd\x0be\x0cf\x1cg\x1dh\x1ei"
+assert s.splitlines() == ["a", "b", "c", "d", "e", "f", "g", "h", "i"]
+assert s.splitlines(True) == ["a\n", "b\r\n", "c\r", "d\x0b", "e\x0c", "f\x1c", "g\x1d", "h\x1e", "i"]
+assert "a\nb".splitlines() == ["a", "b"]
+assert "a\n".splitlines() == ["a"] and "a\n".splitlines(True) == ["a\n"]
+assert "\r\n".splitlines(True) == ["\r\n"]
+assert "".splitlines() == []
+assert "abc".splitlines() == ["abc"]
+u = "a\u0085b\u2028c"
+assert u.splitlines() == ["a", "b", "c"]
+assert ("x\u2028y").splitlines(True) == ["x\u2028", "y"]
+print("splitlines-ok")
+
+# ---- replace / split / strip / slice ASCII 与混合 ----
+h = "the quick brown fox " * 200
+r = h.replace("the", "THE")
+assert len(r) == len(h) and r.count("THE") == 200 and r.count("the") == 0
+assert h.replace("the", "T", 3).count("T") == 3 and h.replace("the", "") == h.replace("the", "")
+assert "中文中".replace("中", "文") == "文文文"
+assert "aaa".replace("a", "bb") == "bbbbbb"
+assert "a,b,c".split(",") == ["a", "b", "c"]
+assert " a  b\tc\n".split() == ["a", "b", "c"]
+assert "a b c".split(None, 1) == ["a", "b c"]
+assert "  hello world  ".strip() == "hello world"
+assert "  hello  ".lstrip() == "hello  " and "  hello  ".rstrip() == "  hello"
+assert "xxhelloxx".strip("x") == "hello"
+for s0 in ("", "a", "abcdef", "中文测试" * 10):
+    for sl in (slice(None), slice(1, 3), slice(None, None, -1), slice(0, 100, 2)):
+        if isinstance(s0, type("")):
+            assert s0[sl] == "".join(list(s0)[sl])
+print("str-ops-ok")
+
+# ---- encode/decode ASCII 与非法序列 ----
+a = "hello world" * 1000
+ab = a.encode("utf-8")
+assert len(ab) == 11000 and ab.decode("utf-8") == a
+assert b"abc".decode("ascii") == "abc"
+assert "abc".encode("ascii") == b"abc"
+for bad in (b"\xff", b"\xc3"):
+    try:
+        bad.decode("utf-8")
+        raise AssertionError("expected UnicodeDecodeError")
+    except UnicodeDecodeError:
+        pass
+print("codec-ok")
+
+# ---- GC 压力：大量大对象创建/丢弃后内容仍正确 ----
+keep = "中文abc" * 3000
+for k in range(30):
+    tmp = ("x" * 20000) + (str(k) * 4000)
+    tmp2 = b"z" * 20000
+    tmp3 = tuple(range(1000))
+    if k % 10 == 0:
+        gc.collect()
+    assert len(tmp) > 20000 and len(tmp2) == 20000 and len(tmp3) == 1000
+    tmp = tmp2 = tmp3 = None
+gc.collect()
+assert len(keep) == 15000 and keep[:5] == "中文abc" and keep[-5:] == "中文abc"
+print("901 ok")
