@@ -2955,7 +2955,7 @@ static void test_str_cp_slot() {
   CHECK(pyl_str_cp_slot_get(s) == 30 && memcmp(s->data, "\xE4\xB8\xAD", 3) == 0);
   stack_shrink_top(&vm.main_co, 0);
   // 3) 非法 UTF-8（容错口径：每个非法字节一个 U+FFFD）：首次与再次一致
-  static const char bad[] = "a\xFF\xFEb";
+  static const char bad[] = "a\xFF\xFE" "b";
   Str* b = pyl_str_raw(vm, bad, 4);
   uint32_t c1 = pyl_str_cplen_vm(vm, b);
   CHECK(c1 == 4 && pyl_str_cplen_vm(vm, b) == c1 && pyl_str_cp_slot_get(b) == c1);

@@ -12,6 +12,7 @@
 //   - 监控/剖析/green 模式/APICHECK（默认）不进入 JIT；PYLUA_JIT=0/1 可覆盖开关。
 
 #include "vm_internal.h"
+#include <algorithm>
 #include <atomic>
 #include <bit>
 #include <cstddef>

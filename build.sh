@@ -18,8 +18,21 @@ set -e
 set -o pipefail
 cd "$(dirname "$0")"
 
-CXX="${CXX:-g++}"
-CC_="${CC:-gcc}"
+LLVM_MINGW_HOME="${LLVM_MINGW_HOME:-/d/Tools/llvm-mingw-20261215-ucrt-x86_64}"
+if command -v cygpath >/dev/null 2>&1; then
+  LLVM_MINGW_HOME="$(cygpath -u "$LLVM_MINGW_HOME")"
+fi
+if ! command -v clang++ >/dev/null 2>&1 && [ -d "$LLVM_MINGW_HOME/bin" ]; then
+  export PATH="$LLVM_MINGW_HOME/bin:$PATH"
+fi
+
+CXX="${CXX:-clang++}"
+CC_="${CC:-clang}"
+AR_="${AR:-llvm-ar}"
+if ! command -v "$AR_" >/dev/null 2>&1; then AR_=ar; fi
+if "$CXX" --version 2>/dev/null | grep -qi clang; then
+  unset C_INCLUDE_PATH CPLUS_INCLUDE_PATH CPATH LIBRARY_PATH
+fi
 MODE="${1:-release}"   # release | debug | apicheck | trace | check | mm | mm-apicheck
 EMBED="${2:-}"         # embed = 内嵌标准库；缺省空 = 纯文件装载（缺省形态）
 # release 默认启用 mimalloc；显式 MIMALLOC=0/1 覆盖默认；其它档位默认 0
@@ -121,7 +134,11 @@ if [ "$MODE" = "check" ]; then  # 静态检查档（2026-11-23 计划 L4）：�
   exit 0
 fi
 # M1 新轨：内核统一启用 C++ 异常，pyl_throw 走 PylThrown（不再提供旧 longjmp 运行档）。
-CXXFLAGS="-std=c++20 -fexceptions -DPYLUA_CPP_THROW=1 -fno-rtti -Wall -Wextra -Wno-unused-parameter -Wno-maybe-uninitialized -Wno-clobbered -Wno-unused-function $OPT"
+GCC_WARN_FLAGS="-Wno-maybe-uninitialized -Wno-clobbered"
+if "$CXX" --version 2>/dev/null | grep -qi clang; then
+  GCC_WARN_FLAGS=""
+fi
+CXXFLAGS="-std=c++20 -fexceptions -DPYLUA_CPP_THROW=1 -fno-rtti -Wall -Wextra -Wno-unused-parameter $GCC_WARN_FLAGS -Wno-unused-function $OPT"
 # 🔴 勿把 third_party/libmpdec 加进 INC：其内部头 io.h 与 CRT <io.h> 同名互撞
 #（gc.cpp 的 _write 曾被遮蔽）——decimal 侧经相对路径引 mpdecimal.h（decimal_internal.h）
 INC="-Isrc -Ithird_party/yyjson -Ithird_party/miniz"
@@ -249,7 +266,7 @@ if [ "$MIMALLOC" = "1" ]; then
   fi
   "$CC_" $OPT -fPIC -std=c11 -DNDEBUG -I"$MIM/include" -c "$MIM/src/static.c" -o build/mimalloc_impl.o
   "$CXX" $OPT -fPIC -std=c++20 -I"$MIM/include" -c src/ext/mimalloc_override.cpp -o build/mimalloc_override.o
-  ar rcs build/libmimalloc.a build/mimalloc_impl.o build/mimalloc_override.o
+  "$AR_" rcs build/libmimalloc.a build/mimalloc_impl.o build/mimalloc_override.o
   MIM_LIB="build/libmimalloc.a"
   CXXFLAGS="$CXXFLAGS -DPYL_USE_MIMALLOC=1"
   INC="$INC -I$MIM/include"
@@ -266,8 +283,12 @@ if [ "$MIMALLOC" = "1" ]; then MIM_DESC=", mimalloc 3.7.2"; fi
 echo "== PyLua build ($MODE, $CXX; yyjson 0.13.0, miniz 3.1.2$MIM_DESC) =="
 # 平台网络库：aio.cpp（IOCP/epoll/kqueue/select）；Windows 仅环回监听（安全默认）
 case "$("$CC_" -dumpmachine)" in
-  *mingw*|*windows*) NET_LIBS="-lws2_32"; MINGW=1 ;;
-  *)                NET_LIBS="";        MINGW=0 ;;
+  *mingw*|*windows*) NET_LIBS="-lws2_32"; MINGW=1
+                     EXE_STATIC="-static-libgcc -static-libstdc++ -Wl,--stack,4194304"
+                     CXXFLAGS="$CXXFLAGS -D_WIN32_WINNT=0x0602"
+                     CORE_CXXFLAGS="$CORE_CXXFLAGS -D_WIN32_WINNT=0x0602"
+                     PIL_CXXFLAGS="$PIL_CXXFLAGS -D_WIN32_WINNT=0x0602 -static-libgcc -static-libstdc++" ;;
+  *)                NET_LIBS="";        MINGW=0; EXE_STATIC="" ;;
 esac
 # mimalloc 在 POSIX 需 pthread；src/mm 的保守栈扫描也需要 pthread。
 if [ "$MINGW" = 0 ]; then NET_LIBS="$NET_LIBS -lpthread"; fi
@@ -288,9 +309,9 @@ if pil_want build/Lib/_socket.pil; then
 fi
 
 # ---- 三可执行（链接同一组对象；mimalloc 仅按需追加，不进 libpylua.a）----
-$CXX $CORE_CXXFLAGS $INC -o build/pylua  cli/pylua_main.cpp  $OBJS build/yyjson.o build/miniz.o $MPD_OBJS $MIM_LIB $NET_LIBS
-$CXX $CORE_CXXFLAGS $INC -o build/pyluac cli/pyluac_main.cpp $OBJS build/yyjson.o build/miniz.o $MPD_OBJS $MIM_LIB $NET_LIBS
-$CXX $CORE_CXXFLAGS $INC -o build/tests  tests/test_all.cpp  $OBJS build/yyjson.o build/miniz.o $MPD_OBJS $MIM_LIB $NET_LIBS
+$CXX $CORE_CXXFLAGS $INC -o build/pylua  cli/pylua_main.cpp  $OBJS build/yyjson.o build/miniz.o $MPD_OBJS $MIM_LIB $NET_LIBS $EXE_STATIC
+$CXX $CORE_CXXFLAGS $INC -o build/pyluac cli/pyluac_main.cpp $OBJS build/yyjson.o build/miniz.o $MPD_OBJS $MIM_LIB $NET_LIBS $EXE_STATIC
+$CXX $CORE_CXXFLAGS $INC -o build/tests  tests/test_all.cpp  $OBJS build/yyjson.o build/miniz.o $MPD_OBJS $MIM_LIB $NET_LIBS $EXE_STATIC
 
 # ---- 核心 stdlib 预编译 .plc（build/Lib；启动/子 VM 省编译；probe_stdlib_file 按 mtime 优先新鲜 .plc）----
 for m in _prelude threads serialize collections itertools functools asyncio; do
@@ -561,7 +582,7 @@ if [ "$MINGW" = 1 ]; then DEMO_EXT=dll; else DEMO_EXT=so; fi
 # ---- 嵌入分发：静态库 + 动态库（第三方宿主两种引入形态）----
 # 先删旧档：ar rcs 只替换同名成员，源集变化留下的陈旧成员不会被移除
 rm -f build/libpylua.a
-ar rcs build/libpylua.a $OBJS build/yyjson.o build/miniz.o $MPD_OBJS
+"$AR_" rcs build/libpylua.a $OBJS build/yyjson.o build/miniz.o $MPD_OBJS
 if [ "$MINGW" = 1 ]; then
   # DLL 自含 CRT（-static-libgcc -static-libstdc++）免目标机装运行时；默认可见性全导出
   $CXX -shared -fPIC $OPT -static-libgcc -static-libstdc++ \
@@ -607,13 +628,13 @@ $MIM_KIT_NOTE
 
 ## 静态链接
 
-    g++ -std=c++20 my_app.cpp -Iinclude lib/libpylua.a$MIM_KIT_LIB -lws2_32 -static-libgcc -static-libstdc++
+    clang++ -std=c++20 my_app.cpp -Iinclude lib/libpylua.a$MIM_KIT_LIB -lws2_32 -static-libgcc -static-libstdc++
 
 （POSIX 去 -lws2_32/-static-*）
 
-## 动态链接（MinGW）
+## 动态链接（llvm-mingw）
 
-    g++ -std=c++20 my_app.cpp -Iinclude -Llib -lpylua
+    clang++ -std=c++20 my_app.cpp -Iinclude -Llib -lpylua
     PATH=\$PWD/lib:\$PATH ./a.exe        # 运行期找 lib/pylua.dll
 
 （POSIX：-Llib -lpylua + LD_LIBRARY_PATH=\$PWD/lib）
