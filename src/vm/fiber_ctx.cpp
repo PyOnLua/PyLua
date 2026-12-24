@@ -155,12 +155,14 @@ static inline size_t align_up(size_t v, size_t a) {
     return (v + a - 1) / a * a;
 }
 
-static void raw_switch_to(FiberContextImpl &from, FiberContextImpl &to) {
+static void raw_switch_to(FiberContextImpl &from, FiberContextImpl &to, bool exiting = false) {
     if (!to.valid)
         std::abort();
 #if PYL_FIBER_ASAN
-    __sanitizer_start_switch_fiber(&from.asan_fake_stack, (const void *)to.stack_low,
+    __sanitizer_start_switch_fiber(exiting ? nullptr : &from.asan_fake_stack, (const void *)to.stack_low,
                                    to.stack_high > to.stack_low ? to.stack_high - to.stack_low : 0);
+#else
+    (void)exiting;
 #endif
     tls_running = &to;
 #ifdef _WIN32
@@ -201,6 +203,15 @@ static void WINAPI win_fiber_entry(void *param) {
         std::abort();
     impl->thread_state.restore_current();
     capture_stack_bounds(*impl);
+#if PYL_FIBER_ASAN
+    {
+        const void *old_bottom = nullptr;
+        size_t old_size = 0;
+        __sanitizer_finish_switch_fiber(nullptr, &old_bottom, &old_size);
+        (void)old_bottom;
+        (void)old_size;
+    }
+#endif
     try {
         impl->entry(impl->arg);
     } catch (const std::exception &e) {
@@ -244,6 +255,15 @@ static void posix_fiber_entry() {
     g_posix_start = nullptr;
     if (!impl || !impl->self || !impl->entry)
         std::abort();
+#if PYL_FIBER_ASAN
+    {
+        const void *old_bottom = nullptr;
+        size_t old_size = 0;
+        __sanitizer_finish_switch_fiber(nullptr, &old_bottom, &old_size);
+        (void)old_bottom;
+        (void)old_size;
+    }
+#endif
     impl->thread_state.restore_current();
     try {
         impl->entry(impl->arg);
@@ -265,7 +285,7 @@ void FiberContextImpl::finish_and_switch() {
     FiberContext *rc = waiter;
     if (!rc || !rc->impl_ || !rc->impl_->valid)
         std::abort();
-    raw_switch_to(*this, *rc->impl_);
+    raw_switch_to(*this, *rc->impl_, true);
 }
 
 // ---------------------------------------------------------------------------

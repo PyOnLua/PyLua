@@ -389,7 +389,7 @@ OldSpace::OldPage *OldSpace::alloc_small_page(uint32_t cid, bool is_raw) {
 OldSpace::OldPage *OldSpace::alloc_large_page(size_t size) {
     if (!alloc_ || !alloc_->valid())
         return nullptr;
-    if (size > 0xFFFFFFFFu || size + kObjectAlign > 0xFFFFFFFFu)
+    if (size > 0xFFFFFFFFu - kObjectAlign)
         return nullptr;
     const size_t raw_bytes = size + kObjectAlign;
     void *raw = alloc_->alloc(raw_bytes);

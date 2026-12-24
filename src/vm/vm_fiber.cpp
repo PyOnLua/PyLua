@@ -42,7 +42,8 @@ static void fiber_entry_trampoline(void *p) {
     f->status = FB_RUNNING;
     f->thread_state.capture_current();
     f->host_entry(f);
-    f->status = FB_COMPLETED;
+    if (f->status == FB_RUNNING)
+        f->status = FB_COMPLETED;
     // 从这里返回会进入 FiberContext trampoline：标记 finished 并自动切回 resume_ctx。
     // 在切回前更新当前 Fiber 指针（实际切换后父 context 会按键覆盖）。
     if (f->caller)
@@ -112,13 +113,13 @@ bool fiber_runtime_yield(Value value, Value *resumed) {
     if (!f || !f->caller || f->kind == FK_MAIN)
         return false;
     FiberCore *caller = f->caller;
+    FiberContext *fc = ensure_ctx(f);
+    FiberContext *cc = ensure_ctx(caller);
+    if (!fc || !cc || !fc->valid() || !cc->valid())
+        return false;
     f->yield_value = value;
     f->status = FB_SUSPENDED;
     tls_current_fiber = caller;
-    FiberContext *fc = ensure_ctx(f);
-    FiberContext *cc = ensure_ctx(caller);
-    if (!fc || !cc)
-        return false;
     fc->switch_to(*cc);
     // 被再次 resume 后从切换点继续。
     tls_current_fiber = f;

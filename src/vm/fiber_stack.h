@@ -40,6 +40,11 @@ struct StackAllocatorStats {
 
 class FiberStackAllocator {
 public:
+    FiberStackAllocator() = default;
+    ~FiberStackAllocator() { trim(); }
+    FiberStackAllocator(const FiberStackAllocator &) = delete;
+    FiberStackAllocator &operator=(const FiberStackAllocator &) = delete;
+
     // reserve/commit 以字节计；0 使用默认值。commit 被钳到 reserve。
     // 失败返回 !valid() 的 FiberStack。
     FiberStack allocate(size_t stack_reserve, size_t stack_commit);

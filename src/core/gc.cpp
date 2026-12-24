@@ -542,14 +542,16 @@ static void gc_trav_coroutine(mm::Heap &heap, GCObject *o, mm::SlotVisitor &v) {
     gc_mark_value(v, &co->resume_arg);
     gc_mark_value(v, &co->yield_value);
     gc_mark_value(v, &co->pending_exc);
-    if (co->fiber_locals)
-        gc_mark_obj(v, &co->fiber_locals);
-    if (co->fiber_cleanup)
-        gc_mark_obj(v, &co->fiber_cleanup);
-    gc_mark_value(v, &co->entry);
-    gc_mark_value(v, &co->args);
-    gc_mark_value(v, &co->kw);
-    gc_mark_value(v, &co->result);
+    if (co->status != CO_DEAD) {
+        if (co->fiber_locals)
+            gc_mark_obj(v, &co->fiber_locals);
+        if (co->fiber_cleanup)
+            gc_mark_obj(v, &co->fiber_cleanup);
+        gc_mark_value(v, &co->entry);
+        gc_mark_value(v, &co->args);
+        gc_mark_value(v, &co->kw);
+        gc_mark_value(v, &co->result);
+    }
     if (co->caller)
         gc_mark_obj(v, &co->caller);
     if (co->sched_next)

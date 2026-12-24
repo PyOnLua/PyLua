@@ -118,7 +118,7 @@ FiberStack FiberStackAllocator::allocate(size_t stack_reserve, size_t stack_comm
         void *commit_base = (char *)mem + map_size - stack_commit;
         if (!VirtualAlloc(commit_base, stack_commit, MEM_COMMIT, PAGE_READWRITE)) {
             VirtualFree(mem, 0, MEM_RELEASE);
-            return s;
+            return FiberStack{};
         }
         s.base = mem;
         s.map_size = map_size;
@@ -135,7 +135,7 @@ FiberStack FiberStackAllocator::allocate(size_t stack_reserve, size_t stack_comm
         void *commit_base = (char *)mem + map_size - stack_commit;
         if (mprotect(commit_base, stack_commit, PROT_READ | PROT_WRITE) != 0) {
             munmap(mem, map_size);
-            return s;
+            return FiberStack{};
         }
         s.base = mem;
         s.map_size = map_size;
@@ -150,7 +150,7 @@ FiberStack FiberStackAllocator::allocate(size_t stack_reserve, size_t stack_comm
     // 堆回退：整块可读写，无 guard（仍保留 reserve/commit 记账）。
     void *heap = std::malloc(stack_reserve);
     if (!heap)
-        return s;
+        return FiberStack{};
     std::memset(heap, 0, stack_reserve);
     s.base = heap;
     s.map_size = stack_reserve;
@@ -164,7 +164,9 @@ FiberStack FiberStackAllocator::allocate(size_t stack_reserve, size_t stack_comm
 }
 
 bool FiberStackAllocator::grow_commit(FiberStack &stack, size_t need_bytes) {
-    if (!stack.base || need_bytes <= stack.committed)
+    if (!stack.base)
+        return false;
+    if (need_bytes <= stack.committed)
         return true;
     size_t ps = page_size();
     need_bytes = align_up_size(need_bytes, ps);

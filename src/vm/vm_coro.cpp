@@ -25,17 +25,10 @@ bool pyl_c_stack_over_budget(const VM &vm) {
         break;
     }
 #ifdef _WIN32
-    static thread_local uintptr_t t_lo = 0, t_hi = 0;
-    static thread_local bool t_init = false;
-    if (!t_init) {
-        t_init = true;
-        ULONG_PTR lo = 0, hi = 0;
-        GetCurrentThreadStackLimits(&lo, &hi);
-        t_lo = (uintptr_t)lo;
-        t_hi = (uintptr_t)hi;
-    }
-    low = t_lo;
-    high = t_hi;
+    ULONG_PTR lo = 0, hi = 0;
+    GetCurrentThreadStackLimits(&lo, &hi);
+    low = (uintptr_t)lo;
+    high = (uintptr_t)hi;
 #elif defined(__linux__)
     static thread_local uintptr_t t_lo = 0, t_hi = 0;
     static thread_local bool t_init = false;
@@ -487,6 +480,12 @@ void co_finalize_dead(VM &vm, Coroutine *co) {
     co->resume_arg = VAL_NONE;
     co->gen_func = VAL_NONE; // 死亡协程不再钉住 Function/参数表
     co->gen_args = nullptr;
+    co->fiber_locals = nullptr;
+    co->fiber_cleanup = nullptr;
+    co->entry = VAL_NONE;
+    co->args = VAL_NONE;
+    co->kw = VAL_NONE;
+    co->result = VAL_NONE;
 }
 
 // 生成器/协程死亡出口公共体（pyl_resume 四处：未启动 throw 注入 / 首帧 bind_args错误 / 未捕获错误传播 / 正常耗尽）
@@ -732,6 +731,8 @@ static void coroutine_entry_body(VM &vm, Coroutine *co, bool stackless) {
         co->err_flag = 1;
         co->status = CO_DEAD;
         vm_clear_err_pending(vm);
+        vm.err = VAL_NONE;
+        vm.mon_throw = 0;
         Coroutine *caller = co->prev;
         if (caller) {
             caller->status = CO_RUNNING;
@@ -767,7 +768,7 @@ static void coroutine_entry_body(VM &vm, Coroutine *co, bool stackless) {
             co->pc = co->ci->proto->code;
         }
         for (;;) {
-            if (!first_exec && __builtin_expect(vm.mon_any != 0, 0) && co->ci && co->ci->proto &&
+            if (!first_exec && __builtin_expect(vm.mon_any != 0, 0) && !vm.err_pending && co->ci && co->ci->proto &&
                 ci_started(co->ci)) {
                 if (!mon_py_resume_guarded(vm, co->ci))
                     throw PylThrown{};
