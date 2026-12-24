@@ -3693,8 +3693,8 @@ static void test_block_alloc_sites() {
         CHECK(dict_get_str(m, ::pyl::root_arg(m, env), pyl_str_c(m, "it"), &itv));
         CHECK(v_is_ptr(itv) && v_ptr(itv)->tt == T_COROUTINE);
         Coroutine* co = (Coroutine*)v_ptr(itv);
-        // 只创建未 resume：初栈 64 Value = 512 B 落池（resume 后可能按需扩容到 1024 B 走 alloc_fn）
-        CHECK(co->vs.size == 64 && co->vs.slots && h.owns_block(co->vs.slots));
+        // 只创建未 resume：初栈 16 Value = 128 B 落池（首次 resume 按 Proto.maxstack 扩容）
+        CHECK(co->vs.size == 16 && co->vs.slots && h.owns_block(co->vs.slots));
         gc_unpin(m, pe);
         vm_destroy(vm);
     }

@@ -30,6 +30,11 @@ struct VMEventDispatcher {
     bool dispatching = false;
 };
 
+static void ensure_event_registered(VM &vm, Coroutine *co) {
+    if (co && co->fiber_id == 0)
+        pyl_event_register(vm, co);
+}
+
 static Value nf_fiber(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
     if (nargs < 1)
         pyl_error(vm, EXC_TYPE, "Fiber() missing target callable");
@@ -44,6 +49,7 @@ static Value nf_fiber(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
     for (int i = 1; i < nargs; ++i)
         list_push(vm, rla, vm.co->vs.slots[args_base + i]);
     Coroutine *g = pyl_new_coroutine_tmp(vm, scope.get(fslot), rla.handle());
+    ensure_event_registered(vm, g); // 用户 fiber/GreenThread 需稳定 fiber_id（事件/诊断/等待登记）
     g->asyncgen = is_asyncgen ? 1 : 0;
     if (kw) {
         NoGCGuard ng(vm); // 扩栈/写槽不产生 GC 点：窗口内从根槽重取参数列表现地址
@@ -1291,6 +1297,7 @@ static Value nf_sched_wait(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) 
     w.mode = (uint8_t)mode;
     w.targets = targets;
     w.token = rt->next_token++;
+    ensure_event_registered(vm, cur);
     w.node.fiber = FiberHandle{cur->fiber_id, cur->fiber_generation};
     w.node.token = w.token;
     w.node.status = WaitStatus::PENDING;
@@ -1340,6 +1347,7 @@ static Value nf_sched_sleep(VM &vm, uint32_t args_base, int nargs, Handle<Dict>)
         ns = 1;
     w.deadline_ns = green_now_ns() + ns;
     w.timer_id = rt->timers.add(ns);
+    ensure_event_registered(vm, cur);
     w.node.fiber = FiberHandle{cur->fiber_id, cur->fiber_generation};
     w.node.token = w.token;
     w.node.status = WaitStatus::PENDING;
@@ -1399,6 +1407,7 @@ static Value nf_io_wait(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
     w.io_fd = (int)fd;
     w.io_mask = (uint32_t)mask;
     w.token = rt->next_token++;
+    ensure_event_registered(vm, cur);
     w.node.fiber = FiberHandle{cur->fiber_id, cur->fiber_generation};
     w.node.token = w.token;
     w.node.status = WaitStatus::PENDING;
@@ -1512,6 +1521,7 @@ static Value nf_wq_wait(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
     w.mode = 5;
     w.queue_id = qid;
     w.token = rt->next_token++;
+    ensure_event_registered(vm, cur);
     w.node.fiber = FiberHandle{cur->fiber_id, cur->fiber_generation};
     w.node.token = w.token;
     w.node.status = WaitStatus::PENDING;
@@ -1561,6 +1571,7 @@ static Value nf_wq_wait_event(VM &vm, uint32_t args_base, int nargs, Handle<Dict
     w.mode = 5;
     w.queue_id = qid;
     w.token = rt->next_token++;
+    ensure_event_registered(vm, cur);
     w.node.fiber = FiberHandle{cur->fiber_id, cur->fiber_generation};
     w.node.token = w.token;
     w.node.status = WaitStatus::PENDING;
@@ -1947,6 +1958,7 @@ static Value nf_sched_fiber_info(VM &vm, uint32_t args_base, int nargs, Handle<D
     if (nargs < 1)
         pyl_error(vm, EXC_TYPE, "_sched_fiber_info(fiber)");
     Coroutine *co = as_coro_arg(vm, args_base, "_sched_fiber_info");
+    ensure_event_registered(vm, co);
     Value vals[8] = {pyl_int(vm, (int64_t)co->fiber_id),
                      pyl_int(vm, (int64_t)co->fiber_generation),
                      pyl_int(vm, (int64_t)co->green_state),
@@ -2242,6 +2254,7 @@ static Value nf_event_handle(VM &vm, uint32_t args_base, int nargs, Handle<Dict>
     if (nargs < 1)
         pyl_error(vm, EXC_TYPE, "_event_handle(fiber)");
     Coroutine *co = as_coro_arg(vm, args_base, "_event_handle");
+    ensure_event_registered(vm, co);
     Value vals[2] = {pyl_int(vm, (int64_t)co->fiber_id), pyl_int(vm, (int64_t)co->fiber_generation)};
     return v_ptrv(pyl_new_tuple(vm, vals, 2));
 }

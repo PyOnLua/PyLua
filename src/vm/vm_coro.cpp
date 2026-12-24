@@ -365,15 +365,15 @@ Coroutine *pyl_new_coroutine_tmp(VM &vm, Value func, Handle<List> hargs) {
     Coroutine *co = (Coroutine *)gc_alloc_tmp(vm, T_COROUTINE, sizeof(Coroutine));
     // 半建窗防御：gc_alloc 已清零——下方初栈分配失败即异常抛出，对象已在 GC 链上而 base_ci 链指针/值字段全是垃圾
     memset((char *)co + sizeof(GCObject), 0, sizeof(Coroutine) - sizeof(GCObject));
-    co->vs.size = 64;
+    co->vs.size = 16;
     co->vs.os_reserved = 0;
-    co->vs.slots = (Value *)gc_block_alloc(vm, 64 * sizeof(Value));
+    co->vs.slots = (Value *)gc_block_alloc(vm, 16 * sizeof(Value));
     if (!co->vs.slots)
-        pyl_throw_oom(vm, 64 * sizeof(Value));
-    for (uint32_t i = 0; i < 64; i++)
+        pyl_throw_oom(vm, 16 * sizeof(Value));
+    for (uint32_t i = 0; i < 16; i++)
         co->vs.slots[i] = VAL_NONE;
     co->vs.top = 0;
-    co->vs.dead_wm = 64;
+    co->vs.dead_wm = 16;
     co->co_roots_idx = UINT32_MAX;
     co->open_upvals = nullptr;
     frame_stack_init(co->fs);
@@ -439,11 +439,10 @@ Coroutine *pyl_new_coroutine_tmp(VM &vm, Value func, Handle<List> hargs) {
     co->host_entry = nullptr;
     co->host_entry_arg = nullptr;
     gc_track_coroutine(vm, (GCObject *)co);
-    pyl_event_register(vm, co);
+    // 事件注册/终结候选按需：普通 Python 生成器不访问 fiber id、未挂起也无需 close；
+    // 由 fiber.Fiber 创建点（nf_fiber）/fiber 等待 API（_event_handle/_sched_fiber_info/等待登记）
+    // 与首次 yield 挂起时补登记，避免每次 def 生成器创建插入哈希表+候选表。
     vm.fiber_live_count++;
-    // 协程出生即老年代；终结资格随 CO_SUSPENDED 动态变化，先入候选表避免全老年代复活扫描。
-    if (vm.gc.heap)
-        vm.gc.heap->note_old_finalizable((GCObject *)co);
     return co;
 }
 void pyl_fiber_count_release(VM &vm, Coroutine *co) {
@@ -746,7 +745,9 @@ static void coroutine_entry_body(VM &vm, Coroutine *co, bool stackless) {
         if (co->gen_func != VAL_NONE) { // 惰性首帧
             List *la = co->gen_args;
             uint32_t n = la ? la->size : 0;
-            stack_grow(vm, co, n + 2 + 64);
+            Function *fn = (Function *)v_ptr(co->gen_func);
+            uint32_t frame_need = n + 2 + fn->p->maxstack;
+            stack_grow(vm, co, frame_need < 16 ? 16 : frame_need);
             co->vs.slots[0] = co->gen_func;
             for (uint32_t i = 0; i < n; i++)
                 co->vs.slots[1 + i] = la->items[i];
@@ -760,7 +761,6 @@ static void coroutine_entry_body(VM &vm, Coroutine *co, bool stackless) {
             }
             Handle<Dict> kw = kwr.handle();
             stack_shrink_top(co, 1 + n);
-            Function *fn = (Function *)v_ptr(co->gen_func);
             co->gen_func = VAL_NONE;
             co->gen_args = nullptr;
             push_pyframe(vm, 0, fn, n, kw);
@@ -787,6 +787,9 @@ static void coroutine_entry_body(VM &vm, Coroutine *co, bool stackless) {
             pyl_addr_root_land(vm, addr0);
             if (ex.yielded) {
                 co->roots_n = co_roots_n0;
+                // 首次挂起起才可能需要在 GC 时执行 finally/close：挂接老年代终结候选表
+                if (vm.gc.heap)
+                    vm.gc.heap->note_old_finalizable((GCObject *)co);
                 if (stackless)
                     return; // 状态已留在 Coroutine（pc/ci/status/yield_value），调用方栈继续
                 Coroutine *caller = co->prev;
