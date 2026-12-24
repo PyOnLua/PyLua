@@ -18,6 +18,15 @@ namespace strfind {
 #else
 #define STRFIND_KEEP_BRANCH
 #endif
+// Clang 无 optimize("no-if-conversion")，if-conversion 发生在 IR 层：用 __builtin_unpredictable
+// 标记循环条件，阻止 select 化（否则 cmov 把下次 i 与满掩码依赖串行化，实测 CJK 计数慢 5×）。
+#if defined(__clang__)
+#define STRFIND_BRANCH(x) __builtin_unpredictable(x)
+#define STRFIND_BARRIER(x) __asm__ __volatile__("" : "+r"(x))
+#else
+#define STRFIND_BRANCH(x) (x)
+#define STRFIND_BARRIER(x) ((void)0)
+#endif
 
 // 模式常量（CPython FAST_* 同值）
 inline constexpr int FAST_COUNT = 0;
@@ -314,8 +323,11 @@ STRFIND_KEEP_BRANCH inline int64_t default_find(const char *s, int64_t n, const 
     }
     mask = bloom_add(mask, last);
 
-    for (int64_t i = 0; i <= w; i++) {
-        if (ss[i] == last) {
+    // while 写法把原 for 的 i++ 并入各步进（m+1/gap+1/m），热路径只留 2 条跳转：
+    // Clang 的 for 布局会给跳过路径多插 2 条无条件 jmp（实测 3× 慢）。语义与原 for(i<=w) 一致。
+    int64_t i = 0;
+    while (i < w) {
+        if (STRFIND_BRANCH(ss[i] == last)) {
             // 候选：末字符对齐后逐位核前缀
             int64_t j;
             for (j = 0; j < mlast; j++) {
@@ -329,18 +341,38 @@ STRFIND_KEEP_BRANCH inline int64_t default_find(const char *s, int64_t n, const 
                 count++;
                 if (count == maxcount)
                     return maxcount;
-                i = i + mlast; // 非重叠跳过整针（for 自增再 +1）
+                i += m; // 非重叠跳过整针（原 i+increment +mlast，再 +1）
                 continue;
             }
             // 失配：下一字符不在针内则整针跳，否则跳 gap
-            if (i + 1 <= w && !bloom_test(mask, ss[i + 1]))
-                i = i + m;
-            else
-                i = i + gap;
+            if (STRFIND_BRANCH(!bloom_test(mask, ss[i + 1]))) {
+                STRFIND_BARRIER(i);
+                i += m + 1;
+            } else {
+                i += gap + 1;
+            }
+            continue;
+        }
+        // 跳：下一字符不在针内则整针跳
+        if (STRFIND_BRANCH(!bloom_test(mask, ss[i + 1]))) {
+            STRFIND_BARRIER(i);
+            i += m + 1;
         } else {
-            // 跳：下一字符不在针内则整针跳
-            if (i + 1 <= w && !bloom_test(mask, ss[i + 1]))
-                i = i + m;
+            i += 1;
+        }
+    }
+    if (i == w && ss[w] == last) { // 尾点（原 i == w 迭代）：无 i+1，只核前缀
+        int64_t j;
+        for (j = 0; j < mlast; j++) {
+            if (s[w + j] != p[j])
+                break;
+        }
+        if (j == mlast) {
+            if (mode != FAST_COUNT)
+                return w;
+            count++;
+            if (count == maxcount)
+                return maxcount;
         }
     }
     return mode == FAST_COUNT ? count : -1;
@@ -363,7 +395,7 @@ STRFIND_KEEP_BRANCH inline int64_t adaptive_find(const char *s, int64_t n, const
     mask = bloom_add(mask, last);
 
     for (int64_t i = 0; i <= w; i++) {
-        if (ss[i] == last) {
+        if (STRFIND_BRANCH(ss[i] == last)) {
             int64_t j;
             for (j = 0; j < mlast; j++) {
                 if (s[i + j] != p[j])
@@ -390,13 +422,16 @@ STRFIND_KEEP_BRANCH inline int64_t adaptive_find(const char *s, int64_t n, const
                     return res + count;
                 }
             }
-            if (i + 1 <= w && !bloom_test(mask, ss[i + 1]))
+            if (STRFIND_BRANCH(i + 1 <= w && !bloom_test(mask, ss[i + 1]))) {
+                STRFIND_BARRIER(i);
                 i = i + m;
-            else
+            } else
                 i = i + gap;
         } else {
-            if (i + 1 <= w && !bloom_test(mask, ss[i + 1]))
+            if (STRFIND_BRANCH(i + 1 <= w && !bloom_test(mask, ss[i + 1]))) {
+                STRFIND_BARRIER(i);
                 i = i + m;
+            }
         }
     }
     return mode == FAST_COUNT ? count : -1;
@@ -418,7 +453,7 @@ STRFIND_KEEP_BRANCH inline int64_t default_rfind(const char *s, int64_t n, const
     }
 
     for (i = w; i >= 0; i--) {
-        if (s[i] == p[0]) {
+        if (STRFIND_BRANCH(s[i] == p[0])) {
             // 候选：从尾部反向核对
             for (j = mlast; j > 0; j--) {
                 if (s[i + j] != p[j])
@@ -427,13 +462,16 @@ STRFIND_KEEP_BRANCH inline int64_t default_rfind(const char *s, int64_t n, const
             if (j == 0)
                 return i; // 命中（反向首个）
             // 失配：前一字符不在针内则整针跳，否则跳 skip
-            if (i > 0 && !bloom_test(mask, s[i - 1]))
+            if (STRFIND_BRANCH(i > 0 && !bloom_test(mask, s[i - 1]))) {
+                STRFIND_BARRIER(i);
                 i = i - m;
-            else
+            } else
                 i = i - skip;
         } else {
-            if (i > 0 && !bloom_test(mask, s[i - 1]))
+            if (STRFIND_BRANCH(i > 0 && !bloom_test(mask, s[i - 1]))) {
+                STRFIND_BARRIER(i);
                 i = i - m;
+            }
         }
     }
     return -1;

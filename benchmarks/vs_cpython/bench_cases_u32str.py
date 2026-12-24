@@ -26,12 +26,13 @@ def sidestr(s):
 
 def _both(base, make, sizes, ref=False, inner=None, side=False):
     """u32str.<base>：仅当运行时还有 u32str 类型时注册（PyOnLua 已于 2026-12-22 删除）。
-    ref=True 时再注册 utf8.<base>：同一负载两侧都用普通 str。
+    ref=True 时再注册 utf8.<base>：同一负载两侧都用普通 str；CJK 负载按约定统一先开侧表（cv=sidestr）。
     side=True 时再注册 sidestr.<base>：同一负载，PyLua 侧 str 预先启用码点位置侧表。"""
     if u32str is not None:
         S('u32str.' + base, GROUP, bind1(make, u32str), sizes, inner)
+    is_cjk_case = base.startswith('cjk_') or base == 'encode_cjk'
     if ref:
-        S('utf8.' + base, GROUP, bind1(make, str), sizes, inner)
+        S('utf8.' + base, GROUP, bind1(make, sidestr if is_cjk_case else str), sizes, inner)
     if side:
         S('sidestr.' + base, GROUP, bind1(make, sidestr), sizes, inner)
 
@@ -419,7 +420,9 @@ _both('cjk_iter', _cjk_iter, (10000, 100000), ref=True, side=True)
 _both('cjk_find', _cjk_find, (10000, 100000), ref=True, side=True)
 
 
-# ---------------- str 专属的 CJK 负载：不开侧表（utf8.*）对 开侧表（sidestr.*），基准是 CPython str ----------------
+# ---------------- str 专属的 CJK 负载：两侧基准是 CPython str；CJK 比较统一要求先开侧表 ----------------
+# 侧表只在手动调用 _enable_side_table() 后生效（不自动建表），因此 utf8.cjk_* 与 sidestr.cjk_* 的
+# PyLua 侧串都在计时前先调用 _enable_side_table()；CPython 无该扩展，getattr 回落为 no-op。
 # 规模 n 是串的码点数；fn() 内部按固定次数重复（REP_*），两侧一致。
 ZC = chr(0x4E00 + 45)          # CJK 文本里每 5000 字出现一次
 
@@ -430,8 +433,8 @@ def cmix(n):
 
 
 def _sref(base, make, sizes, inner=None):
-    """utf8.<base>：两侧都用普通 str；sidestr.<base>：PyLua 侧的 str 预先启用码点位置侧表。"""
-    S('utf8.' + base, GROUP, bind1(make, str), sizes, inner)
+    """CJK 专用：utf8.<base> 与 sidestr.<base> 的 PyLua 侧 str 都预先启用码点位置侧表（手动 opt-in）。"""
+    S('utf8.' + base, GROUP, bind1(make, sidestr), sizes, inner)
     S('sidestr.' + base, GROUP, bind1(make, sidestr), sizes, inner)
 
 
