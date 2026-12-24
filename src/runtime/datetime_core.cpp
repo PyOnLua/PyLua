@@ -552,6 +552,31 @@ static __int128 dt_total_us(VM &vm, Value v) {
 
 static Value dt_add_td(VM &vm, Value dtv, __int128 delta) {
     DateTime *d = (DateTime *)v_ptr(dtv);
+    // 常见整天 ±1（timedelta(days=1) 等）：只做日历字段进位/借位，免 days_from_civil+civil_from_days 两次除法链
+    if (delta == US_DAY_128 || delta == -US_DAY_128) {
+        int64_t y = d->year, mo = d->month, dd = d->day;
+        if (delta == US_DAY_128) {
+            dd++;
+            if (dd > days_in_month(y, mo)) {
+                dd = 1;
+                if (++mo > 12) {
+                    mo = 1;
+                    y++;
+                }
+            }
+        } else {
+            if (--dd < 1) {
+                if (--mo < 1) {
+                    mo = 12;
+                    y--;
+                }
+                dd = days_in_month(y, mo);
+            }
+        }
+        if (y >= 1 && y <= 9999)
+            return mk_datetime(vm, (int)y, (int)mo, (int)dd, d->hour, d->minute, d->second, d->microsecond,
+                               d->tzinfo, d->fold);
+    }
     __int128 wall = dt_wall_us(d) + delta;
     __int128 days128 = floor_div128(wall, US_DAY_128);
     if (days128 < (__int128)INT64_MIN || days128 > (__int128)INT64_MAX)

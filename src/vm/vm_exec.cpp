@@ -2275,6 +2275,16 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                     uint64_t ver_type = 0;
                     uint32_t ver_attrs = 0;
                     Str *name = kname_at(vm, ci, pc, proto, kx);
+                    if (v_is_ptr(obj)) {
+                        uint8_t o_tt = v_ptr(obj)->tt;
+                        if (o_tt == T_DATETIME || o_tt == T_TIMEDELTA) {
+                            Value dv;
+                            if (pyl_dt_getattr(vm, obj, name, &dv)) {
+                                R(i_a(inst)) = dv;
+                                DISPATCH_NEXT();
+                            }
+                        }
+                    }
                     ICSlot *ic = ics_at_save(vm, ci, pc, proto, (uint32_t)(pc - 1 - proto->code));
                     if (ic_slot_live(vm, *ic)) {
                         switch (ic->kind) {

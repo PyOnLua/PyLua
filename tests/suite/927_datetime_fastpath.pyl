@@ -1,0 +1,67 @@
+# 927_datetime_fastpath — datetime/timedelta 字段 GETFIELD 快路径 + ±1 天加减快路径回归
+# 覆盖：原生字段直取、月/年/闰年进位借位、非法越界回落报错、fold/tzinfo 保留、负数 timedelta。
+
+import datetime
+
+def D(y, mo, d, h=0, mi=0, s=0, us=0):
+    return datetime.datetime(y, mo, d, h, mi, s, us)
+
+# 字段 GETFIELD（bytecode 路径）逐项校验
+dt = D(2026, 12, 21, 13, 45, 6, 789)
+assert (dt.year, dt.month, dt.day) == (2026, 12, 21)
+assert (dt.hour, dt.minute, dt.second, dt.microsecond) == (13, 45, 6, 789)
+assert dt.fold == 0 and dt.tzinfo is None
+assert datetime.datetime(2024, 2, 29, fold=1).fold == 1
+
+td = datetime.timedelta(days=2, seconds=3661, microseconds=123456)
+assert td.days == 2 and td.seconds == 3661 and td.microseconds == 123456
+neg = datetime.timedelta(seconds=-1)
+assert neg.days == -1 and neg.seconds == 86399 and neg.microseconds == 0
+
+# +1/-1 天普通、月末、年末、闰年边界
+one = datetime.timedelta(days=1)
+minus = datetime.timedelta(days=-1)
+assert (D(2026, 12, 21) + one).day == 22
+assert (D(2026, 12, 31) + one).isoformat() == '2027-01-01T00:00:00'
+assert (D(2027, 1, 1) + minus).isoformat() == '2026-12-31T00:00:00'
+assert (D(2024, 2, 28) + one).isoformat() == '2024-02-29T00:00:00'
+assert (D(2024, 2, 29) + one).isoformat() == '2024-03-01T00:00:00'
+assert (D(2024, 3, 1) + minus).isoformat() == '2024-02-29T00:00:00'
+assert (D(2023, 3, 1) + minus).isoformat() == '2023-02-28T00:00:00'
+
+# 时间分量 / microsecond / fold 保留（整日偏移不改时刻）
+base = datetime.datetime(2024, 2, 28, 23, 59, 58, 999999, fold=1)
+res = base + one
+assert (res.year, res.month, res.day) == (2024, 2, 29)
+assert (res.hour, res.minute, res.second, res.microsecond) == (23, 59, 58, 999999)
+assert res.fold == 1
+assert (res + minus) == base
+
+# 越界：公元 1 年 1 月 1 日 -1 天应 OverflowError
+try:
+    D(1, 1, 1) + minus
+    raise AssertionError('expected OverflowError')
+except OverflowError:
+    pass
+try:
+    D(9999, 12, 31) + one
+    raise AssertionError('expected OverflowError')
+except OverflowError:
+    pass
+
+# 非整天 timedelta 仍正确（通用路径），并测试差值与 .days 字段
+t = datetime.timedelta(days=40)
+d2 = dt + t
+assert d2.day == 30 and d2.month == 1 and d2.year == 2027
+assert (d2 - dt).days == 40
+assert (dt - d2).days == -40
+assert (D(2024, 3, 1, 1, 0, 0) - D(2024, 2, 28, 0, 0, 0)).days == 2
+assert (D(2024, 2, 29, 0, 0, 0) + datetime.timedelta(hours=25)).isoformat() == '2024-03-01T01:00:00'
+
+# 重复循环确保 GETFIELD 热路径稳定
+acc = 0
+for i in range(100):
+    acc += (D(2026, 12, 21) + one).day
+    acc += dt.day + dt.hour + dt.minute + td.days
+assert acc == 100 * (22 + 21 + 13 + 45 + 2)
+print('datetime-fastpath-ok')
