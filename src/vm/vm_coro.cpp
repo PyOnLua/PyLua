@@ -886,7 +886,10 @@ Value pyl_resume(VM &vm, Coroutine *co, Value arg, bool *errored) {
     FiberContext *caller_ctx = nullptr;
     FiberContext *co_ctx = nullptr;
     if (!stackless) {
-        caller_ctx = fib_enclosing_ctx(vm, caller);
+        Coroutine *stackful_caller = caller;
+        while (stackful_caller && stackful_caller->stackless)
+            stackful_caller = stackful_caller->prev;
+        caller_ctx = fib_ensure_ctx(vm, stackful_caller ? stackful_caller : &vm.main_co);
         co_ctx = fib_ensure_ctx(vm, co);
         if (!caller_ctx || !co_ctx) {
             *errored = true;
