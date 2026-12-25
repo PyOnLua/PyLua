@@ -73,7 +73,7 @@ def normpath(path):
     comps = path.split('/')
     new_comps = []
     for comp in comps:
-        if comp in ('', '.'):
+        if comp == '' or comp == '.':
             continue
         if comp != '..' or (not initial_slashes and not new_comps) or (
                 new_comps and new_comps[-1] == '..'):

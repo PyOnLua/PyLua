@@ -5,8 +5,22 @@
 # 只收 str；偏差记入 docs/已知问题.md。
 # ============================================================================
 import os
+import re
 
 __all__ = ["filter", "filterfalse", "fnmatch", "fnmatchcase", "translate"]
+
+_compile_cache = {}
+
+
+def _compile_pattern(pat):
+    m = _compile_cache.get(pat)
+    if m is not None:
+        return m
+    m = re.compile(translate(pat)).match
+    if len(_compile_cache) >= 32768:
+        _compile_cache.clear()
+    _compile_cache[pat] = m
+    return m
 
 
 def _match_class(pat, i, ch):
@@ -79,7 +93,7 @@ def _match(name, pat):
 
 
 def fnmatchcase(name, pat):
-    return _match(name, pat)
+    return _compile_pattern(pat)(name) is not None
 
 
 def fnmatch(name, pat):
@@ -90,18 +104,20 @@ def fnmatch(name, pat):
 
 def filter(names, pat):
     pat = os.path.normcase(pat)
+    match = _compile_pattern(pat)
     out = []
     for name in names:
-        if _match(os.path.normcase(name), pat):
+        if match(os.path.normcase(name)) is not None:
             out.append(name)
     return out
 
 
 def filterfalse(names, pat):
     pat = os.path.normcase(pat)
+    match = _compile_pattern(pat)
     out = []
     for name in names:
-        if not _match(os.path.normcase(name), pat):
+        if match(os.path.normcase(name)) is None:
             out.append(name)
     return out
 

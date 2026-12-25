@@ -46,6 +46,17 @@ class Template:
 
     def __init__(self, template):
         self.template = template
+        self._scan_key = None
+        self._scan_parts = None
+
+    def _scan_cached(self):
+        key = (self.template, self.delimiter, self.idpattern, self.braceidpattern)
+        if self._scan_key is not None and self._scan_key == key:
+            return self._scan_parts
+        parts = self._scan(self.template)
+        self._scan_key = key
+        self._scan_parts = parts
+        return parts
 
     def _valid_name(self, name, brace=False):
         pat = self.braceidpattern if (brace and self.braceidpattern is not None) else self.idpattern
@@ -150,7 +161,7 @@ class Template:
         if mapping is None:
             mapping = kws
         out = []
-        for kind, val, orig in self._scan(self.template):
+        for kind, val, orig in self._scan_cached():
             if kind == 'lit':
                 out.append(val)
             else:
@@ -162,7 +173,7 @@ class Template:
             mapping = kws
         out = []
         try:
-            parts = self._scan(self.template)
+            parts = self._scan_cached()
         except ValueError:
             # 非法 $ 片段原样保留，其余合法占位符继续替换（CPython safe_substitute 同型）
             s = self.template
@@ -220,7 +231,7 @@ class Template:
 
     def get_identifiers(self):
         out = []
-        for kind, val, orig in self._scan(self.template):
+        for kind, val, orig in self._scan_cached():
             if kind == 'name':
                 out.append(val)
         return out
@@ -229,7 +240,7 @@ class Template:
         if not isinstance(self.template, str):
             return False
         try:
-            parts = self._scan(self.template)
+            parts = self._scan_cached()
         except ValueError:
             return False
         return True

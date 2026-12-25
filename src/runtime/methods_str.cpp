@@ -274,6 +274,55 @@ static int64_t str_maxsplit_val(VM& vm, Value v) {
   pyl_error(vm, EXC_TYPE, "maxsplit must be int, not %s", pyl_type_name(vm, v));
   return -1;
 }
+static Value m_str_isascii(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
+  str_noargs(vm, args_base, nargs, kw, "isascii");
+  Str* s = methods_as_str(vm, MSELF, "isascii");
+  if (s->h.marked & GC_ASCII) return VAL_TRUE;
+  for (uint32_t i = 0; i < s->len; i++)
+    if ((uint8_t)s->data[i] >= 0x80) return VAL_FALSE;
+  return VAL_TRUE;
+}
+static Value m_str_expandtabs(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
+  if (nargs > 2) pyl_error(vm, EXC_TYPE, "expandtabs() takes at most 1 argument (%d given)", nargs - 1);
+  str_no_kw(vm, kw, "expandtabs");
+  int64_t tabsize = 8;
+  if (nargs >= 2) {
+    Value tv = MARG(1);
+    if (!v_is_none(tv) && !v_as_int64(vm, tv, &tabsize))
+      pyl_error(vm, EXC_TYPE, "an integer is required");
+  }
+  Str* s = methods_as_str(vm, MSELF, "expandtabs");
+  // 全 ASCII 且无 \t 的直接返回（最常见，零分配）。
+  bool has_tab = false;
+  for (uint32_t i = 0; i < s->len; i++)
+    if (s->data[i] == '\t') { has_tab = true; break; }
+  if (!has_tab) return v_ptrv(s);
+  StrBuf sb;
+  sb.init();
+  SbGuard sbg(vm, sb);
+  int64_t col = 0;
+  const char* end = s->data + s->len;
+  uint32_t i = 0;
+  while (i < s->len) {
+    if (s->data[i] == '\t') {
+      int64_t n = tabsize > 0 ? tabsize - (col % tabsize) : 0;
+      for (int64_t k = 0; k < n; k++) sb.putc1(vm, ' ');
+      col += n;
+      i++;
+      continue;
+    }
+    uint32_t adv = 1;
+    uint32_t cp = (uint8_t)s->data[i] < 0x80 ? (uint8_t)s->data[i]
+                 : pyl_utf8_decode_tolerant(s->data + i, end, &adv);
+    if (adv == 0) adv = 1;
+    if (i + adv > s->len) adv = s->len - i;
+    sb.put(vm, s->data + i, adv);
+    i += adv;
+    if (cp == '\n' || cp == '\r') col = 0;
+    else col++;
+  }
+  return v_ptrv(sb.finish(vm, false));
+}
 static Value m_str_upper(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
   str_noargs(vm, args_base, nargs, kw, "upper");
   Str* s = methods_as_str(vm, MSELF, "upper");
@@ -1674,6 +1723,8 @@ void methods_reg_str(VM& vm) {
   reg_method(vm, PK_STR, "isupper", m_str_isupper);
   reg_method(vm, PK_STR, "islower", m_str_islower);
   reg_method(vm, PK_STR, "istitle", m_str_istitle);
+  reg_method(vm, PK_STR, "isascii", m_str_isascii);
+  reg_method(vm, PK_STR, "expandtabs", m_str_expandtabs);
   reg_method(vm, PK_STR, "format", m_str_format);
   reg_method(vm, PK_STR, "translate", m_str_translate);
   reg_static_native(vm, vm.prim_types[PK_STR], "maketrans", m_str_maketrans);

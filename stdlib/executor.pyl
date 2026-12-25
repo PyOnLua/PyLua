@@ -358,6 +358,7 @@ class Executor:
         _ex.shutdown(self._exec_id, 1 if wait else 0)
         if wait:
             self._collect_completed()
+            _ex.release(self._exec_id)
         if self._pending <= 0:
             self._set_pump_active(False)
             self._unregister_source()

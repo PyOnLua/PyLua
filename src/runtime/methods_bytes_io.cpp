@@ -3,6 +3,7 @@
 #include "methods_internal.h"
 #include "../simd/simd.h"
 #include <string>
+#include <vector>
 
 namespace pyl {
 
@@ -1684,6 +1685,160 @@ static Value m_bytearray_fromhex(VM &vm, uint32_t args_base, int nargs, Handle<D
     return v_ptrv(b);
 }
 
+static Value m_bl_isascii(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
+    (void)args_base;
+    if (nargs != 1)
+        pyl_error(vm, EXC_TYPE, "isascii() takes no arguments");
+    Value self = MSELF;
+    const uint8_t *d = v_bl_data(self);
+    uint32_t n = v_bl_len(self);
+    for (uint32_t i = 0; i < n; i++)
+        if (d[i] >= 0x80)
+            return VAL_FALSE;
+    return VAL_TRUE;
+}
+static Value m_bl_translate(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
+    MNEED(1, "translate");
+    if (nargs > 3)
+        pyl_error(vm, EXC_TYPE, "translate() takes at most 2 arguments (%d given)", nargs - 1);
+    str_no_kw(vm, kw, "translate");
+    Value self = MSELF;
+    const uint8_t *td = nullptr;
+    uint32_t tn = 0;
+    uint8_t tb_one = 0;
+    bl_needle(vm, MARG(1), "translate", &td, &tn, &tb_one);
+    if (tn != 256)
+        pyl_error(vm, EXC_VALUE, "translation table must be 256 characters long");
+    uint8_t delmap[256] = {};
+    bool has_del = false;
+    if (MNARG(2) && MARG(2) != VAL_NONE) {
+        const uint8_t *dd = nullptr;
+        uint32_t dn = 0;
+        uint8_t dl_one = 0;
+        bl_needle(vm, MARG(2), "translate", &dd, &dn, &dl_one);
+        for (uint32_t i = 0; i < dn; i++)
+            delmap[dd[i]] = 1;
+        has_del = dn > 0;
+    }
+    const uint8_t *d = v_bl_data(self);
+    uint32_t n = v_bl_len(self);
+    // 表/删除集与 self 可能别名（bytearray）：先拷出表，再写新对象。
+    uint8_t tab[256];
+    memcpy(tab, td, 256);
+    std::vector<uint8_t> out;
+    out.reserve(n);
+    for (uint32_t i = 0; i < n; i++) {
+        uint8_t b = d[i];
+        if (has_del && delmap[b])
+            continue;
+        out.push_back(tab[b]);
+    }
+    return bl_ret(vm, self, out.empty() ? (const uint8_t *)"" : out.data(), (uint32_t)out.size());
+}
+static Value m_bl_ljust(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
+    MNEED(1, "ljust");
+    if (nargs > 3)
+        pyl_error(vm, EXC_TYPE, "ljust() takes at most 2 arguments (%d given)", nargs - 1);
+    str_no_kw(vm, kw, "ljust");
+    Value self = MSELF;
+    int64_t width = 0;
+    if (!v_as_int64(vm, MARG(1), &width))
+        pyl_error(vm, EXC_TYPE, "'%s' object cannot be interpreted as an integer", pyl_type_name(vm, MARG(1)));
+    uint8_t fill = ' ';
+    if (MNARG(2)) {
+        const uint8_t *fd = nullptr;
+        uint32_t fn = 1;
+        uint8_t fl_one = 0;
+        bl_needle(vm, MARG(2), "ljust", &fd, &fn, &fl_one);
+        if (!fd || fn != 1)
+            pyl_error(vm, EXC_TYPE, "The fill character must be exactly one byte long");
+        fill = fd[0];
+    }
+    const uint8_t *d = v_bl_data(self);
+    uint32_t n = v_bl_len(self);
+    if (width <= (int64_t)n)
+        return self;
+    if ((uint64_t)width > 0x7FFFFFFFull)
+        pyl_error(vm, EXC_OVERFLOW, "ljust result too large");
+    std::vector<uint8_t> out((size_t)width, fill);
+    if (n)
+        memcpy(out.data(), d, n);
+    return bl_ret(vm, self, out.data(), (uint32_t)width);
+}
+static Value m_bl_rstrip(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
+    if (nargs > 2)
+        pyl_error(vm, EXC_TYPE, "rstrip() takes at most 1 argument (%d given)", nargs - 1);
+    str_no_kw(vm, kw, "rstrip");
+    Value self = MSELF;
+    uint8_t setmap[256] = {};
+    if (MNARG(1) && MARG(1) != VAL_NONE) {
+        const uint8_t *cd = nullptr;
+        uint32_t cn = 0;
+        uint8_t rs_one = 0;
+        bl_needle(vm, MARG(1), "rstrip", &cd, &cn, &rs_one);
+        for (uint32_t i = 0; i < cn; i++)
+            setmap[cd[i]] = 1;
+    } else {
+        setmap[(uint8_t)' '] = setmap[(uint8_t)'\t'] = setmap[(uint8_t)'\n'] = setmap[(uint8_t)'\r'] =
+            setmap[(uint8_t)'\v'] = setmap[(uint8_t)'\f'] = 1;
+    }
+    const uint8_t *d = v_bl_data(self);
+    uint32_t n = v_bl_len(self);
+    while (n > 0 && setmap[d[n - 1]])
+        n--;
+    return bl_ret(vm, self, d, n);
+}
+static Value m_bl_lstrip(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
+    if (nargs > 2)
+        pyl_error(vm, EXC_TYPE, "lstrip() takes at most 1 argument (%d given)", nargs - 1);
+    str_no_kw(vm, kw, "lstrip");
+    Value self = MSELF;
+    uint8_t setmap[256] = {};
+    if (MNARG(1) && MARG(1) != VAL_NONE) {
+        const uint8_t *cd = nullptr;
+        uint32_t cn = 0;
+        uint8_t ls_one = 0;
+        bl_needle(vm, MARG(1), "lstrip", &cd, &cn, &ls_one);
+        for (uint32_t i = 0; i < cn; i++)
+            setmap[cd[i]] = 1;
+    } else {
+        setmap[(uint8_t)' '] = setmap[(uint8_t)'\t'] = setmap[(uint8_t)'\n'] = setmap[(uint8_t)'\r'] =
+            setmap[(uint8_t)'\v'] = setmap[(uint8_t)'\f'] = 1;
+    }
+    const uint8_t *d = v_bl_data(self);
+    uint32_t n = v_bl_len(self);
+    uint32_t i = 0;
+    while (i < n && setmap[d[i]])
+        i++;
+    return bl_ret(vm, self, d + i, n - i);
+}
+static Value m_bl_strip(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
+    if (nargs > 2)
+        pyl_error(vm, EXC_TYPE, "strip() takes at most 1 argument (%d given)", nargs - 1);
+    str_no_kw(vm, kw, "strip");
+    Value self = MSELF;
+    uint8_t setmap[256] = {};
+    if (MNARG(1) && MARG(1) != VAL_NONE) {
+        const uint8_t *cd = nullptr;
+        uint32_t cn = 0;
+        uint8_t st_one = 0;
+        bl_needle(vm, MARG(1), "strip", &cd, &cn, &st_one);
+        for (uint32_t i = 0; i < cn; i++)
+            setmap[cd[i]] = 1;
+    } else {
+        setmap[(uint8_t)' '] = setmap[(uint8_t)'\t'] = setmap[(uint8_t)'\n'] = setmap[(uint8_t)'\r'] =
+            setmap[(uint8_t)'\v'] = setmap[(uint8_t)'\f'] = 1;
+    }
+    const uint8_t *d = v_bl_data(self);
+    uint32_t n = v_bl_len(self);
+    uint32_t i = 0;
+    while (i < n && setmap[d[i]])
+        i++;
+    while (n > i && setmap[d[n - 1]])
+        n--;
+    return bl_ret(vm, self, d + i, n - i);
+}
+
 void methods_reg_bytes_io(VM &vm) {
     reg_method(vm, PK_MEMVIEW, "tobytes", m_mv_tobytes);
     reg_method(vm, PK_MEMVIEW, "tolist", m_mv_tolist);
@@ -1704,6 +1859,12 @@ void methods_reg_bytes_io(VM &vm) {
 
     reg_method(vm, PK_BYTES, "decode", m_bl_decode);
     reg_method(vm, PK_BYTES, "hex", m_bl_hex);
+    reg_method(vm, PK_BYTES, "isascii", m_bl_isascii);
+    reg_method(vm, PK_BYTES, "translate", m_bl_translate);
+    reg_method(vm, PK_BYTES, "ljust", m_bl_ljust);
+    reg_method(vm, PK_BYTES, "rstrip", m_bl_rstrip);
+    reg_method(vm, PK_BYTES, "lstrip", m_bl_lstrip);
+    reg_method(vm, PK_BYTES, "strip", m_bl_strip);
     reg_method(vm, PK_BYTES, "find", m_bl_find);
     reg_method(vm, PK_BYTES, "rfind", m_bl_rfind);
     reg_method(vm, PK_BYTES, "index", m_bl_index);
@@ -1719,6 +1880,12 @@ void methods_reg_bytes_io(VM &vm) {
     reg_method(vm, PK_BYTES, "join", m_bl_join);
     reg_method(vm, PK_BYTEARRAY, "decode", m_bl_decode);
     reg_method(vm, PK_BYTEARRAY, "hex", m_bl_hex);
+    reg_method(vm, PK_BYTEARRAY, "isascii", m_bl_isascii);
+    reg_method(vm, PK_BYTEARRAY, "translate", m_bl_translate);
+    reg_method(vm, PK_BYTEARRAY, "ljust", m_bl_ljust);
+    reg_method(vm, PK_BYTEARRAY, "rstrip", m_bl_rstrip);
+    reg_method(vm, PK_BYTEARRAY, "lstrip", m_bl_lstrip);
+    reg_method(vm, PK_BYTEARRAY, "strip", m_bl_strip);
     reg_method(vm, PK_BYTEARRAY, "find", m_bl_find);
     reg_method(vm, PK_BYTEARRAY, "rfind", m_bl_rfind);
     reg_method(vm, PK_BYTEARRAY, "index", m_bl_index);

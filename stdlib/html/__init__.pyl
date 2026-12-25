@@ -9,6 +9,20 @@ from html.entities import html5 as _html5
 __all__ = ['escape', 'unescape']
 
 
+_ESCAPE_MAP = {
+    ord('&'): '&amp;',
+    ord('<'): '&lt;',
+    ord('>'): '&gt;',
+    ord('"'): '&quot;',
+    ord("'"): '&#x27;',
+}
+_ESCAPE_MAP_NOQUOTE = {
+    ord('&'): '&amp;',
+    ord('<'): '&lt;',
+    ord('>'): '&gt;',
+}
+
+
 def escape(s, quote=True):
     """
     Replace special characters "&", "<" and ">" to HTML-safe sequences.
@@ -16,13 +30,8 @@ def escape(s, quote=True):
     characters, both double quote (") and single quote (') characters are also
     translated.
     """
-    s = s.replace("&", "&amp;") # Must be done first!
-    s = s.replace("<", "&lt;")
-    s = s.replace(">", "&gt;")
-    if quote:
-        s = s.replace('"', "&quot;")
-        s = s.replace('\'', "&#x27;")
-    return s
+    # 单遍 translate（C 级映射；ASCII 源走 128 项字节表快路），等价于原 5 次 replace。
+    return s.translate(_ESCAPE_MAP if quote else _ESCAPE_MAP_NOQUOTE)
 
 
 # see https://html.spec.whatwg.org/multipage/parsing.html#numeric-character-reference-end-state

@@ -9,18 +9,9 @@ def _split_drive(s):
 
 
 def _split_parts(s):
-    parts = []
-    cur = ''
-    for c in s:
-        if c == '/' or c == '\\':
-            if cur:
-                parts.append(cur)
-                cur = ''
-        else:
-            cur += c
-    if cur:
-        parts.append(cur)
-    return parts
+    if '\\' in s:
+        s = s.replace('\\', '/')
+    return [p for p in s.split('/') if p]
 
 
 def _glob_seg_rx(seg):

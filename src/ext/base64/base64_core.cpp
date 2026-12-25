@@ -768,45 +768,54 @@ static pyl_value f_b64_decode(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int
     // 单遍快路径：标准字母表 + 4 对齐 + AVX2。先由 AVX2 解码前缀并校验，
     // 仅对尾部 <32 字符做标量结构校验（合法标准填充/无非法字符）后一次产出；
     // 任何不合规输入（非法字符/非尾填充/结构异常）回退原 b64_count 全量校验以保持错误原文。
-    if (!altp && n >= 32 && (n & 3) == 0 && b64_has_avx2()) {
-        size_t maxout = (n / 4) * 3;
-        OutBuf fast(maxout);
-        size_t i = b64_dec_avx2(d, n, fast.base, maxout);
-        size_t tail_n = n - i;
-        bool tail_ok = true;
-        size_t data_chars = 0, pads = 0;
-        if (i == 0 && tail_n > 0 && d[0] == '=')
-            tail_ok = false; // 前导填充（strict 非法；lenient 交回全量路径保持原语义）
-        for (size_t k = 0; tail_ok && k < tail_n; k++) {
-            uint8_t ch = d[i + k];
-            if (ch == '=') {
-                if (k + 2 < tail_n) {
+    if (!altp && b64_has_avx2()) {
+        // 性能轮：b2a_base64 默认尾部带 \n，导致 (n&3)!=0 使 AVX2 快路整条跳过；
+        // lenient 模式下尾部 \r/\n 是允许垃圾，裁掉后进入单遍 AVX2（失败仍回落全量校验）。
+        size_t nf = n;
+        if (!strict) {
+            while (nf > 0 && (d[nf - 1] == '\n' || d[nf - 1] == '\r'))
+                nf--;
+        }
+        if (nf >= 32 && (nf & 3) == 0) {
+            size_t maxout = (nf / 4) * 3;
+            OutBuf fast(maxout);
+            size_t i = b64_dec_avx2(d, nf, fast.base, maxout);
+            size_t tail_n = nf - i;
+            bool tail_ok = true;
+            size_t data_chars = 0, pads = 0;
+            if (i == 0 && tail_n > 0 && d[0] == '=')
+                tail_ok = false; // 前导填充（strict 非法；lenient 交回全量路径保持原语义）
+            for (size_t k = 0; tail_ok && k < tail_n; k++) {
+                uint8_t ch = d[i + k];
+                if (ch == '=') {
+                    if (k + 2 < tail_n) {
+                        tail_ok = false;
+                        break;
+                    }
+                    pads++;
+                } else if (pads > 0 || tab[ch] == 255) {
                     tail_ok = false;
                     break;
+                } else {
+                    data_chars++;
                 }
-                pads++;
-            } else if (pads > 0 || tab[ch] == 255) {
-                tail_ok = false;
-                break;
-            } else {
-                data_chars++;
             }
-        }
-        if (tail_ok && pads <= 2) {
-            if (pads > 0) {
-                size_t m = data_chars & 3;
-                if (tail_n < 4 || (pads == 1 && m != 3) || (pads == 2 && m != 2))
+            if (tail_ok && pads <= 2) {
+                if (pads > 0) {
+                    size_t m = data_chars & 3;
+                    if (tail_n < 4 || (pads == 1 && m != 3) || (pads == 2 && m != 2))
+                        tail_ok = false;
+                } else if ((data_chars & 3) != 0) {
                     tail_ok = false;
-            } else if ((data_chars & 3) != 0) {
-                tail_ok = false;
+                }
             }
-        }
-        if (tail_ok) {
-            size_t tail_out = data_chars / 4 * 3 + (data_chars % 4 == 2 ? 1 : data_chars % 4 == 3 ? 2 : 0);
-            size_t prefix_out = (i / 4) * 3;
-            if (tail_n)
-                b64_write(d + i, tail_n, tab, altp, fast.base + prefix_out, tail_out);
-            return finish(api, vm, fast, prefix_out + tail_out);
+            if (tail_ok) {
+                size_t tail_out = data_chars / 4 * 3 + (data_chars % 4 == 2 ? 1 : data_chars % 4 == 3 ? 2 : 0);
+                size_t prefix_out = (i / 4) * 3;
+                if (tail_n)
+                    b64_write(d + i, tail_n, tab, altp, fast.base + prefix_out, tail_out);
+                return finish(api, vm, fast, prefix_out + tail_out);
+            }
         }
     }
 #endif

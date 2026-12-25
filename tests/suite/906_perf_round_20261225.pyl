@@ -1,0 +1,42 @@
+# 906_perf_round_20261225 — 2026-12-25 性能轮回归：新增原语 / stdlib 快路 / 算法边界。
+import binascii
+import fnmatch
+import functools
+import gzip
+import hashlib
+import hmac
+import html
+import ipaddress
+import math
+import operator
+import textwrap
+import urllib.parse
+from email.utils import parseaddr
+
+print('isascii', 'abc'.isascii(), 'é'.isascii(), ''.isascii())
+print('expandtabs', repr('a\tb\n\tc'.expandtabs(4)))
+print('bytes.isascii', b'\x7f'.isascii(), b'\x80'.isascii())
+print('bytes.translate', b'abcd'.translate(bytes(range(255, -1, -1))))
+print('bytes.ljust', b'ab'.ljust(5, b'.'))
+print('bytes.strip', b'  ab \t'.strip(), b'xxabxx'.strip(b'x'))
+print('hex', binascii.hexlify(b'\x00\xab\xff'), binascii.hexlify(b'abcdef', b':', -2))
+print('unhex', binascii.unhexlify(b'616263'))
+print('qp', binascii.b2a_qp(b'a b=c\n'), binascii.a2b_qp(b'a=3Db=\n'))
+print('base64', binascii.a2b_base64(b'aGVsbG8=\n'))
+print('html', html.escape('<a href="x&y">\'</a>'), html.unescape('&lt;&#65;&#x42;&amp;'))
+print('fnmatch', fnmatch.fnmatchcase('foo_12.txt', 'foo_?.txt'), fnmatch.fnmatchcase('foo_12.txt', '*.py'))
+print('textwrap', textwrap.wrap('alpha beta gamma delta', 10))
+print('gzip', gzip.decompress(gzip.compress(b'hello gzip' * 100, mtime=0))[:20])
+print('math', math.factorial(25), math.comb(50, 25), math.comb(100, 10))
+a = parseaddr('A B <a@example.com>')
+b = parseaddr('"Doe, John" <john.doe@sub.example.net>')
+c = parseaddr('plain@example.org')
+print('email', a, b, c)
+print('hmac', hmac.new(b'key', b'msg', hashlib.sha256).hexdigest())
+print('itemgetter', operator.itemgetter(1, 0)((1, 2)), operator.itemgetter('x')({'x': 3}))
+print('cmpkey', sorted([3, 1, 2], key=functools.cmp_to_key(lambda x, y: (x > y) - (x < y))))
+print('urllib', urllib.parse.quote('hello world/a?b=c&d=e', safe=''),
+      urllib.parse.urlparse('https://u:p@example.com:8443/a?x=1#f').netloc,
+      urllib.parse.unquote(urllib.parse.quote('héllo wörld')))
+print('ipaddress', str(ipaddress.ip_address('192.168.1.10')), int(ipaddress.ip_address('10.0.0.1')))
+print('OK')

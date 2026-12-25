@@ -15,10 +15,7 @@ import functools
 
 
 def _is_ascii(s):
-    for ch in s:
-        if ord(ch) > 127:
-            return False
-    return True
+    return s.isascii()
 
 
 IPV4LENGTH = 32
@@ -1213,6 +1210,28 @@ class _BaseV4:
         octets = ip_str.split('.')
         if len(octets) != 4:
             raise AddressValueError("Expected 4 octets in %r" % ip_str)
+
+        # 常见合法 IPv4 快路：纯 ASCII 十进制、长度/前导零/范围校验后直接算术拼接；
+        # 任何不规则输入回落原路径，错误文案与语义完全保持。
+        v = 0
+        ok = True
+        for p in octets:
+            n = len(p)
+            if n == 0 or n > 3 or (n > 1 and p[0] == '0'):
+                ok = False
+                break
+            num = 0
+            for ch in p:
+                if ch < '0' or ch > '9':
+                    ok = False
+                    break
+                num = num * 10 + (ord(ch) - 48)
+            if not ok or num > 255:
+                ok = False
+                break
+            v = (v << 8) | num
+        if ok:
+            return v
 
         try:
             return int.from_bytes(bytes(map(cls._parse_octet, octets)), 'big')

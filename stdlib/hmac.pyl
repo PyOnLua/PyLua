@@ -11,6 +11,13 @@
 # ============================================================================
 import hashlib
 
+try:
+    import _hashlib as _native_hash
+except ImportError:
+    _native_hash = None
+
+_HMAC_NATIVE_ALGS = ('md5', 'sha1', 'sha224', 'sha256', 'sha384', 'sha512')
+
 
 digest_size = None
 
@@ -101,6 +108,18 @@ class HMAC:
         self._init(key, msg, digestmod)
 
     def _init(self, key, msg, digestmod):
+        if _native_hash is not None:
+            alg = digestmod if isinstance(digestmod, str) else getattr(digestmod, '__name__', None)
+            if alg in _HMAC_NATIVE_ALGS:
+                try:
+                    self._hmac = _native_hash.hmac_new(alg, bytes(key), msg)
+                    self._inner = None
+                    self._outer = None
+                    self.digest_size = self._hmac.digest_size
+                    self.block_size = self._hmac.block_size
+                    return
+                except (TypeError, ValueError, AttributeError):
+                    pass
         digest_cons = _get_digest_constructor(digestmod)
         if _is_shake_constructor(digest_cons):
             raise ValueError('unsupported hash algorithm %s' % (digestmod,))
@@ -123,12 +142,25 @@ class HMAC:
 
     @property
     def name(self):
+        if self._hmac is not None:
+            return self._hmac.name
         return 'hmac-%s' % (self._inner.name,)
 
     def update(self, msg):
-        self._inner.update(msg)
+        if self._hmac is not None:
+            self._hmac.update(msg)
+        else:
+            self._inner.update(msg)
 
     def copy(self):
+        if self._hmac is not None:
+            other = object.__new__(self.__class__)
+            other.digest_size = self.digest_size
+            other.block_size = self.block_size
+            other._hmac = self._hmac.copy()
+            other._inner = None
+            other._outer = None
+            return other
         other = object.__new__(self.__class__)
         other.digest_size = self.digest_size
         other.block_size = self.block_size
@@ -138,6 +170,8 @@ class HMAC:
         return other
 
     def _current(self):
+        if self._hmac is not None:
+            return self._hmac
         h = self._outer.copy()
         h.update(self._inner.digest())
         return h

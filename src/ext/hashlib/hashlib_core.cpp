@@ -17,6 +17,7 @@ extern "C" {
 #include "hashlib_impl.h"
 }
 #include <new>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -240,6 +241,180 @@ static const pyl_obj_hooks HOOKS[6] = {{sizeof(pyl_obj_hooks), "md5", h_getattr,
 
 static const pyl_obj_hooks *hooks_for(int alg) { return &HOOKS[alg]; }
 
+// ---- HMAC 对象（2026-12-25 性能轮）：ipad/opad 基态在 native 构造，脚本层免逐字节循环 ----
+struct HmacObj {
+    int alg;
+    HashObj inner;
+    HashObj outer;
+};
+
+static pyl_value hm_update(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int nargs, pyl_kw *kw, void *user) try {
+    (void)ab;
+    (void)kw;
+    HmacObj &h = *static_cast<HmacObj *>(user);
+    size_t n = 0;
+    if (nargs < 1)
+        EXT_FAIL(api, vm, "update() takes exactly one argument");
+    if (api->type(vm, api->arg(vm, 0)) != PYL_T_BYTES)
+        EXT_FAIL(api, vm, "update() argument must be bytes-like");
+    const void *p = api->bytes_data(vm, api->arg(vm, 0), &n);
+    if (!p && n)
+        EXT_FAIL(api, vm, "update(): buffer unavailable");
+    if (n)
+        hash_update(h.inner, p, n);
+    return PYL_NONE;
+} catch (const ExtFail &) {
+    return PYL_UNDEF;
+} catch (const std::bad_alloc &) {
+    return api->raise(vm, "_hashlib: out of memory");
+}
+
+static pyl_value hm_digest(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int nargs, pyl_kw *kw, void *user) {
+    (void)ab;
+    (void)nargs;
+    (void)kw;
+    HmacObj tmp = *static_cast<HmacObj *>(user);
+    unsigned char idig[64], out[64];
+    size_t hn = hash_final(tmp.inner, idig);
+    hash_update(tmp.outer, idig, hn);
+    size_t n = hash_final(tmp.outer, out);
+    return api->new_bytes(vm, out, n);
+}
+
+static pyl_value hm_hexdigest(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int nargs, pyl_kw *kw, void *user) {
+    (void)ab;
+    (void)nargs;
+    (void)kw;
+    static const char *hex = "0123456789abcdef";
+    HmacObj tmp = *static_cast<HmacObj *>(user);
+    unsigned char idig[64], out[64];
+    char text[129];
+    size_t hn = hash_final(tmp.inner, idig);
+    hash_update(tmp.outer, idig, hn);
+    size_t n = hash_final(tmp.outer, out);
+    size_t i;
+    for (i = 0; i < n; i++) {
+        text[i * 2] = hex[out[i] >> 4];
+        text[i * 2 + 1] = hex[out[i] & 15];
+    }
+    text[n * 2] = '\0';
+    return api->new_str(vm, text, n * 2);
+}
+
+static void hm_free(void *self) { delete static_cast<HmacObj *>(self); }
+
+static pyl_value hm_getattr(const pyl_ApiV1 *api, pyl_vm *vm, void *self, const char *name, int *err);
+static pyl_value hm_copy(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int nargs, pyl_kw *kw, void *user);
+
+static const pyl_obj_hooks HOOKS_HMAC = {sizeof(pyl_obj_hooks), "hmac.HMAC", hm_getattr, NULL, hm_free};
+
+static pyl_value hm_getattr(const pyl_ApiV1 *api, pyl_vm *vm, void *self, const char *name, int *err) {
+    HmacObj &h = *static_cast<HmacObj *>(self);
+    if (strcmp(name, "update") == 0)
+        return api->new_function(vm, hm_update, self);
+    if (strcmp(name, "digest") == 0)
+        return api->new_function(vm, hm_digest, self);
+    if (strcmp(name, "hexdigest") == 0)
+        return api->new_function(vm, hm_hexdigest, self);
+    if (strcmp(name, "copy") == 0)
+        return api->new_function(vm, hm_copy, self);
+    if (strcmp(name, "name") == 0) {
+        char nm[32];
+        snprintf(nm, sizeof nm, "hmac-%s", ALG_NAMES[h.alg]);
+        return api->new_str(vm, nm, strlen(nm));
+    }
+    if (strcmp(name, "digest_size") == 0)
+        return api->new_int(vm, ALG_DIGEST_SIZE[h.alg]);
+    if (strcmp(name, "block_size") == 0)
+        return api->new_int(vm, ALG_BLOCK_SIZE[h.alg]);
+    *err = 1;
+    return PYL_NONE;
+}
+
+static pyl_value hm_copy(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int nargs, pyl_kw *kw, void *user) try {
+    (void)ab;
+    (void)nargs;
+    (void)kw;
+    std::unique_ptr<HmacObj> dst(new HmacObj(*static_cast<HmacObj *>(user)));
+    pyl_value box;
+    if (pylua::new_object_protected(api, vm, &HOOKS_HMAC, dst, &box))
+        throw ExtFail{};
+    return box;
+} catch (const ExtFail &) {
+    return PYL_UNDEF;
+} catch (const std::bad_alloc &) {
+    return api->raise(vm, "_hashlib: out of memory");
+}
+
+static pyl_value f_hmac_new(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int nargs, pyl_kw *kw, void *user) try {
+    (void)ab;
+    (void)kw;
+    (void)user;
+    size_t nlen = 0, klen = 0, mlen = 0;
+    const char *namep;
+    const void *keyp = NULL, *msgp = NULL;
+    char name[16];
+    int alg;
+    if (nargs < 2)
+        EXT_FAIL(api, vm, "_hashlib.hmac_new expects 2 or 3 arguments");
+    namep = api->str_data(vm, api->arg(vm, 0), &nlen);
+    if (!namep || nlen >= sizeof(name) || (nlen > 0 && memchr(namep, '\0', nlen) != NULL))
+        EXT_FAIL(api, vm, "_hashlib: unsupported hash type");
+    memcpy(name, namep, nlen);
+    name[nlen] = '\0';
+    alg = alg_from_name(name);
+    if (alg < 0)
+        EXT_FAIL(api, vm, "_hashlib: unsupported hash type '%s'", name);
+    if (api->type(vm, api->arg(vm, 1)) != PYL_T_BYTES)
+        EXT_FAIL(api, vm, "hmac key must be bytes");
+    keyp = api->bytes_data(vm, api->arg(vm, 1), &klen);
+    if (!keyp && klen)
+        EXT_FAIL(api, vm, "_hashlib: buffer unavailable");
+    if (nargs >= 3 && api->arg(vm, 2) != PYL_NONE) {
+        if (api->type(vm, api->arg(vm, 2)) != PYL_T_BYTES)
+            EXT_FAIL(api, vm, "hmac msg must be bytes");
+        msgp = api->bytes_data(vm, api->arg(vm, 2), &mlen);
+        if (!msgp && mlen)
+            EXT_FAIL(api, vm, "_hashlib: buffer unavailable");
+    }
+    std::unique_ptr<HmacObj> h(new HmacObj());
+    unsigned char kbuf[128], ipad[128], opad[128];
+    int blk = ALG_BLOCK_SIZE[alg];
+    int hlen = ALG_DIGEST_SIZE[alg];
+    h->alg = alg;
+    if (klen > (size_t)blk) {
+        HashObj kh;
+        hash_init(kh, alg);
+        hash_update(kh, keyp, klen);
+        hash_final(kh, kbuf);
+        if (hlen < blk)
+            memset(kbuf + hlen, 0, (size_t)(blk - hlen));
+    } else {
+        if (klen)
+            memcpy(kbuf, keyp, klen);
+        if (klen < (size_t)blk)
+            memset(kbuf + klen, 0, (size_t)blk - klen);
+    }
+    for (int i = 0; i < blk; i++) {
+        ipad[i] = (unsigned char)(kbuf[i] ^ 0x36);
+        opad[i] = (unsigned char)(kbuf[i] ^ 0x5c);
+    }
+    hash_init(h->inner, alg);
+    hash_update(h->inner, ipad, (size_t)blk);
+    if (mlen)
+        hash_update(h->inner, msgp, mlen);
+    hash_init(h->outer, alg);
+    hash_update(h->outer, opad, (size_t)blk);
+    pyl_value box;
+    if (pylua::new_object_protected(api, vm, &HOOKS_HMAC, h, &box))
+        throw ExtFail{};
+    return box;
+} catch (const ExtFail &) {
+    return PYL_UNDEF;
+} catch (const std::bad_alloc &) {
+    return api->raise(vm, "_hashlib: out of memory");
+}
+
 static pyl_value f_new(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int nargs, pyl_kw *kw, void *user) try {
     (void)ab;
     (void)nargs;
@@ -432,6 +607,7 @@ extern "C" pyl_value pyl_module__hashlib(const pyl_ApiV1 *api, pyl_vm *vm, uint3
     (void)user;
     pyl_value m = api->new_module(vm, "_hashlib");
     api->module_set(vm, m, "new", api->new_function(vm, f_new, NULL));
+    api->module_set(vm, m, "hmac_new", api->new_function(vm, f_hmac_new, NULL));
     api->module_set(vm, m, "pbkdf2_hmac", api->new_function(vm, f_pbkdf2_hmac, NULL));
     api->module_set(vm, m, "algorithms", api->new_function(vm, f_algorithms, NULL));
     return m;

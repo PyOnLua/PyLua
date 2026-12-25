@@ -33,10 +33,26 @@ def index_of(seq, x): return seq.index(x)
 class itemgetter:
     def __init__(self, *items):
         self._items = items
+        n = len(items)
+        self._n = n
+        if n >= 1:
+            self._i0 = items[0]
+        if n >= 2:
+            self._i1 = items[1]
+        if n >= 3:
+            self._i2 = items[2]
     def __call__(self, ob):
-        if len(self._items) == 1:
-            return ob[self._items[0]]
-        return tuple(ob[i] for i in self._items)
+        n = self._n
+        if n == 1:
+            return ob[self._i0]
+        if n == 2:
+            return (ob[self._i0], ob[self._i1])
+        if n == 3:
+            return (ob[self._i0], ob[self._i1], ob[self._i2])
+        if n == 0:
+            return ()
+        items = self._items
+        return tuple([ob[i] for i in items])
 
 class attrgetter:
     def __init__(self, *names):

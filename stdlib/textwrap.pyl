@@ -8,6 +8,7 @@
 __all__ = ['TextWrapper', 'wrap', 'fill', 'dedent', 'indent', 'shorten']
 
 _whitespace = '\t\n\x0b\x0c\r '
+_WS_TRANS = {ord('\t'): 32, ord('\n'): 32, ord('\x0b'): 32, ord('\x0c'): 32, ord('\r'): 32}
 
 
 def _is_ws(ch):
@@ -93,25 +94,26 @@ class TextWrapper:
 
     def _munge_whitespace(self, text):
         if self.expand_tabs:
-            text = _expand_tabs(text, self.tabsize)
+            text = text.expandtabs(self.tabsize)
         if self.replace_whitespace:
-            text = _replace_ws(text)
+            text = text.translate(_WS_TRANS)
         return text
 
     def _split(self, text):
         chunks = []
         i = 0
         n = len(text)
+        ws = _whitespace
         while i < n:
-            if _is_ws(text[i]):
+            if text[i] in ws:
                 j = i + 1
-                while j < n and _is_ws(text[j]):
+                while j < n and text[j] in ws:
                     j = j + 1
                 chunks.append(text[i:j])
                 i = j
             else:
                 j = i + 1
-                while j < n and not _is_ws(text[j]):
+                while j < n and text[j] not in ws:
                     j = j + 1
                 word = text[i:j]
                 if self.break_on_hyphens:

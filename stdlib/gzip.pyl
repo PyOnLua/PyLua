@@ -35,8 +35,11 @@ def _fname_bytes(name):
 
 def _compress_with_mtime(data, compresslevel=_COMPRESS_LEVEL_TRADEOFF, mtime=0,
                          fname=b''):
-    raw = zlib.compress(bytes(data), compresslevel, -15)
-    crc = zlib.crc32(bytes(data)) & 0xFFFFFFFF
+    # data 已由 compress 校验为 bytes-like；只取一次视图，避免重复 bytes() 拷贝。
+    if not isinstance(data, bytes):
+        data = bytes(data)
+    raw = zlib.compress(data, compresslevel, -15)
+    crc = zlib.crc32(data) & 0xFFFFFFFF
     n = len(data) & 0xFFFFFFFF
     if mtime is None:
         mtime = time.time()
@@ -57,9 +60,10 @@ def _compress_with_mtime(data, compresslevel=_COMPRESS_LEVEL_TRADEOFF, mtime=0,
     if fname:
         hdr.extend(fname)
         hdr.append(0)
-    out = bytes(hdr) + raw
-    out += crc.to_bytes(4, 'little') + n.to_bytes(4, 'little')
-    return out
+    hdr.extend(raw)
+    hdr.extend(crc.to_bytes(4, 'little'))
+    hdr.extend(n.to_bytes(4, 'little'))
+    return bytes(hdr)
 
 
 def compress(data, compresslevel=_COMPRESS_LEVEL_TRADEOFF, *, mtime=0):

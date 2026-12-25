@@ -332,6 +332,18 @@ def _norm_params(params):
             out[k] = _norm_value(params[k])
         return out
     if isinstance(params, (list, tuple)):
+        # 常见纯原生参数（无自定义 adapter 时）直接透传，免逐项 Python 重建列表
+        if not (_adapters.get(int) or _adapters.get(str) or _adapters.get(bytes) or _adapters.get(float)):
+            ok = True
+            for v in params:
+                if v is None:
+                    continue
+                t = type(v)
+                if t is not int and t is not str and t is not bytes and t is not float:
+                    ok = False
+                    break
+            if ok:
+                return params
         out = []
         for v in params:
             out.append(_norm_value(v))
@@ -434,7 +446,10 @@ class Cursor(dbapi.CursorBase):
         begin = self.connection._begin_sql()
         dml_only = 1 if self.connection._autocommit == LEGACY_TRANSACTION_CONTROL else 0
         meta = self._cur.execute(sql, _norm_params(params), begin, dml_only)
-        self.description = self._build_description()
+        if meta[1]:
+            self.description = self._build_description()
+        else:
+            self.description = None
         if meta[0]:
             self.rowcount = self._cur.rowcount()
         else:

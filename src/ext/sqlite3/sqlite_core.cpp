@@ -27,6 +27,9 @@
 #include <stdlib.h>
 #include <mutex>
 #include <string.h>
+#include <string>
+#include <unordered_map>
+#include <vector>
 
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
@@ -418,6 +421,9 @@ private:
     sqlite3 *h_ = nullptr;
 };
 
+struct Conn;
+static void conn_stmt_cache_clear(Conn &c);
+
 // 连接状态：由 Connection 插件对象（ConnObj）与各游标以 shared_ptr 共享所有权；最后一个
 // 引用归零时 ~Conn 补关连接（xDestroy 在 free 钩子阶段释放 UDF 持久句柄所有权）。
 struct Conn {
@@ -425,6 +431,10 @@ struct Conn {
     int closed = 0;
     int last_ext = 0;
     int active = 0; // 进行中的原生操作数：期间不得 close/create_function 破坏连接
+    // 预编译语句缓存（2026-12-25 性能轮）：同 SQL 复用 sqlite3_stmt，上限 128 条
+    std::unordered_map<std::string, std::vector<sqlite3_stmt *>> stmt_cache;
+    size_t stmt_cache_n = 0;
+    ~Conn() { conn_stmt_cache_clear(*this); }
 };
 
 // Connection 插件对象（hooks 的 self）：对 Conn 的一个共享引用。
@@ -461,6 +471,7 @@ private:
 struct Cur {
     std::shared_ptr<Conn> conn; // 共享连接：声明在 st 之前 → 析构时先 finalize 语句、再释放连接引用
     SqlStmt st;                 // 当前语句属主
+    std::string cur_sql;        // 当前语句 SQL（归还缓存时的 key）
     int closed = 0;
     int done = 0;
     int is_dml = 0;
@@ -468,6 +479,25 @@ struct Cur {
     int busy = 0;    // 本游标原生操作重入计数（execute/fetch/reset/close 互斥）
     uint64_t st_gen = 0; // st 每次安装/收掉递增：跨脚本回调识别 ABA/替换
 };
+
+static void conn_stmt_cache_clear(Conn &c) {
+    for (auto &kv : c.stmt_cache)
+        for (sqlite3_stmt *st : kv.second)
+            g.finalize(st);
+    c.stmt_cache.clear();
+    c.stmt_cache_n = 0;
+}
+
+static sqlite3_stmt *conn_stmt_cache_take(Conn &c, const std::string &sql) {
+    auto it = c.stmt_cache.find(sql);
+    if (it == c.stmt_cache.end() || it->second.empty())
+        return nullptr;
+    sqlite3_stmt *st = it->second.back();
+    it->second.pop_back();
+    if (c.stmt_cache_n)
+        c.stmt_cache_n--;
+    return st;
+}
 
 // 操作级忙守卫：只保护“会执行脚本或推进原生状态”的窗口；不是线程锁。
 // 同一游标重入直接拒绝，另一游标/连接上的正常操作仍可继续（连接 close 由 active 拦截）。
@@ -497,7 +527,24 @@ static void cur_set_stmt(Cur &cu, sqlite3_stmt *st) {
     cu.st_gen++;
 }
 static void cur_finalize_stmt(Cur &cu) {
-    cu.st.reset();
+    sqlite3_stmt *st = cu.st.release();
+    if (st) {
+        if (cu.conn && !cu.conn->closed && !cu.cur_sql.empty()) {
+            if (g.reset)
+                g.reset(st);
+            if (g.clear_bindings)
+                g.clear_bindings(st);
+            if (cu.conn->stmt_cache_n < 128) {
+                cu.conn->stmt_cache[cu.cur_sql].push_back(st);
+                cu.conn->stmt_cache_n++;
+            } else if (g.finalize) {
+                g.finalize(st);
+            }
+        } else if (g.finalize) {
+            g.finalize(st);
+        }
+    }
+    cu.cur_sql.clear();
     cu.st_gen++;
 }
 // 回调/safepoint 后状态校验：closed、连接、语句身份与代际都必须未变。
@@ -509,6 +556,7 @@ static int cur_state_same(const Cur &cu, sqlite3_stmt *st0, uint64_t gen0) {
 
 static void conn_do_close(Conn &c) {
     c.closed = 1;
+    conn_stmt_cache_clear(c); // 先释放缓存语句，close_v2 才能真正关闭
     c.db.close();
 }
 
@@ -1109,35 +1157,40 @@ static pyl_value cur_execute(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int 
         return PYL_UNDEF;
     }
 
-    // 旧语句 finalize（结果集不再可读；CPython 同）
+    // 旧语句 finalize（归还连接连接级缓存）；结果集不再可读（CPython 同）
     if (cu.st)
         cur_finalize_stmt(cu);
     cu.done = 0;
     cu.is_dml = 0;
     cu.ncols = 0;
 
-    // 新语句由 st 持有至安装到游标（cur_set_stmt）；此前的每个出口都 finalize。
+    std::string sqlkey(sql, sqllen);
     SqlStmt st;
-    sqlite3_stmt *stp = NULL;
-    rc = g.prepare_v2(cu.conn->db.get(), sql, (int)sqllen, &stp, &tail);
-    st.reset(stp);
-    if (rc != SQL_OK) {
-        st.reset(); // 失败的 prepare 可能留下半成品语句：先收掉再报错
-        raise_sqlite(api, vm, cu.conn.get(), rc);
-        return PYL_UNDEF;
+    sqlite3_stmt *stp = conn_stmt_cache_take(*cu.conn, sqlkey);
+    if (!stp) {
+        rc = g.prepare_v2(cu.conn->db.get(), sql, (int)sqllen, &stp, &tail);
+        st.reset(stp);
+        if (rc != SQL_OK) {
+            st.reset(); // 失败的 prepare 可能留下半成品语句：先收掉再报错
+            raise_sqlite(api, vm, cu.conn.get(), rc);
+            return PYL_UNDEF;
+        }
+        if (tail && tail < sql + sqllen && tail_has_sql(tail, (size_t)(sql + sqllen - tail))) {
+            st.reset();
+            raise_prog(api, vm, "You can only execute one statement at a time.");
+            return PYL_UNDEF;
+        }
     }
-    if (tail && tail < sql + sqllen && tail_has_sql(tail, (size_t)(sql + sqllen - tail))) {
+    if (!stp) { // 空 SQL / 纯注释：无操作（description None / rowcount -1）
         st.reset();
-        raise_prog(api, vm, "You can only execute one statement at a time.");
-        return PYL_UNDEF;
-    }
-    if (!st) { // 空 SQL / 纯注释：无操作（description None / rowcount -1）
         pyl_value items[2];
         items[0] = api->new_int(vm, 0);
         items[1] = api->new_int(vm, 0);
         return api->new_tuple(vm, items, 2);
     }
-    cur_set_stmt(cu, st.release());
+    cur_set_stmt(cu, stp);
+    st.release();
+    cu.cur_sql = sqlkey;
     sqlite3_stmt *st0 = cu.st.get();
     uint64_t gen0 = cu.st_gen;
     cu.is_dml = sql_is_dml(sql, sqllen);
@@ -1262,6 +1315,7 @@ static pyl_value cur_executemany(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, 
     if (!st)
         return api->new_int(vm, 0);
     cur_set_stmt(cu, st.release());
+    cu.cur_sql.assign(sql, sqllen);
     cu.is_dml = sql_is_dml(sql, sqllen);
     cu.ncols = g.column_count(cu.st.get());
     if (!cu.is_dml) {

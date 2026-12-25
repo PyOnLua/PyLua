@@ -7,6 +7,7 @@
 # ============================================================================
 import base64 as _b64
 import zlib as _zlib
+import _binascii as _native
 
 __all__ = ['Error', 'Incomplete', 'hexlify', 'b2a_hex', 'unhexlify', 'a2b_hex',
            'a2b_base64', 'b2a_base64', 'a2b_qp', 'b2a_qp', 'a2b_uu', 'b2a_uu',
@@ -40,45 +41,18 @@ def _decode_bytes(data):
 
 
 def hexlify(data, sep=None, bytes_per_sep=1):
-    raw = _as_bytes(data).hex()
+    raw = _as_bytes(data)
     if sep is None:
-        return raw.encode('ascii')
+        return _native.hexlify(raw)
     if isinstance(sep, str):
-        sp = sep
+        sp = sep.encode('ascii')
     elif isinstance(sep, (bytes, bytearray)):
-        if len(sep) != 1:
-            raise ValueError('sep must be length 1.')
-        sp = bytes(sep).decode('ascii')
+        sp = bytes(sep)
     else:
         raise TypeError('sep must be None or a one-byte string')
-    n = bytes_per_sep
-    if n < 0:
-        n = -n
-    if n == 0:
-        raise ValueError('bytes_per_sep cannot be zero')
-    pairs = []
-    i = 0
-    while i < len(raw):
-        pairs.append(raw[i:i + 2])
-        i = i + 2
-    if not pairs:
-        return b''
-    if bytes_per_sep > 0:
-        groups = []
-        i = 0
-        while i < len(pairs):
-            groups.append(''.join(pairs[i:i + n]))
-            i = i + n
-        return sp.join(groups).encode('ascii')
-    first = len(pairs) % n
-    if first == 0:
-        first = n
-    groups = [''.join(pairs[:first])]
-    i = first
-    while i < len(pairs):
-        groups.append(''.join(pairs[i:i + n]))
-        i = i + n
-    return sp.join(groups).encode('ascii')
+    if len(sp) != 1:
+        raise ValueError('sep must be length 1.')
+    return _native.hexlify(raw, sp, bytes_per_sep)
 
 
 b2a_hex = hexlify
@@ -89,9 +63,9 @@ def unhexlify(data):
     if len(s) % 2 != 0:
         raise Error('Odd-length string')
     try:
-        return bytes.fromhex(s.decode('ascii'))
-    except ValueError:
-        raise Error('Non-hexadecimal digit found')
+        return _native.unhexlify(s)
+    except ValueError as e:
+        raise Error(str(e))
 
 
 a2b_hex = unhexlify
@@ -100,9 +74,10 @@ a2b_hex = unhexlify
 def a2b_base64(data, strict_mode=False):
     s = _decode_bytes(data)
     try:
+        from _base64 import b64_decode
         if strict_mode:
-            return _b64.b64decode(s, validate=True)
-        return _b64.b64decode(s, validate=False)
+            return b64_decode(s, None, True)
+        return b64_decode(s, None, False)
     except Error:
         raise
     except ValueError as e:
@@ -143,62 +118,15 @@ def crc_hqx(data, crc):
 
 
 def b2a_qp(data, quotetabs=False, istext=True, header=False):
-    src = _as_bytes(data)
-    out = bytearray()
-    col = 0
-    n = len(src)
-    i = 0
-    while i < n:
-        b = src[i]
-        if b == 0x0a and istext and not header:
-            out.append(b)
-            col = 0
-            i = i + 1
-            continue
-        if b == 0x20 or b == 0x09:
-            at_end = (i + 1 == n) or (istext and not header and src[i + 1] == 0x0a)
-            enc = quotetabs or at_end
-        else:
-            enc = (b == 0x3d or b < 0x21 or b > 0x7e)
-        if enc:
-            piece = ('=%02X' % (b,)).encode('ascii')
-        else:
-            piece = bytes([b])
-        if col + len(piece) > 75:
-            out = out + b'=\n'
-            col = 0
-        out = out + piece
-        col = col + len(piece)
-        i = i + 1
-    return bytes(out)
+    return _native.b2a_qp(_as_bytes(data), bool(quotetabs), bool(istext), bool(header))
 
 
 def a2b_qp(data, header=False):
-    src = _decode_bytes(data)
-    out = bytearray()
-    i = 0
-    n = len(src)
-    while i < n:
-        b = src[i]
-        if b == 0x3d:  # '='
-            if i + 1 < n and src[i + 1] == 0x0a:
-                i = i + 2
-                continue
-            if i + 2 < n:
-                try:
-                    v = int(src[i + 1:i + 3].decode('ascii'), 16)
-                    out.append(v)
-                    i = i + 3
-                    continue
-                except ValueError:
-                    pass
-            raise Error('Incomplete or invalid multibyte sequence')
-        if b == 0x5f and header:
-            out.append(0x20)
-        else:
-            out.append(b)
-        i = i + 1
-    return bytes(out)
+    s = _decode_bytes(data)
+    try:
+        return _native.a2b_qp(s, bool(header))
+    except ValueError as e:
+        raise Error(str(e))
 
 
 def b2a_uu(data, *, backtick=False):

@@ -1,0 +1,22 @@
+isascii True False True
+expandtabs 'a   b\n    c'
+bytes.isascii True False
+bytes.translate b'\x9e\x9d\x9c\x9b'
+bytes.ljust b'ab...'
+bytes.strip b'ab' b'ab'
+hex b'00abff' b'6162:6364:6566'
+unhex b'abc'
+qp b'a b=3Dc\n' b'a=b'
+base64 b'hello'
+html &lt;a href=&quot;x&amp;y&quot;&gt;&#x27;&lt;/a&gt; <AB&
+fnmatch False False
+textwrap ['alpha beta', 'gamma', 'delta']
+gzip b'hello gziphello gzip'
+math 15511210043330985984000000 126410606437752 17310309456440
+email ('A B', 'a@example.com') ('Doe, John', 'john.doe@sub.example.net') ('', 'plain@example.org')
+hmac 2d93cbc1be167bcb1637a4a23cbff01a7878f0c50ee833954ea5221bb1b8c628
+itemgetter (2, 1) 3
+cmpkey [1, 2, 3]
+urllib hello%20world%2Fa%3Fb%3Dc%26d%3De u:p@example.com:8443 héllo wörld
+ipaddress 192.168.1.10 167772161
+OK

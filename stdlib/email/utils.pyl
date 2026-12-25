@@ -327,6 +327,57 @@ def parsedate_to_datetime(data):
         raise ValueError('Invalid date value or format "%s"' % str(data)) from exc
 
 
+def _fast_parseaddr(addr):
+    """常见纯 ASCII 地址快路；返回 (name, addr) 或 None（回落完整解析器）。
+    仅接受结构简单、无注释/组/转义/多地址的输入，保证与严格解析结果一致。"""
+    if not addr or not addr.isascii():
+        return None
+    lt = addr.find('<')
+    if lt >= 0:
+        if addr.find('>') != len(addr) - 1 or addr.find('<', lt + 1) >= 0:
+            return None
+        inner = addr[lt + 1:-1]
+        name = addr[:lt].rstrip()
+        if not inner or not _simple_addr(inner):
+            return None
+        if name:
+            if name[0] == '"':
+                if len(name) < 2 or name[-1] != '"' or '\\' in name:
+                    return None
+                name = name[1:-1]
+            else:
+                for c in name:
+                    if c in '<>@,;:()[]\\.' or c == '"':
+                        return None
+                name = ' '.join(name.split())
+        return (name, inner)
+    # 裸地址
+    s = addr.strip()
+    if not s or not _simple_addr(s):
+        return None
+    return ('', s)
+
+
+def _simple_addr(a):
+    # 简化 dot-atom：单个 @、ASCII 字母数字/._%+- 本地部、字母数字/.- 域名
+    if a.count('@') != 1:
+        return False
+    local, domain = a.split('@')
+    if not local or not domain:
+        return False
+    if local[0] == '.' or local[-1] == '.' or '..' in local:
+        return False
+    if domain[0] == '.' or domain[-1] == '.' or '..' in domain or '.' not in domain:
+        return False
+    for c in local:
+        if ord(c) > 127 or not (c.isalnum() or c in '._%+-'):
+            return False
+    for c in domain:
+        if ord(c) > 127 or not (c.isalnum() or c == '.' or c == '-'):
+            return False
+    return True
+
+
 def parseaddr(addr, *, strict=True):
     """
     Parse addr into its constituent realname and email address parts.
@@ -347,6 +398,10 @@ def parseaddr(addr, *, strict=True):
 
     if not isinstance(addr, str):
         return ('', '')
+
+    fast = _fast_parseaddr(addr)
+    if fast is not None:
+        return fast
 
     addr = _pre_parse_validation([addr])[0]
     addrs = _post_parse_validation(_AddressList(addr).addresslist)

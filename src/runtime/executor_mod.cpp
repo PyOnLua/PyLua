@@ -533,14 +533,22 @@ static Value ex_shutdown(VM &vm, uint32_t ab, int nargs, Handle<Dict>) {
     if (!core)
         return VAL_NONE;
     ex_stop_and_join(*core, wait != 0);
-    if (wait != 0) {
-        {
-            std::lock_guard<std::mutex> lk(ex_reg().mu);
-            ex_reg().cores.erase(exec_id);
-        }
-        if (vm.fiber_exec_rt)
-            ((FiberExecRuntime *)vm.fiber_exec_rt)->cores.erase(exec_id);
+    // 2026-12-25：wait 路径保留 core 到 Python 侧 _collect_completed() 取完结果；
+    // 随后由 shutdown() 调 release(exec_id) 摘除（此前在此直接 erase，导致 shutdown 后
+    // 已完成的 Future.result() 看不到 take_one 结果而报 "executor is closed"）。
+    return VAL_NONE;
+}
+
+static Value ex_release(VM &vm, uint32_t ab, int nargs, Handle<Dict>) {
+    if (nargs < 1)
+        pyl_error(vm, EXC_TYPE, "executor release(exec_id)");
+    uint64_t exec_id = arg_u64(vm, ab, nargs, 0, 0);
+    {
+        std::lock_guard<std::mutex> lk(ex_reg().mu);
+        ex_reg().cores.erase(exec_id);
     }
+    if (vm.fiber_exec_rt)
+        ((FiberExecRuntime *)vm.fiber_exec_rt)->cores.erase(exec_id);
     return VAL_NONE;
 }
 
@@ -641,6 +649,7 @@ void rt_register_fiber_executor(VM &vm) {
     stdlib_mod_fn(vm, m, "take_one", ex_take_one);
     stdlib_mod_fn(vm, m, "wait_result", ex_wait_result);
     stdlib_mod_fn(vm, m, "shutdown", ex_shutdown);
+    stdlib_mod_fn(vm, m, "release", ex_release);
     stdlib_mod_fn(vm, m, "call", ex_call);
     stdlib_mod_fn(vm, m, "mod_classes", ex_mod_classes);
 }

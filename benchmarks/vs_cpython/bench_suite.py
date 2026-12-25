@@ -50,8 +50,12 @@ def measure(fn, target, reps):
     if n > iters * 10:
         n = iters * 10
     budget = int(2.0 / wall_per) if wall_per > 0 else n     # 单轮墙钟不超过约 2 秒
+    if budget < 1:
+        budget = 1  # 单次 fn() 已超 2 秒时仍至少保留 1 次，避免 n=0 后 best/n 除零
     if n > budget:
         n = budget
+    if n < 1:
+        n = 1
     best = None
     times = []
     for _ in range(reps):

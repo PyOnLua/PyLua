@@ -44,10 +44,33 @@ class _CmpKey:
     def __ge__(self, other):
         return self._cmp(self.obj, other.obj) >= 0
 
-def cmp_to_key(cmp):
+def cmp_to_key(mycmp):
     """sorted(key=cmp_to_key(cmp))：旧式 cmp(a,b)→-1/0/1 转键对象。
-    （键对象经实例字段持 cmp——类体方法不闭包捕获外层局部名，存量作用域行为）"""
-    return lambda ob: _CmpKey(ob, cmp)
+    比较函数闭包捕获 mycmp（免每次读 self._cmp 再建绑定方法）。"""
+    def _lt(self, other):
+        return mycmp(self.obj, other.obj) < 0
+    def _le(self, other):
+        return mycmp(self.obj, other.obj) <= 0
+    def _eq(self, other):
+        return mycmp(self.obj, other.obj) == 0
+    def _ne(self, other):
+        return mycmp(self.obj, other.obj) != 0
+    def _gt(self, other):
+        return mycmp(self.obj, other.obj) > 0
+    def _ge(self, other):
+        return mycmp(self.obj, other.obj) >= 0
+    class _CmpKey:
+        __slots__ = ('obj',)
+        def __init__(self, obj):
+            self.obj = obj
+        __lt__ = _lt
+        __le__ = _le
+        __eq__ = _eq
+        __ne__ = _ne
+        __gt__ = _gt
+        __ge__ = _ge
+        __hash__ = None
+    return _CmpKey
 
 def wraps(wrapped, assigned=('__module__', '__name__', '__qualname__', '__doc__',
                              '__annotations__', '__type_params__'),

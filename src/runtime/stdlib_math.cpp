@@ -162,16 +162,36 @@ static Value mm_factorial(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
         pyl_error(vm, EXC_TYPE, "factorial expects int");
     if (v < 0)
         pyl_error(vm, EXC_VALUE, "factorial() not defined for negative values");
-    if (v > 20) { // 超 i64 界走 bigint 累乘；周期性安全点回收中间大整数（旧版全链常驻 → O(v² log v) 峰值）
-        Value b = v_ptrv(bi_from_i64(vm, 1));
-        Root<Value> pb(RootLocalTag{}, vm, b); // 累乘器跨周期性 pyl_gc_poll 自动更新
+    if (v > 20) {
+        // 2026-12-25：顺序小整数先按 uint64 打包成若干因子，再用 BigInt 相乘——
+        // 50! 从 49 次 BigInt 分配/乘法降到约 3 次；与 CPython 分治乘积同向。
+        std::vector<uint64_t> factors;
+        factors.reserve(64);
+        uint64_t cur = 1;
         for (int64_t i = 2; i <= v; i++) {
-            Value nb = big_arith(vm, OP_MUL, bi_of_value(vm, b), bi_from_i64(vm, i));
-            b = nb;
-            if ((i & 127) == 0)
+            uint64_t ui = (uint64_t)i;
+            if (cur <= UINT64_MAX / ui) {
+                cur *= ui;
+            } else {
+                factors.push_back(cur);
+                cur = ui;
+            }
+        }
+        factors.push_back(cur);
+        int nf = (int)factors.size();
+        if (nf == 1)
+            return int_u64_val(vm, factors[0]);
+        RootScope scope(vm);
+        RootScope::Slot sacc = scope.slot(int_u64_val(vm, factors[0]));
+        for (int k = 1; k < nf; k++) {
+            Value fv = int_u64_val(vm, factors[k]);
+            RootScope::Slot sf = scope.slot(fv);
+            Value prod = big_arith(vm, OP_MUL, bi_of_value(vm, scope.get(sacc)), bi_of_value(vm, scope.get(sf)));
+            scope.set(sacc, prod);
+            if ((k & 7) == 0)
                 pyl_gc_poll(vm);
         }
-        return b;
+        return scope.get(sacc);
     }
     int64_t r = 1;
     for (int64_t i = 2; i <= v; i++)
@@ -549,17 +569,27 @@ static Value mm_comb(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
         return pyl_int(vm, 0);
     if (k > n - k)
         k = n - k;
-    unsigned __int128 r = 1;
+    uint64_t r64 = 1;
+    __uint128_t r128 = 1;
+    bool small = true;
     for (int64_t i = 1; i <= k; i++) {
         uint64_t num = (uint64_t)(n - k + i);
-        // 乘后再除：中间 r*num 可超 INT64_MAX 而最终结果不超（math.comb(66,33)；L18）
-        if (r > (~(unsigned __int128)0) / num)
+        if (small) {
+            if (r64 <= UINT64_MAX / num) {
+                // 常见 n=50 等：乘积与商均落在 u64，纯 64 位乘除（避免每步 128 位除法）
+                r64 = (r64 * num) / (uint64_t)i;
+                continue;
+            }
+            r128 = r64;
+            small = false;
+        }
+        if (r128 > (~(__uint128_t)0) / num)
             pyl_error(vm, EXC_OVERFLOW, "math.comb: result too large");
-        r = r * num / (uint64_t)i;
-        if (r > (unsigned __int128)0xFFFFFFFFFFFFFFFFull)
+        r128 = r128 * num / (uint64_t)i;
+        if (r128 > (__uint128_t)0xFFFFFFFFFFFFFFFFull)
             pyl_error(vm, EXC_OVERFLOW, "math.comb: result too large");
     }
-    return int_u64_val(vm, (uint64_t)r);
+    return small ? int_u64_val(vm, r64) : int_u64_val(vm, (uint64_t)r128);
 }
 static Value mm_perm(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
     NA2();

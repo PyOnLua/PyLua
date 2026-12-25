@@ -828,6 +828,7 @@ void vm_destroy(VM *vm) {
 }
 
 void rt_register_import(VM &vm);       // import.cpp
+void rt_register_binascii(VM &vm);     // binascii_mod.cpp：_binascii 模块
 void rt_run_script_modules(VM &vm);    // prelude.cpp：collections/itertools/functools
 void rt_register_fiber(VM &vm);        // fiber_mod.cpp：fiber 模块
 void rt_register_blocking(VM &vm);     // blocking_mod.cpp：_blocking Worker 模块
@@ -861,6 +862,7 @@ bool rt_lazy_register_native_module(VM &vm, Str *name) {
         {"_struct", rt_register_perf_kernels},        {"_itertools", rt_register_itertools_kernels},
         {"_datetime", rt_register_datetime_kernel},   {"_re", rt_register_re},
         {"zlib", rt_register_zlib},                   {"_decimal", rt_register_decimal_core},
+        {"_binascii", rt_register_binascii},
         {"_cachestore", rt_register_cachestore_core}, {"array", rt_register_array_core},
         {"fiber", rt_register_fiber},                 {"_blocking", rt_register_blocking},
         {"_fiber_executor", rt_register_fiber_executor},
