@@ -117,9 +117,9 @@ typedef struct MysqlApi {
     madb_bool(MADB_CALL *get_info)(madb_mysql *, int value, void *arg);
     int(MADB_CALL *get_option)(madb_mysql *, int option, void *arg);
     madb_socket(MADB_CALL *get_socket)(madb_mysql *);
-    void (*debug)(const char *);
-    int (*server_init)(int argc, char **argv, char **groups);
-    void (*server_end)(void);
+    void(MADB_CALL *debug)(const char *);
+    int(MADB_CALL *server_init)(int argc, char **argv, char **groups);
+    void(MADB_CALL *server_end)(void);
 
     // ---- 可缺省 ----
     madb_bool(MADB_CALL *reconnect)(madb_mysql *); // mariadb_reconnect

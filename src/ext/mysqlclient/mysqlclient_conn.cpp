@@ -48,13 +48,23 @@ static unsigned long conn_info_ulong(MclConn *c, int what) {
 
 // ---- 生命周期 / 查询 ----
 
+struct MclActiveGuard {
+    MclConn *c;
+    explicit MclActiveGuard(MclConn *c_) : c(c_) { c->active++; }
+    ~MclActiveGuard() { c->active--; }
+};
+
 MCL_METHOD(conn_close) {
+    MCL_TRY
     MclConn *c = (MclConn *)user;
     (void)ab;
     (void)nargs;
     (void)kw;
+    if (c->active || c->in_fetch)
+        mcl_raise_builtin(api, vm, "ProgrammingError", "Cannot close connection while operation is in progress");
     mcl_conn_close(c);
     return PYL_NONE;
+    MCL_CATCH
 }
 
 MCL_METHOD(conn_query) {
@@ -377,11 +387,13 @@ MCL_METHOD(conn_ping) {
     (void)ab;
     (void)kw;
     mcl_require_open(api, vm, c);
+    MclActiveGuard ag(c);
     if (nargs >= 1 && api->arg(vm, 0) != PYL_UNDEF) {
         int terr = 0;
         int recon = api->truth(vm, api->arg(vm, 0), &terr) ? 1 : 0;
         if (terr)
             return PYL_UNDEF;
+        mcl_require_open(api, vm, c);
         if (recon != c->reconnect) {
             madb_bool b = (madb_bool)recon;
             g_mcl.optionsv(c->db.get(), MADB_OPT_RECONNECT, &b);

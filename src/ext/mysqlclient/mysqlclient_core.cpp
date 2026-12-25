@@ -199,7 +199,7 @@ int mcl_api_init(void) {
         DWORD n = GetModuleFileNameW(g_lib, w, 1024);
         if (n > 0 && n < 1024) {
             wchar_t *slash = wcsrchr(w, L'\\');
-            if (slash) {
+            if (slash && (slash - w) <= 1016) {
                 DWORD attr;
                 lstrcpyW(slash + 1, L"plugin");
                 attr = GetFileAttributesW(w);
@@ -743,11 +743,19 @@ static pyl_value f_connect(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int na
                 break;
             }
             if (o->kind == CO_UINT) {
+                if (v < 0 || (uint64_t)v > UINT_MAX) {
+                    snprintf(ebuf, sizeof ebuf, "connect(): '%s' out of range", nbuf);
+                    break;
+                }
                 unsigned int u = (unsigned int)v;
                 g_mcl.optionsv(mysql.get(), o->opt, &u);
             } else if (o->kind == CO_SIZE) {
-                size_t sz = (size_t)v;
-                g_mcl.optionsv(mysql.get(), o->opt, &sz);
+                if (v < 0 || (uint64_t)v > ULONG_MAX) {
+                    snprintf(ebuf, sizeof ebuf, "connect(): '%s' out of range", nbuf);
+                    break;
+                }
+                unsigned long ul = (unsigned long)v;
+                g_mcl.optionsv(mysql.get(), o->opt, &ul);
             } else {
                 madb_bool b = v ? 1 : 0;
                 g_mcl.optionsv(mysql.get(), o->opt, &b);
