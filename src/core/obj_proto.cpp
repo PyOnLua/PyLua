@@ -3630,6 +3630,10 @@ static bool iter_builtin_next(VM &vm, Iter *it, Value *out) {
         mv_check_live(vm, m);
         if (it->pos >= (int64_t)m->len)
             return false;
+        if (m->ndim == 1 && (m->contig & 1) && m->fmt == 'B' && m->itemsize == 1) {
+            *out = v_int48(m->data[it->pos++]);
+            return true;
+        }
         *out = mv_unpack_one(vm, mv_elem1(m, it->pos), m->fmt, m->itemsize);
         it->pos++;
         return true;

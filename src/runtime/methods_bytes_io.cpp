@@ -1513,8 +1513,13 @@ static Value m_bl_split(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
     const uint8_t *spd = v_bl_data(sep);
     uint32_t i = 0;
     int64_t cuts = 0;
-    if (spl == 1) { // 单字节分隔符：直接 find_char（长余量走 memchr），免每段一次 fastsearch 分派
+    if (spl == 1) { // 单字节分隔符：先数段预留结果容量，再 find_char（memchr）切分
         char ch = (char)spd[0];
+        uint32_t nparts = (uint32_t)strfind::count_char_no_maxcount((const char *)sd, sl, ch) + 1;
+        if (maxsplit >= 0 && (uint64_t)maxsplit + 1 < nparts)
+            nparts = (uint32_t)maxsplit + 1;
+        if (nparts)
+            list_reserve(vm, out, nparts);
         while (true) {
             if (maxsplit >= 0 && cuts >= maxsplit) {
                 list_push(vm, out, mkpart(sd + i, sl - i));
@@ -1556,24 +1561,39 @@ static inline bool hex_isspace(uint8_t c) {
     return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\v' || c == '\f';
 }
 // 预分配缓冲直写：out 容量须 >= n/2（奇数/空白输入的产出不会超过 n/2），返回实际字节数。
+static const struct HexValTable {
+    int8_t v[256];
+    HexValTable() {
+        for (int i = 0; i < 256; i++)
+            v[i] = -1;
+        for (int i = '0'; i <= '9'; i++)
+            v[i] = (int8_t)(i - '0');
+        for (int i = 'a'; i <= 'f'; i++)
+            v[i] = (int8_t)(i - 'a' + 10);
+        for (int i = 'A'; i <= 'F'; i++)
+            v[i] = (int8_t)(i - 'A' + 10);
+        const char *sp = " \t\n\r\v\f";
+        for (const char *q = sp; *q; q++)
+            v[(uint8_t)*q] = -2; // 空白：仅在半字节前跳过
+    }
+} hex_tab;
 static uint32_t parse_hex_into(VM &vm, const uint8_t *p, uint32_t n, uint8_t *out) {
     uint32_t i = 0, w = 0;
     while (i < n) {
-        while (i < n && hex_isspace(p[i]))
+        int top = hex_tab.v[p[i]];
+        if (top == -2) {
             i++;
-        if (i >= n)
-            break;
-        int top = pyl_hexval((char)p[i]);
+            continue;
+        }
         if (top < 0)
             pyl_error(vm, EXC_VALUE, "non-hexadecimal number found in fromhex() arg at position %u", i);
-        i++;
-        if (i >= n)
+        if (i + 1 >= n)
             pyl_error(vm, EXC_VALUE, "fromhex() arg must contain an even number of hexadecimal digits");
-        int bot = pyl_hexval((char)p[i]);
-        if (bot < 0)
-            pyl_error(vm, EXC_VALUE, "non-hexadecimal number found in fromhex() arg at position %u", i);
-        i++;
+        int bot = hex_tab.v[p[i + 1]];
+        if (bot < 0) // 半字节间空白/非法：位置报 i+1（与原逐字符口径一致）
+            pyl_error(vm, EXC_VALUE, "non-hexadecimal number found in fromhex() arg at position %u", i + 1);
         out[w++] = (uint8_t)((top << 4) | bot);
+        i += 2;
     }
     return w;
 }
