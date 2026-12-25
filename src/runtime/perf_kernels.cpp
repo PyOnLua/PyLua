@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <cstring>
 #include <limits>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -590,8 +591,8 @@ static bool st_valid_code(char c, bool native, uint32_t *sz) {
     *sz = s;
     return true;
 }
-static uint32_t st_align(uint32_t off, uint32_t a) {
-    uint32_t r = off % a;
+static uint64_t st_align(uint64_t off, uint32_t a) {
+    uint64_t r = off % a;
     return r ? off + (a - r) : off;
 }
 static void st_parse(VM &vm, Value fmtv, StFmt *out) {
@@ -617,17 +618,22 @@ static void st_parse(VM &vm, Value fmtv, StFmt *out) {
                 out->big = (m == '>' || m == '!');
         }
     }
-    uint32_t off = 0;
+    constexpr uint64_t kMaxStructSize = 0x3FFFFFFFull;
+    constexpr uint64_t kMaxStructItems = 1ull << 20;
+    uint64_t off = 0;
     while (i < flen) {
         char ch = f[i];
         if (ch == ' ' || ch == '\t') {
             i++;
             continue;
         }
-        uint32_t count = 0;
+        uint64_t count = 0;
         bool seen = false;
         while (i < flen && f[i] >= '0' && f[i] <= '9') {
-            count = count * 10u + (uint32_t)(f[i] - '0');
+            uint64_t digit = (uint64_t)(f[i] - '0');
+            if (count > (kMaxStructSize - digit) / 10ull)
+                pyl_error(vm, EXC_VALUE, "struct format size overflow");
+            count = count * 10ull + digit;
             i++;
             seen = true;
         }
@@ -638,25 +644,30 @@ static void st_parse(VM &vm, Value fmtv, StFmt *out) {
         if (!st_valid_code(code, out->native, &unit))
             pyl_error(vm, EXC_VALUE, "bad struct format");
         if (code == 's' || code == 'p' || code == 'x') {
-            uint32_t width = seen ? count : 1;
-            if (out->native)
-                off = st_align(off, 1);
-            out->items.push_back(StItem{code, width, off, true});
+            uint64_t width = seen ? count : 1;
+            if (width > kMaxStructSize || off > kMaxStructSize - width)
+                pyl_error(vm, EXC_VALUE, "struct format size overflow");
+            if (out->items.size() >= kMaxStructItems)
+                pyl_error(vm, EXC_VALUE, "struct format too many items");
+            out->items.push_back(StItem{code, (uint32_t)width, (uint32_t)off, true});
             off += width;
             if (code != 'x')
                 out->nvalues++;
         } else {
-            uint32_t rep = seen ? count : 1;
-            for (uint32_t k = 0; k < rep; k++) {
-                if (out->native)
-                    off = st_align(off, unit);
-                out->items.push_back(StItem{code, unit, off, false});
-                off += unit;
+            uint64_t rep = seen ? count : 1;
+            if (rep > kMaxStructItems || out->items.size() + rep > kMaxStructItems)
+                pyl_error(vm, EXC_VALUE, "struct format too many items");
+            for (uint64_t k = 0; k < rep; k++) {
+                uint64_t aligned = out->native ? st_align(off, unit) : off;
+                if (aligned > kMaxStructSize || unit > kMaxStructSize - aligned)
+                    pyl_error(vm, EXC_VALUE, "struct format size overflow");
+                out->items.push_back(StItem{code, unit, (uint32_t)aligned, false});
+                off = aligned + unit;
                 out->nvalues++;
             }
         }
     }
-    out->size = off;
+    out->size = (uint32_t)off;
 }
 static void st_write_uint(uint8_t *dst, uint64_t v, uint32_t size, bool big) {
     for (uint32_t k = 0; k < size; k++) {
@@ -822,10 +833,10 @@ struct StFmtCacheEntry {
     uint64_t hash = 0;
     uint32_t len = 0;
     std::string fmt;
-    StFmt val;
+    std::shared_ptr<const StFmt> val;
 };
 static thread_local StFmtCacheEntry g_st_cache[ST_FMT_CACHE_N];
-static const StFmt *st_parse_cached(VM &vm, Value fmtv) {
+static std::shared_ptr<const StFmt> st_parse_cached(VM &vm, Value fmtv) {
     if (!(v_is_ptr(fmtv) && v_ptr(fmtv)->tt == T_STR))
         pyl_error(vm, EXC_TYPE, "struct format must be a string");
     Str *fs = (Str *)v_ptr(fmtv);
@@ -835,26 +846,30 @@ static const StFmt *st_parse_cached(VM &vm, Value fmtv) {
         h *= 1099511628211ull;
     }
     StFmtCacheEntry &e = g_st_cache[h & (ST_FMT_CACHE_N - 1)];
-    if (e.valid && e.hash == h && e.len == fs->len && (fs->len == 0 || memcmp(e.fmt.data(), fs->data, fs->len) == 0))
-        return &e.val;
+    if (e.valid && e.val && e.hash == h && e.len == fs->len && (fs->len == 0 || memcmp(e.fmt.data(), fs->data, fs->len) == 0))
+        return e.val;
     e.valid = false;
     e.hash = h;
     e.len = fs->len;
     e.fmt.assign(fs->data, fs->len);
-    st_parse(vm, fmtv, &e.val);
+    auto parsed = std::make_shared<StFmt>();
+    st_parse(vm, fmtv, parsed.get());
+    e.val = std::move(parsed);
     e.valid = true;
-    return &e.val;
+    return e.val;
 }
 static Value n_st_calcsize(VM &vm, uint32_t ab, int nargs, Handle<Dict>) {
     if (nargs < 1)
         pyl_error(vm, EXC_TYPE, "calcsize() missing argument");
-    const StFmt &fm = *st_parse_cached(vm, PARG(0));
+    std::shared_ptr<const StFmt> fm_ptr = st_parse_cached(vm, PARG(0));
+    const StFmt &fm = *fm_ptr;
     return pyl_int(vm, (int64_t)fm.size);
 }
 static Value n_st_pack(VM &vm, uint32_t ab, int nargs, Handle<Dict>) {
     if (nargs < 1)
         pyl_error(vm, EXC_TYPE, "pack() missing format");
-    const StFmt &fm = *st_parse_cached(vm, PARG(0));
+    std::shared_ptr<const StFmt> fm_ptr = st_parse_cached(vm, PARG(0));
+    const StFmt &fm = *fm_ptr;
     uint32_t got = (uint32_t)(nargs - 1);
     if (got != fm.nvalues)
         pyl_error(vm, EXC_VALUE, "pack expected %u items for packing (got %u)", fm.nvalues, got);
@@ -926,7 +941,8 @@ static Value n_st_pack(VM &vm, uint32_t ab, int nargs, Handle<Dict>) {
 static Value st_unpack_common(VM &vm, uint32_t ab, int nargs, bool from, bool exact) {
     if (nargs < 2)
         pyl_error(vm, EXC_TYPE, "unpack() missing argument");
-    const StFmt &fm = *st_parse_cached(vm, PARG(0));
+    std::shared_ptr<const StFmt> fm_ptr = st_parse_cached(vm, PARG(0));
+    const StFmt &fm = *fm_ptr;
     Root<Value> pb(vm, PARG(1));
     Value bv = pb.get();
     if (!(v_is_ptr(bv) && (v_ptr(bv)->tt == T_BYTES || v_ptr(bv)->tt == T_BYTEARRAY)))
