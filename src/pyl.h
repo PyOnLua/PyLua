@@ -388,6 +388,38 @@ inline constexpr uint32_t kListInlineMax = 1024; // 内联时对象总大小上�
 inline uint32_t list_inline_cap(const List *l) {
     return (uint32_t)((l->h.size - offsetof(List, inline_items)) / sizeof(Value));
 }
+enum ListStrat : uint8_t {
+    LIST_STRAT_GENERIC = 0, // 默认（0 初始化）：总是参与 GC 扫描，无同质假设
+    LIST_STRAT_INT48 = 1,   // items[0..size-1] 全为 int48
+    LIST_STRAT_DOUBLE = 2,  // items[0..size-1] 全为 double
+    LIST_STRAT_EMPTY = 3,   // 空列表；首次写入时晋升为 INT48 / DOUBLE / GENERIC
+};
+inline ListStrat list_strat(const List *l) {
+    return (ListStrat)((l->h.flags & mm::OBJ_FLAG_LIST_STRAT_MASK) >> mm::OBJ_FLAG_LIST_STRAT_SHIFT);
+}
+inline void list_set_strat(List *l, ListStrat s) {
+    l->h.flags = (uint8_t)((l->h.flags & ~mm::OBJ_FLAG_LIST_STRAT_MASK) | ((uint8_t)s << mm::OBJ_FLAG_LIST_STRAT_SHIFT));
+}
+inline void list_observe_val(List *l, Value v) {
+    ListStrat s = list_strat(l);
+    if (PYL_MM_LIKELY(s == LIST_STRAT_INT48)) {
+        if (PYL_MM_UNLIKELY(!v_is_int(v)))
+            list_set_strat(l, LIST_STRAT_GENERIC);
+        return;
+    }
+    if (s == LIST_STRAT_DOUBLE) {
+        if (PYL_MM_UNLIKELY(!v_is_double(v)))
+            list_set_strat(l, LIST_STRAT_GENERIC);
+        return;
+    }
+    if (s == LIST_STRAT_EMPTY) {
+        if (l->size == 0) {
+            list_set_strat(l, v_is_int(v) ? LIST_STRAT_INT48 : (v_is_double(v) ? LIST_STRAT_DOUBLE : LIST_STRAT_GENERIC));
+        } else {
+            list_set_strat(l, LIST_STRAT_GENERIC);
+        }
+    }
+}
 struct Entry {
     Value k;
     Value v;
@@ -2262,6 +2294,7 @@ void list_push_slow(VM &vm, List *l, Value v);
 // 热路径：容量未满时直接写入并走内联屏障；扩容/溢出/报错回落冷路径。
 inline void list_push(VM &vm, List *l, Value v) {
     if (PYL_MM_LIKELY(l->size < l->cap)) {
+        list_observe_val(l, v);
         l->items[l->size++] = v;
         gc_barrier_chunk(vm, (GCObject *)l, (l->size - 1u) >> 6, v);
         return;

@@ -9615,6 +9615,59 @@ static void test_jit_ir_virtual_tuple() {
   CHECK(fn.stats.elided_allocs >= 1);
 }
 
+static void test_jit_phase3a_list_strategy() {
+  using namespace pyl;
+  using namespace pyl::jit;
+  VM* vm = vm_create();
+  CHECK(vm != nullptr);
+  // 1. 验证 List 策略状态机：EMPTY -> INT48 -> GENERIC / EMPTY -> DOUBLE -> GENERIC
+  List* li = pyl_new_list(*vm);
+  CHECK(list_strat(li) == LIST_STRAT_EMPTY);
+  list_push(*vm, li, pyl_int(*vm, 42));
+  CHECK(list_strat(li) == LIST_STRAT_INT48);
+  list_push(*vm, li, pyl_int(*vm, 7));
+  CHECK(list_strat(li) == LIST_STRAT_INT48);
+  list_push(*vm, li, v_dblv(3.5));
+  CHECK(list_strat(li) == LIST_STRAT_GENERIC);
+
+  List* ld = pyl_new_list(*vm);
+  list_push(*vm, ld, v_dblv(1.25));
+  CHECK(list_strat(ld) == LIST_STRAT_DOUBLE);
+  list_push(*vm, ld, pyl_int(*vm, 1));
+  CHECK(list_strat(ld) == LIST_STRAT_GENERIC);
+  vm_destroy(vm);
+
+  // 2. 验证 JIT 优化器对 IR_GUARD_LIST_STRAT 的提升与 IR_UNBOX_INT 拆箱检查消除
+  IRFunc fn;
+  fn.entry_pc = 10;
+  fn.backedge_pc = 25;
+  fn.exit_pc = 26;
+  IRRef s_list = fn.emit(IR_SLOAD_VAL, IRT_VAL, IR_NONE, IR_NONE, 1, 0, 0);
+  IRRef s_i = fn.emit(IR_SLOAD_INT, IRT_INT, IR_NONE, IR_NONE, 2, 0, 0);
+  IRRef s_acc = fn.emit(IR_SLOAD_INT, IRT_INT, IR_NONE, IR_NONE, 3, 0, 0);
+  IRRef s_n = fn.emit(IR_SLOAD_INT, IRT_INT, IR_NONE, IR_NONE, 4, 0, 0);
+  fn.loop_pos = (uint32_t)fn.insns.size();
+  fn.emit(IR_LOOP, IRT_NONE);
+  IRRef pi = fn.emit(IR_PHI, IRT_INT, s_i, s_i, 2);
+  IRRef pacc = fn.emit(IR_PHI, IRT_INT, s_acc, s_acc, 3);
+  IRRef ptr = fn.emit(IR_GUARD_PTR_TT, IRT_PTR, s_list, IR_NONE, T_LIST, 0, 0);
+  fn.emit(IR_GUARD_LIST_STRAT, IRT_NONE, ptr, IR_NONE, (uint32_t)LIST_STRAT_INT48, 0, 0);
+  IRRef len = fn.emit(IR_LIST_LEN, IRT_INT, ptr);
+  IRRef items = fn.emit(IR_LIST_ITEMS, IRT_PTR, ptr);
+  IRRef nidx = fn.emit(IR_GUARD_RANGE, IRT_INT, pi, len, 0, 0, 0);
+  IRRef loaded = fn.emit(IR_ARRAY_LOAD, IRT_VAL, items, nidx);
+  IRRef elem = fn.emit(IR_UNBOX_INT, IRT_INT, loaded, IR_NONE, 0, 0, 0);
+  IRRef nacc = fn.emit(IR_IADD, IRT_INT, pacc, elem);
+  IRRef one = fn.emit(IR_KINT, IRT_INT, IR_NONE, IR_NONE, 0, 1);
+  IRRef ni = fn.emit(IR_IADD, IRT_INT, pi, one);
+  fn.emit(IR_GUARD_ICMP, IRT_NONE, ni, s_n, IC_LT, 0, 0);
+  fn.insns[pi].op2 = ni;
+  fn.insns[pacc].op2 = nacc;
+  jit_ir_optimize(fn);
+  CHECK(fn.stats.peeled_guards >= 1);
+  CHECK(fn.stats.elided_unbox >= 1);
+}
+
 int main(int argc, char** argv) {
   setvbuf(stdout, nullptr, _IONBF, 0);
   setvbuf(stderr, nullptr, _IONBF, 0);  // 2026-11-25：重定向到文件时 fprintf(stderr) 有缓冲，崩溃前的用例名会丢
@@ -9807,6 +9860,7 @@ int main(int argc, char** argv) {
     {"simd_backends", test_simd_backends},
     {"jit_ir_opt_passes", test_jit_ir_opt_passes},
     {"jit_ir_virtual_tuple", test_jit_ir_virtual_tuple},
+    {"jit_phase3a_list_strategy", test_jit_phase3a_list_strategy},
   };
   int ran_tests = 0;
   for (const Entry& e : T) {

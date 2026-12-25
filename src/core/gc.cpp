@@ -309,6 +309,19 @@ int gc_registry_missing(char *buf, int cap) {
 static void gc_trav_none(mm::Heap &, GCObject *, mm::SlotVisitor &) {}
 static void gc_trav_list(mm::Heap &heap, GCObject *o, mm::SlotVisitor &v) {
     List *l = (List *)o;
+    ListStrat st = list_strat(l);
+    if (st == LIST_STRAT_INT48 || st == LIST_STRAT_DOUBLE) {
+#ifdef PYLUA_APICHECK
+        for (uint32_t i = 0; i < l->size; i++) {
+            if ((st == LIST_STRAT_INT48 && !v_is_int(l->items[i])) ||
+                (st == LIST_STRAT_DOUBLE && !v_is_double(l->items[i]))) {
+                fprintf(stderr, "pylua: fatal: list strategy invariant violated\n");
+                abort();
+            }
+        }
+#endif
+        return;
+    }
     v.visit_values(l->items, l->size);
 }
 static void gc_trav_dict(mm::Heap &heap, GCObject *o, mm::SlotVisitor &v) {

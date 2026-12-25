@@ -1,0 +1,49 @@
+# Phase 3A: List homogeneous strategy (INT48 / DOUBLE / GENERIC) + GC + JIT unbox elision
+import gc
+
+def sum_ints(xs):
+    s = 0
+    n = len(xs)
+    i = 0
+    while i < n:
+        s += xs[i]
+        i += 1
+    return s
+
+def sum_floats(xs):
+    s = 0.0
+    n = len(xs)
+    i = 0
+    while i < n:
+        s += xs[i]
+        i += 1
+    return s
+
+def sum_mixed_after_mutate(xs):
+    s = 0
+    n = len(xs)
+    i = 0
+    while i < n:
+        v = xs[i]
+        if i == 5:
+            xs[0] = "hello"
+        if isinstance(v, int):
+            s += v
+        i += 1
+    return s
+
+ints = [i * 2 + 1 for i in range(500)]
+floats = [float(i) * 0.5 for i in range(500)]
+
+# Warmup & verify homogeneous INT48 and DOUBLE paths
+r1 = sum_ints(ints)
+r2 = sum_floats(floats)
+print(r1, r2)
+
+# Verify GC skips scalar list elements safely without corrupting anything
+gc.collect()
+print(sum_ints(ints), sum_floats(floats))
+
+# Verify mid-loop mutation demotes strategy cleanly without stale unbox assumptions
+m = [i for i in range(200)]
+print(sum_mixed_after_mutate(m), m[0])

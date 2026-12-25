@@ -75,8 +75,9 @@ enum IROp : uint16_t {
     IR_GUARD_PTR_TT, // op1 (IRT_VAL), aux = expected TT -> IRT_PTR
     IR_GUARD_SHAPE,  // op1 (Instance* IRT_PTR), imm64 = (uint64_t)(uintptr_t)Shape*, aux = min_slot_cap -> IRT_INT(1)
     IR_GUARD_RANGE,  // op1 = idx (IRT_INT), op2 = len (IRT_INT), aux bit0=nonneg_proven -> normalized IRT_INT
-    IR_GUARD_NZ,     // op1 (IRT_INT or IRT_DBL)
-    IR_GUARD_VAL_EQ, // op1 (IRT_VAL), imm64 = expected Value
+    IR_GUARD_NZ,         // op1 (IRT_INT or IRT_DBL)
+    IR_GUARD_VAL_EQ,     // op1 (IRT_VAL), imm64 = expected Value
+    IR_GUARD_LIST_STRAT, // op1 = List* (IRT_PTR), aux = expected ListStrat
     // 容器 / 实例槽 / 全局访问
     IR_LIST_LEN,    // op1 = List* -> IRT_INT
     IR_LIST_ITEMS,  // op1 = List* -> IRT_PTR (Value*)
@@ -101,10 +102,17 @@ enum IROp : uint16_t {
     IR_POLL, // aux = entry_pc, snap_id = header snapshot
 };
 
+enum IRFlags : uint8_t {
+    IRF_DEAD = 1u << 0,
+    IRF_NONNEG_PROVEN = 1u << 1,
+    IRF_BRIDGE_GUARD = 1u << 2,
+    IRF_NO_CHECK = 1u << 3, // IR_UNBOX_INT / IR_UNBOX_DBL 已由容器同质策略证明，省略 tag 检查
+};
+
 struct IRInst {
     IROp op = IR_NOP;
     IRType type = IRT_NONE;
-    uint8_t flags = 0; // bit0 = dead, bit1 = nonneg_proven (IR_GUARD_RANGE)
+    uint8_t flags = 0; // bit0=dead, bit1=nonneg_proven, bit2=bridge_guard, bit3=no_check
     uint32_t aux = 0;
     IRRef op1 = IR_NONE;
     IRRef op2 = IR_NONE;
@@ -132,6 +140,7 @@ struct IROptStats {
     uint32_t peeled_guards = 0;
     uint32_t elided_fits48 = 0;
     uint32_t elided_bounds = 0;
+    uint32_t elided_unbox = 0;
     uint32_t elided_allocs = 0;
     uint32_t dead_ops = 0;
 };

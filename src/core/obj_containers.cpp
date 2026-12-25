@@ -36,15 +36,25 @@ void list_grow(VM &vm, List *l, uint32_t nc) {
     l->cap = nc;
     gc_payload_add(vm, (size_t)nc * sizeof(Value) - old_b);
 }
-List *pyl_new_list_tmp(VM &vm) { return list_init((List *)gc_alloc_tmp(vm, T_LIST, sizeof(List))); }
+List *pyl_new_list_tmp(VM &vm) {
+    List *l = list_init((List *)gc_alloc_tmp(vm, T_LIST, sizeof(List)));
+    list_set_strat(l, LIST_STRAT_EMPTY);
+    return l;
+}
 // 已知元素数：总大小 ≤ kListInlineMax 时整个列表放进对象（单次分配，容量 ≥ n）；超过则
 // 默认对象 + 外置块。与 pyl_new_list 一样返回未根对象，调用方立即写回扫描区/Root。
 List *pyl_new_list_n(VM &vm, uint32_t n) {
-    if (n <= kListInlineMin)
+    if (n == 0)
         return pyl_new_list_tmp(vm);
+    if (n <= kListInlineMin) {
+        List *l = pyl_new_list_tmp(vm);
+        list_set_strat(l, LIST_STRAT_GENERIC);
+        return l;
+    }
     const size_t want = offsetof(List, inline_items) + (size_t)n * sizeof(Value);
     if (want > kListInlineMax) {
         List *l = pyl_new_list_tmp(vm);
+        list_set_strat(l, LIST_STRAT_GENERIC);
         list_grow(vm, l, n);
         return l;
     }
@@ -150,6 +160,7 @@ void list_push_slow(VM &vm, List *l, Value v) {
         uint32_t nc = l->cap ? l->cap * 2 : 8;
         list_grow(vm, l, nc);
     }
+    list_observe_val(l, v);
     l->items[l->size++] = v;
     gc_barrier_chunk(vm, (GCObject *)l, (l->size - 1u) >> 6, v);
 }
@@ -176,6 +187,20 @@ void list_extend_bulk(VM &vm, List *l, Value src) {
     const uint32_t base = l->size;
     Value *dst = l->items + base;
     memcpy(dst, sp, (size_t)n * sizeof(Value));
+    if (so->tt == T_LIST && list_strat((const List *)so) != LIST_STRAT_GENERIC &&
+        (list_strat(l) == LIST_STRAT_EMPTY || list_strat(l) == list_strat((const List *)so))) {
+        ListStrat ss = list_strat((const List *)so);
+        if (ss != LIST_STRAT_EMPTY)
+            list_set_strat(l, ss);
+    } else if (list_strat(l) != LIST_STRAT_GENERIC) {
+        for (uint32_t i = 0; i < n; i++) {
+            list_observe_val(l, dst[i]);
+            if (list_strat(l) == LIST_STRAT_GENERIC)
+                break;
+            if (base == 0 && i == 0)
+                l->size = 1; // 让后续元素按非空列表校验
+        }
+    }
     l->size = base + n;
     for (uint32_t i = 0; i < n; i++)
         gc_barrier_chunk(vm, (GCObject *)l, (base + i) >> 6, dst[i]);

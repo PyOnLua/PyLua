@@ -682,6 +682,7 @@ static bool exact_setitem_fast(VM &vm, Value obj, Value key, Value v) {
             idx += l->size;
         if (idx < 0 || idx >= (int64_t)l->size)
             pyl_error(vm, EXC_INDEX, "list assignment index out of range");
+        list_observe_val(l, v);
         l->items[idx] = v;
         gc_barrier_chunk(vm, (GCObject *)l, (uint32_t)idx >> 6, v);
         return true;
@@ -1820,6 +1821,7 @@ static void list_assign_slice(VM &vm, List *l, Slice *sl, Value val) {
         for (uint32_t i = 0; i < vals->size; i++)
             l->items[lo + i] = vals->items[i];
         l->size = need;
+        list_set_strat(l, LIST_STRAT_GENERIC);
         gc_barrier_holder(vm, (GCObject *)l); // 尾段移位/整表重排：全块标脏
         return;
     }
@@ -1828,6 +1830,7 @@ static void list_assign_slice(VM &vm, List *l, Slice *sl, Value val) {
     if (slots != vals->size)
         pyl_error(vm, EXC_VALUE, "attempt to assign sequence of size %u to extended slice of size %llu", vals->size,
                   (unsigned long long)slots);
+    list_set_strat(l, LIST_STRAT_GENERIC);
     for (uint64_t k = 0; k < slots; k++) {
         int64_t idx = lo + (int64_t)((__int128)k * (__int128)st);
         l->items[idx] = vals->items[k];
@@ -2393,6 +2396,7 @@ void pyl_setitem(VM &vm, Value obj, Value key, Value v) {
                     idx += l->size;
                 if (idx < 0 || idx >= (int64_t)l->size)
                     pyl_error(vm, EXC_INDEX, "list assignment index out of range");
+                list_observe_val(l, v);
                 l->items[idx] = v;
                 gc_barrier_chunk(vm, (GCObject *)l, (uint32_t)idx >> 6, v);
                 return;

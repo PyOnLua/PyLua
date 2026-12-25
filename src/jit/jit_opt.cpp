@@ -176,6 +176,7 @@ static bool is_cse_eligible(IROp op) {
     case IR_GUARD_PTR_TT:
     case IR_GUARD_SHAPE:
     case IR_GUARD_VAL_EQ:
+    case IR_GUARD_LIST_STRAT:
     case IR_LIST_LEN:
     case IR_LIST_ITEMS:
     case IR_TUPLE_LEN:
@@ -191,13 +192,14 @@ static bool is_cse_eligible(IROp op) {
 static bool is_guard_op(IROp op) {
     return op == IR_GUARD_ICMP || op == IR_GUARD_DCMP || op == IR_GUARD_TRUE || op == IR_GUARD_FALSE ||
            op == IR_GUARD_PTR_TT || op == IR_GUARD_SHAPE || op == IR_GUARD_RANGE || op == IR_GUARD_NZ ||
-           op == IR_GUARD_VAL_EQ;
+           op == IR_GUARD_VAL_EQ || op == IR_GUARD_LIST_STRAT;
 }
 
 // Pass 2: GVN / CSE + 冗余 Guard 消除 + LICM
 static void pass_gvn_licm(IRFunc &fn) {
     const uint32_t n = (uint32_t)fn.insns.size();
     std::vector<IRRef> subst(n, IR_NONE);
+    std::vector<uint32_t> store_epoch(n, 0);
     for (uint32_t i = 0; i < n; i++)
         subst[i] = i;
 
@@ -207,10 +209,14 @@ static void pass_gvn_licm(IRFunc &fn) {
         return subst[r];
     };
 
+    uint32_t cur_store_epoch = 0;
     for (uint32_t i = 0; i < n; i++) {
         IRInst &ins = fn.insns[i];
         if (ins.flags & 1u)
             continue;
+        if (ins.op == IR_ARRAY_STORE)
+            cur_store_epoch++;
+        store_epoch[i] = cur_store_epoch;
         ins.op1 = norm(ins.op1);
         ins.op2 = norm(ins.op2);
         if (ins.op == IR_ARRAY_STORE) {
@@ -234,6 +240,8 @@ static void pass_gvn_licm(IRFunc &fn) {
         for (uint32_t j = 0; j < i; j++) {
             const IRInst &prev = fn.insns[j];
             if ((prev.flags & 1u) || prev.op == IR_NOP)
+                continue;
+            if (ins.op == IR_GUARD_LIST_STRAT && store_epoch[j] != cur_store_epoch)
                 continue;
             if (prev.op == ins.op && prev.type == ins.type && prev.aux == ins.aux && prev.op1 == ins.op1 &&
                 prev.op2 == ins.op2 && prev.imm64 == ins.imm64) {
@@ -461,11 +469,41 @@ static void pass_dce(IRFunc &fn) {
     }
 }
 
+// Pass 3.5: List 同质策略消除拆箱检查（IR_GUARD_LIST_STRAT 支配下的 IR_ARRAY_LOAD -> IR_UNBOX_*）
+static void pass_list_strat_elision(IRFunc &fn) {
+    const uint32_t n = (uint32_t)fn.insns.size();
+    std::vector<uint8_t> known_strat(n, (uint8_t)LIST_STRAT_GENERIC);
+    for (uint32_t i = 0; i < n; i++) {
+        IRInst &ins = fn.insns[i];
+        if ((ins.flags & 1u) || ins.op == IR_NOP)
+            continue;
+        if (ins.op == IR_GUARD_LIST_STRAT && ins.op1 < n) {
+            known_strat[ins.op1] = (uint8_t)ins.aux;
+        } else if (ins.op == IR_ARRAY_STORE) {
+            std::fill(known_strat.begin(), known_strat.end(), (uint8_t)LIST_STRAT_GENERIC);
+        } else if ((ins.op == IR_UNBOX_INT || ins.op == IR_UNBOX_DBL) && ins.op1 < n) {
+            const IRInst &ld = fn.insns[ins.op1];
+            if (ld.op == IR_ARRAY_LOAD && ld.op1 < n) {
+                const IRInst &items = fn.insns[ld.op1];
+                if (items.op == IR_LIST_ITEMS && items.op1 < n) {
+                    uint8_t st = known_strat[items.op1];
+                    if ((ins.op == IR_UNBOX_INT && st == LIST_STRAT_INT48) ||
+                        (ins.op == IR_UNBOX_DBL && st == LIST_STRAT_DOUBLE)) {
+                        ins.flags |= IRF_NO_CHECK;
+                        fn.stats.elided_unbox++;
+                    }
+                }
+            }
+        }
+    }
+}
+
 } // namespace
 
 void jit_ir_optimize(IRFunc &fn) {
     pass_loop_peeling(fn);
     pass_gvn_licm(fn);
+    pass_list_strat_elision(fn);
     pass_intbounds(fn);
     pass_dce(fn);
 }

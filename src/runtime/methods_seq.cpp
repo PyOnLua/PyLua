@@ -51,6 +51,7 @@ static Value m_list_insert(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) 
     if (idx > (int64_t)l->size)
         idx = l->size;
     list_make_room(vm, l);
+    list_observe_val(l, MARG(2));
     memmove(l->items + idx + 1, l->items + idx, (l->size - (uint32_t)idx) * sizeof(Value));
     l->items[idx] = MARG(2);
     l->size++;
@@ -674,6 +675,7 @@ static Value m_list_clear(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
     (void)nargs;
     List *l = methods_as_list(vm, MSELF, "clear");
     l->size = 0;
+    list_set_strat(l, LIST_STRAT_EMPTY);
     return VAL_NONE;
 }
 static Value m_list_copy(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {

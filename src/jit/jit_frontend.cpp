@@ -837,11 +837,21 @@ struct IRBuilder {
                 if (obj == IR_NONE || idx == IR_NONE)
                     return false;
                 uint8_t exp_tt = T_LIST;
-                if (depth == 0 && sample_base && (uint32_t)Bv < p->maxstack && v_is_ptr(sample_base[Bv]) &&
-                    v_ptr(sample_base[Bv])->tt == T_TUPLE)
-                    exp_tt = T_TUPLE;
+                ListStrat exp_strat = LIST_STRAT_GENERIC;
+                if (depth == 0 && sample_base && (uint32_t)Bv < p->maxstack && v_is_ptr(sample_base[Bv])) {
+                    GCObject *so = v_ptr(sample_base[Bv]);
+                    if (so->tt == T_TUPLE) {
+                        exp_tt = T_TUPLE;
+                    } else if (so->tt == T_LIST) {
+                        ListStrat st = list_strat((const List *)so);
+                        if (st == LIST_STRAT_INT48 || st == LIST_STRAT_DOUBLE)
+                            exp_strat = st;
+                    }
+                }
                 uint32_t snap = make_snap(bail_pc);
                 IRRef ptr = fn->emit(IR_GUARD_PTR_TT, IRT_PTR, obj, IR_NONE, exp_tt, 0, snap);
+                if (exp_tt == T_LIST && exp_strat != LIST_STRAT_GENERIC)
+                    fn->emit(IR_GUARD_LIST_STRAT, IRT_NONE, ptr, IR_NONE, (uint32_t)exp_strat, 0, snap);
                 IRRef len = fn->emit(exp_tt == T_LIST ? IR_LIST_LEN : IR_TUPLE_LEN, IRT_INT, ptr);
                 IRRef items = fn->emit(exp_tt == T_LIST ? IR_LIST_ITEMS : IR_TUPLE_ITEMS, IRT_PTR, ptr);
                 IRRef nidx = fn->emit(IR_GUARD_RANGE, IRT_INT, idx, len, 0, 0, snap);

@@ -242,6 +242,7 @@ static Value do_insort(VM &vm, uint32_t ab, int nargs, Handle<Dict> kw, bool rig
         if (idx > (int64_t)l->size)
             idx = (int64_t)l->size;
         memmove(l->items + idx + 1, l->items + idx, (size_t)(l->size - (uint32_t)idx) * sizeof(Value));
+        list_observe_val(l, px.get());
         l->items[idx] = px.get();
         l->size++;
         gc_barrier_holder(vm, (GCObject *)l);
@@ -281,6 +282,7 @@ static void heap_set(VM &vm, Root<Value> &h, uint32_t i, Value v) {
     List *l = (List *)v_ptr(h.get());
     if (i >= l->size)
         return;
+    list_observe_val(l, v);
     l->items[i] = v;
     gc_barrier_chunk(vm, (GCObject *)l, i >> 6, v);
 }

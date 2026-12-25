@@ -146,6 +146,12 @@ struct X64 {
         u8(0xB6);
         emit_mem_disp(dst, base, disp);
     }
+    void store8(int base, int32_t disp, int src) {
+        if ((src & 7) >= 4 || (src >> 3) || (base >> 3))
+            rex(0, src >> 3, 0, base >> 3);
+        u8(0x88);
+        emit_mem_disp(src, base, disp);
+    }
     void lea_ri(int dst, int base, int32_t disp) {
         rex(1, dst >> 3, 0, base >> 3);
         u8(0x8D);
@@ -707,16 +713,23 @@ struct X64Emitter {
                 break;
             case IR_UNBOX_INT:
                 load_gpr(RAX, ins.op1);
-                a.mov_rr(R10, RAX);
-                a.shr_ri8(R10, 48);
-                a.cmp_ri32(R10, 0x7FFD);
-                bail_if(CC_NE, ins.snap_id);
+                if (!(ins.flags & IRF_NO_CHECK)) {
+                    a.mov_rr(R10, RAX);
+                    a.shr_ri8(R10, 48);
+                    a.cmp_ri32(R10, 0x7FFD);
+                    bail_if(CC_NE, ins.snap_id);
+                }
                 a.shl_ri8(RAX, 16);
                 a.sar_ri8(RAX, 16);
                 store_gpr(i, RAX);
                 break;
             case IR_UNBOX_DBL: {
                 load_gpr(RAX, ins.op1);
+                if (ins.flags & IRF_NO_CHECK) {
+                    a.movq_xmm_r64(XMM0, RAX);
+                    store_xmm(i, XMM0);
+                    break;
+                }
                 a.mov_rr(R10, RAX);
                 a.shr_ri8(R10, 48);
                 int l_ok = a.new_label(), l_done = a.new_label();
@@ -1054,6 +1067,13 @@ struct X64Emitter {
                 bail_if(CC_NE, ins.snap_id);
                 store_gpr(i, RAX);
                 break;
+            case IR_GUARD_LIST_STRAT:
+                load_gpr(RAX, ins.op1);
+                a.load8z(R10, RAX, (int32_t)offsetof(GCObject, flags));
+                a.alu_ri32(4, R10, (int32_t)mm::OBJ_FLAG_LIST_STRAT_MASK);
+                a.cmp_ri32(R10, (int32_t)(ins.aux << mm::OBJ_FLAG_LIST_STRAT_SHIFT));
+                bail_if(CC_NE, ins.snap_id);
+                break;
             case IR_GUARD_SHAPE:
                 load_gpr(RCX, ins.op1);
                 a.load64(R10, RCX, (int32_t)offsetof(Instance, attrs));
@@ -1115,6 +1135,9 @@ struct X64Emitter {
                 load_gpr(RDX, ins.aux);
                 a.store64_idx(R9, RCX, RDX);
                 load_gpr(RAX, (IRRef)ins.imm64);
+                a.load8z(R10, RAX, (int32_t)offsetof(GCObject, flags));
+                a.alu_ri32(4, R10, ~(int32_t)mm::OBJ_FLAG_LIST_STRAT_MASK);
+                a.store8(RAX, (int32_t)offsetof(GCObject, flags), R10);
                 int l_skip = a.new_label();
                 emit_wb_call(RAX, RCX, RDX, l_skip);
                 break;

@@ -3153,6 +3153,7 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                         if (idx < 0 || idx >= (int64_t)l->size) {
                             VM_RAISE_IN_VM(EXC_INDEX, "list assignment index out of range");
                         }
+                        list_observe_val(l, vv);
                         l->items[idx] = vv;
                         gc_barrier_chunk(vm, (GCObject *)l, (uint32_t)(idx >> 6), vv);
                         DISPATCH_NEXT(); // list+int 快路径：纯寄存器/载荷写
@@ -3402,6 +3403,21 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                             chk_def(vm, vm.co->ci->base[i_a(inst) + 1 + i]);
                         memcpy(l->items, vm.co->ci->base + i_a(inst) + 1, n * sizeof(Value));
                         l->size = n;
+                        ListStrat st = v_is_int(l->items[0]) ? LIST_STRAT_INT48 : (v_is_double(l->items[0]) ? LIST_STRAT_DOUBLE : LIST_STRAT_GENERIC);
+                        if (st == LIST_STRAT_INT48) {
+                            for (uint32_t i = 1; i < n; i++)
+                                if (!v_is_int(l->items[i])) {
+                                    st = LIST_STRAT_GENERIC;
+                                    break;
+                                }
+                        } else if (st == LIST_STRAT_DOUBLE) {
+                            for (uint32_t i = 1; i < n; i++)
+                                if (!v_is_double(l->items[i])) {
+                                    st = LIST_STRAT_GENERIC;
+                                    break;
+                                }
+                        }
+                        list_set_strat(l, st);
                         // 列表可能以 OLD 出生（GCS_SWEEP/禁搬窗）：批量拷贝后补 OLD→幼年屏障
                         if (gc_fill_barrier_needed(vm, (GCObject *)l))
                             for (uint32_t i = 0; i < n; i++)
