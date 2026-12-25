@@ -25,7 +25,7 @@ MISC = 74
 MISC_RAISE = 2
 
 
-VER_PLAIN, VER_CRYPT = 26, 27   # .plc 版本（只接受当前版本：明文 v26 / 加密 v27；其它一律拒收）
+VER_PLAIN, VER_CRYPT = 28, 29   # .plc 版本（只接受当前版本：明文 v28 / 加密 v29；其它一律拒收）
 
 
 def u32(v):

@@ -838,9 +838,9 @@ static Proto *deser_proto(VM &vm, Reader &r, int depth) {
             break;
         case OP_MISC: {
             uint32_t sub = i_c(inst);
-            if (sub > MISC_CLOSE)
+            if (sub > MISC_YIELD_FROM)
                 return nullptr; // 非法 OP_MISC 子操作码
-            if (sub == MISC_YIELD) {
+            if (sub == MISC_YIELD || sub == MISC_YIELD_FROM) {
                 if (depth == 0 || !(flags & PF_GENERATOR))
                     return nullptr;
             } else if (sub != MISC_RAISE && sub != MISC_RERAISE && i_k(inst)) {

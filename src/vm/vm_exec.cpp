@@ -3562,6 +3562,18 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                             chk_def(vm, ev); // 异常寄存器可能未初始化
                         }
                         VM_RAISE_IN_VM_EXC(ev);
+                    } else if (sub == MISC_YIELD_FROM) {
+                        SAVE_PC();
+                        uint32_t a = i_a(inst);
+                        Value itv = base[a];
+                        Value sendv = base[a + 1];
+                        chk_def(vm, itv);
+                        Value outv;
+                        int st = pyl_yield_from_step(vm, itv, sendv, &outv);
+                        base = vm.co->ci->base; // 子侧用户代码/GC 可搬栈
+                        base[a + 2] = outv;
+                        base[a + 3] = (st == 1) ? VAL_TRUE : VAL_FALSE;
+                        DISPATCH_NEXT();
                     } else if (sub == MISC_YIELD) {
                         SAVE_PC();
                         Coroutine *co = vm.co;

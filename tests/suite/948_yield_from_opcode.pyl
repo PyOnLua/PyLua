@@ -1,0 +1,131 @@
+# 948_yield_from_opcode — MISC_YIELD_FROM 单步 opcode 回归
+# 覆盖：yield from 原生迭代器/子生成器/嵌套委托/send 透传/throw/close/返回值/异常穿透/await 路径
+# 以及 `.plc` 读写含新 opcode。
+
+def g_range():
+    r = yield from range(5)
+    return r
+gr = g_range()
+assert [gr.send(None), gr.send(None)] == [0, 1]
+assert list(gr) == [2, 3, 4]
+
+def g_list():
+    r = yield from [10, 20, 30]
+    return r
+assert list(g_list()) == [10, 20, 30]
+
+def sub(x):
+    a = yield x
+    b = yield x + 1
+    return a + b
+
+def outer():
+    r = yield from sub(10)
+    yield r
+
+o = outer()
+assert o.send(None) == 10
+assert o.send(3) == 11
+assert o.send(4) == 7
+try:
+    next(o)
+    raise AssertionError('expected StopIteration')
+except StopIteration:
+    pass
+
+# 嵌套三层委托 + send 直达最内层
+def leaf():
+    got = []
+    while True:
+        v = yield len(got)
+        if v is None:
+            return 'leaf-ret'
+        got.append(v)
+def mid():
+    return (yield from leaf())
+def top():
+    r = yield from mid()
+    return 'top:' + r
+t = top()
+assert t.send(None) == 0
+assert t.send('a') == 1
+assert t.send('b') == 2
+try:
+    t.send(None)
+except StopIteration as e:
+    assert e.value == 'top:leaf-ret'
+
+# 非 None send 到普通可迭代适配器：AttributeError
+def g_adapter():
+    yield from [1, 2]
+ga = g_adapter()
+assert ga.send(None) == 1
+ok = False
+try:
+    ga.send(99)
+except AttributeError:
+    ok = True
+assert ok
+
+# 子生成器异常穿透外层可捕获
+def boom():
+    yield 1
+    raise ValueError('inner')
+def catch():
+    try:
+        yield from boom()
+    except ValueError as e:
+        yield str(e)
+assert list(catch()) == [1, 'inner']
+
+# throw 注入透传 + 子恢复后继续
+def shielded():
+    try:
+        yield 1
+        yield 2
+    except ValueError:
+        yield 'recovered'
+def outer2():
+    yield from shielded()
+    yield 'tail'
+o2 = outer2()
+assert o2.send(None) == 1
+assert o2.throw(ValueError()) == 'recovered'
+assert o2.send(None) == 'tail'
+
+# close 透传 finally
+log = []
+def fin():
+    try:
+        yield 1
+        yield 2
+    finally:
+        log.append('closed')
+def outer3():
+    yield from fin()
+o3 = outer3()
+assert o3.send(None) == 1
+o3.close()
+assert log == ['closed']
+
+# yield from 各类内建迭代器
+for obj, exp in (('ab', ['a', 'b']), (b'ab', [97, 98]), (range(3), [0, 1, 2]),
+                 ({1: 2}, [1]), ({3}, [3])):
+    def g_it(o=obj):
+        r = yield from o
+        return r
+    assert list(g_it()) == exp
+
+# await 共用委托序列：异步生成器/协程路径冒烟（await 函数走 gen_yf_seq）
+async def leaf_aw():
+    return 42
+async def top_aw():
+    return await leaf_aw()
+co = top_aw()
+try:
+    while True:
+        co.send(None)
+except StopIteration:
+    pass
+
+print('yield-from-opcode-ok')

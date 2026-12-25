@@ -84,6 +84,55 @@ static Value n_yf_send(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
     Value args[1] = {pv.get()};
     return pyl_call(vm, pf.get(), args, 1);
 }
+int pyl_yield_from_step(VM &vm, Value it, Value sendv, Value *out) {
+    if (v_is_ptr(it) && v_ptr(it)->tt == T_NATITER && ((NatIter *)v_ptr(it))->kind == 20) {
+        NatIter *ni = (NatIter *)v_ptr(it);
+        if (ni->strict) {
+            *out = VAL_NONE;
+            return 0;
+        }
+        Value inner = ni_its(ni)[0];
+        if (!v_is_none(sendv))
+            pyl_error(vm, EXC_ATTRIBUTE, "'%s' object has no attribute 'send'", pyl_type_name(vm, inner));
+        if (pyl_iter_fast_builtin(inner)) {
+            Value x;
+            if (pyl_iter_fast_step(vm, inner, &x) == 1) {
+                *out = x;
+                return 1;
+            }
+            ni->strict = 1;
+            *out = VAL_NONE;
+            return 0;
+        }
+        Root<Value> pit(vm, it);
+        Value x;
+        if (pyl_iternext(vm, inner, &x)) {
+            *out = x;
+            return 1;
+        }
+        NatIter *ni2 = (NatIter *)v_ptr(pit.get());
+        ni2->strict = 1;
+        *out = VAL_NONE;
+        return 0;
+    }
+    if (v_is_ptr(it) && v_ptr(it)->tt == T_COROUTINE) {
+        Coroutine *co = (Coroutine *)v_ptr(it);
+        bool err = false;
+        Value r = pyl_resume(vm, co, sendv, &err);
+        if (err)
+            pyl_throw(vm, r);
+        *out = r;
+        return co->status == CO_DEAD ? 0 : 1;
+    }
+    // 自定义 send 对象：沿用旧路径（send 后 __co_alive 对非协程/适配器报 TypeError）
+    Root<Value> pit(vm, it), pv(vm, sendv);
+    Value f = pyl_getattr(vm, pit.get(), pyl_str_c(vm, "send"));
+    Root<Value> pf(vm, f);
+    Value args[1] = {pv.get()};
+    (void)pyl_call(vm, pf.get(), args, 1);
+    pyl_error(vm, EXC_TYPE, "__co_alive expects a coroutine");
+}
+
 // __yf_throw(it, exc)：yield from 异常注入。普通迭代器适配器无 throw：异常在 yield from 点向上传播。
 static Value n_yf_throw(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
     NARGC(nargs, 2);

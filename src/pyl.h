@@ -209,6 +209,8 @@ enum MiscSub : uint8_t {
     MISC_YIELD = 4,     // A=产出值
     MISC_RESUMEVAL = 5, // A=dst = co.resume_arg
     MISC_CLOSE = 6,     // A=起始寄存器（关闭 base+A 起 open upvalue）
+    // yield from 单步：A=it 基址寄存器（it, A+1=sendv, A+2=result, A+3=alive 标志连续 4 槽）
+    MISC_YIELD_FROM = 7,
 };
 
 inline uint8_t i_op(Instruction i) { return i & 0x7F; }
@@ -2608,6 +2610,9 @@ bool pyl_iternext(VM &vm, Value iter, Value *out); // false=耗尽；实例 __ne
 bool pyl_iter_fast_builtin(Value iter);
 int pyl_iter_fast_step(VM &vm, Value iter, Value *out);
 bool pyl_is_builtin_ord(Value v); // v 是内建 ord 原生函数（map(ord, str) 特化用）
+// yield from 单步委托：返回 1=产出（*out 为产出值），0=子耗尽（*out 为子 return 值/NONE）；
+// 子异常以 pyl_throw 抛出（由外层 try handler 处理）。it 来自脚本寄存器根。
+int pyl_yield_from_step(VM &vm, Value it, Value sendv, Value *out);
 // 惰性原生迭代器单步推进——定义在 runtime.cpp（用ScratchMem/pyl_pcall）。
 bool natiter_next(VM &vm, Value self, Value *out);
 // 原生迭代器构造（NatIter；_itertools 内核共用）与 kind>=8 的步进分派。
@@ -2801,8 +2806,8 @@ int pyl_code_reg_bound(const Instruction *code, uint32_t n);
 
 // .plc 序列化（compiler/serial.cpp）
 #define PYL_PLC_VER_PLAIN                                                                                              \
-    26 // v26：BigInt 肢基改 2^30（与旧缓存不兼容）；只接受当前版本（明文 v26 / 加密 v27）
-#define PYL_PLC_VER_CRYPT 27 // 同步 bump（避免旧版 VM 读取新布局常量）
+    28 // v28：新增 MISC_YIELD_FROM（yield from 单步 opcode）；只接受当前版本（明文 v28 / 加密 v29）
+#define PYL_PLC_VER_CRYPT 29 // 同步 bump（避免旧版 VM 读取新布局常量）
 bool pyl_serialize(VM &vm, Proto *p, const char *path, bool plain = false, bool strip = false);
 Proto *pyl_deserialize(VM &vm, const char *path);
 Proto *pyl_deserialize_buf(VM &vm, const uint8_t *data, size_t sz, const char *origin);

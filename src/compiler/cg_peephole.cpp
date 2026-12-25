@@ -81,6 +81,12 @@ void inst_rw(Instruction inst, uint64_t use[4], uint64_t def[4], int maxreg) {
         case MISC_RESUMEVAL:
             D(a);
             break;
+        case MISC_YIELD_FROM: // A=it, A+1=sendv（读）；A+2=result, A+3=alive（写）
+            U(a);
+            U(a + 1);
+            D(a + 2);
+            D(a + 3);
+            break;
         case MISC_CLOSE:
             break;
         default:

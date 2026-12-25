@@ -59,6 +59,8 @@ int pyl_inst_reg_hi(Instruction inst) {
         case MISC_YIELD:
         case MISC_RESUMEVAL:
         case MISC_CLOSE:
+        case MISC_YIELD_FROM: // A=it 基址，连续使用 A..A+3（it/sendv/result/alive）
+            return a + 4;
         default:
             return a + 1;
         }

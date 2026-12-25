@@ -390,14 +390,9 @@ int Codegen::gen_yf_seq(FnState *fs, int dst, int src, const char *iter_helper) 
     int depth = a + 1; // 异常槽：[depth, maxstack) 全为本表达式死临时（it 低于 depth 存活）
     fs->nregs = depth + 1;
     uint32_t head = fs->here();
-    fs->emit(mk_iABx(OP_GETGLOBAL, r, fs->kstr(fs->intern_c("__yf_send"))));
-    fs->emit(mk_iABC(OP_MOVE, r + 1, it, 0));
-    fs->emit(mk_iABC(OP_MOVE, r + 2, v, 0)); // 两个实参：r+1=子迭代器，r+2=send 值（深度槽暂用后由 __co_alive 复用）
-    fs->emit(mk_iABC(OP_CALL, r, 3, 0));     // 子生成器/协程异常照常穿透
-    uint32_t post = fs->here();
-    fs->emit(mk_iABx(OP_GETGLOBAL, a, fs->kstr(fs->intern_c("__co_alive"))));
-    fs->emit(mk_iABC(OP_MOVE, a + 1, it, 0));
-    fs->emit(mk_iABC(OP_CALL, a, 2, 0));
+    // 单步委托（A=it：连续寄存器 it/sendv/result/alive = it, it+1, it+2, it+3）：
+    // 子产出 → r=值, a=TRUE；子耗尽 → r=return 值/NONE, a=FALSE。
+    fs->emit(mk_misc(MISC_YIELD_FROM, it));
     uint32_t jdone = fs->emit(mk_iAsBx(OP_JMPF, a, 0));
     fs->emit(mk_misc(MISC_YIELD, r));     // 挂起值上浮（逐项产出 / Future / 嵌套链）
     fs->emit(mk_misc(MISC_RESUMEVAL, v)); // 外层 send 值 / loop send 回的结果 → 转投子侧
@@ -413,12 +408,21 @@ int Codegen::gen_yf_seq(FnState *fs, int dst, int src, const char *iter_helper) 
     fs->emit(mk_iABC(OP_MOVE, r + 1, it, 0));    // 实参1 = 子迭代器
     fs->emit(mk_iABC(OP_MOVE, r + 2, depth, 0)); // 实参2 = 异常（r+2 即异常槽）
     fs->emit(mk_iABC(OP_CALL, r, 3, 0));         // 自定义/协程委托 throw；普通迭代器向上传播
-    fs->emit(mk_iJ(OP_JMP, (int32_t)(post - fs->here() - 1))); // 捕获后继续 → 复用三态
+    // throw 后再次判定子侧：捕获异常后正常 return → 不 yield，直接取 return 值结束；
+    // 仍存活 → 产出恢复值继续循环（对齐旧版跳到 post 复查 __co_alive 的三态）。
+    fs->emit(mk_iABx(OP_GETGLOBAL, a, fs->kstr(fs->intern_c("__co_alive"))));
+    fs->emit(mk_iABC(OP_MOVE, a + 1, it, 0));
+    fs->emit(mk_iABC(OP_CALL, a, 2, 0));
+    uint32_t jdone2 = fs->emit(mk_iAsBx(OP_JMPF, a, 0));
+    fs->emit(mk_misc(MISC_YIELD, r));            // throw 后子侧可能产出恢复值
+    fs->emit(mk_misc(MISC_RESUMEVAL, v));
+    fs->emit(mk_iJ(OP_JMP, (int32_t)(head - fs->here() - 1)));
     uint32_t hdead = fs->here();
     fs->set_sbx(jdead, OP_JMPF, v, (int32_t)(hdead - jdead - 1));
     fs->emit(mk_misc(MISC_RERAISE, depth));
     fs->tryb.push_back({head, end, handler, (uint8_t)depth, fs->here()});
     fs->set_sbx(jdone, OP_JMPF, a, (int32_t)(fs->here() - jdone - 1));
+    fs->set_sbx(jdone2, OP_JMPF, a, (int32_t)(fs->here() - jdone2 - 1)); // 注意寄存器 a 已被复查写入
     fs->emit(mk_iABC(OP_MOVE, dst, r, 0)); // 表达式值 = 子侧 return 值
     fs->nregs = depth + 1;
     return dst;
