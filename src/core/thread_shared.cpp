@@ -3127,6 +3127,23 @@ static Value m_ts_sync_rw_read_release(VM &vm, uint32_t args_base, int nargs, Ha
     return VAL_NONE;
 }
 
+template <typename ParkT> struct TsRwWriteGuard {
+    std::unique_lock<std::mutex> &lk;
+    TsRwLockCtrl *c = nullptr;
+    ParkT *park = nullptr;
+    bool active = true;
+    ~TsRwWriteGuard() {
+        if (!active)
+            return;
+        if (!lk.owns_lock())
+            lk.lock();
+        c->waiting_writers--;
+        if (c->waiting_writers == 0)
+            c->state &= ~TS_RW_STATE_WRITERS_WAIT;
+        park->cv.notify_all();
+    }
+};
+
 static Value m_ts_sync_rw_write_acquire(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
     bool blocking = true;
     TsTimeout to;
@@ -3146,9 +3163,11 @@ static Value m_ts_sync_rw_write_acquire(VM &vm, uint32_t args_base, int nargs, H
         return VAL_FALSE;
     c->waiting_writers++;
     c->state |= TS_RW_STATE_WRITERS_WAIT;
+    TsRwWriteGuard<std::remove_reference_t<decltype(*park)>> rwg{lk, c, park.get()};
     int wr = ts_park_wait(vm, *park, lk, to, [&] {
         return !(c->state & TS_RW_STATE_WRITER_HELD) && c->reader_count == 0;
     });
+    rwg.active = false;
     if (wr == 1) {
         c->waiting_writers--;
         if (c->waiting_writers == 0)
@@ -3281,6 +3300,42 @@ static int ts_cond_bound_reacquire(VM &vm, ThreadSharedRegion *mr, uint64_t me) 
     return wr == -1 ? -1 : 0;
 }
 
+template <typename ParkT> struct TsCondWaiterGuard {
+    TsConditionCtrl *cc = nullptr;
+    ParkT *park = nullptr;
+    bool active = true;
+    ~TsCondWaiterGuard() {
+        if (!active)
+            return;
+        std::lock_guard<std::mutex> lk(park->mu);
+        if (cc->waiters > 0)
+            cc->waiters--;
+        if (cc->wake_credits > cc->waiters)
+            cc->wake_credits = cc->waiters;
+    }
+};
+
+struct TsCondRelockGuard {
+    VM &vm;
+    ThreadSharedRegion *mr = nullptr;
+    uint64_t me = 0;
+    bool rec = false;
+    uint32_t saved_depth = 0;
+    bool active = true;
+    ~TsCondRelockGuard() {
+        if (!active)
+            return;
+        int ra = ts_cond_bound_reacquire(vm, mr, me);
+        if (ra == 1 && rec) {
+            auto mpark = ts_get_park(mr);
+            std::lock_guard<std::mutex> lk(mpark->mu);
+            TsRecursiveMutexCtrl *mc = ts_ctrl_of<TsRecursiveMutexCtrl>(mr);
+            if (mc->state == 1 && mc->owner_token == me)
+                mc->depth = saved_depth;
+        }
+    }
+};
+
 static Value m_ts_sync_cond_wait(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
     TsTimeout to = ts_sync_timeout_arg(vm, args_base, nargs, "condition.wait");
     SharedObj *s = ts_self_obj(vm, "condition.wait", SHARED_KIND_CONDITION);
@@ -3302,16 +3357,27 @@ static Value m_ts_sync_cond_wait(VM &vm, uint32_t args_base, int nargs, Handle<D
     {
         std::lock_guard<std::mutex> lk(park->mu);
         captured = cc->seq;
+        cc->waiters++;
     }
+    TsCondWaiterGuard<std::remove_reference_t<decltype(*park)>> cwg{cc, park.get()};
     bool rec = false;
     uint32_t saved_depth = 0;
     if (!ts_cond_bound_release(vm, mr, me, rec, saved_depth))
         pyl_error(vm, EXC_RUNTIME, "cannot wait on un-acquired Condition lock");
+    TsCondRelockGuard crg{vm, mr, me, rec, saved_depth};
     int wr = 0;
     {
         std::unique_lock<std::mutex> lk(park->mu);
-        wr = ts_park_wait(vm, *park, lk, to, [&] { return cc->seq != captured; });
+        wr = ts_park_wait(vm, *park, lk, to, [&] { return cc->seq != captured || cc->wake_credits > 0; });
+        if (wr == 1 && cc->seq == captured && cc->wake_credits > 0)
+            cc->wake_credits--;
+        if (cc->waiters > 0)
+            cc->waiters--;
+        if (cc->wake_credits > cc->waiters)
+            cc->wake_credits = cc->waiters;
+        cwg.active = false;
     }
+    crg.active = false;
     int ra = ts_cond_bound_reacquire(vm, mr, me);
     if (ra == 1 && rec) {
         auto mpark = ts_get_park(mr);
@@ -3346,14 +3412,16 @@ static Value m_ts_sync_cond_notify(VM &vm, uint32_t args_base, int nargs, Handle
     TsConditionCtrl *cc = ts_ctrl_of<TsConditionCtrl>(r);
     auto park = ts_get_park(r);
     std::lock_guard<std::mutex> lk(park->mu);
-    if (n > 0) {
-        cc->seq++;
-        if (n == 1) {
+    if (n > 0 && cc->waiters > cc->wake_credits) {
+        uint64_t avail = (uint64_t)(cc->waiters - cc->wake_credits);
+        uint64_t grant = (uint64_t)n < avail ? (uint64_t)n : avail;
+        cc->wake_credits += grant;
+        if (grant == 1) {
             park->cv.notify_one();
-        } else if (n >= 64) {
+        } else if (grant >= 64) {
             park->cv.notify_all();
         } else {
-            for (int64_t i = 0; i < n; i++)
+            for (uint64_t i = 0; i < grant; i++)
                 park->cv.notify_one();
         }
     }
@@ -3368,9 +3436,29 @@ static Value m_ts_sync_cond_notify_all(VM &vm, uint32_t args_base, int nargs, Ha
     auto park = ts_get_park(r);
     std::lock_guard<std::mutex> lk(park->mu);
     cc->seq++;
+    cc->wake_credits = 0;
     park->cv.notify_all();
     return VAL_NONE;
 }
+
+template <typename ParkT> struct TsBarrierWaitGuard {
+    std::unique_lock<std::mutex> &lk;
+    TsBarrierCtrl *c = nullptr;
+    ParkT *park = nullptr;
+    bool active = true;
+    ~TsBarrierWaitGuard() {
+        if (!active)
+            return;
+        if (!lk.owns_lock())
+            lk.lock();
+        if (c->waiting > 0)
+            c->waiting--;
+        c->arrived = 0;
+        c->broken = 1;
+        c->generation++;
+        park->cv.notify_all();
+    }
+};
 
 static Value m_ts_sync_barrier_wait(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
     TsTimeout to = ts_sync_timeout_arg(vm, args_base, nargs, "barrier.wait");
@@ -3390,7 +3478,9 @@ static Value m_ts_sync_barrier_wait(VM &vm, uint32_t args_base, int nargs, Handl
     }
     uint32_t mygen = c->generation;
     c->waiting++;
+    TsBarrierWaitGuard<std::remove_reference_t<decltype(*park)>> bwg{lk, c, park.get()};
     int wr = ts_park_wait(vm, *park, lk, to, [&] { return c->broken != 0 || c->generation != mygen; });
+    bwg.active = false;
     if (wr == 1) {
         bool broken = c->broken != 0;
         c->waiting--;

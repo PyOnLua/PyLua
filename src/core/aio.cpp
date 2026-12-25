@@ -1561,6 +1561,17 @@ void pyl_aio_poll_take(VM &vm, int timeout_ms, Handle<List> hout) {
     }
 }
 
+struct AioKeptGuard {
+    AioState &st;
+    std::deque<AioEvent> &kept;
+    ~AioKeptGuard() {
+        while (!kept.empty()) {
+            st.events.push_front(std::move(kept.back()));
+            kept.pop_back();
+        }
+    }
+};
+
 size_t pyl_aio_poll_events(VM &vm, int timeout_ms, PylAioEventFn cb, void *ud) {
     if (!cb)
         return 0;
@@ -1587,6 +1598,7 @@ size_t pyl_aio_poll_events(VM &vm, int timeout_ms, PylAioEventFn cb, void *ud) {
     if (st.events.empty())
         return 0;
     std::deque<AioEvent> kept;
+    AioKeptGuard kg{st, kept};
     size_t consumed = 0;
     while (!st.events.empty()) {
         AioEvent e = std::move(st.events.front());
@@ -1595,10 +1607,6 @@ size_t pyl_aio_poll_events(VM &vm, int timeout_ms, PylAioEventFn cb, void *ud) {
             consumed++;
         else
             kept.push_back(std::move(e));
-    }
-    while (!kept.empty()) {
-        st.events.push_front(std::move(kept.back()));
-        kept.pop_back();
     }
     return consumed;
 }

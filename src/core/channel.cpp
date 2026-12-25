@@ -80,6 +80,10 @@ struct ChanImpl {
     // 写端生命周期绑定（Rust-mpsc 型，防写端死亡挂死读者）：spawn 绑定 +1 / 线程结束 -1
     int writers = 0;
     bool ever_bound = false;
+    ~ChanImpl() {
+        for (void *h : wait_wakes)
+            pyl_aio_wake_unref(h);
+    }
 };
 
 struct ThreadImpl;
@@ -102,6 +106,8 @@ struct ThreadImpl {
     const char *text = "";
     size_t len = 0;
     ~ThreadImpl() {
+        for (void *h : wait_wakes)
+            pyl_aio_wake_unref(h);
         free(buf);
         buf = nullptr;
         thread_detach_impl(this);
@@ -178,13 +184,12 @@ static void wake_add(std::vector<void *> &v, void *h) {
         return;
     if (std::find(v.begin(), v.end(), h) != v.end())
         return;
+    pyl_aio_wake_ref(h);
     v.push_back(h);
 }
 static void wake_take(std::vector<void *> &v, std::vector<void *> &out) {
-    for (void *h : v) { // nogc: 纯原子引用计数，不涉 VM/GC
-        pyl_aio_wake_ref(h);
+    for (void *h : v) // nogc: 所有权从 wait_wakes 移交至 out
         out.push_back(h);
-    }
     v.clear();
 }
 
@@ -1446,11 +1451,25 @@ void pyl_threads_note_vm_destroy(VM &vm) {
     for (auto &kv : g_chans) {
         std::lock_guard<std::mutex> cl(kv.second->mu);
         auto &v = kv.second->wait_wakes;
-        v.erase(std::remove(v.begin(), v.end(), h), v.end());
+        for (size_t i = 0; i < v.size();) {
+            if (v[i] == h) {
+                pyl_aio_wake_unref(v[i]);
+                v.erase(v.begin() + (ptrdiff_t)i);
+            } else {
+                i++;
+            }
+        }
     }
     for (auto &kv : g_threads) {
         auto &v = kv.second->wait_wakes;
-        v.erase(std::remove(v.begin(), v.end(), h), v.end());
+        for (size_t i = 0; i < v.size();) {
+            if (v[i] == h) {
+                pyl_aio_wake_unref(v[i]);
+                v.erase(v.begin() + (ptrdiff_t)i);
+            } else {
+                i++;
+            }
+        }
     }
 }
 

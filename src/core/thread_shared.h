@@ -126,7 +126,9 @@ static_assert(sizeof(TsEventCtrl) == TS_SYNC_CTRL_BYTES, "TsEventCtrl 须为 64B
 struct TsConditionCtrl {
     uint64_t seq;
     uint64_t mutex_id; // 绑定的 Mutex/RecursiveMutex region id（condition 持该 region 额外引用）
-    uint8_t pad[48];
+    uint64_t wake_credits;
+    uint32_t waiters;
+    uint8_t pad[36];
 };
 static_assert(sizeof(TsConditionCtrl) == TS_SYNC_CTRL_BYTES, "TsConditionCtrl 须为 64B");
 
