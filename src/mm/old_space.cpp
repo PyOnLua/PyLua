@@ -179,7 +179,8 @@ bool OldSpace::prepare_conservative_index() noexcept {
         return true;
     size_t need_entries = page_map_used_;
     for (OldPage *pg : pages_) {
-        if (!pg || pg->pending_free || pg->mapped)
+        if (!pg || pg->pending_free || pg->mapped || pg->is_raw ||
+            (pg->class_id != kOldLargeClass && pg->live_count == 0 && !pg->in_free_list))
             continue;
         need_entries += (size_t)(pg->last_bucket - pg->first_bucket) + 1u;
     }
@@ -192,15 +193,19 @@ bool OldSpace::prepare_conservative_index() noexcept {
     if ((page_map_.empty() || cap > page_map_.size() || page_map_tomb_ > 0) && !map_grow(cap))
         return false;
     for (OldPage *pg : pages_) {
-        if (!pg || pg->pending_free || pg->mapped)
+        if (!pg || pg->pending_free || pg->mapped || pg->is_raw ||
+            (pg->class_id != kOldLargeClass && pg->live_count == 0 && !pg->in_free_list))
             continue;
         for (uintptr_t k = pg->first_bucket; k <= pg->last_bucket; ++k) {
-            if (!map_insert(k, pg))
+            if (!map_insert(k, pg)) {
+                for (uintptr_t rk = pg->first_bucket; rk < k; ++rk)
+                    map_erase_page(rk, pg);
                 return false;
-            pg->mapped = 1;
+            }
             if (k == ~uintptr_t(0))
                 break;
         }
+        pg->mapped = 1;
     }
     track_page_map_ = true;
     return true;
@@ -680,6 +685,7 @@ bool OldSpace::free_block(void *p, size_t size) noexcept {
     if (pg->live_count == 0) {
         // 页空：离开原始块页链，游标/链头复位后进通用空页链（可被任意 class、对象页或原始块页复用）
         unlink_raw_list(pg);
+        pg->is_raw = 0;
         pg->alloc_cursor = 0;
         pg->free_head = static_cast<uint32_t>(kFreeNone);
         pg->next_free = free_page_head_;
@@ -993,11 +999,13 @@ bool OldSpace::sweep_step(Heap &heap, size_t budget_bytes) {
             // 该小页清扫完毕，立即归还空闲链供增量清扫期间后续分配复用，避免清扫期老年代内存膨胀。
             pg->in_sweep = 0;
             if (pg->live_count == 0) {
+                pg->is_raw = 0;
                 pg->alloc_cursor = 0;
                 pg->free_head = static_cast<uint32_t>(kFreeNone);
                 pg->in_free_list = 0;
                 pg->next_free = free_page_head_;
                 free_page_head_ = pg;
+                erase_page_map(pg);
                 sweep_relinked_ = true;
             } else if (pg->free_head != kFreeNone || pg->alloc_cursor < pg->obj_count) {
                 link_free_list(pg);
@@ -1051,11 +1059,13 @@ void OldSpace::finish_sweep() {
         } else if (pg->in_sweep) {
             pg->in_sweep = 0;
             if (pg->live_count == 0) {
+                pg->is_raw = 0;
                 pg->alloc_cursor = 0;
                 pg->free_head = static_cast<uint32_t>(kFreeNone);
                 pg->in_free_list = 0;
                 pg->next_free = free_page_head_;
                 free_page_head_ = pg;
+                erase_page_map(pg);
             } else if (pg->free_head != kFreeNone || pg->alloc_cursor < pg->obj_count) {
                 link_free_list(pg);
             }

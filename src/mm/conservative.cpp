@@ -11,6 +11,7 @@
 
 #include "conservative.h"
 
+#include <csetjmp>
 #include <cstring>
 
 #if defined(_WIN32)
@@ -27,7 +28,20 @@
 
 namespace pyl::mm {
 
+namespace {
+thread_local StackRange tls_stack_range_override{};
+} // namespace
+
+void set_conservative_stack_range_override(StackRange range) noexcept { tls_stack_range_override = range; }
+
+ConservativeStackRangeGuard::ConservativeStackRangeGuard(StackRange r) noexcept : prev(tls_stack_range_override) {
+    tls_stack_range_override = r;
+}
+ConservativeStackRangeGuard::~ConservativeStackRangeGuard() noexcept { tls_stack_range_override = prev; }
+
 StackRange current_thread_stack_range() noexcept {
+    if (tls_stack_range_override.lo && tls_stack_range_override.hi)
+        return tls_stack_range_override;
 #if defined(_WIN32)
     ULONG_PTR low = 0;
     ULONG_PTR high = 0;
@@ -149,7 +163,10 @@ PYL_MM_NOINLINE void conservative_pin_registers_and_stack(Heap &heap, void *lo, 
                          : "memory");
     __asm__ __volatile__("mov %0, sp" : "=r"(sp));
 #else
-    sp = reinterpret_cast<uintptr_t>(__builtin_frame_address(0));
+    jmp_buf jb;
+    (void)setjmp(jb);
+    volatile uintptr_t sp_anchor = 0;
+    sp = reinterpret_cast<uintptr_t>(const_cast<const uintptr_t *>(&sp_anchor));
 #endif
 
     for (uintptr_t word : regs) {

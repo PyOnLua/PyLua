@@ -37,6 +37,16 @@ struct StackRange {
 // 当前线程栈的低/高地址（高地址为栈底方向）。
 [[nodiscard]] StackRange current_thread_stack_range() noexcept;
 
+// 可选：为协作式 Fiber 设置当前线程的活跃栈范围覆盖（RAII 恢复）。
+void set_conservative_stack_range_override(StackRange range) noexcept;
+struct ConservativeStackRangeGuard {
+    StackRange prev;
+    explicit ConservativeStackRangeGuard(StackRange r) noexcept;
+    ~ConservativeStackRangeGuard() noexcept;
+    ConservativeStackRangeGuard(const ConservativeStackRangeGuard &) = delete;
+    ConservativeStackRangeGuard &operator=(const ConservativeStackRangeGuard &) = delete;
+};
+
 // 扫描 [lo, hi) 并 Pin 命中的年轻代对象。
 void conservative_pin_range(Heap &heap, void *lo, void *hi) noexcept;
 
