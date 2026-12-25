@@ -182,6 +182,13 @@ static bool can_inline_proto_body(Proto *cp) {
     return true;
 }
 
+static inline bool jit_val_is_young_movable(Value v) {
+    if (!v_is_ptr(v))
+        return false;
+    GCObject *o = v_ptr(v);
+    return !(o->marked & mm::OBJ_OLD);
+}
+
 static bool resolve_call_target(VM &vm, Proto *cur_p, uint32_t pc, Instruction inst, PendingSelf *ps,
                                 uint32_t eff_nargs, int depth, CallTarget *out) {
     *out = CallTarget{};
@@ -924,6 +931,8 @@ struct IRBuilder {
                     if (!ic_live(vm, ic) || ic.kind != 3)
                         return false;
                     IRRef kref = fn->emit(IR_KVAL, IRT_VAL, IR_NONE, IR_NONE, 0, (uint64_t)ic.val);
+                    if (jit_val_is_young_movable(ic.val))
+                        fn->uses_young_ic = true;
                     fn->uses_builtins_epoch = true;
                     cur_regs[A] = kref;
                     break;
@@ -1000,6 +1009,8 @@ struct IRBuilder {
                 pself[A] = {true, Bv, shp, (Function *)v_ptr(ic.val)};
                 cur_regs[A + 1] = cur_regs[Bv];
                 cur_regs[A] = fn->emit(IR_KVAL, IRT_VAL, IR_NONE, IR_NONE, 0, (uint64_t)ic.val);
+                if (jit_val_is_young_movable(ic.val))
+                    fn->uses_young_ic = true;
                 break;
             }
             case OP_CALL_GLOBAL:
@@ -1019,6 +1030,8 @@ struct IRBuilder {
                     if (cval == IR_NONE)
                         return false;
                     fn->emit(IR_GUARD_VAL_EQ, IRT_NONE, cval, IR_NONE, 0, v_ptrv(ct.nat), snap);
+                    if (jit_val_is_young_movable(v_ptrv(ct.nat)))
+                        fn->uses_young_ic = true;
                     fn->uses_builtins_epoch = true;
                     IRRef res = IR_NONE;
                     if (ct.bi == BI_LEN) {
@@ -1078,11 +1091,15 @@ struct IRBuilder {
                         return false;
                     IRRef gfn = fn->emit(IR_GLOBAL_LOAD, IRT_VAL, IR_NONE, IR_NONE, pc, ct.global_ic_idx, snap);
                     fn->emit(IR_GUARD_VAL_EQ, IRT_NONE, gfn, IR_NONE, 0, v_ptrv(ct.py_fn), snap);
+                    if (jit_val_is_young_movable(v_ptrv(ct.py_fn)))
+                        fn->uses_young_ic = true;
                 } else {
                     IRRef cval = as_val(cur_regs[A]);
                     if (cval == IR_NONE)
                         return false;
                     fn->emit(IR_GUARD_VAL_EQ, IRT_NONE, cval, IR_NONE, 0, v_ptrv(ct.py_fn), snap);
+                    if (jit_val_is_young_movable(v_ptrv(ct.py_fn)))
+                        fn->uses_young_ic = true;
                 }
 
                 IRType child_types[256] = {};

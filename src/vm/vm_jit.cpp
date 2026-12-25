@@ -27,14 +27,31 @@ extern "C" int pyl_jit_backedge_due(VM *vm);
 extern "C" void pyl_jit_write_barrier_chunk(VM *vm, GCObject *holder, uint32_t chunk, Value v) {
     gc_barrier_chunk(*vm, holder, chunk, v);
 }
+static Value jit_try_alloc_tuple(VM &vm, const Value *elems, uint32_t len) {
+    if (len == 0 && vm.empty_tuple)
+        return v_ptrv(vm.empty_tuple);
+    if (!vm.gc.heap)
+        return VAL_UNDEF;
+    GCObject *o = vm.gc.heap->try_allocate_nozero((mm::TypeTag)T_TUPLE, sizeof(Tuple) + (size_t)len * sizeof(Value));
+    if (!o)
+        return VAL_UNDEF;
+    Tuple *t = (Tuple *)o;
+    t->len = len;
+    t->hash_ok = 0;
+    t->hash = 0;
+    if (len) {
+        memcpy(t->items, elems, len * sizeof(Value));
+        if (gc_fill_barrier_needed(vm, (GCObject *)t))
+            for (uint32_t i = 0; i < len; i++)
+                gc_barrier(vm, (GCObject *)t, t->items[i]);
+    }
+    return v_ptrv(t);
+}
 extern "C" Value pyl_jit_materialize_tuple(VM *vm, const Value *elems, uint32_t len) {
-    return v_ptrv(pyl_new_tuple(*vm, elems, len));
+    return jit_try_alloc_tuple(*vm, elems, len);
 }
 extern "C" Value pyl_jit_alloc_tuple_fast(VM *vm, const Value *elems, uint32_t len) {
-    if (len == 0 && vm->empty_tuple)
-        return v_ptrv(vm->empty_tuple);
-    Tuple *t = pyl_new_tuple(*vm, elems, len);
-    return v_ptrv(t);
+    return jit_try_alloc_tuple(*vm, elems, len);
 }
 
 #if defined(__x86_64__) || defined(_M_X64)
@@ -88,8 +105,10 @@ struct ProtoJit {
     JitSlab *slab = nullptr;
     uint32_t dep_type_epoch = 0;
     uint32_t dep_builtins_epoch = 0;
+    uint32_t dep_young_epoch = 0;
     bool uses_type_epoch = false;
     bool uses_builtins_epoch = false;
+    bool uses_young_ic = false;
     GuardExit *exits = nullptr;
     uint32_t num_exits = 0;
 };
@@ -3773,6 +3792,8 @@ struct JitCompiler {
                 pj->dep_type_epoch = vm.type_dict_epoch;
                 pj->uses_builtins_epoch = ir_out.uses_builtins_epoch;
                 pj->dep_builtins_epoch = vm.builtins_epoch;
+                pj->uses_young_ic = ir_out.uses_young_ic;
+                pj->dep_young_epoch = vm.ic_young_epoch;
                 if (!ir_out.guard_exits.empty()) {
                     pj->num_exits = (uint32_t)ir_out.guard_exits.size();
                     pj->exits = (GuardExit *)vm.alloc_fn(vm.alloc_ud, nullptr, 0,
@@ -3964,6 +3985,8 @@ uint32_t pyl_jit_exec(VM &vm, Frame *ci, Proto *p, ProtoJit *pj) {
     for (int hop = 0; hop < 64; hop++) {
         ctx.exit_id = -1;
         uint32_t next_pc = fn(&ctx);
+        if (next_pc == 0xFFFFFFFEu)
+            pyl_throw_oom(vm, sizeof(Tuple));
         if (ctx.exit_id < 0 || (uint32_t)ctx.exit_id >= pj->num_exits || !pj->exits)
             return next_pc;
         GuardExit &gx = pj->exits[ctx.exit_id];
@@ -3982,6 +4005,8 @@ uint32_t pyl_jit_exec(VM &vm, Frame *ci, Proto *p, ProtoJit *pj) {
             return next_pc;
         Fn bfn = (Fn)(void *)gx.code;
         uint32_t bnext = bfn(&ctx);
+        if (bnext == 0xFFFFFFFEu)
+            pyl_throw_oom(vm, sizeof(Tuple));
         if (bnext != pj->entry_pc || vm.gc.eval_breaker || pyl_jit_backedge_due(&vm))
             return bnext;
     }
@@ -4045,7 +4070,8 @@ bool pyl_jit_try_run(VM &vm, Frame *ci, Proto *p, uint32_t entry_pc, uint32_t ba
         return false;
     ProtoJit *pj = slot->jit;
     if (pj && ((pj->uses_type_epoch && pj->dep_type_epoch != vm.type_dict_epoch) ||
-               (pj->uses_builtins_epoch && pj->dep_builtins_epoch != vm.builtins_epoch))) {
+               (pj->uses_builtins_epoch && pj->dep_builtins_epoch != vm.builtins_epoch) ||
+               (pj->uses_young_ic && pj->dep_young_epoch != vm.ic_young_epoch))) {
         if (pj->exits) {
             for (uint32_t ei = 0; ei < pj->num_exits; ei++) {
                 if (pj->exits[ei].slab)

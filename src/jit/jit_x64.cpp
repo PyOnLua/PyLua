@@ -425,6 +425,7 @@ struct X64Emitter {
     const IRFunc &fn;
     const RegAllocResult &ra;
     int epilogue = -1;
+    int l_oom_exit = -1;
 
     struct BailStub {
         int label = -1;
@@ -638,6 +639,7 @@ struct X64Emitter {
         int32_t frame_bytes = spill_base() + spills * 8;
 
         epilogue = a.new_label();
+        l_oom_exit = a.new_label();
         int loop_label = a.new_label();
 
         a.push(RBX);
@@ -801,6 +803,12 @@ struct X64Emitter {
                     a.mov_ri64(RAX, (uint64_t)(uintptr_t)&pyl_jit_alloc_tuple_fast);
                     a.call_rax();
                     restore_caller_regs();
+                    a.mov_ri64(R10, V_UNDEF);
+                    a.alu_rr(0x39, RAX, R10);
+                    if (ins.snap_id != 0xFFFFFFFFu)
+                        bail_if(CC_E, ins.snap_id);
+                    else
+                        a.jcc_label(CC_E, l_oom_exit);
                     store_gpr(i, RAX);
                 }
                 break;
@@ -1420,6 +1428,9 @@ struct X64Emitter {
                     a.mov_ri64(RAX, (uint64_t)(uintptr_t)&pyl_jit_materialize_tuple);
                     a.call_rax();
                     restore_caller_regs();
+                    a.mov_ri64(R10, V_UNDEF);
+                    a.alu_rr(0x39, RAX, R10);
+                    a.jcc_label(CC_E, l_oom_exit);
                     a.store64(RSI, (int32_t)e.bc_reg * 8, RAX);
                 }
             }
@@ -1451,6 +1462,12 @@ struct X64Emitter {
                 a.mov_ri32(RAX, fn.entry_pc);
             a.jmp_label(epilogue);
         }
+
+        a.bind_label(l_oom_exit);
+        a.load64(RCX, RSP, 120);
+        a.mov_ri32(RAX, (uint32_t)-1);
+        a.store32(RCX, (int32_t)offsetof(JitCtx, exit_id), RAX);
+        a.mov_ri32(RAX, 0xFFFFFFFEu);
 
         a.bind_label(epilogue);
         a.add_rsp(frame_bytes);
@@ -1486,6 +1503,7 @@ bool jit_ir_emit_x64(VM &vm, const IRFunc &fn, const RegAllocResult &ra, JitPubl
     out->slab = slab;
     out->uses_type_epoch = fn.uses_type_epoch;
     out->uses_builtins_epoch = fn.uses_builtins_epoch;
+    out->uses_young_ic = fn.uses_young_ic;
     out->guard_exits = std::move(em.guard_exits);
     return true;
 }

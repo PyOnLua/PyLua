@@ -154,6 +154,7 @@ struct IRFunc {
     uint32_t loop_pos = 0; // IR_LOOP 指令下标；0 表示未剥离，>0 表示 Preamble/Body 分界
     bool uses_type_epoch = false;
     bool uses_builtins_epoch = false;
+    bool uses_young_ic = false;
     bool peeled = false;
     bool is_bridge = false;
     uint32_t bridge_exit_snap = 0xFFFFFFFFu;
@@ -213,6 +214,7 @@ struct JitCompiledOut {
     void *slab = nullptr;
     bool uses_type_epoch = false;
     bool uses_builtins_epoch = false;
+    bool uses_young_ic = false;
     std::vector<GuardExitInfo> guard_exits;
 };
 
