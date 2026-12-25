@@ -161,6 +161,7 @@ static bool is_cse_eligible(IROp op) {
     case IR_BOX_DBL:
     case IR_GUARD_PTR_TT:
     case IR_GUARD_SHAPE:
+    case IR_GUARD_VAL_EQ:
     case IR_LIST_LEN:
     case IR_LIST_ITEMS:
     case IR_TUPLE_LEN:
@@ -175,7 +176,8 @@ static bool is_cse_eligible(IROp op) {
 
 static bool is_guard_op(IROp op) {
     return op == IR_GUARD_ICMP || op == IR_GUARD_DCMP || op == IR_GUARD_TRUE || op == IR_GUARD_FALSE ||
-           op == IR_GUARD_PTR_TT || op == IR_GUARD_SHAPE || op == IR_GUARD_RANGE || op == IR_GUARD_NZ;
+           op == IR_GUARD_PTR_TT || op == IR_GUARD_SHAPE || op == IR_GUARD_RANGE || op == IR_GUARD_NZ ||
+           op == IR_GUARD_VAL_EQ;
 }
 
 // Pass 2: GVN / CSE + 冗余 Guard 消除 + LICM
@@ -322,6 +324,28 @@ static void pass_intbounds(IRFunc &fn) {
             case IR_INEG:
                 ins.min_val = clamp_i64(-(__int128)fn.insns[ins.op1].max_val);
                 ins.max_val = clamp_i64(-(__int128)fn.insns[ins.op1].min_val);
+                break;
+            case IR_IABS: {
+                int64_t a1 = fn.insns[ins.op1].min_val, a2 = fn.insns[ins.op1].max_val;
+                if (a1 >= 0) {
+                    ins.min_val = a1;
+                    ins.max_val = a2;
+                } else if (a2 <= 0) {
+                    ins.min_val = clamp_i64(-(__int128)a2);
+                    ins.max_val = clamp_i64(-(__int128)a1);
+                } else {
+                    ins.min_val = 0;
+                    ins.max_val = std::max(clamp_i64(-(__int128)a1), a2);
+                }
+                break;
+            }
+            case IR_IMIN:
+                ins.min_val = std::min(fn.insns[ins.op1].min_val, fn.insns[ins.op2].min_val);
+                ins.max_val = std::min(fn.insns[ins.op1].max_val, fn.insns[ins.op2].max_val);
+                break;
+            case IR_IMAX:
+                ins.min_val = std::max(fn.insns[ins.op1].min_val, fn.insns[ins.op2].min_val);
+                ins.max_val = std::max(fn.insns[ins.op1].max_val, fn.insns[ins.op2].max_val);
                 break;
             case IR_GUARD_ICMP: {
                 // 仅收紧单调受保护的变量（在同段支配范围内）

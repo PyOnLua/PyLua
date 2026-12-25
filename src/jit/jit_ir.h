@@ -52,6 +52,9 @@ enum IROp : uint16_t {
     IR_IBXOR,
     IR_ISHL,
     IR_ISHR,
+    IR_IABS,
+    IR_IMIN,
+    IR_IMAX,
     IR_FITS48, // op1 = IRT_INT，越界则 bail
     // 浮点算术
     IR_DADD,
@@ -59,6 +62,9 @@ enum IROp : uint16_t {
     IR_DMUL,
     IR_DDIV,
     IR_DNEG,
+    IR_DABS,
+    IR_DMIN,
+    IR_DMAX,
     IR_I2D,
     // Guard（失败时按 snap_id 恢复字节码寄存器并退回解释器）
     IR_GUARD_ICMP,   // op1, op2 (IRT_INT), aux = IRCond
@@ -69,6 +75,7 @@ enum IROp : uint16_t {
     IR_GUARD_SHAPE,  // op1 (Instance* IRT_PTR), imm64 = (uint64_t)(uintptr_t)Shape*, aux = min_slot_cap -> IRT_INT(1)
     IR_GUARD_RANGE,  // op1 = idx (IRT_INT), op2 = len (IRT_INT), aux bit0=nonneg_proven -> normalized IRT_INT
     IR_GUARD_NZ,     // op1 (IRT_INT or IRT_DBL)
+    IR_GUARD_VAL_EQ, // op1 (IRT_VAL), imm64 = expected Value
     // 容器 / 实例槽 / 全局访问
     IR_LIST_LEN,    // op1 = List* -> IRT_INT
     IR_LIST_ITEMS,  // op1 = List* -> IRT_PTR (Value*)

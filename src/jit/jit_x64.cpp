@@ -833,6 +833,28 @@ struct X64Emitter {
                 a.sar_cl(RAX);
                 store_gpr(i, RAX);
                 break;
+            case IR_IABS: {
+                load_gpr(RAX, ins.op1);
+                a.test_rr(RAX, RAX);
+                int l_ok = a.new_label();
+                a.jcc_label(CC_GE, l_ok);
+                a.neg_r(RAX);
+                a.bind_label(l_ok);
+                store_gpr(i, RAX);
+                break;
+            }
+            case IR_IMIN:
+            case IR_IMAX: {
+                load_gpr(RAX, ins.op1);
+                load_gpr(RCX, ins.op2);
+                a.alu_rr(0x39, RAX, RCX);
+                int l_keep = a.new_label();
+                a.jcc_label(ins.op == IR_IMIN ? CC_LE : CC_GE, l_keep);
+                a.mov_rr(RAX, RCX);
+                a.bind_label(l_keep);
+                store_gpr(i, RAX);
+                break;
+            }
             case IR_FITS48:
                 load_gpr(RAX, ins.op1);
                 a.sar_ri8(RAX, 47);
@@ -871,6 +893,33 @@ struct X64Emitter {
                 a.alu_rr(0x31, RAX, RCX);
                 a.movq_xmm_r64(XMM0, RAX);
                 store_xmm(i, XMM0);
+                break;
+            case IR_DABS:
+                load_xmm(XMM0, ins.op1);
+                a.movq_r64_xmm(RAX, XMM0);
+                a.mov_ri64(RCX, 0x7FFFFFFFFFFFFFFFull);
+                a.alu_rr(0x21, RAX, RCX);
+                a.movq_xmm_r64(XMM0, RAX);
+                store_xmm(i, XMM0);
+                break;
+            case IR_DMIN:
+            case IR_DMAX: {
+                load_xmm(XMM0, ins.op1);
+                load_xmm(XMM1, ins.op2);
+                a.ucomisd(XMM1, XMM0);
+                int l_keep = a.new_label();
+                a.jcc_label(CC_P, l_keep);
+                a.jcc_label(ins.op == IR_DMIN ? CC_AE : CC_BE, l_keep);
+                a.movsd_xx(XMM0, XMM1);
+                a.bind_label(l_keep);
+                store_xmm(i, XMM0);
+                break;
+            }
+            case IR_GUARD_VAL_EQ:
+                load_gpr(RAX, ins.op1);
+                a.mov_ri64_opt(R10, ins.imm64);
+                a.alu_rr(0x39, RAX, R10);
+                bail_if(CC_NE, ins.snap_id);
                 break;
             case IR_GUARD_NZ:
                 if (fn.insns[ins.op1].type == IRT_DBL) {

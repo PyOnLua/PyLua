@@ -1,0 +1,58 @@
+# Phase 2A: Trace-time 函数、方法与内建函数内联
+
+
+# 1. 全局 Python 辅助函数内联 + 中途重绑定失效 bailout
+def helper_step(x, y):
+    return x * 2 + (y & 7)
+
+
+def test_global_fn_inline(n, rebind_at):
+    acc = 0
+    for i in range(n):
+        if i == rebind_at:
+            global helper_step
+            def helper_step(x, y):
+                return x + y + 100
+        acc = (acc + helper_step(i, i + 1)) & 0xFFFF
+    return acc
+
+
+print('global_ok', test_global_fn_inline(120, -1))
+print('global_rebind', test_global_fn_inline(120, 70))
+
+
+# 2. 类方法内联（OP_SELF + OP_CALL k=1）+ 动态覆写方法失效
+class Calc:
+    def __init__(self, k):
+        self.k = k
+
+    def eval(self, x):
+        return x * self.k + 1
+
+
+def test_method_inline(n):
+    c = Calc(3)
+    s = 0
+    for i in range(n):
+        s = s + c.eval(i)
+    return s
+
+
+print('method_ok', test_method_inline(100))
+Calc.eval = lambda self, x: x * self.k + 10
+print('method_override', test_method_inline(100))
+
+
+# 3. 内建 abs / min / max / len 内联（int 与 float）
+def test_builtin_inline(n):
+    arr = [10, -20, 30, -40]
+    si = 0
+    sd = 0.0
+    for i in range(n):
+        v = (i & 7) - 4
+        si = si + abs(v) + min(v, 1) + max(v, -1) + len(arr)
+        sd = sd + abs(-1.5) + min(1.25, 2.5) + max(-0.5, 0.25)
+    return si, int(sd * 100)
+
+
+print('builtins', test_builtin_inline(100))
