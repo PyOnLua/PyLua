@@ -5,7 +5,9 @@
 // 由 methods_misc.cpp 的内建继承槽位框架转发）。
 
 #include "methods_internal.h"
+#include <algorithm>
 #include <string>
+#include <vector>
 
 namespace pyl {
 
@@ -17,6 +19,11 @@ static Deque *deque_of(VM &vm, Value self, const char *who) {
         pyl_error(vm, EXC_TYPE, "descriptor '%s' for 'deque' objects doesn't apply to a '%s' object", who,
                   pyl_type_name(vm, self));
     return (Deque *)v_ptr(p);
+}
+static inline Deque *deque_self(VM &vm, Value self, const char *who) {
+    if (v_is_ptr(self) && v_ptr(self)->tt == T_DEQUE)
+        return (Deque *)v_ptr(self);
+    return deque_of(vm, self, who);
 }
 
 static void deque_reserve(VM &vm, Deque *dq, uint32_t need) {
@@ -76,7 +83,8 @@ static void deque_push_back(VM &vm, Deque *dq, Value v) {
     uint32_t mask = dq->cap - 1;
     dq->items[(dq->head + dq->size) & mask] = v;
     dq->size++;
-    gc_barrier(vm, (GCObject *)dq, v);
+    if (v_is_ptr(v))
+        gc_barrier(vm, (GCObject *)dq, v);
 }
 
 static void deque_push_front(VM &vm, Deque *dq, Value v) {
@@ -90,7 +98,8 @@ static void deque_push_front(VM &vm, Deque *dq, Value v) {
     dq->head = (dq->head - 1u) & mask;
     dq->items[dq->head] = v;
     dq->size++;
-    gc_barrier(vm, (GCObject *)dq, v);
+    if (v_is_ptr(v))
+        gc_barrier(vm, (GCObject *)dq, v);
 }
 
 static inline Value deque_at(const Deque *dq, uint32_t i) {
@@ -173,6 +182,15 @@ static void deque_reverse_inplace(Deque *dq) {
 Value pyl_deque_new(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
     if (nargs > 2)
         pyl_error(vm, EXC_TYPE, "deque expected at most 2 arguments, got %d", nargs);
+    if (nargs == 0 && (!kw || !kw->elive)) { // 无参常见形态：直建空 deque，免参数/根槽/IterGuard
+        Deque *dq = (Deque *)gc_alloc(vm, T_DEQUE, sizeof(Deque));
+        dq->items = nullptr;
+        dq->cap = 0;
+        dq->head = 0;
+        dq->size = 0;
+        dq->maxlen = -1;
+        return v_ptrv(dq);
+    }
     int64_t maxlen = -1;
     bool have_pos_max = false;
     if (nargs >= 2) {
@@ -234,8 +252,7 @@ Value pyl_deque_new(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
 static Value m_deque_append(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
     if (nargs != 2)
         pyl_error(vm, EXC_TYPE, "deque.append() takes exactly one argument (%d given)", nargs > 0 ? nargs - 1 : 0);
-    Value self = pyl_payload(vm, MSELF, PK_DEQUE);
-    Deque *dq = deque_of(vm, self, "append");
+    Deque *dq = deque_self(vm, MSELF, "append");
     deque_push_back(vm, dq, MARG(1));
     return VAL_NONE;
 }
@@ -243,8 +260,7 @@ static Value m_deque_append(VM &vm, uint32_t args_base, int nargs, Handle<Dict>)
 static Value m_deque_appendleft(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
     if (nargs != 2)
         pyl_error(vm, EXC_TYPE, "deque.appendleft() takes exactly one argument (%d given)", nargs > 0 ? nargs - 1 : 0);
-    Value self = pyl_payload(vm, MSELF, PK_DEQUE);
-    Deque *dq = deque_of(vm, self, "appendleft");
+    Deque *dq = deque_self(vm, MSELF, "appendleft");
     deque_push_front(vm, dq, MARG(1));
     return VAL_NONE;
 }
@@ -252,7 +268,7 @@ static Value m_deque_appendleft(VM &vm, uint32_t args_base, int nargs, Handle<Di
 static Value m_deque_pop(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
     (void)args_base;
     (void)nargs;
-    Deque *dq = deque_of(vm, MSELF, "pop");
+    Deque *dq = deque_self(vm, MSELF, "pop");
     if (!dq->size)
         pyl_error(vm, EXC_INDEX, "pop from an empty deque");
     uint32_t mask = dq->cap - 1;
@@ -268,7 +284,7 @@ static Value m_deque_pop(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
 static Value m_deque_popleft(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
     (void)args_base;
     (void)nargs;
-    Deque *dq = deque_of(vm, MSELF, "popleft");
+    Deque *dq = deque_self(vm, MSELF, "popleft");
     if (!dq->size)
         pyl_error(vm, EXC_INDEX, "pop from an empty deque");
     uint32_t mask = dq->cap - 1;
@@ -725,7 +741,7 @@ Value pyl_defaultdict_getitem(VM &vm, Value self, Value key) {
         if (dd0->d && !dd0->d->generic &&
             (v_is_int(key) || (v_is_ptr(key) && v_ptr(key)->tt == T_STR))) {
             Value out;
-            if (dict_get(vm, ::pyl::root_arg(vm, dd0->d), key, &out))
+            if (dict_try_get_fast(dd0->d, key, &out))
                 return out;
         }
     }
@@ -902,6 +918,51 @@ Str *pyl_defaultdict_repr(VM &vm, Value v) {
     s.append(dr->data, dr->len);
     s += ")";
     return pyl_str_new(vm, s.data(), (uint32_t)s.size(), false);
+}
+
+// _collections._most_common(d, n=None)：Counter.most_common 原生实现（按计数稳定降序）。
+Value n_collections_most_common(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
+    if (nargs < 1 || nargs > 2)
+        pyl_error(vm, EXC_TYPE, "_most_common expects 1 or 2 arguments");
+    Value dv = vm.co->vs.slots[args_base];
+    if (!(v_is_ptr(dv) && v_ptr(dv)->tt == T_DICT)) {
+        dv = pyl_payload(vm, dv, PK_DICT);
+        if (!(v_is_ptr(dv) && v_ptr(dv)->tt == T_DICT))
+            pyl_error(vm, EXC_TYPE, "_most_common expects dict");
+    }
+    int64_t limit = -1;
+    if (nargs == 2 && vm.co->vs.slots[args_base + 1] != VAL_NONE) {
+        if (!v_as_int64(vm, vm.co->vs.slots[args_base + 1], &limit))
+            pyl_error(vm, EXC_TYPE, "_most_common n must be int or None");
+        if (limit <= 0)
+            return v_ptrv(pyl_new_list(vm));
+    }
+    Dict *d = (Dict *)v_ptr(dv);
+    struct Item {
+        Value k, v;
+        int64_t c;
+    };
+    std::vector<Item> items;
+    items.reserve(d->elive);
+    for (uint32_t i = 0; i < d->esize; i++) {
+        Entry &e = d->entries[i];
+        if (e.k == VAL_UNDEF)
+            continue;
+        int64_t c = 0;
+        if (!v_as_int64(vm, e.v, &c))
+            c = 0;
+        items.push_back(Item{e.k, e.v, c});
+    }
+    std::stable_sort(items.begin(), items.end(), [](const Item &a, const Item &b) { return a.c > b.c; });
+    size_t outn = items.size();
+    if (limit >= 0 && (uint64_t)limit < outn)
+        outn = (size_t)limit;
+    List *out = outn ? pyl_new_list_n(vm, (uint32_t)outn) : pyl_new_list(vm);
+    for (size_t i = 0; i < outn; i++) {
+        Value kv[2] = {items[i].k, pyl_int(vm, items[i].c)};
+        list_push(vm, out, v_ptrv(pyl_new_tuple(vm, kv, 2)));
+    }
+    return v_ptrv(out);
 }
 
 void rt_register_collections_native(VM &vm) {

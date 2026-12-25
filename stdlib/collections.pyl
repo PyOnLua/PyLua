@@ -1,6 +1,6 @@
 import _collections_abc
 import sys
-from _collections import _count_elements, deque, defaultdict  # 原生类型（collections_native.cpp）
+from _collections import _count_elements, _most_common, deque, defaultdict  # 原生类型（collections_native.cpp）
 abc = _collections_abc
 sys.modules['collections.abc'] = _collections_abc  # collections.abc 是 _collections_abc 的别名（CPython 3.15 同）
 
@@ -24,6 +24,9 @@ class Counter:
     def __iter__(self):
         return iter(list(self._d.keys()))
     def update(self, it):
+        if type(it) is list or type(it) is tuple:  # 常见词表/序列：免 hasattr 与 mapping 分支
+            _count_elements(self._d, it)
+            return
         if hasattr(it, 'keys'):  # C3：mapping 按值累计（原一律按 +1 计——计数值被丢）
             for k in it.keys():
                 self._d[k] = self._d.get(k, 0) + it[k]
@@ -32,13 +35,7 @@ class Counter:
         # 每元素 1 次哈希，替代脚本层 .get 方法解析 + 2 次查找
         _count_elements(self._d, it)
     def most_common(self, n=None):
-        items = list(self._d.items())
-        items.sort(key=lambda kv: kv[1], reverse=True)
-        if n is None:
-            return items
-        if n <= 0:
-            return []
-        return items[:n]
+        return _most_common(self._d, n)
     def keys(self):
         return self._d.keys()
     def items(self):

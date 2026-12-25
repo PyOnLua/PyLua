@@ -1,0 +1,113 @@
+# 951_collections_fastpaths — deque/defaultdict/Counter 快路回归
+# 覆盖：deque() 无参快路/append/popleft/pop/appendleft、defaultdict 命中/__missing__/factory、
+# Counter list/tuple 计数、most_common 排序稳定性/None/n<=0/n 截断。
+
+from collections import deque, defaultdict, Counter
+
+# deque
+for _ in range(100):
+    d = deque()
+    assert len(d) == 0
+    for i in range(5):
+        d.append(i)
+    assert list(d) == [0, 1, 2, 3, 4]
+    assert d.pop() == 4
+    assert d.popleft() == 0
+    d.appendleft(9)
+    assert list(d) == [9, 1, 2, 3]
+    d.extend([4, 5])
+    assert list(d) == [9, 1, 2, 3, 4, 5]
+    d.rotate(2)
+    assert list(d) == [4, 5, 9, 1, 2, 3]
+    d.reverse()
+    assert list(d) == [3, 2, 1, 9, 5, 4]
+
+d = deque(maxlen=3)
+for i in range(5):
+    d.append(i)
+assert list(d) == [2, 3, 4]
+d = deque([1, 2, 3], 2)
+assert list(d) == [2, 3]
+d = deque([1, 2], maxlen=4)
+assert list(d) == [1, 2] and d.maxlen == 4
+# 带值对象（GC 屏障）与旧对象复用
+for r in range(50):
+    q = deque()
+    for i in range(20):
+        q.append([r, i, str(i)])
+    assert q[-1][1] == 19 and q[0][0] == r
+    assert q.popleft()[1] == 0
+    assert len(q) == 19
+# 空 deque 操作报错
+for op in ('pop', 'popleft'):
+    try:
+        getattr(deque(), op)()
+        raise AssertionError('expected IndexError')
+    except IndexError:
+        pass
+
+# defaultdict
+dd = defaultdict(list)
+for i in range(100):
+    dd[i % 7].append(i)
+assert len(dd) == 7 and dd[0] == [0, 7, 14, 21, 28, 35, 42, 49, 56, 63, 70, 77, 84, 91, 98]
+assert dd[99] == [] and 99 in dd  # __missing__ 插入
+assert dd.get(100) is None and dd.get(100, 'd') == 'd' and 100 not in dd
+dd2 = defaultdict(int)
+assert dd2['x'] == 0 and dd2['x'] == 0 and dd2['y'] == 0
+assert len(dd2) == 2
+dd3 = defaultdict(None)
+try:
+    x = dd3['missing']
+    raise AssertionError('expected KeyError')
+except KeyError:
+    pass
+dd4 = defaultdict(lambda: 5)
+assert dd4[1] == 5 and dd4[1] == 5 and len(dd4) == 1
+# 命中路径与 str 键
+dds = defaultdict(dict)
+assert dds['a'] == {} and dds['a'] is dds['a']
+dds['a']['k'] = 1
+assert dds['a']['k'] == 1
+
+# Counter.count / update
+words = ['a', 'b', 'a', 'c', 'b', 'a'] * 100
+c = Counter(words)
+assert c['a'] == 300 and c['b'] == 200 and c['c'] == 100 and len(c) == 3
+assert c['z'] == 0 and 'z' not in c
+c2 = Counter(words)
+assert c2 == c
+c2.update(['a', 'd'])
+assert c2['a'] == 301 and c2['d'] == 1
+c2.update({'b': 5, 'e': 2})
+assert c2['b'] == 205 and c2['e'] == 2
+c3 = Counter('abracadabra')
+assert c3['a'] == 5 and c3['b'] == 2 and c3['r'] == 2 and c3['c'] == 1 and c3['d'] == 1
+c4 = Counter(a=3, b=1)
+assert c4['a'] == 3 and c4['b'] == 1
+c5 = Counter()
+assert len(c5) == 0 and c5['x'] == 0
+
+# most_common：计数降序 + 同计数保持插入序（稳定）
+c = Counter()
+for k in ('z', 'y', 'x', 'w', 'v'):
+    c[k] = 1
+c['a'] = 5
+c['b'] = 3
+c['c'] = 3
+mc = c.most_common()
+assert mc == [('a', 5), ('b', 3), ('c', 3), ('z', 1), ('y', 1), ('x', 1), ('w', 1), ('v', 1)]
+assert c.most_common(3) == [('a', 5), ('b', 3), ('c', 3)]
+assert c.most_common(1) == [('a', 5)]
+assert c.most_common(0) == []
+assert c.most_common(-5) == []
+assert c.most_common(100) == mc
+assert Counter().most_common() == []
+assert Counter(['a', 'a', 'b']).most_common(None) == [('a', 2), ('b', 1)]
+try:
+    c.most_common('x')
+    raise AssertionError('expected TypeError')
+except TypeError:
+    pass
+
+print('collections-fastpaths-ok')

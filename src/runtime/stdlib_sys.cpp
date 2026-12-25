@@ -783,6 +783,7 @@ static std::string current_exe_dir() {
 
 Value n_reduce(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw); // runtime.cpp：挂 _functools.reduce
 Value n_count_elements(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw);
+Value n_collections_most_common(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw);
 
 void rt_register_stdlib(VM &vm) {
     Module *sys = stdlib_new_module(vm, "sys");
@@ -1124,6 +1125,7 @@ void rt_register_stdlib(VM &vm) {
         // （_collectionsmodule.c 的 C 快路径，collections.Counter.update 消费）
         Module *colm = stdlib_new_module(vm, "_collections");
         stdlib_mod_fn(vm, colm, "_count_elements", n_count_elements);
+        stdlib_mod_fn(vm, colm, "_most_common", n_collections_most_common);
         dict_set_str(vm, ::pyl::root_arg(vm, colm->globals), pyl_str_c(vm, "deque"),
                      v_ptrv(vm.prim_types[PK_DEQUE]));
         dict_set_str(vm, ::pyl::root_arg(vm, colm->globals), pyl_str_c(vm, "defaultdict"),
