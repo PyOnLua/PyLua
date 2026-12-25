@@ -293,6 +293,19 @@ Str *pyl_str_new_ascii(VM &vm, const char *p, uint32_t n) {
     return s;
 }
 
+// 已知含非 ASCII 字节的分段建串：p[0] 高字节即证非标识符形、非 ASCII，跳过 pyl_str_new 的两次扫描与驻留探测。
+Str *pyl_str_new_nonascii_seg(VM &vm, const char *p, uint32_t n) {
+    if (n == 0 || (vm.str_intern_all && n <= 40))
+        return pyl_str_new(vm, p, n, false);
+    Str *s = (Str *)gc_alloc_nozero(vm, T_STR, pyl_str_alloc_size(n, true));
+    s->hash = 0;
+    s->len = n;
+    memcpy(s->data, p, n);
+    s->data[n] = 0;
+    pyl_str_cp_slot_set(s, 0);
+    return s;
+}
+
 Str *pyl_str_new_single(VM &vm, const char *p, uint32_t n) {
     if (n == 1) {
         unsigned char c = (unsigned char)p[0];

@@ -2972,6 +2972,56 @@ static void test_str_cp_slot() {
   mark("[str-cp-slot] done\n");
 }
 
+// P1-7 split_ws/rsplit_ws 字节扫描对非法 UTF-8 的等价性：脚本侧只能构造 WTF-8 代理项，
+// 任意截断/中断/超长字节经 pyl_str_raw 注入 env 后由脚本断言（与容错码点口径一致）。
+static void test_split_ws_raw_utf8() {
+  mark("[split-ws-raw] enter\n");
+  VM* vm = vm_create();
+  Dict* env = pyl_new_dict(*vm);
+  uint32_t pe = gc_pin(*vm, v_ptrv(env));
+  auto put = [&](const char* name, const char* p, size_t n) {
+    Dict* e = (Dict*)v_ptr(vm->co->roots[pe]);
+    Root<Value> val(*vm, v_ptrv(pyl_str_raw(*vm, p, (uint32_t)n)));
+    dict_set_str(*vm, ::pyl::root_arg<Dict>(*vm, e), pyl_str_c(*vm, name), val.get());
+  };
+  put("r1", "a\xE2\x80 b", 5);
+  put("r1a", "a\xE2\x80", 3);
+  put("r1b", "b", 1);
+  put("r2", "\xFF\xFE \xE4\xB8 \xED\xB3\xBF", 9);
+  put("r2a", "\xFF\xFE", 2);
+  put("r2b", "\xE4\xB8", 2);
+  put("r2c", "\xED\xB3\xBF", 3);
+  put("r3", "\xE2\x80\x80\x80", 4);
+  put("r3a", "\x80", 1);
+  put("r4", "\xE0\x80\x80x", 4);
+  put("r4a", "\xE0\x80\x80x", 4);
+  put("r5", "\xC2\xA0x\xC2\x85", 5);
+  put("r5a", "x", 1);
+  put("r6", "\xE3\x80\x80x\xE1\x9A\x80", 7);
+  put("r6a", "x", 1);
+  put("r7", "\xE2\x80\x8B x", 5);
+  put("r7a", "\xE2\x80\x8B", 3);
+  put("r7b", "x", 1);
+  put("r8", "\xF0\x9F\x9A\x80x", 5);
+  put("r8a", "\xF0\x9F\x9A\x80x", 5);
+  static const char* kScript =
+      "assert r1.split() == [r1a, r1b]\n"
+      "assert r1.rsplit() == [r1a, r1b]\n"
+      "assert r2.split() == [r2a, r2b, r2c]\n"
+      "assert r2.rsplit() == [r2a, r2b, r2c]\n"
+      "assert r3.split() == [r3a] and r3.rsplit() == [r3a]\n"
+      "assert r4.split() == [r4a] and r4.rsplit() == [r4a]\n"
+      "assert r5.split() == [r5a] and r5.rsplit() == [r5a]\n"
+      "assert r6.split() == [r6a] and r6.rsplit() == [r6a]\n"
+      "assert r7.split() == [r7a, r7b] and r7.rsplit() == [r7a, r7b]\n"
+      "assert r8.split() == [r8a] and r8.rsplit() == [r8a]\n";
+  Dict* e = (Dict*)v_ptr(vm->co->roots[pe]);
+  CHECK(pyl_run_source_env(*vm, kScript, (uint32_t)strlen(kScript), "<split-ws-raw>",
+                           ::pyl::root_arg<Dict>(*vm, e)) == 0);
+  vm_destroy(vm);
+  mark("[split-ws-raw] done\n");
+}
+
 // 码点槽的建串路径：拼接（CONCAT 链 / pyl_arith）、repeat、join、连续与步长切片（含侧表）建完
 // 槽即最终码点数（顺手填值，未经 len() 触发）；结果实际是 ASCII 时不带槽；getsizeof 多算 4。
 static void test_str_cp_slot_paths() {
@@ -9329,6 +9379,34 @@ static void test_simd_backends() {
       }
     }
 
+    // 4b) bytes_equal（长度/失配位置覆盖 32/64/128 向量与尾块边界）
+    for (size_t n : {size_t(0), size_t(1), size_t(7), size_t(8), size_t(15), size_t(16), size_t(17),
+                     size_t(31), size_t(32), size_t(33), size_t(63), size_t(64), size_t(65), size_t(127),
+                     size_t(128), size_t(129), size_t(257), size_t(1024)}) {
+      std::string a(n, '\0'), b;
+      for (size_t i = 0; i < n; ++i)
+        a[i] = static_cast<char>((i * 37 + 11) & 0xFF);
+      b = a;
+      CHECK(bytes_equal(a.data(), b.data(), n));
+      CHECK(bytes_equal(a.data(), a.data(), n));
+      if (n > 0) {
+        const size_t pos_list[] = {size_t(0), n / 2, n - 1, n > 15 ? size_t(15) : size_t(0),
+                                   n > 31 ? size_t(31) : size_t(0), n > 63 ? size_t(63) : size_t(0),
+                                   n > 127 ? size_t(127) : size_t(0)};
+        for (size_t p : pos_list) {
+          b[p] = static_cast<char>(b[p] ^ 0x01);
+          CHECK(!bytes_equal(a.data(), b.data(), n));
+          b[p] = static_cast<char>(b[p] ^ 0x01);
+        }
+        b[0] = static_cast<char>(b[0] ^ 0x80);
+        if (n > 1)
+          b[n - 1] = static_cast<char>(b[n - 1] ^ 0x40);
+        if (n > 2)
+          b[n / 2] = static_cast<char>(b[n / 2] ^ 0x20);
+        CHECK(!bytes_equal(a.data(), b.data(), n));
+      }
+    }
+
     // 5) scan_tagged_ptrs（混合 NaN-boxing Value 槽位，长度 0..300）
     for (size_t n : {size_t(0), size_t(1), size_t(7), size_t(16), size_t(33), size_t(128), size_t(259)}) {
       std::vector<uint64_t> vals(n);
@@ -9840,6 +9918,7 @@ int main(int argc, char** argv) {
     {"str_alloc_finalize", test_str_alloc_finalize},
     {"gcobj_header_layout", test_gcobj_header_layout},
     {"str_cp_slot", test_str_cp_slot},
+    {"split_ws_raw_utf8", test_split_ws_raw_utf8},
     {"str_cp_slot_paths", test_str_cp_slot_paths},
     {"half_built_proto", test_half_built_proto},
     {"function_attrs", test_function_attrs},

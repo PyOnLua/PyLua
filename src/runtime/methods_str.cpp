@@ -415,17 +415,130 @@ static void split_by_sep(VM& vm, List* out, Str* s, Str* sep, int64_t maxsplit) 
     cuts++;
   }
 }
+// Unicode 空白判定（与 CPython str.isspace 同口径：White_Space + 0x1C..0x1F）
+static inline bool str_is_space_cp(uint32_t cp) {
+  if (cp < 0x80)
+    return cp == 0x20 || (cp >= 0x09 && cp <= 0x0D) || (cp >= 0x1C && cp <= 0x1F);
+  if (cp < 0x2000)
+    return cp == 0x85 || cp == 0xA0 || cp == 0x1680;
+  if (cp <= 0x200A)
+    return true;
+  return cp == 0x2028 || cp == 0x2029 || cp == 0x202F || cp == 0x205F || cp == 0x3000;
+}
+// 正向字节扫描类别：0=普通字节；1=ASCII 空白；2=可能起始非 ASCII 空白的首字节。
+// 所有非 ASCII Unicode 空白的首字节都在 {C2,E1,E2,E3}，其余高位字节（含 CJK E4+ 与续字节）可整字节快跳。
+struct StrWsKindTable {
+  uint8_t kind[256];
+  constexpr StrWsKindTable() : kind{} {
+    kind[0x09] = kind[0x0A] = kind[0x0B] = kind[0x0C] = kind[0x0D] = 1;
+    kind[0x1C] = kind[0x1D] = kind[0x1E] = kind[0x1F] = kind[0x20] = 1;
+    kind[0xC2] = kind[0xE1] = kind[0xE2] = kind[0xE3] = 2;
+  }
+};
+static constexpr StrWsKindTable kStrWsKind{};
+// 反向字节扫描类别：ASCII 空白末字节为 1；非 ASCII Unicode 空白末字节（0x80..0x8A/0x9F/0xA0/0xA8/0xA9/0xAF）为 2。
+struct StrWsEndKindTable {
+  uint8_t kind[256];
+  constexpr StrWsEndKindTable() : kind{} {
+    kind[0x09] = kind[0x0A] = kind[0x0B] = kind[0x0C] = kind[0x0D] = 1;
+    kind[0x1C] = kind[0x1D] = kind[0x1E] = kind[0x1F] = kind[0x20] = 1;
+    for (int c = 0x80; c <= 0x8A; ++c) kind[c] = 2;
+    kind[0x9F] = kind[0xA0] = kind[0xA8] = kind[0xA9] = kind[0xAF] = 2;
+  }
+};
+static constexpr StrWsEndKindTable kStrWsEndKind{};
+static inline uint32_t ws_skip_forward(Str* s, uint32_t i) {
+  const char* d = s->data;
+  const uint32_t n = s->len;
+  while (i < n) {
+    uint8_t k = kStrWsKind.kind[(uint8_t)d[i]];
+    if (!k) break;
+    if (k == 1) {
+      i++;
+      continue;
+    }
+    uint32_t adv;
+    uint32_t cp = pyl_utf8_decode_tolerant(d + i, d + n, &adv);
+    if (!str_is_space_cp(cp)) break;
+    i += adv;
+  }
+  return i;
+}
+static inline uint32_t ws_scan_token(Str* s, uint32_t i) {
+  const char* d = s->data;
+  const uint32_t n = s->len;
+  while (i < n) {
+    uint8_t k = kStrWsKind.kind[(uint8_t)d[i]];
+    if (!k) {
+      i++;
+      continue;
+    }
+    if (k == 1) break;
+    uint32_t adv;
+    uint32_t cp = pyl_utf8_decode_tolerant(d + i, d + n, &adv);
+    if (str_is_space_cp(cp)) break;
+    i += adv;
+  }
+  return i;
+}
+// 反向：找到结束于 i（不含）的字节序列起点（i>0；最多回退 3 个续字节）
+static inline uint32_t utf8_prev_start(const char* d, uint32_t i) {
+  uint32_t st = i - 1;
+  uint32_t steps = 0;
+  while (st > 0 && steps < 3 && ((uint8_t)d[st] & 0xC0) == 0x80) {
+    st--;
+    steps++;
+  }
+  return st;
+}
+static inline uint32_t ws_skip_backward(const char* d, uint32_t i) {
+  while (i > 0) {
+    uint8_t k = kStrWsEndKind.kind[(uint8_t)d[i - 1]];
+    if (!k) break;
+    if (k == 1) {
+      i--;
+      continue;
+    }
+    uint32_t st = utf8_prev_start(d, i);
+    uint32_t adv;
+    uint32_t cp = pyl_utf8_decode_tolerant(d + st, d + i, &adv);
+    if (!str_is_space_cp(cp) || adv != i - st) break;
+    i = st;
+  }
+  return i;
+}
+static inline uint32_t ws_scan_token_backward(const char* d, uint32_t i) {
+  while (i > 0) {
+    uint8_t k = kStrWsEndKind.kind[(uint8_t)d[i - 1]];
+    if (!k) {
+      i--;
+      continue;
+    }
+    if (k == 1) break;
+    uint32_t st = utf8_prev_start(d, i);
+    uint32_t adv;
+    uint32_t cp = pyl_utf8_decode_tolerant(d + st, d + i, &adv);
+    if (adv == i - st && str_is_space_cp(cp)) break;
+    if (adv == i - st) {
+      i = st;
+      continue;
+    }
+    // 非法/截断尾部：不构成完整码点末字节，按单字节回退（与正向容错解码逐字节口径一致）
+    i--;
+  }
+  return i;
+}
 static void split_ws(VM& vm, List* out, Str* s, int64_t maxsplit) {
-  auto isws = [](char c) { return c == ' ' || c == '\t' || c == '\n' || c == '\r' ||
-                                  c == '\v' || c == '\f'; };
   const bool ascii = (s->h.marked & GC_ASCII) != 0;
   auto mk = [&](const char* p, uint32_t n) -> Value {
-    return ascii ? v_ptrv(pyl_str_new_ascii(vm, p, n)) : v_ptrv(pyl_str_new(vm, p, n, false));
+    if (ascii) return v_ptrv(pyl_str_new_ascii(vm, p, n));
+    if (n && (uint8_t)p[0] >= 0x80) return v_ptrv(pyl_str_new_nonascii_seg(vm, p, n));
+    return v_ptrv(pyl_str_new(vm, p, n, false));
   };
   uint32_t i = 0;
   int64_t cuts = 0;
   while (i < s->len) {
-    while (i < s->len && isws(s->data[i])) i++;
+    i = ws_skip_forward(s, i);
     if (i >= s->len) break;
     uint32_t st = i;
     if (maxsplit >= 0 && cuts >= maxsplit) {
@@ -434,7 +547,7 @@ static void split_ws(VM& vm, List* out, Str* s, int64_t maxsplit) {
         list_push(vm, out, mk(s->data + st, s->len - st));
       return;
     }
-    while (i < s->len && !isws(s->data[i])) i++;
+    i = ws_scan_token(s, i);
     list_push(vm, out, mk(s->data + st, i - st));
     cuts++;
   }
@@ -478,23 +591,27 @@ static void rsplit_by_sep(VM& vm, List* out, Str* s, Str* sep, int64_t maxsplit)
   for (int64_t i = (int64_t)rev->size - 1; i >= 0; i--) list_push(vm, out, rev->items[i]);
 }
 static void rsplit_ws(VM& vm, List* out, Str* s, int64_t maxsplit) {
-  auto isws = [](char c) { return c == ' ' || c == '\t' || c == '\n' || c == '\r' ||
-                                  c == '\v' || c == '\f'; };
+  const bool ascii = (s->h.marked & GC_ASCII) != 0;
+  auto mk = [&](const char* p, uint32_t n) -> Value {
+    if (ascii) return v_ptrv(pyl_str_new_ascii(vm, p, n));
+    if (n && (uint8_t)p[0] >= 0x80) return v_ptrv(pyl_str_new_nonascii_seg(vm, p, n));
+    return v_ptrv(pyl_str_new(vm, p, n, false));
+  };
   // 从右取 token（逆序收集，最后反转）；达到上限后余段 = s[0..en) 整体
   uint32_t hint = split_reserve_hint(maxsplit);
   List* toks = hint ? pyl_new_list_n(vm, hint) : pyl_new_list(vm); // 上限已知（≤64）：按上限内联
-  int64_t i = (int64_t)s->len;
+  uint32_t i = s->len;
   int64_t cuts = 0;
   while (i > 0) {
-    while (i > 0 && isws(s->data[i - 1])) i--;
-    if (i <= 0) break;
-    int64_t en = i;
-    while (i > 0 && !isws(s->data[i - 1])) i--;
+    i = ws_skip_backward(s->data, i);
+    if (i == 0) break;
+    uint32_t en = i;
+    i = ws_scan_token_backward(s->data, i);
     if (maxsplit >= 0 && cuts == maxsplit) {
-      list_push(vm, toks, v_ptrv(pyl_str_new(vm, s->data, (uint32_t)en, false)));  // 头部余段
+      list_push(vm, toks, mk(s->data, en));  // 头部余段
       break;
     }
-    list_push(vm, toks, v_ptrv(pyl_str_new(vm, s->data + i, (uint32_t)(en - i), false)));
+    list_push(vm, toks, mk(s->data + i, en - i));
     cuts++;
   }
   for (int64_t k = (int64_t)toks->size - 1; k >= 0; k--) list_push(vm, out, toks->items[k]);

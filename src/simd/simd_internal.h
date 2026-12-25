@@ -3,7 +3,26 @@
 
 #include "simd.h"
 
+#include <cstring>
+
 namespace pyl::simd::detail {
+
+// 各后端共用的尾块比较（< 向量宽度；8 字节字 + 逐字节）。
+inline bool bytes_equal_tail(const char *a, const char *b, size_t n) noexcept {
+    size_t i = 0;
+    for (; i + 8 <= n; i += 8) {
+        uint64_t wa = 0, wb = 0;
+        std::memcpy(&wa, a + i, 8);
+        std::memcpy(&wb, b + i, 8);
+        if (wa != wb)
+            return false;
+    }
+    for (; i < n; ++i) {
+        if (a[i] != b[i])
+            return false;
+    }
+    return true;
+}
 
 struct Ops {
     Backend backend = Backend::Scalar;
@@ -38,6 +57,7 @@ struct Ops {
     uint16_t (*swiss_match_tag)(const uint8_t *ctrl16, uint8_t tag) noexcept = nullptr;
     uint16_t (*swiss_match_empty)(const uint8_t *ctrl16) noexcept = nullptr;
     size_t (*find_any_of_4)(const char *p, size_t n, uint8_t c0, uint8_t c1, uint8_t c2, uint8_t c3) noexcept = nullptr;
+    bool (*bytes_equal)(const char *a, const char *b, size_t n) noexcept = nullptr;
 };
 
 const Ops *get_scalar_ops() noexcept;

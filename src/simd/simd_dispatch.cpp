@@ -289,6 +289,10 @@ ptrdiff_t find_substr(const char *haystack, size_t n, const char *needle, size_t
     return active_ops()->find_substr(haystack, n, needle, m);
 }
 
+bool bytes_equal(const char *a, const char *b, size_t n) noexcept {
+    return active_ops()->bytes_equal(a, b, n);
+}
+
 size_t utf8_to_utf16_ascii(const char *src, size_t n, uint16_t *dst, bool big_endian) noexcept {
     return active_ops()->utf8_to_utf16_ascii(src, n, dst, big_endian);
 }

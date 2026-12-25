@@ -725,7 +725,7 @@ bool bytes_content_eq(Value a, Value b) {
     uint32_t an = v_bl_len(a), bn = v_bl_len(b);
     if (an != bn)
         return false;
-    return an == 0 || memcmp(v_bl_data(a), v_bl_data(b), an) == 0;
+    return pyl_bytes_equal((const char *)v_bl_data(a), (const char *)v_bl_data(b), an);
 }
 int bytes_content_cmp(Value a, Value b) {
     uint32_t an = v_bl_len(a), bn = v_bl_len(b);

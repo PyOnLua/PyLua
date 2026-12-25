@@ -2150,6 +2150,8 @@ void gc_registry_init();
 Str *pyl_str_new(VM &vm, const char *p, uint32_t n, bool intern = false);
 Str *pyl_str_raw(VM &vm, const char *p, uint32_t n); // 运行期临时串：不驻留
 Str *pyl_str_new_ascii(VM &vm, const char *p, uint32_t n); // 已知纯 ASCII 快建（跳过 ASCII 扫描）
+// 已知含非 ASCII 字节的分段快建（split 等扫描产物）：跳过标识符形/ASCII 判定；str_intern_all 时回落通用驻留路径
+Str *pyl_str_new_nonascii_seg(VM &vm, const char *p, uint32_t n);
 // 单码点快建：ASCII 单字节命中常驻单例；非 ASCII 已知是 1 个合法 UTF-8 码点时跳过通用建串检查/扫描。
 Str *pyl_str_new_single(VM &vm, const char *p, uint32_t n);
 // 定长直建（两段式）：alloc 按最终字节数分配未填内容的 Str；调用方紧接着写满 data[0..n) 再调
@@ -2226,12 +2228,23 @@ inline uint32_t bytes_hash_lazy(Bytes *b) {
     }
     return b->hash;
 }
+// 等长字节比较：<32 B 先比首字节再 memcmp；>=32 B 走 SIMD 块比较（SSE2/AVX2/AVX-512/NEON）。
+inline bool pyl_bytes_equal(const char *a, const char *b, size_t n) {
+    if (n == 0)
+        return true;
+    if (n < 32) {
+        if (a[0] != b[0])
+            return false;
+        return memcmp(a, b, n) == 0;
+    }
+    return ::pyl::simd::bytes_equal(a, b, n);
+}
 inline bool str_eq(Str *a, Str *b) {
     if (a == b)
         return true;
     if (a->len != b->len)
         return false;
-    return memcmp(a->data, b->data, a->len) == 0;
+    return pyl_bytes_equal(a->data, b->data, a->len);
 }
 
 Value pyl_int(VM &vm, int64_t i); // int48 快路径，溢出走堆 Int64

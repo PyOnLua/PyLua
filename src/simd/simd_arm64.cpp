@@ -680,6 +680,29 @@ size_t neon_find_any_of_4(const char *p, size_t n, uint8_t c0, uint8_t c1, uint8
     return n;
 }
 
+bool neon_bytes_equal(const char *a, const char *b, size_t n) noexcept {
+    if (a == b)
+        return true;
+    const auto *ua = reinterpret_cast<const uint8_t *>(a);
+    const auto *ub = reinterpret_cast<const uint8_t *>(b);
+    size_t i = 0;
+    for (; i + 64 <= n; i += 64) {
+        uint8x16_t d0 = veorq_u8(vld1q_u8(ua + i), vld1q_u8(ub + i));
+        uint8x16_t d1 = veorq_u8(vld1q_u8(ua + i + 16), vld1q_u8(ub + i + 16));
+        uint8x16_t d2 = veorq_u8(vld1q_u8(ua + i + 32), vld1q_u8(ub + i + 32));
+        uint8x16_t d3 = veorq_u8(vld1q_u8(ua + i + 48), vld1q_u8(ub + i + 48));
+        uint8x16_t d = vorrq_u8(vorrq_u8(d0, d1), vorrq_u8(d2, d3));
+        if (vmaxvq_u8(d) != 0)
+            return false;
+    }
+    for (; i + 16 <= n; i += 16) {
+        uint8x16_t d = veorq_u8(vld1q_u8(ua + i), vld1q_u8(ub + i));
+        if (vmaxvq_u8(d) != 0)
+            return false;
+    }
+    return bytes_equal_tail(a + i, b + i, n - i);
+}
+
 const Ops kNeonOps = {
     Backend::NEON,
     neon_is_ascii,
@@ -710,6 +733,7 @@ const Ops kNeonOps = {
     neon_swiss_match_tag,
     neon_swiss_match_empty,
     neon_find_any_of_4,
+    neon_bytes_equal,
 };
 
 // ===========================================================================
@@ -877,6 +901,7 @@ const Ops kSveOps = {
     neon_swiss_match_tag,
     neon_swiss_match_empty,
     neon_find_any_of_4,
+    neon_bytes_equal,
 };
 
 const Ops kSve2Ops = {
@@ -909,6 +934,7 @@ const Ops kSve2Ops = {
     neon_swiss_match_tag,
     neon_swiss_match_empty,
     neon_find_any_of_4,
+    neon_bytes_equal,
 };
 
 #endif // PYL_HAS_SVE_TARGET

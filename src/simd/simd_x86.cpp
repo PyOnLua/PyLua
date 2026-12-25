@@ -1825,6 +1825,75 @@ size_t avx512_find_any_of_4(const char *p, size_t n, uint8_t c0, uint8_t c1, uin
     return n;
 }
 
+bool sse2_bytes_equal(const char *a, const char *b, size_t n) noexcept {
+    if (a == b)
+        return true;
+    const __m128i zero = _mm_setzero_si128();
+    size_t i = 0;
+    for (; i + 32 <= n; i += 32) {
+        __m128i d0 = _mm_xor_si128(_mm_loadu_si128(reinterpret_cast<const __m128i *>(a + i)),
+                                   _mm_loadu_si128(reinterpret_cast<const __m128i *>(b + i)));
+        __m128i d1 = _mm_xor_si128(_mm_loadu_si128(reinterpret_cast<const __m128i *>(a + i + 16)),
+                                   _mm_loadu_si128(reinterpret_cast<const __m128i *>(b + i + 16)));
+        __m128i d = _mm_or_si128(d0, d1);
+        if (_mm_movemask_epi8(_mm_cmpeq_epi8(d, zero)) != 0xFFFF)
+            return false;
+    }
+    for (; i + 16 <= n; i += 16) {
+        __m128i d = _mm_xor_si128(_mm_loadu_si128(reinterpret_cast<const __m128i *>(a + i)),
+                                  _mm_loadu_si128(reinterpret_cast<const __m128i *>(b + i)));
+        if (_mm_movemask_epi8(_mm_cmpeq_epi8(d, zero)) != 0xFFFF)
+            return false;
+    }
+    return bytes_equal_tail(a + i, b + i, n - i);
+}
+
+__attribute__((target("avx2,popcnt")))
+bool avx2_bytes_equal(const char *a, const char *b, size_t n) noexcept {
+    if (a == b)
+        return true;
+    size_t i = 0;
+    for (; i + 64 <= n; i += 64) {
+        __m256i d0 = _mm256_xor_si256(_mm256_loadu_si256(reinterpret_cast<const __m256i *>(a + i)),
+                                      _mm256_loadu_si256(reinterpret_cast<const __m256i *>(b + i)));
+        __m256i d1 = _mm256_xor_si256(_mm256_loadu_si256(reinterpret_cast<const __m256i *>(a + i + 32)),
+                                      _mm256_loadu_si256(reinterpret_cast<const __m256i *>(b + i + 32)));
+        __m256i d = _mm256_or_si256(d0, d1);
+        if (!_mm256_testz_si256(d, d))
+            return false;
+    }
+    for (; i + 32 <= n; i += 32) {
+        __m256i d = _mm256_xor_si256(_mm256_loadu_si256(reinterpret_cast<const __m256i *>(a + i)),
+                                     _mm256_loadu_si256(reinterpret_cast<const __m256i *>(b + i)));
+        if (!_mm256_testz_si256(d, d))
+            return false;
+    }
+    return bytes_equal_tail(a + i, b + i, n - i);
+}
+
+__attribute__((target("avx512f,avx512bw,avx512vl,popcnt")))
+bool avx512_bytes_equal(const char *a, const char *b, size_t n) noexcept {
+    if (a == b)
+        return true;
+    size_t i = 0;
+    for (; i + 128 <= n; i += 128) {
+        __m512i d0 = _mm512_xor_si512(_mm512_loadu_si512(reinterpret_cast<const void *>(a + i)),
+                                      _mm512_loadu_si512(reinterpret_cast<const void *>(b + i)));
+        __m512i d1 = _mm512_xor_si512(_mm512_loadu_si512(reinterpret_cast<const void *>(a + i + 64)),
+                                      _mm512_loadu_si512(reinterpret_cast<const void *>(b + i + 64)));
+        __m512i d = _mm512_or_si512(d0, d1);
+        if (_mm512_test_epi8_mask(d, d) != 0)
+            return false;
+    }
+    for (; i + 64 <= n; i += 64) {
+        __m512i d = _mm512_xor_si512(_mm512_loadu_si512(reinterpret_cast<const void *>(a + i)),
+                                     _mm512_loadu_si512(reinterpret_cast<const void *>(b + i)));
+        if (_mm512_test_epi8_mask(d, d) != 0)
+            return false;
+    }
+    return bytes_equal_tail(a + i, b + i, n - i);
+}
+
 const Ops kSse2Ops = {
     Backend::SSE2,
     sse2_is_ascii,
@@ -1855,6 +1924,7 @@ const Ops kSse2Ops = {
     sse2_swiss_match_tag,
     sse2_swiss_match_empty,
     sse2_find_any_of_4,
+    sse2_bytes_equal,
 };
 
 const Ops kAvx2Ops = {
@@ -1887,6 +1957,7 @@ const Ops kAvx2Ops = {
     sse2_swiss_match_tag,
     sse2_swiss_match_empty,
     avx2_find_any_of_4,
+    avx2_bytes_equal,
 };
 
 const Ops kAvx512Ops = {
@@ -1919,6 +1990,7 @@ const Ops kAvx512Ops = {
     sse2_swiss_match_tag,
     sse2_swiss_match_empty,
     avx512_find_any_of_4,
+    avx512_bytes_equal,
 };
 
 } // namespace

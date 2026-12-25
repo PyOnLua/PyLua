@@ -88,6 +88,9 @@ bool ascii_all_space(const char *p, size_t n) noexcept;
 // ---- 多字节子串搜索（m >= 2）----
 ptrdiff_t find_substr(const char *haystack, size_t n, const char *needle, size_t m) noexcept;
 
+// ---- 等长字节串相等比较 ----
+bool bytes_equal(const char *a, const char *b, size_t n) noexcept;
+
 // ---- UTF-8 <-> UTF-16 / UTF-32 / Latin-1 编码转换快路径 ----
 size_t utf8_to_utf16_ascii(const char *src, size_t n, uint16_t *dst, bool big_endian) noexcept;
 size_t utf16_to_utf8_ascii(const uint16_t *src, size_t n_units, char *dst, bool big_endian) noexcept;

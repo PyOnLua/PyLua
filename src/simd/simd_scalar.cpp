@@ -394,6 +394,12 @@ size_t scalar_find_any_of_4(const char *p, size_t n, uint8_t c0, uint8_t c1, uin
     return n;
 }
 
+bool scalar_bytes_equal(const char *a, const char *b, size_t n) noexcept {
+    if (a == b)
+        return true;
+    return bytes_equal_tail(a, b, n);
+}
+
 const Ops kScalarOps = {
     Backend::Scalar,
     scalar_is_ascii,
@@ -424,6 +430,7 @@ const Ops kScalarOps = {
     scalar_swiss_match_tag,
     scalar_swiss_match_empty,
     scalar_find_any_of_4,
+    scalar_bytes_equal,
 };
 
 } // namespace

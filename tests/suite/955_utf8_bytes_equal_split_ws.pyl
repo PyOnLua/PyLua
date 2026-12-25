@@ -1,0 +1,102 @@
+# P1-7: SIMD 等长字节比较（str_eq/bytes_content_eq）+ split_ws/rsplit_ws 字节扫描与 Unicode 空白
+
+# ---- ASCII 空白（含 0x1C..0x1F，与 CPython str.isspace 同口径）----
+assert ''.split() == []
+assert ''.rsplit() == []
+assert ' \t\n\v\f\r '.split() == []
+assert ' \t\n\v\f\r '.rsplit() == []
+assert 'a\x1cb\x1dc\x1ed\x1fe\x20f'.split() == ['a', 'b', 'c', 'd', 'e', 'f']
+assert 'a\x1cb\x1dc\x1ed\x1fe\x20f'.rsplit() == ['a', 'b', 'c', 'd', 'e', 'f']
+
+# ---- Unicode 空白全类（White_Space + ASCII 控制空白）----
+for ch in '\u0085\u00a0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000':
+    assert ('a' + ch + 'b').split() == ['a', 'b'], repr(ch)
+    assert ('a' + ch + 'b').rsplit() == ['a', 'b'], repr(ch)
+    assert (ch + 'a' + ch).split() == ['a'], repr(ch)
+    assert (ch + 'a' + ch).rsplit() == ['a'], repr(ch)
+    assert (ch * 3).split() == [], repr(ch)
+    assert (ch * 3).rsplit() == [], repr(ch)
+
+# 相邻/连续多种 Unicode 空白
+assert 'a\u2000\u2001\u3000b\u2028\u2029c'.split() == ['a', 'b', 'c']
+assert 'a\u2000\u2001\u3000b\u2028\u2029c'.rsplit() == ['a', 'b', 'c']
+
+# ---- 非空白码点（含 C1 控制、零宽字符、CJK 标点；不得误切）----
+for ch in '\u0080\u009f\u00ad\u180e\u200b\u2060\ufeff\u3001\ufe0f':
+    assert ('a' + ch + 'b').split() == ['a' + ch + 'b'], repr(ch)
+    assert ('a' + ch + 'b').rsplit() == ['a' + ch + 'b'], repr(ch)
+    assert (ch + ' ' + ch).split() == [ch, ch], repr(ch)
+    assert (ch + ' ' + ch).rsplit() == [ch, ch], repr(ch)
+
+# ---- 混合 CJK/ASCII/Unicode 空白 + maxsplit（期望值对齐 CPython）----
+mix = '  甲\u3000乙 丙\u00a0丁\t戊\n己\u2028庚  '
+assert mix.split() == ['甲', '乙', '丙', '丁', '戊', '己', '庚']
+assert mix.rsplit() == ['甲', '乙', '丙', '丁', '戊', '己', '庚']
+assert mix.split(None, 0) == ['甲\u3000乙 丙\u00a0丁\t戊\n己\u2028庚  ']
+assert mix.split(None, 1) == ['甲', '乙 丙\u00a0丁\t戊\n己\u2028庚  ']
+assert mix.split(None, 2) == ['甲', '乙', '丙\u00a0丁\t戊\n己\u2028庚  ']
+assert mix.split(None, 3) == ['甲', '乙', '丙', '丁\t戊\n己\u2028庚  ']
+assert mix.split(None, 4) == ['甲', '乙', '丙', '丁', '戊\n己\u2028庚  ']
+assert mix.rsplit(None, 0) == ['  甲\u3000乙 丙\u00a0丁\t戊\n己\u2028庚']
+assert mix.rsplit(None, 1) == ['  甲\u3000乙 丙\u00a0丁\t戊\n己', '庚']
+assert mix.rsplit(None, 2) == ['  甲\u3000乙 丙\u00a0丁\t戊', '己', '庚']
+assert mix.rsplit(None, 3) == ['  甲\u3000乙 丙\u00a0丁', '戊', '己', '庚']
+assert mix.rsplit(None, 4) == ['  甲\u3000乙 丙', '丁', '戊', '己', '庚']
+assert 'a\u3000b\u00a0c'.split(None, 1) == ['a', 'b\u00a0c']
+assert 'a\u3000b\u00a0c'.rsplit(None, 1) == ['a\u3000b', 'c']
+assert 'a\u3000b\u00a0c'.split(None, 0) == ['a\u3000b\u00a0c']
+assert 'a\u3000b\u00a0c'.rsplit(None, 0) == ['a\u3000b\u00a0c']
+assert '  a  '.split() == ['a'] and '  a  '.rsplit() == ['a']
+assert 'a  b'.split(None, 1) == ['a', 'b']
+assert 'a  b'.rsplit(None, 1) == ['a', 'b']
+assert len(('中文ab ' * 1000).split()) == 1000
+assert len(('中文ab ' * 1000).rsplit()) == 1000
+
+# ---- 非法 UTF-8（WTF-8 代理项 ED A0..BF xx；容错按非空白跳过）----
+bad = chr(0xdcff)
+assert bad.encode('utf-8', 'surrogatepass') == b'\xed\xb3\xbf'
+assert ('a' + bad + '\u3000b').split() == ['a' + bad, 'b']
+assert ('a' + bad + '\u3000b').rsplit() == ['a' + bad, 'b']
+assert (bad + ' ' + bad).split() == [bad, bad]
+assert (bad + ' ' + bad).rsplit() == [bad, bad]
+assert bad.split() == [bad] and bad.rsplit() == [bad]
+bad2 = chr(0xd800)
+assert ('x' + bad2 + '\x1fy').split() == ['x' + bad2, 'y']
+assert ('x' + bad2 + '\x1fy').rsplit() == ['x' + bad2, 'y']
+assert '\ufffd \ufffd'.split() == ['\ufffd', '\ufffd']
+
+# ---- str 长串相等（SIMD bytes_equal；长度/失配位置覆盖 32/64/128 向量与尾块边界）----
+for n in (0, 1, 7, 15, 16, 17, 31, 32, 33, 63, 64, 65, 127, 128, 129, 257, 1024):
+    sa = 'x' * n
+    sb = sa.encode().decode()
+    assert sa == sb and sa == sa
+    if n:
+        for pos in (0, n // 2, n - 1, min(15, n - 1), min(31, n - 1), min(63, n - 1), min(127, n - 1)):
+            ch = 'y' if sa[pos] != 'y' else 'z'
+            sc = sa[:pos] + ch + sa[pos + 1:]
+            assert not (sa == sc), (n, pos)
+
+# ---- bytes / bytearray 长串相等（bytes_content_eq → pyl_bytes_equal）----
+for n in (0, 1, 15, 16, 31, 32, 33, 63, 64, 65, 127, 128, 129, 257, 1024):
+    ba = bytes([(i * 37 + 11) & 0xff for i in range(n)])
+    bb = bytes(bytearray(ba))
+    assert ba == bb and ba == bytes(ba)
+    assert bytearray(ba) == bytearray(bb)
+    if n:
+        for pos in (0, n // 2, n - 1, min(15, n - 1), min(31, n - 1), min(63, n - 1), min(127, n - 1)):
+            badb = ba[:pos] + bytes([ba[pos] ^ 1]) + ba[pos + 1:]
+            assert not (ba == badb), (n, pos)
+            assert not (bytearray(ba) == bytearray(badb)), (n, pos)
+
+# ---- CJK 长串相等 / 失配（UTF-8 3B/码点，跨 32B 向量块）----
+for k in (1, 5, 11, 22, 100, 1000):
+    ca = '中文' * k
+    cb = ca.encode().decode()
+    assert ca == cb and ca == ca
+    assert not (ca == ca + 'x') and not (ca == ca[:-1] + '中')
+base = '中' * 100
+for pos in (0, 1, 10, 11, 21, 22, 64, 99):
+    alt = base[:pos] + '文' + base[pos + 1:]
+    assert not (base == alt), pos
+
+print('utf8-bytes-equal-split-ws-ok')
