@@ -11,6 +11,7 @@
 //   - 精确 GC：所有值仍在 Frame 的 base[] 寄存器槽中，JIT 不产生额外堆对象。
 //   - 监控/剖析/green 模式/APICHECK（默认）不进入 JIT；PYLUA_JIT=0/1 可覆盖开关。
 
+#include "../jit/jit_ir.h"
 #include "vm_internal.h"
 #include <algorithm>
 #include <atomic>
@@ -50,15 +51,7 @@ constexpr uint64_t V_TRUE = TAG_SINGLE | 1;
 constexpr uint64_t V_FALSE = TAG_SINGLE | 2;
 constexpr uint64_t V_UNDEF = TAG_SINGLE | 4;
 
-struct JitCtx {
-    VM *vm = nullptr;
-    Frame *ci = nullptr;
-    Value *base = nullptr;
-    Value *k = nullptr;
-    Proto *proto = nullptr;
-    uint8_t *breaker = nullptr; // &vm->gc.eval_breaker
-    Dict *env = nullptr;
-};
+using jit::JitCtx;
 
 struct JitSlab {
     uint8_t *base = nullptr;
@@ -661,6 +654,13 @@ uint8_t *arena_publish(const uint8_t *src, size_t sz, JitSlab **out_slab) {
     s->live.fetch_add(1, std::memory_order_relaxed);
     *out_slab = s;
     return dst;
+}
+
+static uint8_t *jit_arena_publish_cb(void *, const uint8_t *src, size_t sz, void **out_slab) {
+    JitSlab *s = nullptr;
+    uint8_t *mem = arena_publish(src, sz, &s);
+    *out_slab = s;
+    return mem;
 }
 
 static inline bool k_int(Proto *p, uint32_t idx, int64_t *out) {
@@ -3711,6 +3711,32 @@ struct JitCompiler {
     }
 
     ProtoJit *compile(VM &vm) {
+        {
+            jit::JitCompiledOut ir_out;
+            if (jit::jit_ir_compile_loop(vm, p, sample_base, H, B, jit_arena_publish_cb, nullptr, &ir_out)) {
+                ProtoJit *pj = (ProtoJit *)vm.alloc_fn(vm.alloc_ud, nullptr, 0, sizeof(ProtoJit));
+                if (!pj) {
+                    arena_release((JitSlab *)ir_out.slab);
+                    return nullptr;
+                }
+                *pj = ProtoJit{};
+                pj->entry_pc = H;
+                pj->end_pc = B + 1;
+                pj->backedge_pc = B;
+                pj->full_loop = true;
+                pj->code = ir_out.code;
+                pj->code_size = ir_out.code_size;
+                pj->slab = (JitSlab *)ir_out.slab;
+                pj->uses_type_epoch = ir_out.uses_type_epoch;
+                pj->dep_type_epoch = vm.type_dict_epoch;
+                pj->uses_builtins_epoch = ir_out.uses_builtins_epoch;
+                pj->dep_builtins_epoch = vm.builtins_epoch;
+                if (jit_debug())
+                    fprintf(stderr, "[jit] IR OK entry=%u end=%u bytes=%zu proto=%s\n", H, B + 1, ir_out.code_size,
+                            p->name ? p->name->data : "?");
+                return pj;
+            }
+        }
         {
             JitCompiler cc;
             cc.p = p;

@@ -1,0 +1,70 @@
+# Phase 1A: 模块化线性 SSA IR + 线性扫描寄存器分配（含溢出槽）+ x86-64 后端
+
+
+# 1. 超过 10 个活跃整型变量（触发寄存器溢出槽，仍编译运行）
+def many_live_ints(n):
+    a = 1
+    b = 2
+    c = 3
+    d = 4
+    e = 5
+    f = 6
+    g = 7
+    h = 8
+    k = 9
+    m = 10
+    p = 11
+    q = 12
+    for i in range(n):
+        a = (a + b) & 0xFFFF
+        b = (b + c) & 0xFFFF
+        c = (c + d) & 0xFFFF
+        d = (d + e) & 0xFFFF
+        e = (e + f) & 0xFFFF
+        f = (f + g) & 0xFFFF
+        g = (g + h) & 0xFFFF
+        h = (h + k) & 0xFFFF
+        k = (k + m) & 0xFFFF
+        m = (m + p) & 0xFFFF
+        p = (p + q) & 0xFFFF
+        q = (q + i) & 0xFFFF
+    return a + b + c + d + e + f + g + h + k + m + p + q
+
+
+print('many_live_ints', many_live_ints(100))
+
+
+# 2. 混合 int/float 算术循环 + 中途类型切换 bailout
+def mixed_num_loop(n, vals):
+    s = 0.0
+    for i in range(n):
+        s = s + vals[i % len(vals)] * 1.5
+    return int(s * 100)
+
+
+print('mixed_num', mixed_num_loop(100, [1, 2, 3, 4]))
+print('mixed_bail', mixed_num_loop(100, [1, 2.5, 3, 4]))
+
+
+# 3. FORLOOP_II + GETTABLE/SETTABLE + GETFIELD/SETFIELD + GETGLOBAL + mid-loop bailout
+G_ADD = 3
+
+
+class Acc:
+    def __init__(self, x):
+        self.x = x
+
+
+def loop_obj_list(n, flip_at):
+    acc = Acc(0)
+    arr = [1, 2, 3, 4]
+    for i in range(n):
+        if i == flip_at:
+            arr[0] = 1.5  # 中途写入 float，下轮 GETTABLE+IADD 触发 bailout 并正确接续
+        v = arr[i & 3]
+        acc.x = acc.x + v + G_ADD
+    return int(acc.x * 10)
+
+
+print('obj_list_ok', loop_obj_list(100, -1))
+print('obj_list_bail', loop_obj_list(100, 60))
