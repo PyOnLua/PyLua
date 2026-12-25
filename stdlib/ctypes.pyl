@@ -180,8 +180,8 @@ c_longlong = _mk_simple("c_longlong", _K_I64, 8, _int_conv(8, True))
 c_ulonglong = _mk_simple("c_ulonglong", _K_U64, 8, _int_conv(8, False))
 c_float = _mk_simple("c_float", _K_F32, 4, _float_in)
 c_double = _mk_simple("c_double", _K_F64, 8, _float_in)
-c_size_t = _mk_simple("c_size_t", _K_U64, 8)
-c_ssize_t = _mk_simple("c_ssize_t", _K_I64, 8)
+c_size_t = _mk_simple("c_size_t", _K_U64, 8, _int_conv(8, False))
+c_ssize_t = _mk_simple("c_ssize_t", _K_I64, 8, _int_conv(8, True))
 
 
 def _voidp_out(v):
@@ -337,6 +337,7 @@ def _ensure_layout(cls):
     if getattr(cls, "_fields_", None) is None:
         # CPython：未声明 _fields_ 的结构体 sizeof == 0
         lay = {"cls": cls, "size": 0, "align": 1, "names": [], "all": [],
+               "fields": [], "kinds": [], "offs": [], "taddr": 0, "extent": 0,
                "offsets": {}, "finfo": {}, "declared": None}
         cls._layout_ = lay
         return lay
@@ -684,6 +685,7 @@ def _union_layout(cls):
         return lay
     if getattr(cls, "_fields_", None) is None:
         lay = {"cls": cls, "size": 0, "align": 1, "names": [], "all": [],
+               "fields": [], "kinds": [], "offs": [], "taddr": 0, "extent": 0,
                "offsets": {}, "finfo": {}, "declared": None}
         cls._layout_ = lay
         return lay

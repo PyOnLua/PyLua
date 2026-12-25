@@ -390,7 +390,8 @@ class ZipFile:
             cur = os.path.join(cur, _part)
             if os.path.islink(cur):
                 rp = os.path.normcase(os.path.realpath(cur))
-                if not (rp == base_real or rp.startswith(base_real + os.sep)):
+                base_prefix = base_real if base_real.endswith(os.sep) else base_real + os.sep
+                if not (rp == base_real or rp.startswith(base_prefix)):
                     raise ValueError('Attempted path traversal via symlink: %s' % info.filename)
         target = os.path.join(base, arcname.replace('/', os.sep))
         if info.is_dir():
@@ -451,19 +452,20 @@ class ZipFile:
         if self.mode == 'r':
             __zip_close(self._p)  # 释放常开读者（Windows 持句柄不可删/改文件）
         else:
-            _zip_call(__zipw_end, self._p)
-            if self._replace_to is not None:
-                target = self._replace_to
-                try:
+            try:
+                _zip_call(__zipw_end, self._p)
+                if self._replace_to is not None:
+                    target = self._replace_to
                     os.replace(self._p, target)
-                except BaseException:
+                    self._p = target
+                    self._replace_to = None
+            except BaseException:
+                if self._replace_to is not None:
                     try:
                         os.remove(self._p)
                     except BaseException:
                         pass
-                    raise
-                self._p = target
-                self._replace_to = None
+                raise
 
     def __enter__(self):
         return self

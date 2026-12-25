@@ -556,9 +556,9 @@ class Connection(dbapi.ConnectionBase):
                 autocommit != LEGACY_TRANSACTION_CONTROL:
             raise ValueError(
                 'autocommit must be True, False, or sqlite3.LEGACY_TRANSACTION_CONTROL')
+        self._isolation_level = _normalize_isolation(isolation_level)
         self._db = _sqlite3.connect(database, float(timeout), 1 if uri else 0)
         self._autocommit = autocommit
-        self._isolation_level = _normalize_isolation(isolation_level)
         self._closed = False
         self._cursors = []  # 连接持有的游标（close 时统一收，见 Connection.close）
         self.detect_types = detect_types
@@ -623,10 +623,9 @@ class Connection(dbapi.ConnectionBase):
     def cursor(self, factory=None):
         self._check_open()
         if factory is None:
-            cls = Cursor
+            cur = Cursor(self)
         else:
-            cls = factory(Cursor)
-        cur = cls(self)
+            cur = factory(self)
         self._cursors.append(cur)
         return cur
 

@@ -134,17 +134,30 @@ class _TemporaryFileWrapper:
 def NamedTemporaryFile(mode='w+b', buffering=-1, encoding=None, newline=None,
                        suffix=None, prefix=None, dir=None, *, errors=None,
                        delete=True):
-    # 先独占创建（O_EXCL），再按请求模式打开：支持 'r'/'r+'（CPython 同型）。
+    # 先独占创建（O_EXCL），再按请求模式打开：无编码参数时直接 os.fdopen(fd) 避免重开 TOCTOU。
     fd, name = mkstemp(suffix=suffix, prefix=prefix, dir=dir)
+    if 'b' in mode or (encoding is None and errors is None and newline is None):
+        try:
+            f = os.fdopen(fd, mode)
+        except Exception:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+            try:
+                os.remove(name)
+            except OSError:
+                pass
+            raise
+        return _TemporaryFileWrapper(f, name, delete)
     os.close(fd)
     kw = {}
-    if 'b' not in mode:
-        if encoding is not None:
-            kw['encoding'] = encoding
-        if errors is not None:
-            kw['errors'] = errors
-        if newline is not None:
-            kw['newline'] = newline
+    if encoding is not None:
+        kw['encoding'] = encoding
+    if errors is not None:
+        kw['errors'] = errors
+    if newline is not None:
+        kw['newline'] = newline
     try:
         f = open(name, mode, **kw)
     except Exception:

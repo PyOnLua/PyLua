@@ -174,6 +174,11 @@ def parse_statement(statement, server_version=0):
             i += 1
             continue
         if c == '%' and lastchar != '\\':
+            if nxt == '%':
+                emit('%')
+                lastchar = '%'
+                i += 2
+                continue
             if nxt == 's' or nxt == 'd':
                 if p.paramstyle and p.paramstyle != PARAMSTYLE_FORMAT:
                     raise ProgrammingError(_MIX)

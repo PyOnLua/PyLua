@@ -48,13 +48,19 @@ _CMD_META = '&|<>^()'
 
 def _quote_win(arg):
     # cmd.exe 元字符必须在引号外以 ^ 转义；含空白时整体加引号（引号内元字符为字面量）。
-    # 双引号无法在 cmd.exe 命令行里可靠转义（\ 不是 cmd 的转义符），直接拒绝，
-    # 避免 "a"&calc" 一类参数把后续文本甩出引号造成命令注入。
-    if '"' in arg or '\n' in arg or '\r' in arg:
+    # 双引号/换行/% 无法在 cmd.exe 命令行里可靠转义（\ 不是 cmd 的转义符，%VAR% 会被展开），
+    # 直接拒绝，避免命令/环境变量注入。
+    if '"' in arg or '\n' in arg or '\r' in arg or '%' in arg:
         raise ValueError('subprocess: argument contains a character unsupported '
                          'under cmd.exe: %r' % (arg,))
     if arg == '' or any(c in arg for c in ' \t\v'):
-        return '"' + arg + '"'
+        # 尾部连续反斜杠在闭合引号前须加倍，否则 \" 会被 CommandLineToArgvW 当成字面引号吞掉闭合引号
+        bs = 0
+        i = len(arg) - 1
+        while i >= 0 and arg[i] == '\\':
+            bs += 1
+            i -= 1
+        return '"' + arg + ('\\' * bs) + '"'
     out = []
     for c in arg:
         if c in _CMD_META:
@@ -79,7 +85,7 @@ def _with_cwd(cmd, cwd):
         return cmd
     if os.name == 'nt':
         # 引号内 & | < > 是字面量；只拒绝能跳出引号/换行的字符。
-        if '"' in cwd or '\n' in cwd or '\r' in cwd:
+        if '"' in cwd or '\n' in cwd or '\r' in cwd or '%' in cwd:
             raise ValueError('subprocess: cwd contains a character unsupported '
                              'under cmd.exe: %r' % (cwd,))
         return 'cd /d "' + cwd + '" && ' + cmd

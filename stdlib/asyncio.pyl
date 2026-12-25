@@ -290,17 +290,19 @@ class _EventLoop:
     # 只做就绪登记，不读、不写、不关闭。v6 起走宿主原生就绪表（POSIX=epoll/kqueue、
     # Windows=WSAPoll，电平触发），remove 摘除；就绪事件由 _aio_dispatch 经 call_soon 入队。
     def add_reader(self, fd, callback, *args):
+        global _TOK_NEXT
         self.remove_reader(fd)
-        tok = self._tok_next
-        self._tok_next = tok + 1
+        tok = _TOK_NEXT
+        _TOK_NEXT += 1
         if __aio_watch(fd, 1, tok, 2) != 0:   # flags=2 (PYL_AIO_LEVEL)：add_reader 保持登记
             raise OSError('cannot watch fd ' + str(fd) + ' for reading')
         self._readers[fd] = (callback, args, tok)
         _WATCHES[tok] = (callback, args)
     def add_writer(self, fd, callback, *args):
+        global _TOK_NEXT
         self.remove_writer(fd)
-        tok = self._tok_next
-        self._tok_next = tok + 1
+        tok = _TOK_NEXT
+        _TOK_NEXT += 1
         if __aio_watch(fd, 2, tok, 2) != 0:   # flags=2 (PYL_AIO_LEVEL)：add_writer 保持登记
             raise OSError('cannot watch fd ' + str(fd) + ' for writing')
         self._writers[fd] = (callback, args, tok)
@@ -487,6 +489,10 @@ def run(coro):
                     break
                 loop._run_once()
         finally:
+            for fd in list(loop._readers.keys()):
+                loop.remove_reader(fd)
+            for fd in list(loop._writers.keys()):
+                loop.remove_writer(fd)
             _running_loop = None
             _loop = None
     return r
@@ -680,7 +686,15 @@ class Condition:
                 self._waiters.remove(fut)
             except ValueError:
                 pass
-            await self.acquire()
+            cancelled = False
+            while True:
+                try:
+                    await self.acquire()
+                    break
+                except CancelledError:
+                    cancelled = True
+            if cancelled:
+                raise CancelledError()
         return True
 
     def notify(self, n=1):
@@ -941,6 +955,7 @@ async def shield(aw):
 _AIO_REG = {}
 # v6：就绪登记 token → (callback, args)（add_reader/add_writer 经 __aio_watch 登记）
 _WATCHES = {}
+_TOK_NEXT = 1
 # 取消读的补偿：等待方取消后完成包仍可能带着已从内核取走的数据（或 EOF），
 # 按 fd 暂存，下一次 sock_recv 先消费，避免取消一次读吃掉后续字节。
 _RECV_LEFT = {}
@@ -1006,8 +1021,6 @@ async def open_connection(host, port):
 
 async def sock_recv(fd, maxlen=65536):
     """接收一次（完成时返回 bytes；EOF 返回 b''）"""
-    if fd in _RECV_EOF:
-        return b''
     buf = _RECV_LEFT.get(fd)
     if buf:
         if len(buf) <= maxlen:
@@ -1015,6 +1028,8 @@ async def sock_recv(fd, maxlen=65536):
             return buf
         _RECV_LEFT[fd] = buf[maxlen:]
         return buf[:maxlen]
+    if fd in _RECV_EOF:
+        return b''
     tok = __net_recv(fd, maxlen)
     return await _aio_wait(tok, 'recv', fd)
 

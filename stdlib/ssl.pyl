@@ -14,6 +14,8 @@ PROTOCOL_TLS_CLIENT = 0
 PROTOCOL_TLS_SERVER = 2
 PROTOCOL_SSLv23 = PROTOCOL_TLS
 
+_len = len
+
 
 def _writable_buffer(buffer, who):
     try:
@@ -236,6 +238,8 @@ class SSLContext:
             raise SSLError(r[1] or 'load_cert_chain failed')
 
     def load_verify_locations(self, cafile=None, capath=None, cadata=None):
+        if cadata is not None:
+            raise NotImplementedError('cadata is not supported')
         r = self._ctx.load_verify_locations(cafile, capath)
         if not r[0]:
             raise SSLError(r[1] or 'load_verify_locations failed')
@@ -284,20 +288,31 @@ class SSLContext:
         typ = sock.type
         proto = sock.proto
         fd = sock.detach()
-        r = self._ctx.wrap_socket(fd, 1 if server_side else 0,
-                                  server_hostname, 1 if self.check_hostname else 0)
-        if r[1]:
-            raise SSLError(r[2] or 'wrap_socket failed')
-        s = SSLSocket(family, typ, proto, fileno=fd)
-        s.settimeout(timeout)
-        s._sslobj = r[0]
-        s.server_side = server_side
-        s.server_hostname = server_hostname
-        s._context = self
-        s.suppress_ragged_eofs = suppress_ragged_eofs
-        if do_handshake_on_connect:
-            s.do_handshake()
-        return s
+        s = None
+        try:
+            r = self._ctx.wrap_socket(fd, 1 if server_side else 0,
+                                      server_hostname, 1 if self.check_hostname else 0)
+            if r[1]:
+                raise SSLError(r[2] or 'wrap_socket failed')
+            s = SSLSocket(family, typ, proto, fileno=fd)
+            s.settimeout(timeout)
+            s._sslobj = r[0]
+            s.server_side = server_side
+            s.server_hostname = server_hostname
+            s._context = self
+            s.suppress_ragged_eofs = suppress_ragged_eofs
+            if do_handshake_on_connect:
+                s.do_handshake()
+            return s
+        except BaseException:
+            if s is not None:
+                s.close()
+            else:
+                try:
+                    _socket.close(fd)
+                except OSError:
+                    pass
+            raise
 
     def wrap_bio(self, incoming, outgoing, server_side=False, server_hostname=None,
                  session=None):
@@ -351,28 +366,33 @@ class SSLSocket(_socket.socket):
 
     def read(self, len=1024, buffer=None):
         mv = None
+        req = len
         if buffer is not None:
             mv = _writable_buffer(buffer, 'read')
-        r = self._ssl_io(self._sslobj.read, len)
+            if req > _len(mv):
+                req = _len(mv)
+        r = self._ssl_io(self._sslobj.read, req)
         if mv is not None:
             data = r
-            n = len(data)
-            if n > len(mv):
+            n = _len(data)
+            if n > _len(mv):
                 raise ValueError('buffer too small for requested bytes')
             mv[:n] = data
             return n
         return r
 
-    def _ssl_io(self, fn, *args):
+    def _ssl_io(self, fn, *args, is_write=False):
         while True:
             r = fn(*args)
             status = r[1]
             if status == 0:
                 return r[0]
             if status == SSL_ERROR_ZERO_RETURN:
+                if is_write:
+                    raise SSLZeroReturnError(6, 'TLS/SSL connection has been closed (EOF)')
                 return b''
             if status == SSL_ERROR_EOF:
-                if self.suppress_ragged_eofs:
+                if not is_write and self.suppress_ragged_eofs:
                     return b''
                 raise SSLEOFError(8, 'EOF occurred in violation of protocol')
             if self._ssl_wait(status):
@@ -384,7 +404,9 @@ class SSLSocket(_socket.socket):
     def write(self, data):
         if isinstance(data, str):
             data = data.encode()
-        return self._ssl_io(self._sslobj.write, data)
+        elif not isinstance(data, bytes):
+            data = bytes(data)
+        return self._ssl_io(self._sslobj.write, data, is_write=True)
 
     def recv(self, bufsize, flags=0):
         return self.read(bufsize)
@@ -409,9 +431,14 @@ class SSLSocket(_socket.socket):
     def sendall(self, data):
         if isinstance(data, str):
             data = data.encode()
+        elif not isinstance(data, bytes):
+            data = bytes(data)
         total = 0
-        while total < len(data):
-            total += self.write(data[total:])
+        while total < _len(data):
+            n = self.write(data[total:])
+            if not n:
+                raise SSLEOFError(8, 'EOF occurred in violation of protocol')
+            total += n
         return None
 
     def unwrap(self):

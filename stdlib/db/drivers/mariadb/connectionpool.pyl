@@ -163,7 +163,10 @@ class ConnectionPool():
         try:
             for conn in self._connections_free + self._connections_used:
                 conn._pool = None
-                conn.close()
+                try:
+                    conn.close()
+                except Error:
+                    pass
         finally:
             self._connections_free = []
             self._connections_used = []
@@ -254,6 +257,7 @@ class SyncConnectionPool():
         self._params = connection_params
         self._free = []
         self._used = []
+        self._in_flight = 0
         self._closed = False
 
     @property
@@ -262,8 +266,8 @@ class SyncConnectionPool():
 
     @property
     def size(self):
-        """池里的连接数（空闲 + 借出）。"""
-        return len(self._free) + len(self._used)
+        """池里的连接数（空闲 + 借出 + 在途建连）。"""
+        return len(self._free) + len(self._used) + self._in_flight
 
     def _check_open(self):
         if self._closed:
@@ -385,7 +389,11 @@ class AsyncConnectionPool(SyncConnectionPool):
     async def acquire(self):
         entry = self._acquire_prep()
         if entry is None:
-            entry = _PoolEntry(await self._factory(**self._params))
+            self._in_flight += 1
+            try:
+                entry = _PoolEntry(await self._factory(**self._params))
+            finally:
+                self._in_flight -= 1
             self._used.append(entry)
         return entry.conn
 

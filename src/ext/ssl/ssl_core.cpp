@@ -49,6 +49,8 @@ typedef struct x509_verify_param_st X509_VERIFY_PARAM;
 #define SSL_ERROR_ZERO_RETURN 6
 // OpenSSL 3 中 8 = SSL_ERROR_WANT_ACCEPT（不是 EOF；L11 修正宏冲突）
 #define SSL_ERROR_WANT_ACCEPT 8
+// 与 stdlib/ssl.pyl 的 SSL_ERROR_EOF = 8 对齐（io_result 统一重映射）
+#define PYL_SSL_ERROR_EOF 8
 
 #define SSL_VERIFY_NONE 0
 #define SSL_VERIFY_PEER 1
@@ -381,6 +383,25 @@ static pyl_value pair_msg(const pyl_ApiV1 *api, pyl_vm *vm, int ok) {
     return l;
 }
 
+static int contains_ci(const char *hay, const char *needle) {
+    if (!hay || !needle || !*needle)
+        return 0;
+    for (const char *p = hay; *p; p++) {
+        const char *a = p, *b = needle;
+        while (*a && *b) {
+            char ca = (*a >= 'A' && *a <= 'Z') ? (char)(*a + 32) : *a;
+            char cb = (*b >= 'A' && *b <= 'Z') ? (char)(*b + 32) : *b;
+            if (ca != cb)
+                break;
+            a++;
+            b++;
+        }
+        if (!*b)
+            return 1;
+    }
+    return 0;
+}
+
 static pyl_value io_result(const pyl_ApiV1 *api, pyl_vm *vm, pyl_value v, int status, int err) {
     pyl_value l = api->new_list(vm);
     char msg[256];
@@ -391,6 +412,10 @@ static pyl_value io_result(const pyl_ApiV1 *api, pyl_vm *vm, pyl_value v, int st
     else
         msg[0] = 0;
     g.ERR_clear_error(); // 清掉余下队列（已取一条），避免跨操作累积
+    if (status == SSL_ERROR_WANT_ACCEPT)
+        status = SSL_ERROR_WANT_READ;
+    else if (status == SSL_ERROR_SSL && contains_ci(msg, "unexpected eof"))
+        status = PYL_SSL_ERROR_EOF;
     api->list_push(vm, l, v);
     api->list_push(vm, l, api->new_int(vm, status));
     api->list_push(vm, l, api->new_int(vm, err));
@@ -536,6 +561,8 @@ static pyl_value ssl_read(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int nar
     }
     {
         int e = g.SSL_get_error(so.ssl.get(), rc);
+        if (e == SSL_ERROR_SYSCALL && rc == 0)
+            e = PYL_SSL_ERROR_EOF;
         return io_result(api, vm, PYL_NONE, e, 0);
     }
 }
@@ -901,8 +928,10 @@ static pyl_value ctx_set_minmax(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, i
             api->raise(vm, "_ssl: version");
         return PYL_UNDEF;
     }
-    if (g.ok)
-        g.SSL_CTX_ctrl(static_cast<CtxObj *>(user)->ctx.get(), which, (long)v, NULL);
+    if (g.ok && g.SSL_CTX_ctrl(static_cast<CtxObj *>(user)->ctx.get(), which, (long)v, NULL) != 1) {
+        api->raise(vm, "_ssl: invalid protocol version");
+        return PYL_UNDEF;
+    }
     return PYL_NONE;
 }
 static pyl_value ctx_set_min(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int nargs, pyl_kw *kw, void *user) {
@@ -921,7 +950,7 @@ static pyl_value ctx_set_ciphers(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, 
         api->raise(vm, "_ssl: ciphers");
         return PYL_UNDEF;
     }
-    if (!g.ok)
+    if (!g.ok || buf[0] == '\0')
         return pair_msg(api, vm, 0);
     g.ERR_clear_error();
     // TLS 1.3 套件只能经 set_ciphersuites 设置；纯 TLS1.3 套件串时 set_cipher_list 会失败，
@@ -1000,6 +1029,10 @@ static pyl_value ctx_wrap_socket(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, 
     }
     if (!int_arg(api, vm, 0, &fd) || !int_arg(api, vm, 1, &server_side)) {
         api->raise(vm, "_ssl: wrap_socket fd/server_side must be int");
+        return PYL_UNDEF;
+    }
+    if (fd < 0 || fd > (int64_t)INT_MAX) {
+        api->raise(vm, "_ssl: fd out of range");
         return PYL_UNDEF;
     }
     host[0] = 0;

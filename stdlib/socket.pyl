@@ -309,7 +309,7 @@ class socket:
             if remain < 0:
                 remain = 0.0
             if writing:
-                r, w, x, e = _socket.select([], [self.fd], [], remain)
+                r, w, x, e = _socket.select([], [self.fd], [self.fd], remain)
             else:
                 r, w, x, e = _socket.select([self.fd], [], [], remain)
             _check(e)
@@ -360,9 +360,13 @@ class socket:
         pair = _socket.accept(self.fd)
         _check(pair[1])
         s = socket(self.family, self.type, self.proto, fileno=pair[0])
-        if getdefaulttimeout() is not None:
-            s.settimeout(getdefaulttimeout())
-        return (s, s.getpeername())
+        try:
+            if getdefaulttimeout() is not None:
+                s.settimeout(getdefaulttimeout())
+            return (s, s.getpeername())
+        except BaseException:
+            s.close()
+            raise
 
     # ---- 收发 ----
     def recv(self, bufsize, flags=0):
@@ -476,16 +480,20 @@ class socket:
                  newline=None):
         self._chk()
         self._io_refs += 1
-        raw = SocketIO(self, mode)
-        if 'b' in mode:
+        try:
+            raw = SocketIO(self, mode)
+            if 'b' in mode:
+                if 'r' in mode:
+                    return io.BufferedReader(raw, 8192 if buffering is None or buffering < 0 else buffering)
+                return io.BufferedWriter(raw, 8192 if buffering is None or buffering < 0 else buffering)
             if 'r' in mode:
-                return io.BufferedReader(raw, 8192 if buffering is None or buffering < 0 else buffering)
-            return io.BufferedWriter(raw, 8192 if buffering is None or buffering < 0 else buffering)
-        if 'r' in mode:
-            binary = io.BufferedReader(raw, 8192 if buffering is None or buffering < 0 else buffering)
-        else:
-            binary = io.BufferedWriter(raw, 8192 if buffering is None or buffering < 0 else buffering)
-        return io.TextIOWrapper(binary, encoding, errors, newline)
+                binary = io.BufferedReader(raw, 8192 if buffering is None or buffering < 0 else buffering)
+            else:
+                binary = io.BufferedWriter(raw, 8192 if buffering is None or buffering < 0 else buffering)
+            return io.TextIOWrapper(binary, encoding, errors, newline)
+        except BaseException:
+            self._decref_socketios()
+            raise
 
     def __repr__(self):
         return '<socket fd=' + str(self.fd) + '>'
@@ -618,15 +626,19 @@ def create_connection(address, timeout=_GLOBAL_DEFAULT_TIMEOUT, source_address=N
 def create_server(address, family=AF_INET, backlog=None, reuse_port=False,
                   dualstack_ipv6=False):
     s = socket(family, SOCK_STREAM)
-    s.setsockopt(SOL_SOCKET, SO_REUSEADDR, 1)
-    if dualstack_ipv6 and family == AF_INET6:
-        try:
-            s.setsockopt(IPPROTO_IPV6, IPV6_V6ONLY, 0)
-        except OSError:
-            pass
-    s.bind(address)
-    s.listen(128 if backlog is None else backlog)
-    return s
+    try:
+        s.setsockopt(SOL_SOCKET, SO_REUSEADDR, 1)
+        if dualstack_ipv6 and family == AF_INET6:
+            try:
+                s.setsockopt(IPPROTO_IPV6, IPV6_V6ONLY, 0)
+            except OSError:
+                pass
+        s.bind(address)
+        s.listen(128 if backlog is None else backlog)
+        return s
+    except BaseException:
+        s.close()
+        raise
 
 
 def socketpair(family=None, type=SOCK_STREAM, proto=0):
@@ -635,24 +647,41 @@ def socketpair(family=None, type=SOCK_STREAM, proto=0):
     loopback = '::1' if family == AF_INET6 else '127.0.0.1'
     if type == SOCK_DGRAM:
         a = socket(family, SOCK_DGRAM)
-        a.bind((loopback, 0))
-        b = socket(family, SOCK_DGRAM)
-        b.bind((loopback, 0))
-        a.connect(b.getsockname())
-        b.connect(a.getsockname())
-        return (a, b)
+        b = None
+        try:
+            a.bind((loopback, 0))
+            b = socket(family, SOCK_DGRAM)
+            b.bind((loopback, 0))
+            a.connect(b.getsockname())
+            b.connect(a.getsockname())
+            return (a, b)
+        except BaseException:
+            a.close()
+            if b is not None:
+                b.close()
+            raise
     if type != SOCK_STREAM:
         raise OSError('socketpair: only SOCK_STREAM/SOCK_DGRAM supported')
     ls = socket(family, SOCK_STREAM)
-    ls.setsockopt(SOL_SOCKET, SO_REUSEADDR, 1)
-    ls.bind((loopback, 0))
-    ls.listen(1)
-    port = ls.getsockname()[1]
-    a = socket(family, SOCK_STREAM)
-    a.connect((loopback, port))
-    b, addr = ls.accept()
-    ls.close()
-    return (a, b)
+    a = None
+    b = None
+    try:
+        ls.setsockopt(SOL_SOCKET, SO_REUSEADDR, 1)
+        ls.bind((loopback, 0))
+        ls.listen(1)
+        port = ls.getsockname()[1]
+        a = socket(family, SOCK_STREAM)
+        a.connect((loopback, port))
+        b, addr = ls.accept()
+        ls.close()
+        return (a, b)
+    except BaseException:
+        ls.close()
+        if a is not None:
+            a.close()
+        if b is not None:
+            b.close()
+        raise
 
 
 def listen(port=0, host='127.0.0.1'):

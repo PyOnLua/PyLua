@@ -37,8 +37,9 @@ class ConnectionPool:
         return self.connection_kwargs.get('protocol')
 
     def make_connection(self):
+        conn = self.connection_class(**self.connection_kwargs)
         self._created_connections += 1
-        return self.connection_class(**self.connection_kwargs)
+        return conn
 
     def ensure_connection(self, connection, command_name=None):
         if connection.is_connected:
@@ -100,7 +101,7 @@ class ConnectionPool:
     def release(self, connection):
         if connection in self._in_use:
             self._in_use.remove(connection)
-        self._available.append(connection)
+            self._available.append(connection)
 
     def _discard(self, connection):
         '连接出错/回调抛错：断开并从池计数移除（Pipeline/回调错误使用）'
