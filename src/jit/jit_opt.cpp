@@ -372,50 +372,49 @@ static void pass_intbounds(IRFunc &fn) {
                 ins.min_val = std::max(fn.insns[ins.op1].min_val, fn.insns[ins.op2].min_val);
                 ins.max_val = std::max(fn.insns[ins.op1].max_val, fn.insns[ins.op2].max_val);
                 break;
-            case IR_GUARD_ICMP: {
-                // 仅收紧单调受保护的变量（在同段支配范围内）
-                IRRef lhs = ins.op1, rhs = ins.op2;
-                if (lhs < n && rhs < n) {
-                    if (ins.aux == IC_LT && fn.insns[rhs].max_val < INT48_MAX_VAL) {
-                        if (fn.insns[lhs].max_val >= fn.insns[rhs].max_val)
-                            fn.insns[lhs].max_val = fn.insns[rhs].max_val - 1;
-                    } else if (ins.aux == IC_LE && fn.insns[rhs].max_val < INT48_MAX_VAL) {
-                        if (fn.insns[lhs].max_val > fn.insns[rhs].max_val)
-                            fn.insns[lhs].max_val = fn.insns[rhs].max_val;
-                    } else if (ins.aux == IC_GT && fn.insns[rhs].min_val > INT48_MIN_VAL) {
-                        if (fn.insns[lhs].min_val <= fn.insns[rhs].min_val)
-                            fn.insns[lhs].min_val = fn.insns[rhs].min_val + 1;
-                    } else if (ins.aux == IC_GE && fn.insns[rhs].min_val > INT48_MIN_VAL) {
-                        if (fn.insns[lhs].min_val < fn.insns[rhs].min_val)
-                            fn.insns[lhs].min_val = fn.insns[rhs].min_val;
-                    }
-                }
-                break;
-            }
             default:
                 break;
             }
         }
     }
 
-    // 消除可证明不溢出的 IR_FITS48，并收紧 IR_GUARD_RANGE
+    // 路径敏感前向收紧并消除可证明不溢出的 IR_FITS48 / 收紧 IR_GUARD_RANGE
+    std::vector<int64_t> cur_min(n), cur_max(n);
+    for (uint32_t i = 0; i < n; i++) {
+        cur_min[i] = fn.insns[i].min_val;
+        cur_max[i] = fn.insns[i].max_val;
+    }
     for (uint32_t i = 0; i < n; i++) {
         IRInst &ins = fn.insns[i];
         if ((ins.flags & 1u) || ins.op == IR_NOP)
             continue;
-        if (ins.op == IR_FITS48 && ins.op1 < n) {
-            const IRInst &v = fn.insns[ins.op1];
-            if (v.min_val >= INT48_MIN_VAL && v.max_val <= INT48_MAX_VAL) {
+        if (ins.op == IR_GUARD_ICMP) {
+            IRRef lhs = ins.op1, rhs = ins.op2;
+            if (lhs < n && rhs < n) {
+                if (ins.aux == IC_LT && cur_max[rhs] < INT48_MAX_VAL) {
+                    if (cur_max[lhs] >= cur_max[rhs])
+                        cur_max[lhs] = cur_max[rhs] - 1;
+                } else if (ins.aux == IC_LE && cur_max[rhs] < INT48_MAX_VAL) {
+                    if (cur_max[lhs] > cur_max[rhs])
+                        cur_max[lhs] = cur_max[rhs];
+                } else if (ins.aux == IC_GT && cur_min[rhs] > INT48_MIN_VAL) {
+                    if (cur_min[lhs] <= cur_min[rhs])
+                        cur_min[lhs] = cur_min[rhs] + 1;
+                } else if (ins.aux == IC_GE && cur_min[rhs] > INT48_MIN_VAL) {
+                    if (cur_min[lhs] < cur_min[rhs])
+                        cur_min[lhs] = cur_min[rhs];
+                }
+            }
+        } else if (ins.op == IR_FITS48 && ins.op1 < n) {
+            if (cur_min[ins.op1] >= INT48_MIN_VAL && cur_max[ins.op1] <= INT48_MAX_VAL) {
                 ins.op = IR_NOP;
                 ins.flags |= 1u;
                 fn.stats.elided_fits48++;
             }
         } else if (ins.op == IR_GUARD_RANGE && ins.op1 < n && ins.op2 < n) {
-            const IRInst &idx = fn.insns[ins.op1];
-            const IRInst &len = fn.insns[ins.op2];
-            if (idx.min_val >= 0) {
+            if (cur_min[ins.op1] >= 0) {
                 ins.flags |= 2u; // nonneg_proven：跳过负索引修正
-                if (idx.max_val < len.min_val) {
+                if (cur_max[ins.op1] < cur_min[ins.op2]) {
                     fn.stats.elided_bounds++;
                 }
             }
@@ -454,8 +453,8 @@ static void pass_dce(IRFunc &fn) {
         const IRInst &ins = fn.insns[i];
         if ((ins.flags & 1u) || ins.op == IR_NOP)
             continue;
-        if (is_guard_op(ins.op) || ins.op == IR_ARRAY_STORE || ins.op == IR_SLOT_STORE || ins.op == IR_POLL ||
-            ins.op == IR_LOOP || ins.op == IR_FITS48) {
+        if (is_guard_op(ins.op) || ins.snap_id != 0xFFFFFFFFu || ins.op == IR_ARRAY_STORE ||
+            ins.op == IR_SLOT_STORE || ins.op == IR_POLL || ins.op == IR_LOOP || ins.op == IR_FITS48) {
             mark(mark, i);
         }
     }

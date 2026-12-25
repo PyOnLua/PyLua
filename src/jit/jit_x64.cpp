@@ -545,11 +545,11 @@ struct X64Emitter {
         auto emit_mv = [&](const RegLoc &d, const RegLoc &s) {
             if (d.is_xmm) {
                 if (s.is_spill) {
-                    a.movsd_load(XMM0, RSP, spill_disp(s));
+                    a.movsd_load(XMM1, RSP, spill_disp(s));
                     if (d.is_spill)
-                        a.movsd_store(RSP, spill_disp(d), XMM0);
+                        a.movsd_store(RSP, spill_disp(d), XMM1);
                     else
-                        a.movsd_xx(d.reg, XMM0);
+                        a.movsd_xx(d.reg, XMM1);
                 } else if (d.is_spill) {
                     a.movsd_store(RSP, spill_disp(d), s.reg);
                 } else {
@@ -557,11 +557,11 @@ struct X64Emitter {
                 }
             } else {
                 if (s.is_spill) {
-                    a.load64(RAX, RSP, spill_disp(s));
+                    a.load64(R10, RSP, spill_disp(s));
                     if (d.is_spill)
-                        a.store64(RSP, spill_disp(d), RAX);
+                        a.store64(RSP, spill_disp(d), R10);
                     else
-                        a.mov_rr(d.reg, RAX);
+                        a.mov_rr(d.reg, R10);
                 } else if (d.is_spill) {
                     a.store64(RSP, spill_disp(d), s.reg);
                 } else {
