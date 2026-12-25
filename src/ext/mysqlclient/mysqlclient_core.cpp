@@ -390,12 +390,19 @@ int64_t mcl_arg_int(const pyl_ApiV1 *api, pyl_vm *vm, pyl_value v, const char *a
 
 // escape_string：db 非空时用连接字符集（real_escape_string），否则用无连接版（mysql_escape_string）
 pyl_value mcl_escape_bytes(const pyl_ApiV1 *api, pyl_vm *vm, madb_mysql *db, const std::string &in) {
+    if (in.size() > (size_t)(INT_MAX / 2))
+        mcl_raise_builtin(api, vm, "DataError", "escape_string() input too large");
     std::vector<char> buf(in.size() * 2 + 1); // 库约定：至少 2*len+1
     unsigned long len;
     if (db)
         len = g_mcl.real_escape_string(db, buf.data(), in.data(), (unsigned long)in.size());
     else
         len = g_mcl.escape_string(buf.data(), in.data(), (unsigned long)in.size());
+    if (len == (unsigned long)-1) {
+        if (db)
+            mcl_raise_err(api, vm, db);
+        mcl_raise_errno(api, vm, MCL_CR_CONNECTION_ERROR, "escape_string() failed");
+    }
     return api->new_bytes(vm, buf.data(), (size_t)len);
 }
 
@@ -602,32 +609,45 @@ static pyl_value f_debug(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int narg
     (void)ab;
     (void)kw;
     (void)user;
-    std::string s;
-    if (nargs >= 1)
-        mcl_arg_str(api, vm, api->arg(vm, 0), s, "debug() argument 1", false);
-    if (g_mcl_ok && g_mcl.debug)
-        g_mcl.debug(s.c_str());
-    return PYL_NONE;
+    try {
+        std::string s;
+        if (nargs >= 1)
+            mcl_arg_str(api, vm, api->arg(vm, 0), s, "debug() argument 1", false);
+        if (g_mcl_ok && g_mcl.debug)
+            g_mcl.debug(s.c_str());
+        return PYL_NONE;
+    } catch (const ExtFail &) {
+        return PYL_UNDEF;
+    } catch (const std::bad_alloc &) {
+        return api->raise(vm, "_mysqlclient: out of memory");
+    }
 }
 
 static pyl_value f_escape_string(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int nargs, pyl_kw *kw, void *user) {
     (void)ab;
     (void)kw;
     (void)user;
-    std::string in;
-    if (nargs < 1)
-        mcl_raise_builtin(api, vm, "TypeError", "escape_string() takes exactly one argument (0 given)");
-    mcl_arg_bytes(api, vm, api->arg(vm, 0), in, "escape_string() argument 1", false);
-    if (!g_mcl_ok) {
-        mcl_raise_errno(api, vm, MCL_CR_CONNECTION_ERROR, g_mcl_err);
+    try {
+        std::string in;
+        if (nargs < 1)
+            mcl_raise_builtin(api, vm, "TypeError", "escape_string() takes exactly one argument (0 given)");
+        mcl_arg_bytes(api, vm, api->arg(vm, 0), in, "escape_string() argument 1", false);
+        if (!g_mcl_ok) {
+            mcl_raise_errno(api, vm, MCL_CR_CONNECTION_ERROR, g_mcl_err);
+        }
+        return mcl_escape_bytes(api, vm, nullptr, in);
+    } catch (const ExtFail &) {
+        return PYL_UNDEF;
+    } catch (const std::bad_alloc &) {
+        return api->raise(vm, "_mysqlclient: out of memory");
     }
-    return mcl_escape_bytes(api, vm, nullptr, in);
 }
 
 static pyl_value f_connect(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int nargs, pyl_kw *kw, void *user) {
     (void)ab;
     (void)kw;
     (void)user;
+    try {
     pyl_value opts;
     int err = 0, have_auto = 0, autocommit = 0, charset_given = 0, plugdir_given = 0;
     unsigned int port = 0;
@@ -796,6 +816,11 @@ static pyl_value f_connect(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int na
     if (pylua::new_object_protected(api, vm, &MCL_CONN_HOOKS, owner, &box))
         return PYL_UNDEF;
     return box;
+    } catch (const ExtFail &) {
+        return PYL_UNDEF;
+    } catch (const std::bad_alloc &) {
+        return api->raise(vm, "_mysqlclient: out of memory");
+    }
 }
 
 extern "C" int pyl_abi_version(void) { return PYL_ABI_VERSION; }

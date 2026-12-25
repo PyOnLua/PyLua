@@ -57,6 +57,7 @@ pyl_value mcl_make_result(const pyl_ApiV1 *api, pyl_vm *vm, MclConn *c, MclResPt
         mcl_raise_builtin(api, vm, "MemoryError", "out of memory");
     }
     r->conn = c;
+    mcl_conn_ref(c);
     r->unbuffered = unbuffered;
     madb_res *h = res.get(); // 借用：只用于读取字段元数据
     r->nfields = g_mcl.num_fields(h);
@@ -66,7 +67,6 @@ pyl_value mcl_make_result(const pyl_ApiV1 *api, pyl_vm *vm, MclConn *c, MclResPt
     r->has_next = g_mcl.more_results(c->db.get()) ? 1 : 0;
     r->res = std::move(res);
     mcl_link_res(c, r.get());
-    mcl_conn_ref(c);
     pyl_value box = PYL_NONE;
     if (pylua::new_object_protected(api, vm, &MCL_RES_HOOKS, r, &box))
         return PYL_UNDEF; // 失败：r 析构 → 释放结果/摘链/归还连接引用
