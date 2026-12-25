@@ -1546,6 +1546,14 @@ static Str *dec_utf8_strict(VM &vm, const uint8_t *p, uint32_t n, Str *encName, 
 } // namespace
 
 // ---- 公开入口 ----
+bool pyl_enc_is_utf8(Str *enc) {
+    EncSpec es;
+    return enc && enc_lookup(enc, &es) && es.kind == ENC_UTF8;
+}
+bool pyl_enc_is_ascii(Str *enc) {
+    EncSpec es;
+    return enc && enc_lookup(enc, &es) && es.kind == ENC_ASCII;
+}
 Bytes *pyl_codec_encode(VM &vm, Str *s, Str *enc, Str *errors) {
     ErrMode em = parse_errors(vm, errors);
     EncSpec es;

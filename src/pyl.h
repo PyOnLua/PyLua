@@ -2407,6 +2407,8 @@ Bytes *pyl_bytes_concat(VM &vm, const void *a, uint32_t an, const void *b, uint3
 // errors: "strict"(默认)/"ignore"/"replace"
 Bytes *pyl_codec_encode(VM &vm, Str *s, Str *enc, Str *errors);
 Str *pyl_codec_decode(VM &vm, const uint8_t *p, uint32_t n, Str *enc, Str *errors);
+bool pyl_enc_is_utf8(Str *enc);  // 编码别名解析后是否 UTF-8（file 直写/直读快路）
+bool pyl_enc_is_ascii(Str *enc); // 编码别名解析后是否 ascii
 // 内置表探针（强制走 codec_tables.inc，绕过平台 API——单测/诊断锁兜底路径）
 // ---------------- 进程边界转码 ----
 // 系统边界（文件名/环境变量等）↔ pyl str(UTF-8) 唯一通道，内部处理恒 UTF-8：Windows 走宽字符 API（UTF-16 中转）

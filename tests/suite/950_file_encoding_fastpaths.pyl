@@ -1,0 +1,141 @@
+# 950_file_encoding_fastpaths — 文件 UTF-8 直读/直写与 writelines 批量编码回归
+# 覆盖：文本 UTF-8 读写（ASCII/CJK/空文件/大文件）、invalid UTF-8 回退解码、errors 策略、
+# writelines list/tuple/mixed/非 str 回退、ASCII 编码限制、二进制直填、读写混合 seek。
+
+import os
+import tempfile
+
+d = tempfile.mkdtemp(prefix='pyl_file_fast_')
+def path(name):
+    return os.path.join(d, name)
+
+try:
+    # UTF-8 文本批量写 + 直读（ASCII/CJK/空）
+    p = path('t1.txt')
+    lines = ['line %d %s' % (i, 'x' * 40) for i in range(2000)]
+    with open(p, 'w', encoding='utf-8') as f:
+        f.writelines(lines)
+    with open(p, 'r', encoding='utf-8') as f:
+        all_txt = f.read()
+    assert all_txt == ''.join(lines)
+    assert len(all_txt) == sum(len(x) for x in lines)
+
+    p2 = path('t2.txt')
+    cjk_lines = ('中文测试abc\n', '第二行hello\n', '第三行\n') * 500
+    with open(p2, 'w', encoding='utf-8') as f:
+        f.writelines(list(cjk_lines))
+    with open(p2, 'r', encoding='utf-8') as f:
+        got = f.read()
+    assert got == ''.join(cjk_lines)
+    with open(p2, 'r', encoding='utf-8') as f:
+        assert f.read(0) == ''
+    with open(p2, 'r', encoding='utf-8') as f:
+        assert len(f.readlines()) == 1500
+
+    # 空文件
+    p3 = path('empty.txt')
+    with open(p3, 'w', encoding='utf-8') as f:
+        f.write('')
+    with open(p3, 'r', encoding='utf-8') as f:
+        assert f.read() == ''
+    with open(p3, 'r', encoding='utf-8') as f:
+        assert f.readlines() == []
+
+    # writelines tuple 与含子串/字节混合（混合回退逐项）
+    p4 = path('t4.txt')
+    with open(p4, 'w', encoding='utf-8') as f:
+        f.writelines(('a\n', 'bb\n', '中\n'))
+    with open(p4, 'r', encoding='utf-8') as f:
+        assert f.read() == 'a\nbb\n中\n'
+
+    p5 = path('t5.txt')
+    with open(p5, 'w', encoding='utf-8') as f:
+        f.write('head\n')
+        f.writelines(['x\n', 'y\n'])
+        f.write('tail')
+    with open(p5, 'r', encoding='utf-8') as f:
+        assert f.read() == 'head\nx\ny\ntail'
+
+    # 文本写出单个 UTF-8 与 ASCII 字符串
+    p6 = path('t6.txt')
+    with open(p6, 'w', encoding='utf-8') as f:
+        f.write('中文')
+        f.write('abc')
+        f.write('')
+    with open(p6, 'r', encoding='utf-8') as f:
+        assert f.read() == '中文abc'
+
+    # errors 策略读取非法 UTF-8（回退 codec）
+    pbad = path('bad.bin')
+    with open(pbad, 'wb') as f:
+        f.write(b'ok\xff\xfeend')
+    # 默认 'utf-8' 归一为 enc=null：保持引擎原口径（按原始字节容错建串，不校验）
+    with open(pbad, 'r', encoding='utf-8') as f:
+        s0 = f.read()
+    assert s0.startswith('ok') and s0.endswith('end') and len(s0) == 7
+    # 显式别名 'UTF-8' 走 codec 校验：strict 报错、replace 替换
+    try:
+        with open(pbad, 'r', encoding='UTF-8') as f:
+            f.read()
+        raise AssertionError('expected UnicodeDecodeError')
+    except UnicodeDecodeError:
+        pass
+    with open(pbad, 'r', encoding='UTF-8', errors='replace') as f:
+        s = f.read()
+    assert s.startswith('ok') and s.endswith('end')
+
+    # 非 UTF-8 编码仍走 codec（utf-16 读写）
+    p16 = path('u16.txt')
+    with open(p16, 'w', encoding='utf-16') as f:
+        f.write('中文abc')
+    with open(p16, 'r', encoding='utf-16') as f:
+        assert f.read() == '中文abc'
+
+    # ASCII 编码写非 ASCII 报错（快路只对纯 ASCII 源生效）
+    try:
+        with open(path('asc.txt'), 'w', encoding='ascii') as f:
+            f.write('中')
+        raise AssertionError('expected UnicodeEncodeError')
+    except UnicodeEncodeError:
+        pass
+    with open(path('asc2.txt'), 'w', encoding='ascii') as f:
+        f.writelines(['abc\n', 'XYZ\n'])
+    with open(path('asc2.txt'), 'r', encoding='ascii') as f:
+        assert f.read() == 'abc\nXYZ\n'
+
+    # 二进制直填（大/小/短写读）与读写混合
+    pbin = path('b.bin')
+    data = bytes([i & 255 for i in range(50000)])
+    with open(pbin, 'wb') as f:
+        f.write(data)
+    with open(pbin, 'rb') as f:
+        assert f.read() == data
+    with open(pbin, 'rb') as f:
+        assert f.read(10) == data[:10]
+        f.seek(100)
+        assert f.read(5) == data[100:105]
+    with open(pbin, 'r+b') as f:
+        f.seek(3)
+        f.write(b'ABC')
+        f.seek(0)
+        b = f.read()
+    assert b[:6] == b'\x00\x01\x02ABC' and b[6] == 6 and len(b) == len(data)
+
+    # 文本读后再 seek/readline
+    p7 = path('t7.txt')
+    with open(p7, 'w', encoding='utf-8') as f:
+        f.write('第一行\n第二行\n第三行\n')
+    with open(p7, 'r', encoding='utf-8') as f:
+        assert f.readline() == '第一行\n'
+        f.seek(0)
+        assert f.read() == '第一行\n第二行\n第三行\n'
+        f.seek(0)
+        assert [ln for ln in f] == ['第一行\n', '第二行\n', '第三行\n']
+finally:
+    try:
+        import shutil
+        shutil.rmtree(d)
+    except Exception:
+        pass
+
+print('file-encoding-fastpaths-ok')

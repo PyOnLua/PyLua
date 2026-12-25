@@ -1,6 +1,8 @@
 // methods_bytes_io.cpp — memoryview、file/IOBase、bytes 与 bytearray 方法
 
 #include "methods_internal.h"
+#include "../simd/simd.h"
+#include <string>
 
 namespace pyl {
 
@@ -507,6 +509,36 @@ static Value m_file_read(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
         b->len = got;
         return v_ptrv(b);
     }
+    // 文本默认 UTF-8（open 把 'utf-8' 归一为 enc=null）或显式 UTF-8 别名：全量直读进 Str，
+    // 省 StrBuf 二次拷贝；默认路径保持原有不校验/容错口径，显式 UTF-8 非法时回退 codec。
+    const bool text_utf8_default = !f->binary && f->enc == nullptr;
+    const bool text_utf8_enc = !f->binary && f->enc && pyl_enc_is_utf8(f->enc);
+    if (n < 0 && (text_utf8_default || text_utf8_enc) && fsize >= 0 && (uint64_t)fsize <= 0x7FFFFFFFull &&
+        sb.len == 0) {
+        uint32_t want = (uint32_t)fsize;
+        Str *s = pyl_str_alloc(vm, want, true);
+        uint32_t got = 0;
+        while (got < want) {
+            size_t r = fread(s->data + got, 1, want - got, fp);
+            if (r == 0)
+                break;
+            got += (uint32_t)r;
+        }
+        if (ferror(fp)) {
+            clearerr(fp);
+            pyl_error(vm, EXC_IO, "read failed");
+        }
+        bool ascii = str_bytes_are_ascii(s->data, got);
+        if (got != want) { // 短读：码点槽需按实际 len 重新置 0（分配时清零位置按 want 计）
+            uint32_t zero = 0;
+            memcpy(s->data + got + 1, &zero, sizeof(zero));
+        }
+        if (text_utf8_default)
+            return v_ptrv(pyl_str_finalize(vm, s, got, ascii, 0));
+        if (ascii || ::pyl::simd::validate_utf8(s->data, got))
+            return v_ptrv(pyl_str_finalize(vm, s, got, ascii, 0));
+        return v_ptrv(pyl_codec_decode(vm, (const uint8_t *)s->data, got, f->enc, f->errs));
+    }
     if (n < 0 && fsize > 0 && (uint64_t)fsize <= 0x7FFFFFFFull)
         sb.need(vm, (uint32_t)fsize);
     if (n < 0) { // 全量
@@ -597,6 +629,13 @@ static Value m_file_write(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
     fp = file_stream(vm, f);
     file_rbuf_sync(f, fp); // __str__ 重入期间文件可能被 seek/read，重新同步一次
     if (f->enc) {
+        // UTF-8/ASCII(纯 ASCII 源) 直写：str 内部即目标字节，免整串 Bytes 拷贝；
+        // 其它编码/错误处理仍走 codec。
+        if (pyl_enc_is_utf8(f->enc) ||
+            (pyl_enc_is_ascii(f->enc) && (s->h.marked & GC_ASCII))) {
+            size_t w = file_write_checked(vm, fp, s->data, s->len);
+            return pyl_int(vm, (int64_t)w);
+        }
         // 构造窗：__str__ 产物 s 无根跨 encode 分配窗——钉住
         Bytes *b = pyl_codec_encode(vm, s, f->enc, f->errs); // 建议整文件单次 write，文档化差异
         size_t w2 = file_write_checked(vm, fp, b->data, b->len);
@@ -612,6 +651,56 @@ static Value m_file_writelines(VM &vm, uint32_t args_base, int nargs, Handle<Dic
     file_check_open(vm, f);
     if (!f->writable)
         pyl_error(vm, EXC_IO, "file not writable");
+    // 常见形态 list/tuple[str] + UTF-8/纯 ASCII：一次批量编码进连续缓冲再单次 fwrite，
+    // 免逐行 pyl_codec_encode 临时 Bytes 与逐行 fwrite。
+    if (!f->binary &&
+        (!f->enc || pyl_enc_is_utf8(f->enc) || pyl_enc_is_ascii(f->enc))) {
+        const bool ascii_enc = f->enc && pyl_enc_is_ascii(f->enc) && !pyl_enc_is_utf8(f->enc);
+        Value seq = MARG(1);
+        if (v_is_ptr(seq) && (v_ptr(seq)->tt == T_LIST || v_ptr(seq)->tt == T_TUPLE)) {
+            const bool is_list = v_ptr(seq)->tt == T_LIST;
+            uint32_t cnt = is_list ? ((List *)v_ptr(seq))->size : ((Tuple *)v_ptr(seq))->len;
+            uint64_t total = 0;
+            bool ok = true;
+            for (uint32_t i = 0; i < cnt; i++) {
+                Value it = is_list ? ((List *)v_ptr(seq))->items[i] : ((Tuple *)v_ptr(seq))->items[i];
+                if (!(v_is_ptr(it) && v_ptr(it)->tt == T_STR)) {
+                    ok = false;
+                    break;
+                }
+                Str *st = (Str *)v_ptr(it);
+                if (ascii_enc && !(st->h.marked & GC_ASCII)) {
+                    ok = false;
+                    break;
+                }
+                total += st->len;
+                if (total > 0x7FFFFFFFull) {
+                    ok = false;
+                    break;
+                }
+            }
+            if (ok) {
+                if (total == 0)
+                    return VAL_NONE;
+                std::string buf;
+                buf.resize((size_t)total);
+                char *w = &buf[0];
+                for (uint32_t i = 0; i < cnt; i++) {
+                    Str *st = (Str *)v_ptr(is_list ? ((List *)v_ptr(seq))->items[i]
+                                                   : ((Tuple *)v_ptr(seq))->items[i]);
+                    if (st->len) {
+                        memcpy(w, st->data, st->len);
+                        w += st->len;
+                    }
+                }
+                file_check_open(vm, f);
+                FILE *fp = file_stream(vm, f);
+                file_rbuf_sync(f, fp);
+                file_write_checked(vm, fp, buf.data(), buf.size());
+                return VAL_NONE;
+            }
+        }
+    }
     IterGuard ig(vm, MARG(1)); // L3：fresh T_ITER/元素跨 pyl_strvalue（__str__ 重入）双根
     Value out;
     while (true) {
