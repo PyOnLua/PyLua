@@ -1667,6 +1667,56 @@ bool dict_clone_plain(VM &vm, Value dst, Value src) {
         return false;
     if (sp->elive == 0)
         return true;
+    // 压实表原始克隆：无删除/无空洞时 entries 与 index（含 ctrl 区）整体 memcpy 即可，
+    // 不需要重算哈希/探测/逐项写索引；键类型也不受限（不跑用户 __hash__/__eq__）。
+    if (!sp->generic && sp->dead == 0 && sp->esize == sp->elive && sp->head == 0 && sp->ecap > 0 && sp->icap > 0 &&
+        dp->entries == nullptr && dp->index == nullptr) {
+        // 目标 entries 只按实际条目数分配/拷贝（源表可能 2x 预留且尾部空槽）；索引表按原 icap
+        // 保留（槽位由 hash & (icap-1) 决定，不能直接缩小）。后续插入照常 rehash 扩容。
+        const uint32_t tecap = sp->esize, sicap = sp->icap;
+        const size_t eb = dict_entries_bytes(tecap, false);
+        const size_t ib = dict_index_bytes(sicap);
+        const bool inline_ok = tecap <= DICT_INLINE_ECAP && sicap <= DICT_INLINE_ICAP;
+        Entry *ne = nullptr;
+        uint32_t *ni = nullptr;
+        if (inline_ok) {
+            ne = dp->inline_entries;
+            ni = dp->inline_index;
+        } else {
+            ne = (Entry *)gc_block_alloc(vm, eb);
+            ni = (uint32_t *)gc_block_alloc(vm, ib);
+            if (!ne || !ni) {
+                gc_block_free(vm, ne, eb);
+                gc_block_free(vm, ni, ib);
+                return false; // 交回逐项路径（其 dict_reserve 负责 OOM/扩容）
+            }
+        }
+        dp = (Dict *)v_ptr(pd.get());
+        sp = (Dict *)v_ptr(ps.get());
+        memcpy(ne, sp->entries, eb);
+        memcpy(ni, sp->index, ib);
+        dp->entries = ne;
+        dp->ecap = tecap;
+        dp->esize = sp->esize;
+        dp->elive = sp->elive;
+        dp->head = 0;
+        dp->index = ni;
+        dp->icap = sicap;
+        dp->dead = 0;
+        dp->generic = 0;
+        dp->key_bloom = sp->key_bloom;
+        dp->gen = sp->gen;
+        dp->version = sp->version;
+        if (!inline_ok)
+            gc_payload_add(vm, eb + ib);
+        if (gc_fill_barrier_needed(vm, (GCObject *)dp)) {
+            for (uint32_t i = 0; i < dp->esize; i++) {
+                gc_barrier_chunk(vm, (GCObject *)dp, i >> 6, dp->entries[i].k);
+                gc_barrier_chunk(vm, (GCObject *)dp, i >> 6, dp->entries[i].v);
+            }
+        }
+        return true;
+    }
     for (uint32_t i = 0; i < sp->esize; i++) {
         Value k = sp->entries[i].k;
         if (k == VAL_UNDEF)

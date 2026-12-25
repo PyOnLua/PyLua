@@ -1,0 +1,128 @@
+# 943_dict_clone_raw — dict 原始克隆快路径回归（dict.copy/dict()/update 空目标/合并）
+# 覆盖：压实表 raw memcpy 克隆、删除/墓碑表回退、非 int 键（tuple/实例等 generic）、
+# 小内联表、全删空表、copy 后继续插入触发 rehash、跨 GC 搬迁的键值屏障。
+
+import gc
+
+
+def check_basic(d, label):
+    for maker in (lambda: d.copy(), lambda: dict(d)):
+        c = maker()
+        assert c == d, (label, 'eq')
+        assert len(c) == len(d), (label, 'len')
+        for k in d:
+            assert c[k] == d[k], (label, k)
+        if len(d) > 0:
+            k0 = next(iter(d))
+            old = c[k0]
+            c[k0] = ('changed', label)
+            assert d[k0] == old, (label, 'independence')
+    u = {}
+    u.update(d)
+    assert u == d, (label, 'update')
+    m = d | {}
+    assert m == d, (label, 'or')
+    w = {**d}
+    assert w == d, (label, 'star')
+
+
+# 小内联表（ecap 4 / icap 8）与成长边界
+for n in range(0, 10):
+    d = {i: i * 3 for i in range(n)}
+    check_basic(d, 'small-%d' % n)
+    c = d.copy()
+    for j in range(n, n + 20):
+        c[j] = j * 3
+    assert len(c) == n + 20 and c[n + 19] == (n + 19) * 3
+    for j in range(0, n):
+        del c[j]
+    assert len(c) == 20
+    assert c[n] == n * 3 and (n - 1) not in c
+
+
+# 大压实表（ecap 预留 > 实际条目数：先多插再删尾部？会留 dead -> 走回退；这里直接量放大表）
+src = {i: i * 7 for i in range(2000)}
+check_basic(src, 'big')
+cp = dict(src)
+cp[0] = -1
+del cp[1999]
+src[1] = 999999
+assert src[0] == 0 and 1999 in src and cp[1] == 7 and cp[1998] == 1998 * 7 and 1999 not in cp
+for j in range(10000, 11500):
+    cp[j] = j
+assert len(cp) == 2000 - 1 + 1500
+for j in range(10000, 10500):
+    del cp[j]
+assert len(cp) == 2999 and cp[10500] == 10500
+
+
+# 删除/墓碑 -> 回退路径（仍需正确）
+d = {i: i for i in range(1200)}
+del d[0]
+del d[500]
+del d[1199]
+d[350] = 99
+for maker in (d.copy, lambda: dict(d), lambda: {**d}):
+    c = maker()
+    assert len(c) == 1197 and c[350] == 99 and 500 not in c and 1199 not in c and 0 not in c
+    c[777] = -7
+    assert d[777] == 777
+u = {1: 1, 2: 2}
+u.update(d)
+assert len(u) == 1197 and u[1] == 1 and u[2] == 2 and u[350] == 99
+
+# 全删空表
+d2 = {1: 2, 'a': 'b'}
+del d2[1]
+del d2['a']
+assert d2 == {} and d2.copy() == {} and dict(d2) == {} and (d2 | {}) == {}
+
+
+# 自定义 hash/eq 实例键（generic 表）
+class K:
+    def __init__(self, v):
+        self.v = v
+    def __hash__(self):
+        return self.v * 13 + 1
+    def __eq__(self, o):
+        return isinstance(o, K) and o.v == self.v
+
+
+dk = {K(i): i for i in range(200)}
+for maker in (dk.copy, lambda: dict(dk)):
+    c = maker()
+    assert len(c) == 200
+    for i in (0, 50, 199):
+        assert c[K(i)] == i
+    c[K(999)] = 999
+    assert K(999) not in dk
+
+# tuple 键（备注哈希表/ generic 路径）
+dt = {(i, i + 1): i for i in range(300)}
+for maker in (dt.copy, lambda: dict(dt)):
+    c = maker()
+    assert len(c) == 300 and c[(123, 124)] == 123
+    c[(0, 0)] = -1
+    assert (0, 0) not in dt
+u = {}
+u.update(dt)
+assert len(u) == 300 and u[(299, 300)] == 299
+
+# 跨 GC：旧代 dict 持有年轻字符串/列表值，克隆后经回收仍完好
+pg = []
+for i in range(400):
+    pg.append([str(i), i])
+gc.collect()
+gc.collect()
+dold = {i: pg[i] for i in range(400)}
+gc.collect()
+c = dold.copy()
+gc.collect()
+assert len(c) == 400
+for i in (0, 123, 399):
+    assert c[i][0] == str(i) and c[i][1] == i
+# 源被清空后副本不受影响
+dold.clear()
+assert len(c) == 400 and c[399][0] == '399'
+
+print('dict-clone-ok')
