@@ -803,8 +803,17 @@ static pyl_value name_of(const pyl_ApiV1 *api, pyl_vm *vm, sock_t s, int peer) {
     memset(&ss, 0, sizeof ss);
     if ((peer ? getpeername(s, (struct sockaddr *)&ss, &sl) : getsockname(s, (struct sockaddr *)&ss, &sl)) != 0)
         return pair2(api, vm, PYL_NONE, last_err());
-    if (!format_addr((struct sockaddr *)&ss, sl, host, sizeof host, port))
-        return pair2(api, vm, PYL_NONE, last_err());
+    if (!format_addr((struct sockaddr *)&ss, sl, host, sizeof host, port)) {
+        int e = last_err();
+#ifdef _WIN32
+        if (!e)
+            e = WSAEINVAL;
+#else
+        if (!e)
+            e = EINVAL;
+#endif
+        return pair2(api, vm, PYL_NONE, e);
+    }
     l = api->new_list(vm);
     api->list_push(vm, l, api->new_str(vm, host, strlen(host)));
     api->list_push(vm, l, api->new_int(vm, port));
@@ -1026,6 +1035,11 @@ static pyl_value f_inet_pton(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int 
         return PYL_UNDEF;
     }
     n = (family == AF_INET6) ? 16 : 4;
+#ifdef _WIN32
+    WSASetLastError(0);
+#else
+    errno = 0;
+#endif
     if (inet_pton((int)family, text, buf) != 1) {
         int e = last_err();
 #ifdef _WIN32

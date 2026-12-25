@@ -1302,7 +1302,8 @@ static const void *x_bytes_data(pyl_vm *v, pyl_value val, size_t *n) {
         if (v_is_byteslike(x)) {
             if (n)
                 *n = v_bl_len(x);
-            return v_bl_data(x);
+            const void *p = v_bl_data(x);
+            return p ? p : "";
         }
         // memoryview 轮：视图同收。
         if (v_is_memview(x)) {
@@ -1943,6 +1944,8 @@ Value native_register_module(VM &vm, const char *modname) {
     m->name = nullptr;
     m->globals = nullptr;
     m->name = pyl_str_c(vm, modname);
+    if (m->name)
+        gc_barrier(vm, (GCObject *)m, v_ptrv(m->name));
     m->globals = pyl_new_dict(vm);
     gc_barrier(vm, (GCObject *)m, v_ptrv(m->globals)); // 清扫期 Module 出生即 OLD、globals 可为幼年
     dict_set_str(vm, ::pyl::root_arg(vm, m->globals), pyl_str_c(vm, "__name__"), v_ptrv(m->name));

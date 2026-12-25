@@ -14,6 +14,7 @@
 
 #include "psycopg_internal.h"
 
+#include <atomic>
 #include <mutex>
 #include <stdarg.h>
 #include <stdint.h> // SIZE_MAX
@@ -32,7 +33,7 @@ typedef void *lib_t;
 #endif
 
 LibpqApi g_pg;
-int g_pg_ok;
+std::atomic<int> g_pg_ok{0};
 int g_pg_version;
 char g_pg_err[512];
 static lib_t g_lib; // 进程常驻：不卸载（g_pg 的函数指针指向库内）
@@ -144,7 +145,7 @@ int pg_api_init(void) {
     const char *missing = NULL;
     size_t i;
     std::lock_guard<std::mutex> lock(g_lock); // 各出口自动解锁
-    if (g_pg_ok) {
+    if (g_pg_ok.load(std::memory_order_acquire)) {
         return 1;
     }
     if (g_pg_failed) {
@@ -286,13 +287,19 @@ int pg_api_init(void) {
         return 0;
     }
     g_pg_version = g_pg.lib_version();
-    g_pg_ok = 1;
+    g_pg_ok.store(1, std::memory_order_release);
     return 1;
 }
 
 void pg_ensure_lib(const pyl_ApiV1 *api, pyl_vm *vm) {
-    if (!g_pg_ok && !pg_api_init()) {
-        pg_raise_db(api, vm, "OperationalError", "%s", g_pg_err);
+    if (!g_pg_ok.load(std::memory_order_acquire) && !pg_api_init()) {
+        char err_copy[sizeof g_pg_err];
+        {
+            std::lock_guard<std::mutex> lock(g_lock);
+            memcpy(err_copy, g_pg_err, sizeof g_pg_err);
+        }
+        err_copy[sizeof err_copy - 1] = 0;
+        pg_raise_db(api, vm, "OperationalError", "%s", err_copy);
         return;
     }
 }
@@ -866,7 +873,7 @@ pyl_value pg_unescape_bytea(const pyl_ApiV1 *api, pyl_vm *vm, pyl_value data) {
 static pyl_value f_available(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int nargs, pyl_kw *kw, void *user) {
     PG_UNUSED(ab, nargs, kw);
     (void)user;
-    return api->new_int(vm, g_pg_ok ? 1 : 0);
+    return api->new_int(vm, g_pg_ok.load(std::memory_order_acquire) ? 1 : 0);
 }
 
 static pyl_value f_libversion(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int nargs, pyl_kw *kw, void *user) {
@@ -878,7 +885,13 @@ static pyl_value f_libversion(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int
 static pyl_value f_load_error(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int nargs, pyl_kw *kw, void *user) {
     PG_UNUSED(ab, nargs, kw);
     (void)user;
-    return api->new_str(vm, g_pg_err, strlen(g_pg_err));
+    char err_copy[sizeof g_pg_err];
+    {
+        std::lock_guard<std::mutex> lock(g_lock);
+        memcpy(err_copy, g_pg_err, sizeof g_pg_err);
+    }
+    err_copy[sizeof err_copy - 1] = 0;
+    return api->new_str(vm, err_copy, strlen(err_copy));
 }
 
 // connect(conninfo) / connect_start(conninfo)：conninfo 为 bytes/str。连接失败不在此抛：

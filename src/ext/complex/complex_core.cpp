@@ -218,8 +218,13 @@ static pcx c_pow(pcx a, pcx b) {
         r.re = 1.;
         r.im = 0.;
     } else if (a.re == 0. && a.im == 0.) {
-        r.re = 0.;
-        r.im = 0.;
+        if (isnan(b.re) || isnan(b.im)) {
+            r.re = NAN;
+            r.im = NAN;
+        } else {
+            r.re = 0.;
+            r.im = 0.;
+        }
     } else {
         vabs = hypot(a.re, a.im);
         len = pow(vabs, b.re);
@@ -335,8 +340,8 @@ static pyl_value f_pow(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int nargs,
     a.im = argf(api, vm, 1);
     b.re = argf(api, vm, 2);
     b.im = argf(api, vm, 3);
-    if (a.re == 0.0 && a.im == 0.0 && b.re < 0.0) { // (0+0j) 的负实数幂：ZeroDivisionError（M23）
-        api->raise_exception(vm, "builtins", "ZeroDivisionError", "0j to a negative power");
+    if (a.re == 0.0 && a.im == 0.0 && (b.re < 0.0 || (b.re == 0.0 && b.im != 0.0))) { // (0+0j) 的负实部或非零虚部幂：ZeroDivisionError
+        api->raise_exception(vm, "builtins", "ZeroDivisionError", "0.0 to a negative or complex power");
         return PYL_UNDEF;
     }
     return ret2(api, vm, c_pow(a, b));

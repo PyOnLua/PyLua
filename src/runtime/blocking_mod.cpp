@@ -302,8 +302,8 @@ static Value bl_set_pump(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
     uint64_t gen = v_is_int(vm.co->vs.slots[args_base + 1]) ? (uint64_t)v_int(vm.co->vs.slots[args_base + 1]) : 0;
     // 队列句柄只能在 VM 线程取得：先取再进锁（取消登记 fid=0 时清掉句柄）。
     ExternalEventQueue *event_queue = fid ? pyl_event_queue_handle(vm) : nullptr;
-    if (vm.blocking_rt) {
-        BlockingState *st = (BlockingState *)vm.blocking_rt;
+    BlockingState *st = fid ? blocking_state(vm) : (BlockingState *)vm.blocking_rt;
+    if (st) {
         std::lock_guard<std::mutex> lk(st->mu);
         st->pump_id = fid;
         st->pump_gen = (uint32_t)gen;

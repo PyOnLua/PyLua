@@ -6,7 +6,7 @@
 
 namespace pyl {
 
-class VM;
+struct VM;
 
 // 创建匿名 Queue region（引用计数 1，由调用方 destroy 归还）；容量向上取 2 的幂。
 void *pyl_ts_internal_queue_create(VM &vm, uint32_t req_capacity, uint32_t slot_size);

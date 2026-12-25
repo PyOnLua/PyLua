@@ -721,6 +721,13 @@ static bool reader_next_impl(const pyl_ApiV1 *api, pyl_vm *vm, CsvReader *r, pyl
         throw ExtFail{};
     uint32_t my_seq = ++r->iter_seq;
     while (true) {
+        uint32_t iter_mk = api->temp_mark(vm);
+        struct IterMkGuard {
+            const pyl_ApiV1 *api;
+            pyl_vm *vm;
+            uint32_t mk;
+            ~IterMkGuard() { api->temp_release(vm, mk); }
+        } img{api, vm, iter_mk};
         pyl_value lineobj = PYL_NONE;
         int err = 0;
         int rr = api->iternext(vm, r->input_iter, &lineobj, &err);
@@ -1000,6 +1007,13 @@ static pyl_value writerow_impl(const pyl_ApiV1 *api, pyl_vm *vm, CsvWriter *w, p
     CsvJoin j{line, 0, 0};
     bool null_field = false;
     while (true) {
+        uint32_t field_mk = api->temp_mark(vm);
+        struct FieldMkGuard {
+            const pyl_ApiV1 *api;
+            pyl_vm *vm;
+            uint32_t mk;
+            ~FieldMkGuard() { api->temp_release(vm, mk); }
+        } fmg{api, vm, field_mk};
         pyl_value fv = PYL_NONE;
         int err = 0;
         int rr = api->iternext(vm, it, &fv, &err);
@@ -1127,6 +1141,13 @@ static pyl_value writer_writerows_fn(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t 
         CsvWriter *w = static_cast<CsvWriter *>(user);
         pyl_value it = iter_checked(api, vm, api->arg(vm, 0), false);
         while (true) {
+            uint32_t row_mk = api->temp_mark(vm);
+            struct RowMkGuard {
+                const pyl_ApiV1 *api;
+                pyl_vm *vm;
+                uint32_t mk;
+                ~RowMkGuard() { api->temp_release(vm, mk); }
+            } rmg{api, vm, row_mk};
             pyl_value row = PYL_NONE;
             int err = 0;
             int rr = api->iternext(vm, it, &row, &err);

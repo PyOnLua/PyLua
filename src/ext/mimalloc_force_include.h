@@ -39,5 +39,8 @@
 #undef realloc
 #undef free
 #undef strdup
+#undef cfree
+#undef reallocarray
+#undef malloc_usable_size
 
 #endif // PYL_MIMALLOC_FORCE_INCLUDE_H

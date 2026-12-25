@@ -14,6 +14,7 @@
 
 #include "host/pylua_ext.h"
 #include "libpq_abi.h"
+#include <atomic>
 #include <memory>
 #include <new>
 #include <string.h>
@@ -30,7 +31,7 @@
 
 // ---- 库句柄（psycopg_core.cpp）----
 extern LibpqApi g_pg;
-extern int g_pg_ok;        // 1 = 库已加载且全部必需符号就绪
+extern std::atomic<int> g_pg_ok; // 1 = 库已加载且全部必需符号就绪
 extern int g_pg_version;   // PQlibVersion()（形如 190001）；未加载为 0
 extern char g_pg_err[512]; // 加载失败原因（含最后尝试的路径与系统错误码）
 

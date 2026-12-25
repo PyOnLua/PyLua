@@ -2464,12 +2464,12 @@ bool pyl_gc_set_young(VM &vm, size_t bytes) {
         // Immix 容量不能在线回收已分配 Block：这里只能限制后续增长上限；
         // 统计以 requested（young_target）作为生效预算暴露。
         if (g.heap) {
-            uint32_t blocks = (uint32_t)(bytes / 32768u);
-            if (blocks == 0)
-                blocks = 1;
-            if (blocks > 16384u)
-                blocks = 16384u;
-            g.heap->set_max_blocks(blocks);
+            size_t nb = bytes / 32768u;
+            if (nb == 0)
+                nb = 1;
+            if (nb > 16384u)
+                nb = 16384u;
+            g.heap->set_max_blocks((uint32_t)nb);
         }
     }
     g.resize_status = GCRS_APPLIED;

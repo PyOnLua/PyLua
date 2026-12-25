@@ -22,7 +22,7 @@
 
 namespace pyl {
 
-class VM;
+struct VM;
 namespace mm {
 class ImmixSpace;
 struct Allocator;

@@ -12,6 +12,7 @@
 // ============================================================================
 #include "host/pylua_ext.h"
 
+#include <atomic>
 #include <new>
 #include <stdint.h>
 #include <stdio.h>
@@ -144,30 +145,32 @@ static size_t b64_enc_len(size_t n) { return (n + 2) / 3 * 4; }
 
 #if defined(__x86_64__) && !defined(_MSC_VER)
 static bool b64_has_avx2() noexcept {
-    static int cached = -1;
-    if (cached >= 0)
-        return cached != 0;
+    static std::atomic<int> cached{-1};
+    int c = cached.load(std::memory_order_relaxed);
+    if (c >= 0)
+        return c != 0;
     uint32_t eax = 0, ebx = 0, ecx = 0, edx = 0;
     if (!__get_cpuid(1, &eax, &ebx, &ecx, &edx)) {
-        cached = 0;
+        cached.store(0, std::memory_order_relaxed);
         return false;
     }
     if ((ecx & ((1u << 27) | (1u << 28))) != ((1u << 27) | (1u << 28))) {
-        cached = 0;
+        cached.store(0, std::memory_order_relaxed);
         return false;
     }
     uint32_t xlo = 0, xhi = 0;
     __asm__ __volatile__("xgetbv" : "=a"(xlo), "=d"(xhi) : "c"(0));
     if ((xlo & 6u) != 6u) {
-        cached = 0;
+        cached.store(0, std::memory_order_relaxed);
         return false;
     }
     if (!__get_cpuid_count(7, 0, &eax, &ebx, &ecx, &edx)) {
-        cached = 0;
+        cached.store(0, std::memory_order_relaxed);
         return false;
     }
-    cached = (ebx & (1u << 5)) ? 1 : 0;
-    return cached != 0;
+    int res = (ebx & (1u << 5)) ? 1 : 0;
+    cached.store(res, std::memory_order_relaxed);
+    return res != 0;
 }
 
 __attribute__((target("avx2")))

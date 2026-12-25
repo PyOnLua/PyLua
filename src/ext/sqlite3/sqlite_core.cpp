@@ -800,8 +800,10 @@ static int bind_named(const pyl_ApiV1 *api, pyl_vm *vm, Cur &cu, pyl_value param
             }
         }
         kv = api->new_str(vm, key, klen);
-        if (api->pending(vm))
+        if (api->pending(vm)) {
+            bind_abort(cu);
             return -1;
+        }
         val = api->getitem(vm, params, kv, &err);
         if (err) {
             // 先格式化进栈副本再收语句（finalize 后 pname 失效）
@@ -1207,6 +1209,12 @@ static pyl_value cur_execute(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int 
     if (begin_mode != PYL_NONE && api->type(vm, begin_mode) == PYL_T_STR) {
         size_t blen = 0;
         const char *bsql = api->str_data(vm, begin_mode, &blen);
+        if (blen > (size_t)INT_MAX) {
+            if (cur_state_same(cu, st0, gen0))
+                cur_finalize_stmt(cu);
+            raise_prog(api, vm, "begin_mode too long");
+            return PYL_UNDEF;
+        }
         if (bsql && blen > 0 && g.get_autocommit(cu.conn->db.get()) && (!dml || cu.is_dml)) {
             rc = exec_sql(cu.conn->db.get(), bsql, (int)blen);
             if (rc != SQL_OK) {
@@ -1329,6 +1337,11 @@ static pyl_value cur_executemany(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, 
     if (begin_mode != PYL_NONE && api->type(vm, begin_mode) == PYL_T_STR) {
         size_t blen = 0;
         const char *bsql = api->str_data(vm, begin_mode, &blen);
+        if (blen > (size_t)INT_MAX) {
+            cur_finalize_stmt(cu);
+            raise_prog(api, vm, "begin_mode too long");
+            return PYL_UNDEF;
+        }
         if (bsql && blen > 0 && g.get_autocommit(cu.conn->db.get())) {
             rc = exec_sql(cu.conn->db.get(), bsql, (int)blen);
             if (rc != SQL_OK) {
@@ -1920,6 +1933,11 @@ static void udf_call(sqlite3_context *ctx, int argc, sqlite3_value **argv) {
     }
     int err = 0;
     pyl_value r = api->pcall(vm, u->fn, args, argc, &err);
+    if (api->pending(vm)) {
+        api->temp_release(vm, mk);
+        g.result_error(ctx, "user-defined function failed", -1);
+        return;
+    }
     if (!err)
         udf_result_from(api, vm, ctx, r);
     else
