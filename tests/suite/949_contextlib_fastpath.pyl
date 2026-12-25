@@ -1,0 +1,170 @@
+# 949_contextlib_fastpath — __gen_step 与 @contextmanager/__slots__ 快路径回归
+# 覆盖：正常 with、as 值、异常抑制/传播/新异常、generator didn't yield/stop、嵌套、ContextDecorator。
+
+import contextlib
+
+
+@contextlib.contextmanager
+def cm_plain():
+    yield
+
+@contextlib.contextmanager
+def cm_val(v):
+    yield v
+
+@contextlib.contextmanager
+def cm_suppress():
+    try:
+        yield 'sup'
+    except ValueError:
+        yield_ok = True
+
+@contextlib.contextmanager
+def cm_swallow():
+    try:
+        yield
+    except KeyError:
+        pass
+
+@contextlib.contextmanager
+def cm_raise_in_exit():
+    try:
+        yield
+    except RuntimeError:
+        raise KeyError('converted')
+
+@contextlib.contextmanager
+def cm_no_yield():
+    if False:
+        yield
+    return 1
+
+@contextlib.contextmanager
+def cm_double_yield():
+    yield 1
+    yield 2
+
+@contextlib.contextmanager
+def cm_yield_then_error():
+    yield
+    raise ValueError('exit-boom')
+
+@contextlib.contextmanager
+def cm_finally_log(log):
+    try:
+        yield 'body'
+    finally:
+        log.append('fin')
+
+# 正常使用与返回值
+with cm_plain():
+    pass
+with cm_val(42) as v:
+    assert v == 42
+with cm_val(None) as v:
+    assert v is None
+# 同名对象重复进入（__enter__ 重新造 gen）
+c = cm_val('x')
+with c as a:
+    assert a == 'x'
+with c as b:
+    assert b == 'x'
+
+# 异常抑制（GenExit 处理）
+with cm_swallow():
+    raise KeyError('ok')
+# 异常传播
+try:
+    with cm_swallow():
+        raise ValueError('no')
+    raise AssertionError('expected ValueError')
+except ValueError as e:
+    assert str(e) == 'no'
+# exit 抛新异常
+try:
+    with cm_raise_in_exit():
+        raise RuntimeError('in')
+    raise AssertionError('expected KeyError')
+except KeyError as e:
+    assert 'converted' in str(e)
+# contextmanager 吞掉异常后正常结束 → 抑制
+with contextlib.suppress(KeyError):
+    raise KeyError('s')
+
+# generator 没 yield / 没 stop
+ok = False
+try:
+    with cm_no_yield():
+        pass
+except RuntimeError as e:
+    ok = 'yield' in str(e)
+assert ok
+ok = False
+try:
+    with cm_double_yield():
+        pass
+except RuntimeError as e:
+    ok = 'stop' in str(e)
+assert ok
+# 退出体异常覆盖/传播
+ok = False
+try:
+    with cm_yield_then_error():
+        pass
+except ValueError as e:
+    ok = str(e) == 'exit-boom'
+assert ok
+# 进入体抛异常时 finally 仍执行（上下文管理器收到异常）
+log = []
+try:
+    with cm_finally_log(log):
+        raise ValueError('body-boom')
+except ValueError:
+    pass
+assert log == ['fin']
+
+# 无参特化路径（wrapper 传空 args/kwds）与带参数路径混合
+vals = []
+for i in range(50):
+    with cm_val(i) as x:
+        vals.append(x)
+    with cm_plain():
+        vals.append(-1)
+assert len(vals) == 100 and vals[:4] == [0, -1, 1, -1] and vals[-2:] == [49, -1]
+
+# 嵌套
+order = []
+@contextlib.contextmanager
+def cm_named(name):
+    order.append('enter-' + name)
+    yield name
+    order.append('exit-' + name)
+with cm_named('a') as a:
+    with cm_named('b') as b:
+        assert a == 'a' and b == 'b'
+assert order == ['enter-a', 'enter-b', 'exit-b', 'exit-a']
+
+# ContextDecorator（@cm 当装饰器；_recreate_cm）
+calls = []
+@cm_val('dec')
+def f(x):
+    calls.append(x)
+    return x + 1
+assert f(1) == 2 and f(2) == 3 and calls == [1, 2]
+
+# close 在异常路径（generator throw 收到异常，finally 执行）
+closed = []
+@contextlib.contextmanager
+def cm_cleanup():
+    try:
+        yield
+    finally:
+        closed.append(True)
+try:
+    with cm_cleanup():
+        raise ValueError('x')
+except ValueError:
+    pass
+assert closed == [True]
+
+print('contextlib-fastpath-ok')

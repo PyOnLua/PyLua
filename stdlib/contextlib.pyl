@@ -7,6 +7,7 @@ import sys as _sys
 
 class ContextDecorator:
     """可作装饰器的上下文管理器基类。"""
+    __slots__ = ()
     def _recreate_cm(self):
         return self
 
@@ -41,6 +42,7 @@ class AbstractAsyncContextManager:
 
 
 class _GeneratorContextManager(ContextDecorator):
+    __slots__ = ('_func', '_args', '_kwds', '_gen')
     def __init__(self, func, args, kwds):
         self._func = func
         self._args = args
@@ -49,17 +51,19 @@ class _GeneratorContextManager(ContextDecorator):
     def _recreate_cm(self):
         return _GeneratorContextManager(self._func, self._args, self._kwds)
     def __enter__(self):
-        self._gen = self._func(*self._args, **self._kwds)
-        try:
-            return next(self._gen)
-        except StopIteration:
+        # 无参常见形态免 *args/**kw 解包；正常步进走 __gen_step（耗尽用状态位，不抛 StopIteration）
+        a, kw = self._args, self._kwds
+        gen = self._func() if (not a and not kw) else self._func(*a, **kw)
+        self._gen = gen
+        ok, val = __gen_step(gen)
+        if not ok:
             raise RuntimeError("generator didn't yield")
+        return val
     def __exit__(self, et, ev, tb):
         gen = self._gen
         if et is None:
-            try:
-                next(gen)
-            except StopIteration:
+            ok, _ = __gen_step(gen)
+            if not ok:
                 return False
             try:
                 gen.close()

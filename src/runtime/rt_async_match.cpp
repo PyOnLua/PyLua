@@ -133,6 +133,33 @@ int pyl_yield_from_step(VM &vm, Value it, Value sendv, Value *out) {
     pyl_error(vm, EXC_TYPE, "__co_alive expects a coroutine");
 }
 
+// __gen_step(gen) -> (alive, value)：正常步进生成器，耗尽返回 (0, None) 而非抛 StopIteration。
+// 供 contextlib/@contextmanager 的 __enter__/__exit__ 正常路径使用（免每次 with 的异常收口）。
+static Value n_gen_step(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
+    NARGC(nargs, 1);
+    Value v = ARG(0);
+    if (!(v_is_ptr(v) && v_ptr(v)->tt == T_COROUTINE))
+        pyl_error(vm, EXC_TYPE, "__gen_step expects a generator");
+    Coroutine *co = (Coroutine *)v_ptr(v);
+    int64_t alive = 0;
+    Value r = VAL_NONE;
+    if (co->status != CO_DEAD) {
+        bool err = false;
+        Value out = pyl_resume(vm, co, VAL_NONE, &err);
+        if (err) {
+            if (!exc_is(vm, out, EXC_STOPITER))
+                pyl_throw(vm, out);
+            alive = 0;
+            r = VAL_NONE;
+        } else {
+            alive = (co->status == CO_DEAD) ? 0 : 1;
+            r = out;
+        }
+    }
+    Value kv[2] = {pyl_int(vm, alive), r};
+    return v_ptrv(pyl_new_tuple(vm, kv, 2));
+}
+
 // __yf_throw(it, exc)：yield from 异常注入。普通迭代器适配器无 throw：异常在 yield from 点向上传播。
 static Value n_yf_throw(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
     NARGC(nargs, 2);
@@ -1019,6 +1046,7 @@ void rt_init_object_attrs(VM &vm, Type *obj) {
 }
 
 void rt_reg_async_match(VM &vm) {
+    rt_reg_native(vm, "__gen_step", n_gen_step);
     rt_reg_native(vm, "__match_seq", mn_match_seq);
     rt_reg_native(vm, "__match_map", mn_match_map);
     rt_reg_native(vm, "__match_rest", mn_match_rest);
