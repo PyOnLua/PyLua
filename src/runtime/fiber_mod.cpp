@@ -84,22 +84,31 @@ static Value nf_resume(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
     return r;
 }
 
+static inline Coroutine *enclosing_stackful_caller(Coroutine *caller) {
+    while (caller && caller->stackless)
+        caller = caller->prev;
+    return caller;
+}
+
 static Value nf_yield(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
     Coroutine *co = vm.co;
-    if (co == &vm.main_co || !co->prev || !co->fiber_ctx || !co->prev->fiber_ctx)
+    Coroutine *caller = co ? co->prev : nullptr;
+    Coroutine *caller_stackful = enclosing_stackful_caller(caller);
+    if (co == &vm.main_co || !caller || !co->fiber_ctx || !caller_stackful || !caller_stackful->fiber_ctx)
         pyl_error(vm, EXC_RUNTIME, "yield_ outside fiber");
     if (co->no_switch_depth > 0)
         pyl_error(vm, EXC_RUNTIME, "cannot switch during NoSwitchGuard");
     fiber_check_not_nested(vm);
     Value val = nargs >= 1 ? vm.co->vs.slots[args_base] : VAL_NONE;
-    Coroutine *caller = co->prev;
     co->yield_value = val;
     gc_barrier(vm, (GCObject *)co, val);
+    if (vm.gc.heap)
+        vm.gc.heap->note_old_finalizable((GCObject *)co);
     co->err_flag = 0;
     co->status = CO_SUSPENDED;
     caller->status = CO_RUNNING;
     vm.co = caller;
-    co->fiber_ctx->switch_to(*caller->fiber_ctx, true);
+    co->fiber_ctx->switch_to(*caller_stackful->fiber_ctx, true);
     vm.co = co;
     co->status = CO_RUNNING;
     if (vm.err_pending)
@@ -756,15 +765,18 @@ static inline uint64_t green_secs_to_ns(double secs) {
 
 // 在当前 GreenThread 内挂起到调度器（caller），恢复后读取 resume_arg。
 static Value green_suspend_current(VM &vm, Coroutine *cur) {
-    if (!cur || cur == &vm.main_co || !cur->prev || !cur->fiber_ctx || !cur->prev->fiber_ctx)
+    Coroutine *caller = cur ? cur->prev : nullptr;
+    Coroutine *caller_stackful = enclosing_stackful_caller(caller);
+    if (!cur || cur == &vm.main_co || !caller || !cur->fiber_ctx || !caller_stackful || !caller_stackful->fiber_ctx)
         pyl_error(vm, EXC_RUNTIME, "greenthread wait outside scheduler");
     fiber_check_not_nested(vm); // 双保险：各等待原语登记前已检查；此处不得再留下半登记状态
-    Coroutine *caller = cur->prev;
+    if (vm.gc.heap)
+        vm.gc.heap->note_old_finalizable((GCObject *)cur);
     cur->status = CO_SUSPENDED;
     cur->yield_value = VAL_NONE;
     caller->status = CO_RUNNING;
     vm.co = caller;
-    cur->fiber_ctx->switch_to(*caller->fiber_ctx, true);
+    cur->fiber_ctx->switch_to(*caller_stackful->fiber_ctx, true);
     // resumed by scheduler (pyl_resume sets pending_exc/vm.err for failure wake)
     vm.co = cur;
     cur->status = CO_RUNNING;

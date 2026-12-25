@@ -667,6 +667,12 @@ static FiberContext *fib_ensure_ctx(VM &vm, Coroutine *co) {
     return co->fiber_ctx;
 }
 
+static FiberContext *fib_enclosing_ctx(VM &vm, Coroutine *co) {
+    while (co && co->stackless)
+        co = co->prev;
+    return fib_ensure_ctx(vm, co ? co : &vm.main_co);
+}
+
 // Cleanup Registry：Fiber 正常结束/异常/关闭时逆序执行 defer 回调（异常静默丢弃）。
 static void fiber_run_cleanup(VM &vm, Coroutine *co) {
     while (co->fiber_cleanup && co->fiber_cleanup->size) {
@@ -793,7 +799,7 @@ static void coroutine_entry_body(VM &vm, Coroutine *co, bool stackless) {
                 if (stackless)
                     return; // 状态已留在 Coroutine（pc/ci/status/yield_value），调用方栈继续
                 Coroutine *caller = co->prev;
-                FiberContext *cc = fib_ensure_ctx(vm, caller);
+                FiberContext *cc = fib_enclosing_ctx(vm, caller);
                 co->fiber_ctx->switch_to(*cc, true);
                 // 被再次 resume：pyl_resume 已恢复 vm.co/status/resume_arg。
                 vm.co = co;
@@ -880,7 +886,7 @@ Value pyl_resume(VM &vm, Coroutine *co, Value arg, bool *errored) {
     FiberContext *caller_ctx = nullptr;
     FiberContext *co_ctx = nullptr;
     if (!stackless) {
-        caller_ctx = fib_ensure_ctx(vm, caller);
+        caller_ctx = fib_enclosing_ctx(vm, caller);
         co_ctx = fib_ensure_ctx(vm, co);
         if (!caller_ctx || !co_ctx) {
             *errored = true;
