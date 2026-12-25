@@ -561,8 +561,8 @@ static Proto *deser_proto(VM &vm, Reader &r, int depth) {
             ks[i].bi = bp;
             uint32_t bn = nl;
             for (uint32_t q = 0; q < nl; q++) {
-                // 肢基是 10^9（bigint.cpp BI_BASE）：越界肢让后续运算回绕出错值
-                if (rd_u32le(bp + (size_t)q * 4) >= 1000000000u) {
+                // 肢基是 2^30（bigint.cpp BI_BASE）：越界肢让后续运算回绕出错值
+                if (rd_u32le(bp + (size_t)q * 4) >= (1u << 30)) {
                     r.bad = true;
                     break;
                 }

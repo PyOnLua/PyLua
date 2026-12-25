@@ -23,44 +23,32 @@ static inline size_t dict_entries_bytes(uint32_t ecap, bool generic) {
     return (size_t)ecap * (sizeof(Entry) + (generic ? sizeof(uint64_t) : 0));
 }
 
-// 整值 double 且 |d| ≥ 2^63：按与 T_BIGINT 完全相同的肢字节 FNV 计算（不构造 BigInt）。
+// 整值 double 且 |d| ≥ 2^63：按与 T_BIGINT 完全相同的 2^30 肢字节 FNV 计算（不构造 BigInt）。
 // 用于 float/int 同值等价的哈希契约：hash(2.0**100) == hash(2**100)。
-// BigInt 肢基是 10^9（BI_BASE），先把 IEEE 有效数的二进制位精确落成 2^32 肢，再逐次除 10^9 转成
-// 十进制肢（≤35 肢 × ≤33 轮，纯定长栈数组）。
 static uint32_t hash_int_double_big(double d) {
     uint64_t bits = __builtin_bit_cast(uint64_t, d);
     bool neg = (bits >> 63) != 0;
     uint32_t expo = (uint32_t)((bits >> 52) & 0x7FF);
     uint64_t sig = (bits & ((1ull << 52) - 1)) | (1ull << 52); // 53 位有效数
     uint32_t shift = expo - 1075;                              // 整值且 |d| ≥ 2^63 ⇒ shift ≥ 11；≤ 971
-    uint32_t bin[33] = {0};
-    uint32_t limb = shift / 32, off = shift % 32;
-    bin[limb] |= (uint32_t)(sig << off);
-    if (off) {
-        bin[limb + 1] |= (uint32_t)(sig >> (32 - off));
-        bin[limb + 2] |= (uint32_t)(sig >> (64 - off));
-    } else {
-        bin[limb + 1] |= (uint32_t)(sig >> 32);
+    uint32_t limbs[40] = {0};
+    uint64_t rem = sig;
+    uint32_t bitpos = shift;
+    while (rem) {
+        uint32_t off = bitpos % 30;
+        uint32_t take = 30 - off;
+        uint64_t mask = (1ull << take) - 1;
+        limbs[bitpos / 30] |= (uint32_t)((rem & mask) << off);
+        rem >>= take;
+        bitpos += take;
     }
-    uint32_t nbin = (53 + shift + 31) / 32;
-    constexpr uint32_t DEC_BASE = 1000000000u; // BigInt BI_BASE
-    uint32_t dec[40];
-    uint32_t ndec = 0;
-    while (nbin > 0) {
-        uint64_t rem = 0;
-        for (uint32_t i = nbin; i-- > 0;) {
-            uint64_t cur = (rem << 32) | bin[i]; // rem < 1e9（30 位）+ 32 位 → 62 位，不溢出
-            bin[i] = (uint32_t)(cur / DEC_BASE);
-            rem = cur % DEC_BASE;
-        }
-        dec[ndec++] = (uint32_t)rem;
-        while (nbin > 0 && bin[nbin - 1] == 0)
-            nbin--;
-    }
+    uint32_t n = (uint32_t)((shift + 53 + 29) / 30);
+    while (n > 0 && limbs[n - 1] == 0)
+        n--;
     uint64_t h = 1469598103934665603ull ^ (uint64_t)neg;
-    for (uint32_t i = 0; i < ndec; i++)
+    for (uint32_t i = 0; i < n; i++)
         for (int q = 0; q < 4; q++) {
-            h ^= (dec[i] >> (q * 8)) & 0xFF;
+            h ^= (limbs[i] >> (q * 8)) & 0xFF;
             h *= 1099511628211ull;
         }
     return (uint32_t)(h ^ (h >> 32));

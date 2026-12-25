@@ -692,7 +692,7 @@ static void st_pack_int(VM &vm, Value v, char code, uint32_t size, bool big, uin
             pyl_error(vm, EXC_VALUE, "argument out of range");
         unsigned __int128 m = 0;
         for (uint32_t k = b->len; k-- > 0;)
-            m = m * 1000000000u + b->limbs[k];
+            m = (m << 30) | b->limbs[k];
         mag = m;
     }
     if (!is_int)

@@ -2745,8 +2745,8 @@ int pyl_code_reg_bound(const Instruction *code, uint32_t n);
 
 // .plc 序列化（compiler/serial.cpp）
 #define PYL_PLC_VER_PLAIN                                                                                              \
-    25 // v25：opcode 槽位回收（k 位合并 5 对 + OP_MISC 收编 7 冷指令 + FORITER_SPEC 合并）；只接受当前版本（明文 v25 / 加密 v26）
-#define PYL_PLC_VER_CRYPT 26 // 同步 bump（避免旧版 VM 读取新指令/新段）
+    26 // v26：BigInt 肢基改 2^30（与旧缓存不兼容）；只接受当前版本（明文 v26 / 加密 v27）
+#define PYL_PLC_VER_CRYPT 27 // 同步 bump（避免旧版 VM 读取新布局常量）
 bool pyl_serialize(VM &vm, Proto *p, const char *path, bool plain = false, bool strip = false);
 Proto *pyl_deserialize(VM &vm, const char *path);
 Proto *pyl_deserialize_buf(VM &vm, const uint8_t *data, size_t sz, const char *origin);

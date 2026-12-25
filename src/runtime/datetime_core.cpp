@@ -249,9 +249,9 @@ static bool value_to_i128(VM &vm, Value v, __int128 *out) {
         BigInt *b = (BigInt *)v_ptr(v);
         unsigned __int128 mag = 0;
         for (uint32_t k = b->len; k-- > 0;) {
-            if (mag > ((unsigned __int128)1 << 100) / 1000000000u)
+            if (mag > (((unsigned __int128)1 << 100) >> 30))
                 return false;
-            mag = mag * 1000000000u + b->limbs[k];
+            mag = (mag << 30) | b->limbs[k];
         }
         if (mag > ((unsigned __int128)1 << 126))
             return false;

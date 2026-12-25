@@ -1,0 +1,104 @@
+# 932_bigint_binary_limbs — 2^30 二进制肢 BigInt 重写回归
+# 覆盖：30/60/90 位边界、十进制 18 位组解析与格式化、to_bytes/from_bytes 位打包、
+# 正负位移/地板语义、跨肢 bitwise、Knuth/D&C 除法、hash(float 整值) 契约、序列化。
+
+import serialize
+
+# 30 位肢边界与规范化
+L = (1 << 30) - 1
+assert L + 1 == (1 << 30) and (1 << 30) - 1 == L
+assert (1 << 60) - 1 == (1 << 30) * (1 << 30) - 1
+assert ((1 << 30) - 1) * ((1 << 30) - 1) == L * L
+assert L * L + 2 * L + 1 == 1 << 60
+assert ((1 << 30) + 1) * ((1 << 30) - 1) == (1 << 60) - 1
+
+# decimal 18 位组解析 / 格式化（含下划线）
+d18 = 123456789012345678
+x = int(str(d18) + str(d18) + '9')
+assert x == d18 * 10 ** 19 + d18 * 10 + 9
+assert int('1_000_000_000_000_000_000_000') == 10 ** 21
+assert int('000123') == 123
+assert str(x) == str(d18) + str(d18) + '9'
+neg = -(1 << 100) - 123456789012345678
+assert int(str(neg)) == neg and str(neg)[0] == '-'
+
+# bit_length
+assert (1 << 29).bit_length() == 30
+assert (1 << 30).bit_length() == 31
+assert ((1 << 60) - 1).bit_length() == 60
+assert ((1 << 60)).bit_length() == 61
+
+# 位移：正负、跨肢、地板除法语义
+for v in (0, 1, -1, (1 << 30) - 1, 1 << 30, (1 << 60) + 1, -(1 << 60) - 1,
+          (1 << 200) + (1 << 31) + 1, -(1 << 200) - 7):
+    for s in (0, 1, 7, 29, 30, 31, 59, 60, 61, 199, 200, 201, 4096):
+        if s <= 4096:
+            assert (v << s) >> s == v
+        assert (v >> s) == v // (1 << s), (v, s)
+assert (1 << 100) >> 100 == 1
+assert (-1) >> 100000 == -1
+assert (1 << 100) >> 100000 == 0
+assert (1 << 100) << 100 == 1 << 200
+
+# 跨肢 bitwise（与纯同余值关系）
+a = (1 << 100) + (1 << 31) + 0x12345
+b = (1 << 80) + (1 << 30) + 0xFFFF
+assert a & b == (0x12345 & 0xFFFF)
+assert (a | b) == a + b - (a & b)
+assert (a ^ b) == (a | b) - (a & b)
+assert (~a) == -a - 1
+assert (a & 0) == 0 and (a | 0) == a and (a ^ a) == 0
+na, nb = -a, -b
+assert (na & nb) == (~((-na - 1) | (-nb - 1)))
+assert (na | nb) == -(((-na - 1) & (-nb - 1)) + 1)
+assert (a & nb) == (a & ~(b - 1))
+
+# 除法：单肢、Knuth 多肢、D&C 大数十进制基
+def check_div(x, y):
+    q, r = divmod(x, y)
+    assert q * y + r == x and 0 <= r < y, (x, y, q, r)
+    assert (x // y, x % y) == (q, r)
+    assert ((-x) // y) == -(q + (1 if r else 0))
+    assert ((-x) % y) == (y - r if r else 0)
+    check_div_basic = x == q * y + r
+    assert check_div_basic
+
+check_div((1 << 300) + 12345, (1 << 100) + 7)
+check_div((1 << 300) - 1, (1 << 30) - 1)
+check_div((10 ** 80) + 77, (10 ** 30) + 3)
+check_div(-((1 << 200) + 9), (1 << 70) + 5)
+check_div((1 << 20000) + 1, (1 << 9000) + 3)   # 大几十个 30 位肢：D&C 路径
+assert (1 << 20000) // (1 << 9000) == 1 << 11000
+assert (10 ** 50) // (3 ** 20) == 28679719907924413133222572312408369065661
+assert (10 ** 50) % (3 ** 20) == 2280445939
+
+# to_bytes / from_bytes 位打包（30 位非 8 位对齐边界）
+for v in (0, 1, (1 << 30) - 1, 1 << 30, (1 << 60) + (1 << 29) + 7,
+          (1 << 100) + 123456789, -(1 << 100) - 123456789):
+    mag = abs(v)
+    n = max(1, (mag.bit_length() + 7) // 8)
+    if v >= 0:
+        for bo in ('big', 'little'):
+            b = v.to_bytes(n, bo)
+            assert int.from_bytes(b, bo) == v
+            assert len(b) == n
+    else:
+        for bo in ('big', 'little'):
+            sb = v.to_bytes(n + 1, bo, signed=True)
+            assert int.from_bytes(sb, bo, signed=True) == v
+            assert len(sb) == n + 1
+
+# hash(float 整值) 与同值 BigInt 一致
+for v in (1 << 63, -(1 << 63), 1 << 100, -(1 << 100), (1 << 200) + (1 << 150)):
+    assert hash(v) == hash(float(v)), v
+
+# 序列化（ST_BIGINT 线格式按 2^30 肢）
+for v in ((1 << 100) + 7, -(10 ** 19), (1 << 300) - 123456789):
+    assert serialize.loads(serialize.dumps(v), {}) == v
+
+# 幂与 canonical i64 边界
+assert pow(3, 200) == 3 ** 200
+assert (1 << 63) - 1 == 9223372036854775807
+assert (1 << 63) == 9223372036854775808
+assert -(1 << 63) == -9223372036854775808
+print('bigint-binary-limbs-ok')

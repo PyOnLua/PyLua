@@ -251,10 +251,10 @@ static int bi_cmp_double_nothrow(BigInt *x, double d) {
     if (std::isinf(d))
         return d > 0 ? -1 : 1;
     if (x->len > 35)
-        return x->neg ? -1 : 1; // 10^(9*35)=1e315 > DBL_MAX
+        return x->neg ? -1 : 1; // 2^(30*35) ≫ DBL_MAX
     double dx = 0.0;
     for (uint32_t i = x->len; i-- > 0;)
-        dx = dx * 1e9 + (double)x->limbs[i];
+        dx = dx * 1073741824.0 + (double)x->limbs[i];
     if (x->neg)
         dx = -dx;
     if (std::isinf(dx))

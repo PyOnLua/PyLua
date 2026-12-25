@@ -201,40 +201,29 @@ static void store_native_u64(uint8_t *p, uint8_t isz, uint64_t u) {
             p[k] = (uint8_t)(u >> (8 * (isz - 1 - k)));
     }
 }
-// BigInt 装得下 i64 时取值（与本 TU 的 limb 布局一致；装不下返回 false，编码按 ST_BIGINT）。
+// BigInt 装得下 i64 时取值（2^30 limb 布局；装不下返回 false，编码按 ST_BIGINT）。
 static bool ser_bi_as_i64(const BigInt *b, int64_t *out) {
-    constexpr uint64_t B = 1000000000ull; // BI_BASE
     if (b->len == 0) {
         *out = 0;
         return true;
     }
-    if (b->len <= 2) {
-        uint64_t m = b->len == 1 ? b->limbs[0] : (uint64_t)b->limbs[0] + (uint64_t)b->limbs[1] * B;
-        if (b->neg) {
-            if (m > (uint64_t)INT64_MAX + 1)
-                return false;
-            *out = m == (uint64_t)INT64_MAX + 1 ? INT64_MIN : -(int64_t)m;
-        } else {
-            if (m > (uint64_t)INT64_MAX)
-                return false;
-            *out = (int64_t)m;
-        }
-        return true;
+    if (b->len > 3)
+        return false;
+    unsigned __int128 m = (unsigned __int128)b->limbs[0];
+    if (b->len >= 2)
+        m |= (unsigned __int128)b->limbs[1] << 30;
+    if (b->len >= 3)
+        m |= (unsigned __int128)b->limbs[2] << 60;
+    if (b->neg) {
+        if (m > (unsigned __int128)INT64_MAX + 1)
+            return false;
+        *out = m == (unsigned __int128)INT64_MAX + 1 ? INT64_MIN : -(int64_t)m;
+    } else {
+        if (m > (unsigned __int128)INT64_MAX)
+            return false;
+        *out = (int64_t)m;
     }
-    if (b->len == 3) {
-        unsigned __int128 m = (unsigned __int128)b->limbs[2] * B * B + (unsigned __int128)b->limbs[1] * B + b->limbs[0];
-        if (b->neg) {
-            if (m > (unsigned __int128)INT64_MAX + 1)
-                return false;
-            *out = m == (unsigned __int128)INT64_MAX + 1 ? INT64_MIN : -(int64_t)m;
-        } else {
-            if (m > (unsigned __int128)INT64_MAX)
-                return false;
-            *out = (int64_t)m;
-        }
-        return true;
-    }
-    return false;
+    return true;
 }
 
 // ---------------- 编码器 ----------------
@@ -881,7 +870,7 @@ struct SerDec {
             b->neg = 0;
             for (uint32_t k = 0; k < cnt; k++) {
                 uint64_t lim = uleb64();
-                if (lim >= 1000000000ull)
+                if (lim >= (1ull << 30))
                     fail("bad bigint limb");
                 b->limbs[k] = (uint32_t)lim;
             }

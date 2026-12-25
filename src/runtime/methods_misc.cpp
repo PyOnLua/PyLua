@@ -73,41 +73,11 @@ static Value m_int_bit_length(VM &vm, uint32_t args_base, int nargs, Handle<Dict
     BigInt *b = bi_of_value(vm, self);
     if (b->len == 0)
         return pyl_int(vm, 0);
-    // 快速路径：直接按十进制肢估位长（base 10^9）；仅当估计贴近 2 的幂边界时回退精确字节转换
-    if (b->len == 1) {
-        uint64_t m = b->limbs[0];
-        int64_t bits = 0;
-        while (m) {
-            bits++;
-            m >>= 1;
-        }
-        return pyl_int(vm, bits);
-    }
-    if (b->len == 2) {
-        uint64_t m = (uint64_t)b->limbs[1] * 1000000000ull + b->limbs[0];
-        int64_t bits = 0;
-        while (m) {
-            bits++;
-            m >>= 1;
-        }
-        return pyl_int(vm, bits);
-    }
-    {
-        uint64_t top = (uint64_t)b->limbs[b->len - 1] * 1000000000ull + b->limbs[b->len - 2];
-        long double est = std::log2((long double)top) + (long double)(b->len - 2) * 29.897352853986263L;
-        long double ip = std::floor(est);
-        long double frac = est - ip;
-        // est 由截断高肢推导（略小于真 log2）且有舍入误差：贴近整数边界时回退精确路径
-        if (frac > 0.00001L && frac < 0.99999L)
-            return pyl_int(vm, (int64_t)ip + 1);
-    }
-    Bytes *mag = bi_mag_bytes(vm, b);
-    // nogc: mag 未根，但到 pyl_int 之间无 safepoint
-    int64_t bits = (int64_t)mag->len * 8;
-    uint8_t top = mag->data[0];
-    while (!(top & 0x80)) {
-        bits--;
-        top = (uint8_t)(top << 1);
+    int64_t bits = (int64_t)(b->len - 1) * 30;
+    uint64_t top = b->limbs[b->len - 1];
+    while (top) {
+        bits++;
+        top >>= 1;
     }
     return pyl_int(vm, bits);
 }
