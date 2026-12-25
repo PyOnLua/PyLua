@@ -642,6 +642,7 @@ struct Type {
     TypeAttrCacheEntry attr_cache[TYPE_ATTR_CACHE_SLOTS];
     DescrCacheEntry descr_cache[TYPE_DESCR_CACHE_SLOTS];
     Shape *shape_root; // 空布局根 shape（惰性建；属性名→槽位布局的转移起点）
+    uint16_t shape_mat_count; // 实例物化计数：达到阈值才升级 TF_MODEL_LIKE
 };
 // 构造点手清（gc_alloc 目前不保证清零；item 3 落地后仍是幂等保险）
 inline void type_attr_cache_init(Type *t) {
@@ -652,6 +653,7 @@ inline void type_attr_cache_init(Type *t) {
         t->attr_cache[i].epoch = 0;
     }
     t->shape_root = nullptr;
+    t->shape_mat_count = 0;
     t->del_epoch = 0;
     t->descr_epoch = 0;
     for (int i = 0; i < TYPE_DESCR_CACHE_SLOTS; i++) {
@@ -1731,6 +1733,8 @@ struct VM {
     uint32_t ic_check_old;   // (ic_epoch<<16)|ic_addr_epoch：合并校验用预计算戳
     uint32_t ic_check_young; // (ic_epoch<<16)|0x8000|ic_young_epoch
     uint32_t type_dict_epoch;
+    uint32_t builtins_epoch;
+    uint32_t jit_epoch;
     GC gc;
     // 字符串驻留池
     Str **strtab;

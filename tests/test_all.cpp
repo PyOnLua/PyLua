@@ -7093,13 +7093,23 @@ static void test_tf_model_property_shape() {
     Instance* qn = (Instance*)v_ptr(qv);
     CHECK(qn->attrs == nullptr && qn->shape != nullptr);
   }
-  // __dict__ 访问物化并升级类型（后续实例字典模式）
-  CHECK(run("d = p.__dict__\nassert d == {'_x': 5, 'y': 2}\n") == 0);
+  // 单实例 __dict__ 访问只物化该实例，新实例仍保持 shape；累计达阈值后才升级类型
+  CHECK(run("d = p.__dict__\nassert d == {'_x': 5, 'y': 2}\nr = P()\nr.w = 9\n") == 0);
   {
     Value pv = getenv("p");
     Instance* in = (Instance*)v_ptr(pv);
     CHECK(in->attrs != nullptr && in->shape == nullptr);
-    CHECK((in->type->vm_flags & TF_MODEL_LIKE) != 0);
+    CHECK((in->type->vm_flags & TF_MODEL_LIKE) == 0);
+    Value rv = getenv("r");
+    Instance* rn = (Instance*)v_ptr(rv);
+    CHECK(rn->attrs == nullptr && rn->shape != nullptr);
+  }
+  CHECK(run("for _ in range(16):\n    _ = P().__dict__\nr2 = P()\nr2.w = 10\n") == 0);
+  {
+    Value r2v = getenv("r2");
+    Instance* r2n = (Instance*)v_ptr(r2v);
+    CHECK(r2n->attrs != nullptr && r2n->shape == nullptr);
+    CHECK((r2n->type->vm_flags & TF_MODEL_LIKE) != 0);
   }
   gc_unpin(vm, pe);
   vm_destroy(vmp);

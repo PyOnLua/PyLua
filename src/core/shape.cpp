@@ -15,6 +15,8 @@ namespace {
 // 上限：超过即让调用方物化回 dict（防 shape 树/槽数组爆炸；正常类远低于此）。
 constexpr uint32_t SHAPE_MAX_SLOTS = 32;
 constexpr uint32_t SHAPE_MAX_EDGES = 64;
+// 单实例物化（vars/delattr/__dict__）只退化该实例；同一类型累计超过阈值才整类切字典模式。
+constexpr uint16_t SHAPE_MODEL_LIKE_THRESHOLD = 16;
 
 Shape *shape_alloc(VM &vm, Shape *parent, Str *key, uint32_t slot, uint32_t nslots) {
     Shape *s = (Shape *)gc_alloc(vm, T_SHAPE, sizeof(Shape)); // gc_alloc 零初始化
@@ -78,9 +80,12 @@ void pyl_inst_materialize(VM &vm, Value obj) {
     Instance *in = (Instance *)v_ptr(obj);
     if (in->attrs)
         return;
-    // 运行期升级（§5.2）：实例一旦走字典模式（__dict__/vars()/动态名/超限），该类型后续实例
-    // 直接字典模式；已物化实例保持正确性（不再参与 shape 布局）。
-    in->type->vm_flags |= TF_MODEL_LIKE;
+    // 运行期升级（§5.2）：单实例物化（__dict__/vars()/动态名/超限）只退化该实例；
+    // 累计超过 SHAPE_MODEL_LIKE_THRESHOLD 后该类型后续实例才切字典模式。
+    if (in->type->shape_mat_count < UINT16_MAX)
+        in->type->shape_mat_count++;
+    if (in->type->shape_mat_count >= SHAPE_MODEL_LIKE_THRESHOLD)
+        in->type->vm_flags |= TF_MODEL_LIKE;
     Dict *d = pyl_new_dict(vm);
     if (in->shape) {
         Shape *chain[SHAPE_MAX_SLOTS] = {};

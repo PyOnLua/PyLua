@@ -504,6 +504,8 @@ VM *vm_create(void *(*alloc_fn_param)(void *, void *, size_t, size_t), void *all
         vm->empty_tuple = et;
     }
     vm->builtins = pyl_new_dict(*vm);
+    vm->builtins_epoch = 0;
+    vm->jit_epoch = 0;
     // builtins.__name__（CPython：内建命名空间是个名为 builtins 的模块）。
     dict_set_str(*vm, ::pyl::root_arg(*vm, vm->builtins), pyl_str_c(*vm, "__name__"),
                  v_ptrv(pyl_str_c(*vm, "builtins")));

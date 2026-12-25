@@ -1,0 +1,32 @@
+import gc
+
+
+class Box:
+    def __init__(self, v):
+        self.v = v
+
+
+# 1. 单实例 vars() / del 不误杀整个类的 Shape
+b1 = Box(1)
+d1 = vars(b1)
+print('vars_b1', d1['v'])
+b2 = Box(2)
+b2.extra = 'ok'
+print('b2_ok', b2.v, b2.extra)
+
+
+# 2. JIT 循环内 SETTABLE / SETFIELD 写入堆指针（触发写屏障）+ GC 回收验证
+def jit_write_barrier_test():
+    arr = [None] * 16
+    holder = Box(None)
+    for i in range(200):
+        s = 'item_' + str(i % 7)
+        arr[i % 16] = s
+        holder.v = Box(i)
+        if i % 50 == 49:
+            gc.collect()
+    return arr[15], holder.v.v
+
+
+last_s, last_v = jit_write_barrier_test()
+print('jit_wb', last_s, last_v)

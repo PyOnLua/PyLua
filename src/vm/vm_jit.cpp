@@ -23,6 +23,9 @@
 
 namespace pyl {
 extern "C" int pyl_jit_backedge_due(VM *vm);
+extern "C" void pyl_jit_write_barrier_chunk(VM *vm, GCObject *holder, uint32_t chunk, Value v) {
+    gc_barrier_chunk(*vm, holder, chunk, v);
+}
 
 #if defined(__x86_64__) || defined(_M_X64)
 namespace {
@@ -72,6 +75,10 @@ struct ProtoJit {
     uint8_t *code = nullptr;
     size_t code_size = 0;
     JitSlab *slab = nullptr;
+    uint32_t dep_type_epoch = 0;
+    uint32_t dep_builtins_epoch = 0;
+    bool uses_type_epoch = false;
+    bool uses_builtins_epoch = false;
 };
 
 struct RelPatch {
@@ -1853,20 +1860,35 @@ struct JitCompiler {
             a.mov_ri64(R10, V_UNDEF);
             a.alu_rr(0x39, RDX, R10);
             emit_return_if(CC_E, pc);
+            a.load64(R9, RAX, (int32_t)offsetof(List, items));
+            a.store64_idx(R9, RCX, RDX);
             a.mov_rr(R10, RDX);
             a.shr_ri8(R10, 48);
             a.cmp_ri32(R10, 0x7FFC);
-            emit_return_if(CC_E, pc); // 仅非指针写入免写屏障
-            a.load32(R8, RAX, (int32_t)offsetof(List, size));
-            int l_nonneg = a.new_label();
-            a.test_rr(RCX, RCX);
-            a.jcc_label(CC_NS, l_nonneg);
-            a.alu_rr(0x01, RCX, R8);
-            a.bind_label(l_nonneg);
-            a.alu_rr(0x39, RCX, R8);
-            emit_return_if(CC_AE, pc);
-            a.load64(R9, RAX, (int32_t)offsetof(List, items));
-            a.store64_idx(R9, RCX, RDX);
+            int l_skip_wb = a.new_label();
+            a.jcc_label(CC_NE, l_skip_wb);
+            a.shr_ri8(RCX, 6);
+#ifdef _WIN32
+            a.mov_rr(R9, RDX);
+            a.mov_rr(R8, RCX);
+            a.mov_rr(RDX, RAX);
+            a.mov_rr(RCX, RBX);
+#else
+            a.store64_rsp(32, RSI);
+            a.store64_rsp(48, RDI);
+            a.mov_rr(R8, RCX);
+            a.mov_rr(RCX, RDX);
+            a.mov_rr(RDX, R8);
+            a.mov_rr(RSI, RAX);
+            a.mov_rr(RDI, RBX);
+#endif
+            a.mov_ri64(RAX, (uint64_t)(uintptr_t)&pyl_jit_write_barrier_chunk);
+            a.call_rax();
+#ifndef _WIN32
+            a.load64_rsp(RSI, 32);
+            a.load64_rsp(RDI, 48);
+#endif
+            a.bind_label(l_skip_wb);
             break;
         }
         case OP_GETFIELD:
@@ -1937,14 +1959,37 @@ struct JitCompiler {
                 a.mov_ri64(R10, V_UNDEF);
                 a.alu_rr(0x39, RDX, R10);
                 emit_return_if(CC_E, pc);
-                a.mov_rr(R10, RDX);
-                a.shr_ri8(R10, 48);
-                a.cmp_ri32(R10, 0x7FFC);
-                emit_return_if(CC_E, pc); // 非指针写入免写屏障
                 a.store64_idx(R9, RAX, RDX);
                 a.load32(RAX, RCX, (int32_t)offsetof(Instance, attrs_version));
                 a.inc_r(RAX);
                 a.store32(RCX, (int32_t)offsetof(Instance, attrs_version), RAX);
+                a.mov_rr(R10, RDX);
+                a.shr_ri8(R10, 48);
+                a.cmp_ri32(R10, 0x7FFC);
+                int l_skip_wb = a.new_label();
+                a.jcc_label(CC_NE, l_skip_wb);
+                a.load32(RAX, R8, (int32_t)offsetof(ICSlot, aux));
+                a.shr_ri8(RAX, 6);
+#ifdef _WIN32
+                a.mov_rr(R9, RDX);
+                a.mov_rr(R8, RAX);
+                a.mov_rr(RDX, RCX);
+                a.mov_rr(RCX, RBX);
+#else
+                a.store64_rsp(32, RSI);
+                a.store64_rsp(48, RDI);
+                a.mov_rr(RSI, RCX);
+                a.mov_rr(RCX, RDX);
+                a.mov_rr(RDX, RAX);
+                a.mov_rr(RDI, RBX);
+#endif
+                a.mov_ri64(RAX, (uint64_t)(uintptr_t)&pyl_jit_write_barrier_chunk);
+                a.call_rax();
+#ifndef _WIN32
+                a.load64_rsp(RSI, 32);
+                a.load64_rsp(RDI, 48);
+#endif
+                a.bind_label(l_skip_wb);
             }
             break;
         }
@@ -3894,6 +3939,20 @@ bool pyl_jit_try_run(VM &vm, Frame *ci, Proto *p, uint32_t entry_pc, uint32_t ba
     if (!slot)
         return false;
     ProtoJit *pj = slot->jit;
+    if (pj && ((pj->uses_type_epoch && pj->dep_type_epoch != vm.type_dict_epoch) ||
+               (pj->uses_builtins_epoch && pj->dep_builtins_epoch != vm.builtins_epoch))) {
+        if (pj->slab) {
+            arena_release(pj->slab);
+            pj->slab = nullptr;
+        } else if (pj->code) {
+            free_exec(pj->code, pj->code_size);
+        }
+        pj->code = nullptr;
+        vm.alloc_fn(vm.alloc_ud, pj, 0, 0);
+        slot->jit = nullptr;
+        slot->hot = 0;
+        pj = nullptr;
+    }
     if (!pj) {
         if (slot->hot & 0x80000000u)
             return false;
