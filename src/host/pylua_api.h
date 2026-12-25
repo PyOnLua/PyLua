@@ -253,18 +253,16 @@ template <typename K, typename V> struct HostArgPinImpl<std::map<K, V>> {
             for (auto &kv : m)
                 HostArgPinImpl<V>::refresh(st, kv.second);
         } else {
-            std::vector<std::pair<K, V>> entries;
-            entries.reserve(m.size());
-            for (auto &kv : m) {
-                K k = std::move(const_cast<K &>(kv.first));
-                V v = std::move(kv.second);
-                HostArgPinImpl<K>::refresh(st, k);
-                HostArgPinImpl<V>::refresh(st, v);
-                entries.emplace_back(std::move(k), std::move(v));
+            std::vector<decltype(m.extract(m.begin()))> nodes;
+            nodes.reserve(m.size());
+            while (!m.empty()) {
+                auto node = m.extract(m.begin());
+                HostArgPinImpl<K>::refresh(st, node.key());
+                HostArgPinImpl<V>::refresh(st, node.mapped());
+                nodes.push_back(std::move(node));
             }
-            m.clear();
-            for (auto &e : entries)
-                m.emplace(std::move(e.first), std::move(e.second));
+            for (auto &node : nodes)
+                m.insert(std::move(node));
         }
     }
 };
@@ -293,18 +291,16 @@ template <typename K, typename V> struct HostArgPinImpl<std::unordered_map<K, V>
             for (auto &kv : m)
                 HostArgPinImpl<V>::refresh(st, kv.second);
         } else {
-            std::vector<std::pair<K, V>> entries;
-            entries.reserve(m.size());
-            for (auto &kv : m) {
-                K k = std::move(const_cast<K &>(kv.first));
-                V v = std::move(kv.second);
-                HostArgPinImpl<K>::refresh(st, k);
-                HostArgPinImpl<V>::refresh(st, v);
-                entries.emplace_back(std::move(k), std::move(v));
+            std::vector<decltype(m.extract(m.begin()))> nodes;
+            nodes.reserve(m.size());
+            while (!m.empty()) {
+                auto node = m.extract(m.begin());
+                HostArgPinImpl<K>::refresh(st, node.key());
+                HostArgPinImpl<V>::refresh(st, node.mapped());
+                nodes.push_back(std::move(node));
             }
-            m.clear();
-            for (auto &e : entries)
-                m.emplace(std::move(e.first), std::move(e.second));
+            for (auto &node : nodes)
+                m.insert(std::move(node));
         }
     }
 };
@@ -931,12 +927,25 @@ template <typename T, typename F> struct FieldThunk {
 // ---------------- Engine ----
 class Engine {
   public:
-    Engine() : vm_(vm_create()), env_(nullptr) {}
+    Engine() : vm_(vm_create()), env_(nullptr) {
+        if (!vm_)
+            throw std::bad_alloc();
+    }
     ~Engine() {
         // 反序：vm_destroy 会 drain 队列里的 __del__ 终结器，终结器可能回调本 Engine 注册的
         // 绑定方法（Native::user 指向 keep_raw_ 里的 MemberBox/CtorBox）。先释放盒子即 UAF。
-        vm_destroy(vm_);
-        vm_ = nullptr;
+        if (vm_) {
+            if (env_perm_ != PYL_NONE) {
+                abi_handle_release(*vm_, env_perm_);
+                env_perm_ = PYL_NONE;
+            }
+            if (roots_perm_ != PYL_NONE) {
+                abi_handle_release(*vm_, roots_perm_);
+                roots_perm_ = PYL_NONE;
+            }
+            vm_destroy(vm_);
+            vm_ = nullptr;
+        }
         release_raw();
     }
     Engine(const Engine &) = delete;
@@ -955,6 +964,7 @@ class Engine {
             m->name = pyl_str_c(*vm_, "__main__");
             m->globals = d;
             dict_set_str(*vm_, ::pyl::root_arg(*vm_, vm_->modules), m->name, v_ptrv(m));
+            env_perm_ = abi_handle_perm(*vm_, v_ptrv(d)); // 持久根：不受脚本删 sys.modules["__main__"] 影响
             env_ = d; // 全部可抛点之后才缓存：中途 OOM 长跳时缓存不指向未挂根的 dict
         }
         return env_;
@@ -985,34 +995,21 @@ class Engine {
             set_error("run_file: null path");
             return 2;
         }
-        std::string src;
-        {
-            FILE *f = fopen(path, "rb");
-            if (!f) {
-                fprintf(stderr, "pylua: cannot open %s\n", path);
-                return 2;
-            }
-            struct FileCloser { // 源缓冲分配可抛 bad_alloc：FILE* 由栈上守卫关闭（此段无 VM 调用/长跳）
-                FILE *fp = nullptr;
-                ~FileCloser() {
-                    if (fp)
-                        fclose(fp);
-                }
-            } fc{f};
-            fseek(f, 0, SEEK_END);
-            long sz = ftell(f);
-            fseek(f, 0, SEEK_SET);
-            if (sz < 0 || sz > 64 * 1024 * 1024) {
-                fprintf(stderr, "pylua: cannot read %s\n", path);
-                return 2;
-            }
-            src.resize((size_t)sz);
-            size_t rd = fread(src.data(), 1, (size_t)sz, f);
-            src.resize(rd);
+        uint32_t sz = 0;
+        char *buf = pyl_read_file(nullptr, path, &sz);
+        if (!buf) {
+            fprintf(stderr, "pylua: cannot open %s\n", path);
+            return 2;
         }
+        struct MallocGuard {
+            void *p = nullptr;
+            ~MallocGuard() { free(p); }
+        } bg{buf};
+        char *ap = pyl_abs_path(path);
+        MallocGuard ag{ap};
+        const char *mfile = ap ? ap : path;
         // __file__ = 脚本文件绝对路径（run_source 则不定义——与 CLI / CPython 同）
-        return pyl_run_source_env(*vm_, src.data(), (uint32_t)src.size(), path, ::pyl::root_arg<Dict>(*vm_, env()),
-                                  path);
+        return pyl_run_source_env(*vm_, buf, sz, path, ::pyl::root_arg<Dict>(*vm_, env()), mfile);
     }
     int run_source(const char *src) {
         if (!src) { // L3：空指针与 uint32 长度溢出守卫
@@ -1064,8 +1061,6 @@ class Engine {
         return call_of<Ret>("__main__", fn, args...);
     }
     template <typename Ret, typename... Args> Ret call_of(const char *module, const char *fn, const Args &...args) {
-        if (!module || !fn)
-            pyl_error(*vm_, EXC_TYPE, "call: null module or function name");
         // 与 try_call 同款受保护窗口：脚本 raise / 返回值转换失败后必须落点并清 pending，
         // 否则同一 Engine 的下一次调用会把旧 vm.err 当“生成器 throw 注入”重放。
         VM &vm = *vm_;
@@ -1076,6 +1071,8 @@ class Engine {
         uint32_t volatile pause_d0 = vm.pause_n;
         uint32_t volatile addr_root_n0 = vm.addr_root_n;
         try {
+            if (!module || !fn)
+                pyl_error(*vm_, EXC_TYPE, "call: null module or function name");
             Value f = global_of(module, fn);
             if (f == VAL_NONE)
                 pyl_error(*vm_, EXC_NAME, "function '%s.%s' not found", module, fn);
@@ -1112,6 +1109,7 @@ class Engine {
     }
     template <typename Ret, typename... Args>
     bool try_call_of(const char *module, const char *fn, Ret *out, const Args &...args) {
+        last_error_.clear();
         if (!out) {
             set_error("try_call: null out pointer");
             return false;
@@ -1179,8 +1177,6 @@ class Engine {
         return call_async_of<Ret>("__main__", fn, args...);
     }
     template <typename Ret, typename... Args> Ret call_async_of(const char *module, const char *fn, Args... args) {
-        if (!module || !fn)
-            pyl_error(*vm_, EXC_TYPE, "call_async: null module or function name");
         // H-09：与同步 call_of 共用落点/恢复逻辑——脚本异常或返回值转换失败必须收口并清
         // err_pending，否则同一 Engine 的下一次调用会把旧 vm.err 当注入异常重放。
         VM &vm = *vm_;
@@ -1191,6 +1187,8 @@ class Engine {
         uint32_t volatile pause_d0 = vm.pause_n;
         uint32_t volatile addr_root_n0 = vm.addr_root_n;
         try {
+            if (!module || !fn)
+                pyl_error(*vm_, EXC_TYPE, "call_async: null module or function name");
             Value runf = asyncio_run_fn();
             if (runf == VAL_NONE)
                 pyl_error(vm, EXC_IMPORT, "asyncio module unavailable (call_async)");
@@ -1220,6 +1218,7 @@ class Engine {
     }
     template <typename Ret, typename... Args>
     bool try_call_async_of(const char *module, const char *fn, Ret *out, Args... args) {
+        last_error_.clear();
         if (!out) {
             set_error("try_call_async: null out pointer");
             return false;
@@ -1463,15 +1462,9 @@ class Engine {
     // Engine::call 返回的 Value 落 C++ 局部后不在任何根集——下一次 pyl_call/分配触发 GC 即可能被回收。
     Dict *roots() {
         if (!roots_) {
-            // 懒建期只有分配——不是 GC 点，无需挂根；字段先清（gc_alloc 不清零）
-            Module *m = (Module *)gc_alloc(*vm_, T_MODULE, sizeof(Module));
-            m->name = nullptr;
-            m->globals = nullptr;
-            m->name = pyl_str_c(*vm_, "__embed_roots__");
-            m->globals = pyl_new_dict_old(*vm_); // 非移动：Engine 长期缓存裸 Dict*
-            dict_set_str(*vm_, ::pyl::root_arg(*vm_, m->globals), m->name, v_ptrv(m->name));
-            dict_set_str(*vm_, ::pyl::root_arg(*vm_, vm_->modules), m->name, v_ptrv(m));
-            roots_ = m->globals; // 全部可抛点之后才缓存（同 env()）
+            Dict *d = pyl_new_dict_old(*vm_); // 非移动：Engine 长期缓存裸 Dict*，由 abi_handle_perm 独立扎根
+            roots_perm_ = abi_handle_perm(*vm_, v_ptrv(d));
+            roots_ = d; // 不挂入 sys.modules，防脚本 clear()/del 导致悬垂或丢失宿主根
         }
         return roots_;
     }
@@ -1519,7 +1512,9 @@ class Engine {
   private:
     VM *vm_;
     Dict *env_ = nullptr;
-    Dict *roots_ = nullptr;  // 持久根表（__embed_roots__ 模块 globals；懒建）
+    Dict *roots_ = nullptr; // 持久根表（abi_handle_perm 扎根；懒建）
+    pyl_value env_perm_ = PYL_NONE;
+    pyl_value roots_perm_ = PYL_NONE;
     int64_t roots_next_ = 1; // hold 句发自增
     std::string last_error_;
     std::vector<std::shared_ptr<void>> objects_;
@@ -1545,6 +1540,7 @@ class Engine {
         try {
             last_error_ = exc_text(vm, exc);
         } catch (...) {
+            vm.err_pending = 0;
             last_error_.clear();
         }
     }
@@ -1564,7 +1560,7 @@ class Engine {
         uint32_t volatile entry_top = vm.co->vs.top;
         uint32_t volatile entry_roots_n = vm.co->roots_n; // 先取水位：不含下方 rpin
         uint32_t volatile addr_root_n0 = vm.addr_root_n;
-        Root<Value> rpin(vm, r); // 转换期间钉住返回值 / 异常对象（__str__ 重入可触发 GC）
+        Root<Value> rpin(RootLocalTag{}, vm, r); // 地址锚钉住返回值 / 异常对象（不分配，免 OOM 泄漏 pending）
         try {
             *out = Conv<Ret>::from(vm, r);
         } catch (const PylThrown &) {

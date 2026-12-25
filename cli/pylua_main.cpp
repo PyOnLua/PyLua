@@ -69,8 +69,21 @@ static void apply_gc_cli(VM* vm) {
 
 static VM* cli_vm_create() {
   VM* vm = ::pyl::vm_create();
+  if (!vm) return nullptr;
   apply_gc_cli(vm);
   return vm;
+}
+
+static FILE* cli_tmpfile() {
+#ifdef _WIN32
+  wchar_t dir[MAX_PATH], path[MAX_PATH];
+  DWORD n = GetTempPathW(MAX_PATH, dir);
+  if (n == 0 || n >= MAX_PATH) return tmpfile();
+  if (GetTempFileNameW(dir, L"pyl", 0, path) == 0) return tmpfile();
+  return _wfopen(path, L"w+bD");
+#else
+  return tmpfile();
+#endif
 }
 
 static void print_usage(FILE* f) {
@@ -185,6 +198,10 @@ static std::string script_dir_of(const char* script) {
 // 313/331/332/333 的 `is` 断言依赖编译期去重边界）。
 static int precompile_imports(const char* dir) {
   VM* vm = cli_vm_create();
+  if (!vm) {
+    fprintf(stderr, "pylua: out of memory\n");
+    return 1;
+  }
   uint32_t done = 0, skip = 0, fail = 0;
   std::error_code ec;
   for (auto& entry : fs::recursive_directory_iterator(fs_path_of(dir), ec)) {
@@ -213,7 +230,8 @@ static int precompile_imports(const char* dir) {
     bool wrote = proto && pyl_serialize(*vm, proto, plc.c_str(), true, false);
     if (!wrote) {
       fail++;
-      remove(plc.c_str());
+      std::error_code rm_ec;
+      fs::remove(fs_path_of(plc), rm_ec);
       fprintf(stderr, "precompile: FAIL %s\n", src.c_str());
       continue;
     }
@@ -280,7 +298,7 @@ static int run_suite(const char* dir) {
       if (skip_env && *skip_env && env_match(skip_env, base)) continue;
     }
     std::string outpath = f.substr(0, f.size() - 4) + ".out";
-    if (!fs::is_regular_file(outpath, ec)) {  // 辅助模块
+    if (!fs::is_regular_file(fs_path_of(outpath), ec)) {  // 辅助模块
       helpers++;
       continue;
     }
@@ -290,13 +308,19 @@ static int run_suite(const char* dir) {
     uint32_t outlen = 0;
     char* expect = read_file(outpath.c_str(), &outlen);
     VM* vm = cli_vm_create();
+    if (!vm) {
+      fprintf(stderr, "pylua: out of memory\n");
+      free(src);
+      free(expect);
+      return 1;
+    }
     // 脚本目录入 import 查找序（与 CLI 脚本路径一致；threads spawn 的子 VM 经
     // script_dir 继承找到套件内辅助模块，v0.10）
     {
       std::string dir = script_dir_of(f.c_str());
       if (!dir.empty()) pyl_set_script_dir(*vm, dir.c_str());
     }
-    FILE* cap = tmpfile();
+    FILE* cap = cli_tmpfile();
     if (!cap) {  // 判空（2026-11-26，审核报告高危 37）：原先直接当 vm.out / errout 用
       fprintf(stderr, "pylua: cannot create temporary file\n");
       vm_destroy(vm);
@@ -313,7 +337,7 @@ static int run_suite(const char* dir) {
     fflush(cap);
     std::string got = read_capped(cap, 1024 * 1024);
     fclose(cap);
-    bool ok = rc == 0 && expect && norm_eol(got) == norm_eol(std::string(expect ? expect : ""));
+    bool ok = rc == 0 && expect && norm_eol(got) == norm_eol(std::string(expect, outlen));
     if (ok) {
       printf("PASS %s\n", f.c_str());
       pass++;
@@ -359,6 +383,10 @@ static void cli_run_atexit(VM* vm) {
 }
 static int repl() {
   VM* vm = cli_vm_create();
+  if (!vm) {
+    fprintf(stderr, "pylua: out of memory\n");
+    return 1;
+  }
   // 版本接 PYLUA_VERSION 单一来源（pyl.h）；连字符用 ASCII——em-dash 的 UTF-8 字节
   // 经裸 printf 直出在 GBK 控制台显乱码（鈥?），重定向管道/文件亦保持纯 ASCII
 #ifdef _WIN32
@@ -392,7 +420,7 @@ static int repl() {
     // 排除赋值/def/class 等语句；副作用仅在 wrapped 中发生一次）
     bool is_expr;
     {
-      FILE* cap_syn = tmpfile();
+      FILE* cap_syn = cli_tmpfile();
       FILE* saved_err = vm->errout;
       if (cap_syn) {  // 判空（审核报告高危 37）：建不出临时文件就不做表达式回显
         vm->errout = cap_syn;
@@ -411,15 +439,15 @@ static int repl() {
     if (vm->exit_requested) {  // sys.exit/quit/exit：未捕获 SystemExit 结束 REPL
       int rc = vm->exit_code;
       cli_run_atexit(vm);
-      vm_destroy(vm);
       pyl_threads_shutdown(true);
+      vm_destroy(vm);
       return rc;
     }
     buf.clear();
   }
   cli_run_atexit(vm);
-  vm_destroy(vm);
   pyl_threads_shutdown(true);  // 非守护线程 join（对齐 -c/脚本路径，CPython REPL 退出语义）
+  vm_destroy(vm);
   return 0;
 }
 
@@ -480,7 +508,7 @@ int main(int argc, char** argv) {
   // 新轨：装载期错误走 PylThrown + 顶层 main 的 catch，不再设置非局部跳转锚。
 #ifdef _WIN32
   std::vector<std::string> u8_args((size_t)argc);
-  std::vector<char*> u8_argv((size_t)argc);
+  std::vector<char*> u8_argv((size_t)argc + 1, nullptr);
   for (int i = 0; i < argc; i++) {
     char* u = pyl_acp_to_u8(argv[i]);
     if (u) {
@@ -593,8 +621,12 @@ int main(int argc, char** argv) {
       g_gc_cli.has_auto = true;
       g_gc_cli.auto_on = true;
     } else if (const char* v = opt_value(argv[i], "--gc-young-auto")) {
+      if (strcmp(v, "0") != 0 && strcmp(v, "1") != 0) {
+        fprintf(stderr, "pylua: invalid --gc-young-auto=%s (expected 0 or 1)\n", v);
+        return 2;
+      }
       g_gc_cli.has_auto = true;
-      g_gc_cli.auto_on = strcmp(v, "0") != 0;
+      g_gc_cli.auto_on = (v[0] == '1');
     } else if (strncmp(argv[i], "--gc-", 5) == 0) {
       fprintf(stderr, "pylua: unknown GC option %s\n", argv[i]);
       return 2;
@@ -612,6 +644,10 @@ int main(int argc, char** argv) {
   if (suite_dir) return run_suite(suite_dir);
   if (inline_code) {
     VM* vm = cli_vm_create();
+    if (!vm) {
+      fprintf(stderr, "pylua: out of memory\n");
+      return 1;
+    }
     {  // v0.12：sys.argv = ['-c'] + 代码串之后剩余参数（CPython 语义，含 '-' 开头）
       std::vector<char*> av;
       av.push_back((char*)"-c");
@@ -621,14 +657,18 @@ int main(int argc, char** argv) {
     if (use_pdb) cli_enable_pdb(vm);
     int rc = pyl_run_source(*vm, inline_code, (uint32_t)strlen(inline_code), "<cmd>");
     cli_run_atexit(vm);
-    vm_destroy(vm);
     pyl_threads_shutdown(true);  // 非守护线程 join（CPython 退出语义）
+    vm_destroy(vm);
     return rc;
   }
   if (script) {
     size_t nlen = strlen(script);
     bool is_plc = nlen >= 4 && strcmp(script + nlen - 4, ".plc") == 0;
     VM* vm = cli_vm_create();
+    if (!vm) {
+      fprintf(stderr, "pylua: out of memory\n");
+      return 1;
+    }
     // v0.12：sys.argv = 脚本路径 + 其后全部参数（原样透传，脚本自有 -x/--flag 生效）
     pyl_set_argv(*vm, argc - script_idx, argv + script_idx);
     if (use_pdb) cli_enable_pdb(vm);
@@ -680,8 +720,8 @@ int main(int argc, char** argv) {
                            &exc2);
           fflush(vm->errout);
           fflush(stderr);
-          vm_destroy(vm);
           pyl_threads_shutdown(true);
+          vm_destroy(vm);
           return 1;
         }
         Root<Value> ps(*vm, v_ptrv(s));  // 解码结果到 run_source 之间只在本局部：先挂根
@@ -692,8 +732,8 @@ int main(int argc, char** argv) {
       }
     }
     cli_run_atexit(vm);
-    vm_destroy(vm);
     pyl_threads_shutdown(true);  // 非守护线程 join（CPython 退出语义）
+    vm_destroy(vm);
     return rc;
   }
   return repl();

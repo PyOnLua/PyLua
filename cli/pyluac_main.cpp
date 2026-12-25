@@ -27,9 +27,10 @@ static void print_version() {
 }
 
 int main(int argc, char** argv) {
+  try {
 #ifdef _WIN32
   std::vector<std::string> u8_args((size_t)argc);
-  std::vector<char*> u8_argv((size_t)argc);
+  std::vector<char*> u8_argv((size_t)argc + 1, nullptr);
   for (int i = 0; i < argc; i++) {
     char* u = pyl_acp_to_u8(argv[i]);
     if (u) {
@@ -68,7 +69,13 @@ int main(int argc, char** argv) {
       fprintf(stderr, "pyluac: unknown option %s\n", argv[i]);
       return 2;
     }
-    else file = argv[i];
+    else {
+      if (file) {
+        fprintf(stderr, "pyluac: unexpected extra input file %s\n", argv[i]);
+        return 2;
+      }
+      file = argv[i];
+    }
   }
   if (help) { print_usage(stdout); return 0; }
   if (version) { print_version(); return 0; }
@@ -92,6 +99,11 @@ int main(int argc, char** argv) {
   }
 
   VM* vm = vm_create();
+  if (!vm) {
+    fprintf(stderr, "pyluac: out of memory\n");
+    free(buf);
+    return 1;
+  }
   Proto* p = pyl_compile(*vm, buf, rd, file, "__main__", false, strip);
   if (!p) {
     vm_destroy(vm);
@@ -118,4 +130,17 @@ int main(int argc, char** argv) {
   vm_destroy(vm);
   free(buf);
   return 0;
+  } catch (const PylThrown&) {
+    fprintf(stderr, "pyluac: unhandled VM exception\n");
+    return 1;
+  } catch (const std::bad_alloc&) {
+    fprintf(stderr, "pyluac: out of memory\n");
+    return 1;
+  } catch (const std::exception& e) {
+    fprintf(stderr, "pyluac: internal error: %s\n", e.what());
+    return 1;
+  } catch (...) {
+    fprintf(stderr, "pyluac: internal error\n");
+    return 1;
+  }
 }

@@ -168,6 +168,10 @@ template <class T> using MallocPtr = std::unique_ptr<T, FreeDeleter>;
 // realloc 属主缓冲：成功即换持并返回 true；失败保留旧缓冲、返回 false（realloc 语义）。
 // 元素指针类型取 owner.get() 的类型，T 与 T[] 两种属主都适用。
 template <class T> bool realloc_owned(MallocPtr<T>& owner, size_t n) {
+  if (n == 0) {
+    owner.reset();
+    return true;
+  }
   void* p = std::realloc(owner.get(), n);
   if (!p) return false;
   (void)owner.release();
@@ -212,13 +216,14 @@ inline int new_obj_cb(pyl_vm* vm, void* ud) {
 template <class Owner>
 int new_object_protected(const pyl_ApiV1* api, pyl_vm* vm, const pyl_obj_hooks* hooks, Owner& owner,
                          pyl_value* box) {
+  if (!api || !vm || !hooks || !box) return 1;
   detail::NewObjReq r{api, hooks, owner.get(), PYL_NONE};
   pyl_value e = PYL_NONE;
   if (api->pcall_native(vm, detail::new_obj_cb, &r, &e)) {
     api->raise_value(vm, e);  // v9：只登记 pending（已有 pending 时不覆盖 OOM 异常）
     return 1;
   }
-  if (r.box == PYL_UNDEF) {  // 防御：盒未建出即失败，属主不得 release
+  if (r.box == PYL_UNDEF || r.box == PYL_NONE) {  // 防御：盒未建出即失败，属主不得 release
     if (!api->pending(vm)) api->raise(vm, "new_object_protected: new_object failed");
     return 1;
   }
@@ -231,12 +236,16 @@ int new_object_protected(const pyl_ApiV1* api, pyl_vm* vm, const pyl_obj_hooks* 
 // new(std::nothrow) 建出并移交本函数；控制块 OOM 时释放 obj 并返回空属主。供“pending +
 // 返回哨兵”错误协议、不捕获 bad_alloc 的插件使用。
 template <class T> std::shared_ptr<T> share_nothrow(T* obj) noexcept {
+#if defined(__cpp_exceptions) || defined(__EXCEPTIONS)
   try {
     return std::shared_ptr<T>(obj);
   } catch (...) {
-    delete obj;
+    // std::shared_ptr<T>(obj) 已在抛出 bad_alloc 前释放 obj，此处不可重复 delete。
     return std::shared_ptr<T>();
   }
+#else
+  return std::shared_ptr<T>(obj);
+#endif
 }
 
 } // namespace pylua
