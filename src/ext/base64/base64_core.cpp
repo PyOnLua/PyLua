@@ -827,7 +827,8 @@ static pyl_value f_b32_encode(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int
     size_t n = 0;
     const uint8_t *d = need_bytes(api, vm, api->arg(vm, 0), &n, "b32_encode");
     uint8_t alpha[32];
-    opt_small(api, vm, api->arg(vm, 1), alpha, 32, "alphabet");
+    if (!opt_small(api, vm, api->arg(vm, 1), alpha, 32, "alphabet"))
+        TYPE_FAIL(api, vm, "base64: alphabet must be a 32-byte bytes-like object");
     OutBuf out(b32_enc_len(n));
     b32_enc(d, n, alpha, out.base);
     return finish(api, vm, out, b32_enc_len(n));
@@ -845,7 +846,8 @@ static pyl_value f_b32_decode(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int
     size_t n = 0;
     const uint8_t *d = need_bytes(api, vm, api->arg(vm, 0), &n, "b32_decode");
     uint8_t alpha[32];
-    opt_small(api, vm, api->arg(vm, 1), alpha, 32, "alphabet");
+    if (!opt_small(api, vm, api->arg(vm, 1), alpha, 32, "alphabet"))
+        TYPE_FAIL(api, vm, "base64: alphabet must be a 32-byte bytes-like object");
     uint8_t map01[1];
     bool use_map01 = opt_small(api, vm, api->arg(vm, 3), map01, 1, "map01");
     uint8_t map1 = use_map01 ? map01[0] : 0;

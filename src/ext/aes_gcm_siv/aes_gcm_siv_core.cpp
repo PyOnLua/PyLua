@@ -84,7 +84,10 @@ public:
         if (heap_)
             heap_buf_.reset(static_cast<unsigned char *>(malloc(n_ ? n_ : 1)));
     }
-    ~OutBuf() { secure_zero(get(), heap_ ? n_ : sizeof small_); } // 先于 heap_buf_ 析构（成员后析构）
+    ~OutBuf() {
+        if (unsigned char *p = get())
+            secure_zero(p, heap_ ? n_ : sizeof small_);
+    } // 先于 heap_buf_ 析构（成员后析构）
     OutBuf(const OutBuf &) = delete;
     OutBuf &operator=(const OutBuf &) = delete;
     bool ok() const { return !heap_ || heap_buf_.get() != nullptr; }
