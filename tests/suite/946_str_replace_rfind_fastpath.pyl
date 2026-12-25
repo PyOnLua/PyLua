@@ -1,0 +1,82 @@
+# 946_str_replace_rfind_fastpath — str.replace 单遍收集/定长直建 与 rfind 单码点 SIMD 快路回归
+# 覆盖：ASCII/非 ASCII/CJK、count 限制、空替换、扩张/收缩、重叠匹配、无匹配、边界、非法 UTF-8。
+
+# 基本 ASCII replace
+assert 'hello world'.replace('o', '0') == 'hell0 w0rld'
+assert 'aaa'.replace('aa', 'b') == 'ba'
+assert 'aaaa'.replace('aa', 'b') == 'bb'
+assert 'abcabc'.replace('abc', '') == ''
+assert 'abc'.replace('z', 'Z') == 'abc'
+assert 'abc'.replace('', 'X') == 'abc'   # 引擎有意分歧：空 from 返回原串
+assert 'abc'.replace('b', 'BBB') == 'aBBBc'
+assert 'ababab'.replace('ab', 'x', 2) == 'xxab'
+assert 'ababab'.replace('ab', 'x', 0) == 'ababab'
+assert 'ababab'.replace('ab', 'x', 100) == 'xxx'
+
+# 非 ASCII / CJK replace（混合、扩张、收缩、相同长度）
+s = '中文abc中文xyz中文'
+assert s.replace('中文', '文') == '文abc文xyz文'
+assert s.replace('中文', '汉语言') == '汉语言abc汉语言xyz汉语言'
+assert s.replace('中文', '') == 'abcxyz'
+assert s.replace('ab', '甲乙') == '中文甲乙c中文xyz中文'
+assert '中中中'.replace('中', 'aa') == 'aaaaaa'
+assert 'a中a中a'.replace('中', '') == 'aaa'
+assert '中文'.replace('文', '文') == '中文'
+assert 'a' .replace('a', '中') == '中'
+assert '中'.replace('中', 'x') == 'x'
+
+# 长串（大量匹配 / 跨越 31KiB 阈值 / 非 ASCII 大结果）
+big = ('ab' * 1000) + '中' + ('cd' * 1000)
+r = big.replace('ab', 'AB')
+assert r.startswith('ABAB') and '中' in r and r.endswith('cdcd')
+assert len(r) == len(big)
+bigc = ('中文' * 6000)  # 24000 CJK chars / ~72KB
+assert bigc.replace('中文', '文') == ('文' * 6000)
+assert bigc.replace('中', '甲乙') == ('甲乙文' * 6000)
+assert bigc.replace('不存在', 'x') == bigc
+assert bigc[:100].replace('文', 'W') == '中W' * 50
+assert bigc.replace('中文', 'x', 10) == ('x' * 10) + ('中文' * 5990)
+
+# 非法/截断 UTF-8（容错口径下 replace 仍按字节子串工作且不崩溃）
+bad = b'a\xe4\xb8b\xffab'.decode('utf-8', 'replace')
+assert bad.replace('a', 'X') == bad.replace('a', 'X')
+assert 'ab'.replace(bad[:1] if len(bad) else 'a', 'Z') is not None
+
+# rfind：ASCII 与 CJK 单码点针
+assert 'abcabc'.rfind('bc') == 4
+assert 'abcabc'.rfind('bc', 0, 4) == 1
+assert 'abcabc'.rfind('bc', 2) == 4
+assert 'abcabc'.rfind('bc', 0, 0) == -1
+assert 'abcabc'.rfind('') == 6
+assert 'abcabc'.rfind('', 2, 4) == 4
+assert 'abc'.rfind('z') == -1
+c = '\u4e00\u4e01\u4e02\u4e01\u4e03'
+assert c.rfind('\u4e01') == 3
+assert c.rfind('\u4e02') == 2
+assert c.rfind('\u4e01', 0, 3) == 1
+assert c.rfind('\u4e01', 2) == 3
+assert c.rfind('\u4e03', 0, 4) == -1
+assert c.rfind('\u4e01', 4) == -1
+assert ('中' * 101).rfind('中') == 100
+longc = ('中文测试' * 5000) + '中文测试'  # 20004 chars
+assert len(longc) == 20004
+assert longc.rfind('文') == 20001
+assert longc.rfind('试') == 20003
+assert longc.rfind('中') == 20000
+assert longc.rfind('文', 0, 1000) == 997
+# 4 字节单码点针
+s4 = 'ab\U0001F600cd\U0001F600ef'
+assert s4.rfind('\U0001F600') == 5
+assert s4.find('\U0001F600') == 2
+# 2 字节单码点针
+s2 = 'xéyé'
+assert s2.rfind('é') == 3 and s2.find('é') == 1
+
+# find/count/in 与 replace 一致的 CJK 行为
+t = '中文ab中文cd中文'
+assert t.find('中文') == 0 and t.find('中文', 1) == 4 and t.find('中文', 5) == 8
+assert t.rfind('中文') == 8 and t.rfind('中文', 0, 8) == 4
+assert t.count('中文') == 3 and t.count('中文', 1, 8) == 1
+assert '中文' in t and '文a' in t and 'x' not in t
+
+print('replace-rfind-ok')

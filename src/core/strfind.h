@@ -453,9 +453,9 @@ STRFIND_KEEP_BRANCH inline int64_t default_rfind(const char *s, int64_t n, const
     }
 
     for (i = w; i >= 0; i--) {
-        if (STRFIND_BRANCH(s[i] == p[0])) {
-            // 候选：从尾部反向核对
-            for (j = mlast; j > 0; j--) {
+        // 先查末字节（UTF-8/CJK 针首字节常与文本首字节重合，末字节筛选力更强），再查首字节并核中间
+        if (STRFIND_BRANCH(s[i + mlast] == p[mlast] && s[i] == p[0])) {
+            for (j = mlast - 1; j > 0; j--) {
                 if (s[i + j] != p[j])
                     break;
             }
@@ -487,6 +487,44 @@ inline bool needle_short_by_cps(const char *p, int64_t m) {
     for (int64_t i = 0; i < m; i++)
         cps += (((uint8_t)p[i]) & 0xC0) != 0x80;
     return cps < 6;
+}
+
+// 单码点 UTF-8 针判定（2–4 字节合法 lead + 精确字节数）；CJK 针尾字节分布均匀，
+// 反向搜索用“尾字节 SIMD rfind + 核前缀”可避开逐字节 BMH 的高频首字节误命中。
+inline int64_t single_cp_needle_len(const char *p, int64_t m) {
+    if (m < 2 || m > 4)
+        return 0;
+    const uint8_t c = (uint8_t)p[0];
+    if (m == 2 && c >= 0xC2 && c <= 0xDF)
+        return 2;
+    if (m == 3 && c >= 0xE0 && c <= 0xEF)
+        return 3;
+    if (m == 4 && c >= 0xF0 && c <= 0xF4)
+        return 4;
+    return 0;
+}
+inline int64_t rfind_single_cp(const char *s, int64_t n, const char *p, int64_t m) {
+    if (n < m)
+        return -1;
+    const int64_t base = m - 1;
+    int64_t end = n; // 尾字节的搜索上界（exclusive），逐候选收缩
+    while (end > base) {
+        int64_t rel = rfind_char(s + base, end - base, p[m - 1]);
+        if (rel < 0)
+            return -1;
+        const int64_t last = base + rel;
+        const int64_t st = last - base;
+        bool ok = true;
+        for (int64_t k = 0; k < m - 1; k++)
+            if (s[st + k] != p[k]) {
+                ok = false;
+                break;
+            }
+        if (ok)
+            return st;
+        end = last;
+    }
+    return -1;
 }
 
 // ---- 入口（CPython FASTSEARCH 分派逻辑） ----
@@ -524,6 +562,8 @@ inline int64_t fastsearch(const char *s, int64_t n, const char *p, int64_t m, in
         // 其余大针场景走自适应：BMH 起步，部分命中超限即切 two_way 保最坏线性
         return adaptive_find(s, n, p, m, maxcount, mode);
     }
+    if (n >= 64 && single_cp_needle_len(p, m) == m)
+        return rfind_single_cp(s, n, p, m);
     return default_rfind(s, n, p, m, maxcount, mode);
 }
 

@@ -759,55 +759,50 @@ static Value m_str_replace(VM& vm, uint32_t args_base, int nargs, Handle<Dict> k
   // 🔴 引擎有意分歧：空 from 返回原串，不随 CPython 的"每个码点边界（含两端）插 to"（'abc'.replace('','X')='XaXbXcX'）
   if (from->len == 0) return v_ptrv(s);
   int64_t maxcount = count < 0 ? INT64_MAX : count;
-  int64_t matches = strfind::fastsearch(s->data, (int64_t)s->len, from->data,
-                                        (int64_t)from->len, maxcount,
-                                        strfind::FAST_COUNT);
-  if (matches <= 0) return v_ptrv(s);
-  // 最终长度 = len + matches*(to_len-from_len)：一次预置，避免 StrBuf 逐次 put 扩容拷贝。
-  // 收缩型（to 更短）也不下溢：非重叠匹配消耗的 from 前缀总量不超过 len。
-  int64_t delta = (int64_t)to->len - (int64_t)from->len;
-  uint64_t total;
-  if (delta >= 0) {
-    total = (uint64_t)s->len + (uint64_t)matches * (uint64_t)delta;
-    if (total > 0x7FFFFFFFu)
-      pyl_error(vm, EXC_OVERFLOW, "replace result too large");
-  } else {
-    uint64_t shrink = (uint64_t)matches * (uint64_t)(-delta);
-    total = shrink >= s->len ? 0 : (uint64_t)s->len - shrink;
-  }
-  bool out_ascii = (s->h.marked & GC_ASCII) && (to->h.marked & GC_ASCII);
-  if (out_ascii) { // ASCII 快路径：直写定长结果串，免 StrBuf 逐段 put 与末尾 ASCII 复扫
-    Str* out = pyl_str_alloc(vm, (uint32_t)total, false);
-    uint32_t w = 0, i = 0;
-    for (int64_t done = 0; done < matches; done++) {
-      int64_t hit = strfind::fastsearch(s->data + i, (int64_t)s->len - (int64_t)i,
-                                        from->data, (int64_t)from->len, INT64_MAX,
+  if (maxcount <= 0) return v_ptrv(s);
+  // 单遍收集匹配（FAST_SEARCH 走 SIMD find_substr；旧版先 FAST_COUNT 对 m<6 落字节级
+  // default_find，CJK 3 字节针与文本字节高频重叠导致逐字节退化，再逐匹配重扫）。
+  std::vector<int64_t> pos;
+  {
+    const int64_t slen = (int64_t)s->len, flen = (int64_t)from->len;
+    int64_t start = 0;
+    while (start + flen <= slen && (int64_t)pos.size() < maxcount) {
+      int64_t hit = strfind::fastsearch(s->data + start, slen - start, from->data, flen, INT64_MAX,
                                         strfind::FAST_SEARCH);
-      int64_t b = i + hit;
-      uint32_t seg = (uint32_t)(b - i);
-      if (seg) { memcpy(out->data + w, s->data + i, seg); w += seg; }
-      if (to->len) { memcpy(out->data + w, to->data, to->len); w += to->len; }
-      i = (uint32_t)(b + from->len);
+      if (hit < 0) break;
+      int64_t at = start + hit;
+      pos.push_back(at);
+      start = at + flen;
     }
-    if (s->len > i) { memcpy(out->data + w, s->data + i, s->len - i); w += s->len - i; }
-    return v_ptrv(pyl_str_finalize(vm, out, w, true));
   }
-  StrBuf sb;
-  sb.init();
-  SbGuard sbg(vm, sb);
-  sb.need(vm, (uint32_t)total);
-  uint32_t i = 0;
-  for (int64_t done = 0; done < matches; done++) {
-    int64_t hit = strfind::fastsearch(s->data + i, (int64_t)s->len - (int64_t)i,
-                                      from->data, (int64_t)from->len, INT64_MAX,
-                                      strfind::FAST_SEARCH);
-    int64_t b = i + hit;  // matches>0 保证命中（两模式非重叠推进一致）
-    sb.put(vm, s->data + i, (uint32_t)(b - i));
-    sb.put(vm, to->data, to->len);
-    i = (uint32_t)(b + from->len);
+  if (pos.empty()) return v_ptrv(s);
+  // 最终长度 = len + matches*(to_len-from_len)：一次定长直建（ASCII/非 ASCII 同一路径，免 StrBuf）。
+  const int64_t delta = (int64_t)to->len - (int64_t)from->len;
+  __int128 total128 = (__int128)s->len + (__int128)pos.size() * (__int128)delta;
+  if (total128 < 0 || total128 > 0x7FFFFFFF)
+    pyl_error(vm, EXC_OVERFLOW, "replace result too large");
+  const uint32_t total = (uint32_t)total128;
+  const bool out_ascii_known = (s->h.marked & GC_ASCII) && (to->h.marked & GC_ASCII);
+  Str* out = pyl_str_alloc(vm, total, !out_ascii_known);
+  uint32_t w = 0, prev = 0;
+  for (int64_t at : pos) {
+    const uint32_t a = (uint32_t)at;
+    if (a > prev) {
+      memcpy(out->data + w, s->data + prev, a - prev);
+      w += a - prev;
+    }
+    if (to->len) {
+      memcpy(out->data + w, to->data, to->len);
+      w += to->len;
+    }
+    prev = a + from->len;
   }
-  sb.put(vm, s->data + i, s->len - i);
-  return v_ptrv(sb.finish(vm, false));
+  if (prev < s->len) {
+    memcpy(out->data + w, s->data + prev, s->len - prev);
+    w += s->len - prev;
+  }
+  const bool ascii = out_ascii_known || str_bytes_are_ascii(out->data, w);
+  return v_ptrv(pyl_str_finalize(vm, out, w, ascii, 0));
 }
 // ---- find 族支撑：str 码点单位 + start/end 生效 ----
 // 容错步进：与 pyl_str_cplen_vm 共用 pyl_utf8_decode_tolerant 口径（非法/截断 1 字节；越界前导也 1），
