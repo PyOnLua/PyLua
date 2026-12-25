@@ -806,6 +806,8 @@ struct IRBuilder {
                         uint32_t nz_snap = make_snap(bail_pc);
                         fn->emit(IR_GUARD_NZ, IRT_NONE, c, IR_NONE, 0, 0, nz_snap);
                     }
+                    if ((iop == IR_ISHL || iop == IR_ISHR) && isk && (kv < 0 || kv >= 48))
+                        return false;
                     if ((iop == IR_ISHL || iop == IR_ISHR) && !isk) {
                         IRRef k0 = fn->emit(IR_KINT, IRT_INT, IR_NONE, IR_NONE, 0, 0);
                         IRRef k48 = fn->emit(IR_KINT, IRT_INT, IR_NONE, IR_NONE, 0, 48);
@@ -813,7 +815,8 @@ struct IRBuilder {
                         fn->emit(IR_GUARD_ICMP, IRT_NONE, c, k0, IC_GE, 0, sh_snap);
                         fn->emit(IR_GUARD_ICMP, IRT_NONE, c, k48, IC_LT, 0, sh_snap);
                     }
-                    IRRef res = fn->emit(iop, IRT_INT, b, c);
+                    uint32_t op_snap = (iop == IR_IMUL || iop == IR_ISHL) ? make_snap(bail_pc) : 0xFFFFFFFFu;
+                    IRRef res = fn->emit(iop, IRT_INT, b, c, 0, 0, op_snap);
                     if (need_fits)
                         emit_fits48(res, bail_pc);
                     cur_regs[A] = (cur_types[A] == IRT_VAL) ? as_val(res) : res;

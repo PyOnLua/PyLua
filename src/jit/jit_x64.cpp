@@ -834,6 +834,8 @@ struct X64Emitter {
                 load_gpr(RAX, ins.op1);
                 load_gpr(RCX, ins.op2);
                 a.imul_rr(RAX, RCX);
+                if (ins.snap_id != 0xFFFFFFFFu)
+                    bail_if(CC_O, ins.snap_id);
                 store_gpr(i, RAX);
                 break;
             case IR_IDIV:
@@ -894,7 +896,20 @@ struct X64Emitter {
             case IR_ISHL:
                 load_gpr(RAX, ins.op1);
                 load_gpr(RCX, ins.op2);
-                a.shl_cl(RAX);
+                if (ins.snap_id != 0xFFFFFFFFu) {
+                    a.cmp_ri32(RCX, 0);
+                    bail_if(CC_L, ins.snap_id);
+                    a.cmp_ri32(RCX, 48);
+                    bail_if(CC_GE, ins.snap_id);
+                    a.mov_rr(R10, RAX);
+                    a.shl_cl(RAX);
+                    a.mov_rr(R8, RAX);
+                    a.sar_cl(R8);
+                    a.alu_rr(0x39, R8, R10);
+                    bail_if(CC_NE, ins.snap_id);
+                } else {
+                    a.shl_cl(RAX);
+                }
                 store_gpr(i, RAX);
                 break;
             case IR_ISHR:
