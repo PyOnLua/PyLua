@@ -59,26 +59,6 @@ static void case_put_lower_ctx(VM& vm, StrBuf& sb, uint32_t cp, const char* p,
   case_put(vm, sb, cp, 1);
 }
 
-static Str* str_map_case(VM& vm, Str* s, int mode) {
-  StrBuf sb;
-  sb.init();
-  SbGuard sbg(vm, sb);
-  const char* p = s->data;
-  const char* e = p + s->len;
-  bool prev_cased = false;
-  while (p < e) {
-    uint32_t adv;
-    uint32_t cp = uc_dec(p, e, &adv);
-    if (mode == 1)
-      case_put_lower_ctx(vm, sb, cp, p, adv, e, prev_cased);
-    else
-      case_put(vm, sb, cp, mode);
-    if (!(cp >= 0x300 && cp <= 0x36F)) prev_cased = pyl_uni_case_cased(cp);
-    p += adv;
-  }
-  return sb.finish(vm, false);
-}
-
 // ---------------- ASCII 大小写快路径 ----------------
 // 源串全 ASCII（GC_ASCII）时按字节查表、定长直建。通用路径每个码点要做 3 次二分
 // （full/seg/exception 表）再经 StrBuf 逐字符 put，实测 18 ns/字符（CPython 0.22）。
@@ -103,6 +83,100 @@ struct AsciiCaseTables {
   }
 };
 static const AsciiCaseTables ascii_tabs;
+
+// 慢路径：逐码点通用（保留 final sigma 语境/多字符展开语义）。仅在含 Σ 的 lower 时使用。
+static Str* str_map_case_generic(VM& vm, Str* s, int mode) {
+  StrBuf sb;
+  sb.init();
+  SbGuard sbg(vm, sb);
+  const char* p = s->data;
+  const char* e = p + s->len;
+  bool prev_cased = false;
+  while (p < e) {
+    uint32_t adv;
+    uint32_t cp = uc_dec(p, e, &adv);
+    if (mode == 1)
+      case_put_lower_ctx(vm, sb, cp, p, adv, e, prev_cased);
+    else
+      case_put(vm, sb, cp, mode);
+    if (!(cp >= 0x300 && cp <= 0x36F)) prev_cased = pyl_uni_case_cased(cp);
+    p += adv;
+  }
+  return sb.finish(vm, false);
+}
+
+// 快路径：ASCII 查表 + 非 ASCII 无映射码点整段直拷；无任何变化返回原串（不可变，语义等价）；
+// 有变化时两遍定长直建（第一遍算长度/变化，第二遍写入）。lower 遇 Σ（U+03A3）回退通用路径
+// 保留 final sigma 语境。
+static Str* str_map_case(VM& vm, Str* s, int mode) {
+  const char* p = s->data;
+  const char* e = p + s->len;
+  const uint8_t* amap = ascii_tabs.map[mode];
+  uint64_t out_len = 0;
+  bool changed = false;
+  {
+    const char* q = p;
+    while (q < e) {
+      uint8_t c = (uint8_t)*q;
+      if (c < 0x80) {
+        if (amap[c] != c)
+          changed = true;
+        out_len += 1;
+        q++;
+        continue;
+      }
+      uint32_t adv;
+      uint32_t cp = uc_dec(q, e, &adv);
+      if (mode == 1 && cp == 0x3A3)
+        return str_map_case_generic(vm, s, mode);
+      bool mapped = (mode == 0) ? pyl_uni_upper_mapped(cp) : pyl_uni_lower_mapped(cp);
+      if (!mapped) {
+        out_len += adv;
+        q += adv;
+        continue;
+      }
+      char buf[CASE_MAP_MAX];
+      uint32_t n = case_map(cp, mode, buf);
+      if (n != adv || memcmp(buf, q, adv) != 0)
+        changed = true;
+      out_len += n;
+      q += adv;
+    }
+  }
+  if (!changed)
+    return s;
+  if (out_len > 0x7FFFFFFFu)
+    pyl_error(vm, EXC_OVERFLOW, "string too large");
+  const bool src_ascii = (s->h.marked & GC_ASCII) != 0;
+  Str* out = pyl_str_alloc(vm, (uint32_t)out_len, !src_ascii);
+  char* w = out->data;
+  p = s->data;
+  while (p < e) {
+    uint8_t c = (uint8_t)*p;
+    if (c < 0x80) {
+      *w++ = (char)amap[c];
+      p++;
+      continue;
+    }
+    uint32_t adv;
+    uint32_t cp = uc_dec(p, e, &adv);
+    bool mapped = (mode == 0) ? pyl_uni_upper_mapped(cp) : pyl_uni_lower_mapped(cp);
+    if (!mapped) {
+      memcpy(w, p, adv);
+      w += adv;
+      p += adv;
+      continue;
+    }
+    char buf[CASE_MAP_MAX];
+    uint32_t n = case_map(cp, mode, buf);
+    memcpy(w, buf, n);
+    w += n;
+    p += adv;
+  }
+  const uint32_t total = (uint32_t)(w - out->data);
+  const bool out_ascii = src_ascii ? true : str_bytes_are_ascii(out->data, total);
+  return pyl_str_finalize(vm, out, total, out_ascii, 0);
+}
 
 // kind：0=upper 1=lower 2=title 3=capitalize 4=swapcase（与各方法的通用路径逐条对应）
 static Str* str_map_case_ascii(VM& vm, Str* s, int kind) {

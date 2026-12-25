@@ -1,0 +1,65 @@
+# 945_case_mapping_fastpath — str.upper/lower 页表快路回归
+# 覆盖：ASCII/CJK/混合串、无变化返回、ß→SS 等 full 展开、Σ final sigma 语境回退、特殊大小写、
+# 侧表串/长串/空串/非法 UTF-8 容错。
+
+# ASCII
+assert 'abcXYZ 123'.upper() == 'ABCXYZ 123'
+assert 'ABCxyz 123'.lower() == 'abcxyz 123'
+assert 'abcdefghij'.upper() == 'ABCDEFGHIJ'
+assert 'ABCDEFGHIJ'.lower() == 'abcdefghij'
+
+# CJK / 混合：CJK 无映射，ASCII 段映射
+cjk = '中文Abc测试XYZ' * 50
+assert cjk.upper() == ('中文ABC测试XYZ' * 50)
+assert cjk.lower() == ('中文abc测试xyz' * 50)
+assert ('中文测试' * 100).upper() == '中文测试' * 100
+assert ('中文测试' * 100).lower() == '中文测试' * 100
+# 无变化时语义仍需独立结果值（内容一致即可）
+u = ('中文测试' * 100).upper()
+assert u == '中文测试' * 100 and len(u) == 400
+
+# full 映射展开/收缩
+assert 'straße'.upper() == 'STRASSE'
+assert 'STRASSE'.lower() == 'strasse'
+assert 'İ'.lower() == 'i\u0307'
+assert 'ǅ'.lower() == 'ǆ' and 'ǅ'.upper() == 'Ǆ'
+assert 'AßB'.lower() == 'aßb' and 'AßB'.upper() == 'ASSB'
+
+# final sigma 语境（lower 回退通用路径）
+assert 'ΟΣ'.lower() == 'ος'
+assert 'ΟΣΑ'.lower() == 'οσα'
+assert 'Σ'.lower() == 'σ'
+assert 'ΣΣ'.lower() == 'σς'
+assert 'ΑΣ'.lower() == 'ας'
+assert 'ΑΣ Α'.lower() == 'ας α'
+assert 'ΟΣ'.upper() == 'ΟΣ'
+
+# 非 ASCII 含混：希腊/俄语/拉丁/中文
+mix = 'Привет ΜΙΚΡΟ 中文 Café'
+assert mix.upper() == 'ПРИВЕТ ΜΙΚΡΟ 中文 CAFÉ'
+assert mix.lower() == 'привет μικρο 中文 café'
+
+# 大字符串（跨分配大小阈値）
+big = ('中文AbCdEf' * 5000)  # ~45k chars / ~90KB UTF-8
+bu = big.upper()
+assert len(bu) == len(big)
+assert bu[:8] == '中文ABCDEF'
+assert big.lower() == ('中文abcdef' * 5000)
+
+# 侧表串
+side = ''.join(chr(0x4E00 + i % 100) for i in range(300)) + 'AbCdEf' * 20
+side._enable_side_table()
+assert side.upper() == ''.join(chr(0x4E00 + i % 100) for i in range(300)) + 'ABCDEF' * 20
+assert side.lower() == ''.join(chr(0x4E00 + i % 100) for i in range(300)) + 'abcdef' * 20
+
+# 空串/单字符
+assert ''.upper() == '' and ''.lower() == ''
+assert 'a'.upper() == 'A' and 'A'.lower() == 'a'
+assert '中'.upper() == '中' and '中'.lower() == '中'
+
+# 非法/截断 UTF-8 容错路径（按容错解码口径不崩溃）
+bad = b'abc\xe4\xb8def'.decode('utf-8', 'replace')
+assert bad.upper().upper() == bad.upper()
+assert bad.lower().lower() == bad.lower()
+
+print('case-mapping-fastpath-ok')

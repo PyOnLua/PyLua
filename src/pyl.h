@@ -2377,6 +2377,8 @@ Value file_readline_value(VM &vm, File *f); // binary 模式产 bytes；EOF 返�
 // full case 语义，如 ß→SS）
 uint32_t pyl_uni_upper1(uint32_t cp); // 无映射返回 cp
 uint32_t pyl_uni_lower1(uint32_t cp);
+bool pyl_uni_upper_mapped(uint32_t cp); // 该码点是否存在 upper 映射（full/simple 任一）
+bool pyl_uni_lower_mapped(uint32_t cp); // 该码点是否存在 lower 映射（full/simple 任一）
 uint32_t pyl_uni_title1(uint32_t cp);                       // 无 title 专属映射返回 0xFFFFFFFF（回落 upper）
 const char *pyl_uni_upper_full(uint32_t cp, uint32_t *len); // nullptr = 无
 const char *pyl_uni_lower_full(uint32_t cp, uint32_t *len);

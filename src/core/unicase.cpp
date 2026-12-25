@@ -70,7 +70,41 @@ template <typename FullT> bool full_lookup(const FullT *tbl, size_t n, uint32_t 
     }
     return false;
 }
+// 快速“码点是否有大小写映射”位图：来自同一套表，按需跳过绝大多数无映射码点（CJK 等）。
+constexpr uint32_t kCaseMaxCp = 0x110000;
+struct CaseMappedBits {
+    uint64_t upper[kCaseMaxCp / 64]{};
+    uint64_t lower[kCaseMaxCp / 64]{};
+    static void set(uint64_t *b, uint32_t cp) {
+        if (cp < kCaseMaxCp)
+            b[cp >> 6] |= 1ull << (cp & 63u);
+    }
+    CaseMappedBits() {
+        for (const auto &s : uni_upper_segs)
+            for (uint32_t cp = s.start; cp < s.start + s.count; cp++)
+                set(upper, cp);
+        for (const auto &e : uni_upper_exc)
+            set(upper, e.cp);
+        for (const auto &e : uni_upper_full)
+            set(upper, e.cp);
+        for (const auto &s : uni_lower_segs)
+            for (uint32_t cp = s.start; cp < s.start + s.count; cp++)
+                set(lower, cp);
+        for (const auto &e : uni_lower_exc)
+            set(lower, e.cp);
+        for (const auto &e : uni_lower_full)
+            set(lower, e.cp);
+    }
+};
+const CaseMappedBits kCaseMappedBits;
 } // namespace
+
+bool pyl_uni_upper_mapped(uint32_t cp) {
+    return cp < kCaseMaxCp && ((kCaseMappedBits.upper[cp >> 6] >> (cp & 63u)) & 1u) != 0;
+}
+bool pyl_uni_lower_mapped(uint32_t cp) {
+    return cp < kCaseMaxCp && ((kCaseMappedBits.lower[cp >> 6] >> (cp & 63u)) & 1u) != 0;
+}
 
 uint32_t pyl_uni_upper1(uint32_t cp) {
     int32_t d;
