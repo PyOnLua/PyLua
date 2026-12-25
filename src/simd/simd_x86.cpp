@@ -1362,7 +1362,7 @@ bool avx2_sum_int48_values(const uint64_t *values, size_t count, int64_t init, i
     const __m256i vsign = _mm256_set1_epi64x(static_cast<long long>(0x0000800000000000ull));
     constexpr int64_t kMin48 = -(1ll << 47);
     constexpr int64_t kMax48 = (1ll << 47);
-    int64_t total = init;
+    __int128 total = init;
     size_t i = 0;
     while (i + 4 <= count) {
         __m256i acc = _mm256_setzero_si256();
@@ -1381,7 +1381,7 @@ bool avx2_sum_int48_values(const uint64_t *values, size_t count, int64_t init, i
         }
         alignas(32) int64_t lanes[4];
         _mm256_store_si256(reinterpret_cast<__m256i *>(lanes), acc);
-        total += lanes[0] + lanes[1] + lanes[2] + lanes[3];
+        total += static_cast<__int128>(lanes[0]) + lanes[1] + lanes[2] + lanes[3];
     }
     for (; i < count; ++i) {
         uint64_t v = values[i];
@@ -1391,7 +1391,7 @@ bool avx2_sum_int48_values(const uint64_t *values, size_t count, int64_t init, i
     }
     if (total < kMin48 || total >= kMax48)
         return false;
-    *out_sum = total;
+    *out_sum = static_cast<int64_t>(total);
     return true;
 }
 
@@ -1729,7 +1729,7 @@ bool avx512_sum_int48_values(const uint64_t *values, size_t count, int64_t init,
     const __m512i vtag = _mm512_set1_epi64(static_cast<long long>(0x7FFDuLL << 48));
     constexpr int64_t kMin48 = -(1ll << 47);
     constexpr int64_t kMax48 = (1ll << 47);
-    int64_t total = init;
+    __int128 total = init;
     size_t i = 0;
     while (i + 8 <= count) {
         __m512i acc = _mm512_setzero_si512();
@@ -1743,7 +1743,7 @@ bool avx512_sum_int48_values(const uint64_t *values, size_t count, int64_t init,
             __m512i x = _mm512_srai_epi64(_mm512_slli_epi64(v, 16), 16);
             acc = _mm512_add_epi64(acc, x);
         }
-        total += _mm512_reduce_add_epi64(acc);
+        total += static_cast<__int128>(_mm512_reduce_add_epi64(acc));
     }
     for (; i < count; ++i) {
         uint64_t v = values[i];
@@ -1753,7 +1753,7 @@ bool avx512_sum_int48_values(const uint64_t *values, size_t count, int64_t init,
     }
     if (total < kMin48 || total >= kMax48)
         return false;
-    *out_sum = total;
+    *out_sum = static_cast<int64_t>(total);
     return true;
 }
 

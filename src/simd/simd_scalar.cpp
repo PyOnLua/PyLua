@@ -332,6 +332,8 @@ bool scalar_sum_int48_values(const uint64_t *values, size_t count, int64_t init,
         if (acc < kMin48 || acc >= kMax48)
             return false;
     }
+    if (acc < kMin48 || acc >= kMax48)
+        return false;
     *out_sum = acc;
     return true;
 }

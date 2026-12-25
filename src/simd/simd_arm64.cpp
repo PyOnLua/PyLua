@@ -562,7 +562,7 @@ bool neon_sum_int48_values(const uint64_t *values, size_t count, int64_t init, i
     const uint64x2_t vtag = vdupq_n_u64(0x7FFDuLL << 48);
     constexpr int64_t kMin48 = -(1ll << 47);
     constexpr int64_t kMax48 = (1ll << 47);
-    int64_t total = init;
+    __int128 total = init;
     size_t i = 0;
     while (i + 2 <= count) {
         int64x2_t acc = vdupq_n_s64(0);
@@ -577,7 +577,7 @@ bool neon_sum_int48_values(const uint64_t *values, size_t count, int64_t init, i
             int64x2_t x = vshrq_n_s64(vshlq_n_s64(vreinterpretq_s64_u64(v), 16), 16);
             acc = vaddq_s64(acc, x);
         }
-        total += vaddvq_s64(acc);
+        total += static_cast<__int128>(vaddvq_s64(acc));
     }
     for (; i < count; ++i) {
         uint64_t v = values[i];
@@ -587,7 +587,7 @@ bool neon_sum_int48_values(const uint64_t *values, size_t count, int64_t init, i
     }
     if (total < kMin48 || total >= kMax48)
         return false;
-    *out_sum = total;
+    *out_sum = static_cast<int64_t>(total);
     return true;
 }
 
