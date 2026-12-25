@@ -3072,6 +3072,11 @@ void pyl_inst_setattr_generic(VM &vm, Value obj, Str *name, Value v) {
         name = NAME();
         v = lpv.get();
     }
+    if (dunder_name(name, 9) && str_eq(name, pyl_rstr(vm, RID_CLASS))) {
+        if (!(v_is_ptr(v) && v_ptr(v)->tt == T_TYPE))
+            pyl_error(vm, EXC_TYPE, "__class__ must be set to a class, not '%s' object", pyl_type_name(vm, v));
+        pyl_error(vm, EXC_TYPE, "__class__ assignment is not supported");
+    }
     // __dict__ 赋值：整体替换属性字典（须真 dict——引擎 Instance.attrs 是裸 Dict*，dict 子类实例
     // 不收，CPython 收——记入已知偏差）。替换后旧字典独立存活（CPython 同）
     if (dunder_name(name, 8) && str_eq(name, pyl_rstr(vm, RID_DICT))) {
@@ -3246,6 +3251,16 @@ void pyl_setattr(VM &vm, Value obj, Str *name, Value v) {
                 pyl_error(vm, EXC_ATTRIBUTE, "attribute 'maxlen' of 'deque' objects is not writable");
         }
         if (o->tt == T_FUNCTION) { // 函数属性：槽位属性进 slots，其余进 attrs（= __dict__）
+            Str *fn_attr = NAME();
+            if (dunder_name(fn_attr, 7) &&
+                (str_eq(fn_attr, pyl_str_c(vm, "__code__")) || str_eq(fn_attr, pyl_str_c(vm, "__closure__")) ||
+                 str_eq(fn_attr, pyl_str_c(vm, "__globals__"))))
+                pyl_error(vm, EXC_ATTRIBUTE, "attribute '%s' of 'function' objects is not writable", NAME()->data);
+            if (dunder_name(fn_attr, 9) && str_eq(fn_attr, pyl_rstr(vm, RID_CLASS))) {
+                if (!(v_is_ptr(v) && v_ptr(v)->tt == T_TYPE))
+                    pyl_error(vm, EXC_TYPE, "__class__ must be set to a class, not '%s' object", pyl_type_name(vm, v));
+                pyl_error(vm, EXC_TYPE, "__class__ assignment is not supported");
+            }
             // generic attrs 的 dict_set_str 会跑用户 __hash__/__eq__：函数可能被搬迁。
             Root<Value> pfn(vm, obj);
             Function *fn = (Function *)v_ptr(pfn.get());
@@ -3430,6 +3445,13 @@ void pyl_delattr(VM &vm, Value obj, Str *name) {
             return;
         }
         if (o->tt == T_FUNCTION) { // 函数属性字典（无该属性报错，CPython 同）
+            Str *fn_attr = NAME();
+            if (dunder_name(fn_attr, 7) &&
+                (str_eq(fn_attr, pyl_str_c(vm, "__code__")) || str_eq(fn_attr, pyl_str_c(vm, "__closure__")) ||
+                 str_eq(fn_attr, pyl_str_c(vm, "__globals__"))))
+                pyl_error(vm, EXC_ATTRIBUTE, "cannot delete '%s' attribute of 'function' objects", NAME()->data);
+            if (dunder_name(fn_attr, 9) && str_eq(fn_attr, pyl_rstr(vm, RID_CLASS)))
+                pyl_error(vm, EXC_TYPE, "can't delete __class__ attribute");
             // T_FUNCTION 可搬：generic 属性字典的 __eq__ 可重入 GC，两次删除之间须从根槽重取 fn
             Root<Value> pf(vm, obj);
             Function *fn = (Function *)v_ptr(pf.get());

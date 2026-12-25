@@ -526,7 +526,7 @@ bool mon_frame_getattr(VM &vm, FrameObj *f, Str *name, Value *out) {
         return true;
     }
     if (str_is(name, "f_builtins")) {
-        *out = v_ptrv(vm.builtins);
+        *out = v_ptrv(pyl_new_mappingproxy(vm, vm.builtins));
         return true;
     }
     if (str_is(name, "f_locals")) { // 快照按当前偏移重建：先同步 lasti

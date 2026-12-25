@@ -10,6 +10,9 @@ __main__.Box[int] (~T,) True
 {'x': typing.List[int], 'return': str | None}
 {'x': <class 'int'>, 'y': typing.List[str]}
 Pt(x=1, y=2) ('x', 'y') 1
+tuple True
+True typing.Generic[~T] (~T,)
+GPT(x=5, y=0) __main__.GPT[int]
 {'name': <class 'str'>, 'year': <class 'int'>} {'name': 'x', 'year': 1}
 UserId <class 'int'>
 True True

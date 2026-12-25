@@ -140,7 +140,8 @@ class Counter:
                 yield k
     def __repr__(self):
         return 'Counter(' + repr(self._d) + ')'
-def namedtuple(name, fields, *, rename=False, defaults=None, module=None):
+def namedtuple(name, fields, *, rename=False, defaults=None, module=None,
+               _bases=None, _orig_bases=None):
     if isinstance(fields, str):
         fl = fields.replace(',', ' ').split()
     else:
@@ -293,7 +294,10 @@ def namedtuple(name, fields, *, rename=False, defaults=None, module=None):
           '_make': classmethod(lambda cls, it: cls(*list(it)))}
     if module is not None:
         ns['__module__'] = module
-    return __create_class__(name, (tuple,), ns)
+    if _orig_bases is not None:
+        # 建类时 base 的 __init_subclass__ 会立刻跑（typing 的 Generic），须先见到原始基类表
+        ns['__orig_bases__'] = _orig_bases
+    return __create_class__(name, (tuple,) if _bases is None else _bases, ns)
 
 
 class OrderedDict(dict):

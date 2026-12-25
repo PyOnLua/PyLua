@@ -2996,9 +2996,13 @@ class SupportsRound[T](Protocol):
         pass
 
 
-def _make_nmtuple(name, fields, annotate_func, module, defaults = ()):
+def _make_nmtuple(name, fields, annotate_func, module, defaults = (), bases = (tuple,),
+                  orig_bases = None):
+    # bases 建类时一次传入（__bases__ 只读，不能在拿到类后改）；orig_bases 供建类期
+    # 触发的 Generic.__init_subclass__ 收集参数（普通 namedtuple 调用不传）
     nm_tpl = collections.namedtuple(name, fields,
-                                    defaults=defaults, module=module)
+                                    defaults=defaults, module=module,
+                                    _bases=bases, _orig_bases=orig_bases)
     nm_tpl.__annotate__ = nm_tpl.__new__.__annotate__ = annotate_func
     return nm_tpl
 
@@ -3072,8 +3076,8 @@ class NamedTupleMeta(type):
                                 f"{', '.join(default_names)}")
         nm_tpl = _make_nmtuple(typename, field_names, annotate,
                                defaults=[ns[n] for n in default_names],
-                               module=ns['__module__'])
-        nm_tpl.__bases__ = bases
+                               module=ns['__module__'], bases=bases,
+                               orig_bases=ns.get('__orig_bases__'))
         if Generic in bases:
             class_getitem = _generic_class_getitem
             nm_tpl.__class_getitem__ = classmethod(class_getitem)
@@ -3098,8 +3102,8 @@ class NamedTupleMeta(type):
                         )
                         raise
 
-        if Generic in bases:
-            nm_tpl.__init_subclass__()
+        # Generic 基类的 __init_subclass__ 已在建类（__create_class__）时自动调用一次
+        #（原实现靠事后改 __bases__ 不会触发，才在这里补调）
         return nm_tpl
 
 

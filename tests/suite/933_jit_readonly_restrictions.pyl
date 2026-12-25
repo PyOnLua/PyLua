@@ -1,0 +1,100 @@
+import sys
+
+
+def check_err(label, fn, expected_exc):
+    try:
+        fn()
+        print(label, 'FAIL: no exception')
+    except Exception as e:
+        ok = isinstance(e, expected_exc)
+        print(label, 'OK' if ok else 'WRONG:' + type(e).__name__)
+
+
+# 1. eval / exec / f_locals 只读限制
+check_err('eval_locals', lambda: eval('1 + 1', {}, {}), TypeError)
+check_err('exec_locals', lambda: exec('a = 1', {}, {}), TypeError)
+
+
+def test_frame_locals():
+    x = 10
+    fr = sys._getframe(0)
+    snap = fr.f_locals
+    snap['x'] = 999
+    print('f_locals_readonly_var', x == 10)
+    check_err('f_locals_setattr', lambda: setattr(fr, 'f_locals', {}), AttributeError)
+
+
+test_frame_locals()
+
+
+# 2. obj.__class__ 与 Type.__bases__ / Type.__class__ 禁止修改或删除
+class A:
+    pass
+
+
+class B:
+    pass
+
+
+obj = A()
+check_err('inst_set_class', lambda: setattr(obj, '__class__', B), TypeError)
+check_err('inst_set_class_bad', lambda: setattr(obj, '__class__', 1), TypeError)
+check_err('inst_del_class', lambda: delattr(obj, '__class__'), TypeError)
+print('inst_class_unchanged', type(obj) is A)
+
+check_err('type_set_bases', lambda: setattr(A, '__bases__', (B,)), TypeError)
+check_err('type_set_class', lambda: setattr(A, '__class__', type), TypeError)
+check_err('type_del_bases', lambda: delattr(A, '__bases__'), TypeError)
+check_err('type_del_class', lambda: delattr(A, '__class__'), TypeError)
+print('type_bases_unchanged', A.__bases__ == (object,))
+
+
+# 3. frame.f_builtins 只读（mappingproxy）
+fb = sys._getframe(0).f_builtins
+print('f_builtins_read', ('len' in fb) and (fb['len'] is len))
+
+
+def set_builtin_item():
+    fb['len'] = 1
+
+
+def del_builtin_item():
+    del fb['len']
+
+
+def add_builtin_item():
+    fb['__new_builtin__'] = 1
+
+
+check_err('f_builtins_set', set_builtin_item, TypeError)
+check_err('f_builtins_del', del_builtin_item, TypeError)
+check_err('f_builtins_add', add_builtin_item, TypeError)
+
+
+# 4. 函数核心字段 __code__ / __closure__ / __globals__ / __class__ 只读
+def make_fn():
+    y = 7
+
+    def inner(a):
+        return a + y
+
+    return inner
+
+
+f = make_fn()
+g = make_fn()
+print('fn_read_core', f.__code__ is not None and f.__globals__ is globals())
+check_err('fn_set_code', lambda: setattr(f, '__code__', g.__code__), AttributeError)
+check_err('fn_set_closure', lambda: setattr(f, '__closure__', ()), AttributeError)
+check_err('fn_set_globals', lambda: setattr(f, '__globals__', {}), AttributeError)
+check_err('fn_set_class', lambda: setattr(f, '__class__', B), TypeError)
+check_err('fn_del_code', lambda: delattr(f, '__code__'), AttributeError)
+check_err('fn_del_closure', lambda: delattr(f, '__closure__'), AttributeError)
+check_err('fn_del_globals', lambda: delattr(f, '__globals__'), AttributeError)
+check_err('fn_del_class', lambda: delattr(f, '__class__'), TypeError)
+
+# 普通函数自定义属性仍可正常读写删
+f.tag = 42
+print('fn_custom_attr', f.tag == 42)
+del f.tag
+print('fn_custom_del', not hasattr(f, 'tag'))

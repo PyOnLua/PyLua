@@ -47,6 +47,14 @@ class Pt(NamedTuple):
     y: int = 0
 print(Pt(1, 2), Pt._fields, Pt(1, 2)[0])
 
+# NamedTuple + Generic（__bases__ 只读：建类时一次带齐基类）
+class GPT(NamedTuple, Generic[T]):
+    x: T
+    y: int = 0
+print(GPT.__bases__[0].__name__, GPT.__bases__[1] is Generic)
+print(GPT.__orig_bases__[0] is NamedTuple, GPT.__orig_bases__[1], GPT.__parameters__)
+print(GPT(5), GPT[int])
+
 # TypedDict
 class Movie(TypedDict):
     name: str
