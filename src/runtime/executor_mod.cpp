@@ -76,7 +76,7 @@ namespace {
 
 struct ExRegistry {
     std::mutex mu;
-    std::unordered_map<uint64_t, ExecutorCore *> cores; // 非拥有：属主是源 VM 的 FiberExecRuntime::cores
+    std::unordered_map<uint64_t, std::shared_ptr<ExecutorCore>> cores;
     uint64_t next_id = 1;
 };
 
@@ -88,10 +88,10 @@ static ExRegistry &ex_reg() {
 
 struct FiberExecRuntime {
     VM *vm = nullptr; // 非拥有：回指源 VM
-    std::unordered_map<uint64_t, std::unique_ptr<ExecutorCore>> cores; // 属主
+    std::unordered_map<uint64_t, std::shared_ptr<ExecutorCore>> cores; // 属主
 };
 
-static ExecutorCore *ex_find(uint64_t id) {
+static std::shared_ptr<ExecutorCore> ex_find(uint64_t id) {
     ExRegistry &reg = ex_reg();
     std::lock_guard<std::mutex> lk(reg.mu);
     auto it = reg.cores.find(id);
@@ -222,7 +222,7 @@ static Value ex_create(VM &vm, uint32_t ab, int nargs, Handle<Dict>) {
     uint32_t qslot = (uint32_t)max_payload + 8u; // 8B task_id 头
     // core 由 unique_ptr 持有到移交源 VM 的 FiberExecRuntime::cores 为止：任一失败出口（含 worker
     // 线程构造失败）都经 ~ExecutorCore 完成 join 与释放。
-    std::unique_ptr<ExecutorCore> core(new ExecutorCore());
+    auto core = std::make_shared<ExecutorCore>();
     core->max_payload = (uint32_t)max_payload;
     core->queue_slot_size = qslot;
     core->script_dir = vm.script_dir ? vm.script_dir : "";
@@ -238,7 +238,7 @@ static Value ex_create(VM &vm, uint32_t ab, int nargs, Handle<Dict>) {
         if (exec_id == 0)
             exec_id = reg.next_id++;
         core->id = exec_id;
-        reg.cores[exec_id] = core.get();
+        reg.cores[exec_id] = core;
     }
     bool failed = false;
     try {
@@ -281,7 +281,7 @@ static Value ex_submit(VM &vm, uint32_t ab, int nargs, Handle<Dict>) {
     uint32_t n = 0;
     if (!pyl_buffer_view(vm, vm.co->vs.slots[ab + 1], &p, &n))
         pyl_error(vm, EXC_TYPE, "executor payload must be bytes-like");
-    ExecutorCore *core = ex_find((uint64_t)idv);
+    std::shared_ptr<ExecutorCore> core = ex_find((uint64_t)idv);
     if (!core)
         pyl_error(vm, EXC_RUNTIME, "executor is closed");
     if (n > core->max_payload)
@@ -335,7 +335,7 @@ static Value ex_next_job(VM &vm, uint32_t ab, int nargs, Handle<Dict>) {
     if (nargs < 1)
         pyl_error(vm, EXC_TYPE, "executor next_job(exec_id)");
     uint64_t exec_id = arg_u64(vm, ab, nargs, 0, 0);
-    ExecutorCore *core = ex_find(exec_id);
+    std::shared_ptr<ExecutorCore> core = ex_find(exec_id);
     if (!core)
         return VAL_NONE;
     uint64_t tid = 0;
@@ -387,7 +387,7 @@ static Value ex_complete(VM &vm, uint32_t ab, int nargs, Handle<Dict>) {
     uint32_t n = 0;
     if (!pyl_buffer_view(vm, vm.co->vs.slots[ab + 3], &p, &n))
         pyl_error(vm, EXC_TYPE, "executor complete payload must be bytes-like");
-    ExecutorCore *core = ex_find(exec_id);
+    std::shared_ptr<ExecutorCore> core = ex_find(exec_id);
     if (!core)
         return VAL_NONE;
     CompletedEnt ent;
@@ -414,7 +414,7 @@ static Value ex_set_pump(VM &vm, uint32_t ab, int nargs, Handle<Dict>) {
     uint64_t exec_id = arg_u64(vm, ab, nargs, 0, 0);
     uint64_t fid = arg_u64(vm, ab, nargs, 1, 0);
     uint64_t gen = arg_u64(vm, ab, nargs, 2, 0);
-    ExecutorCore *core = ex_find(exec_id);
+    std::shared_ptr<ExecutorCore> core = ex_find(exec_id);
     if (!core)
         return VAL_NONE;
     // 队列句柄只能在 VM 线程取得：先取再进锁（取消登记 fid=0 时清掉句柄）。
@@ -430,7 +430,7 @@ static Value ex_take_one(VM &vm, uint32_t ab, int nargs, Handle<Dict>) {
     if (nargs < 1)
         pyl_error(vm, EXC_TYPE, "executor take_one(exec_id)");
     uint64_t exec_id = arg_u64(vm, ab, nargs, 0, 0);
-    ExecutorCore *core = ex_find(exec_id);
+    std::shared_ptr<ExecutorCore> core = ex_find(exec_id);
     if (!core)
         return VAL_NONE;
     CompletedEnt ent;
@@ -473,7 +473,7 @@ static Value ex_wait_result(VM &vm, uint32_t ab, int nargs, Handle<Dict>) {
         if (timeout_s > 1e9)
             timeout_s = 1e9;
     }
-    ExecutorCore *core = ex_find(exec_id);
+    std::shared_ptr<ExecutorCore> core = ex_find(exec_id);
     if (!core)
         pyl_error(vm, EXC_RUNTIME, "executor is closed");
     CompletedEnt ent;
@@ -529,10 +529,18 @@ static Value ex_shutdown(VM &vm, uint32_t ab, int nargs, Handle<Dict>) {
         pyl_error(vm, EXC_TYPE, "executor shutdown(exec_id, wait)");
     uint64_t exec_id = arg_u64(vm, ab, nargs, 0, 0);
     int64_t wait = v_is_int(vm.co->vs.slots[ab + 1]) ? v_int(vm.co->vs.slots[ab + 1]) : 1;
-    ExecutorCore *core = ex_find(exec_id);
+    std::shared_ptr<ExecutorCore> core = ex_find(exec_id);
     if (!core)
         return VAL_NONE;
     ex_stop_and_join(*core, wait != 0);
+    if (wait != 0) {
+        {
+            std::lock_guard<std::mutex> lk(ex_reg().mu);
+            ex_reg().cores.erase(exec_id);
+        }
+        if (vm.fiber_exec_rt)
+            ((FiberExecRuntime *)vm.fiber_exec_rt)->cores.erase(exec_id);
+    }
     return VAL_NONE;
 }
 
@@ -588,8 +596,11 @@ static Value ex_mod_classes(VM &vm, uint32_t ab, int nargs, Handle<Dict>) {
         }
         if (ek == VAL_UNDEF || ev == VAL_UNDEF)
             continue;
-        if (v_is_ptr(ev) && v_ptr(ev)->tt == T_TYPE)
-            dict_set(vm, ::pyl::root_arg(vm, out), ek, ev);
+        if (v_is_ptr(ev) && v_ptr(ev)->tt == T_TYPE) {
+            Root<Value> rek(vm, ek);
+            Root<Value> rev(vm, ev);
+            dict_set(vm, ::pyl::root_arg(vm, out), rek.get(), rev.get());
+        }
     }
     return v_ptrv(out);
 }

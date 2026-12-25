@@ -2117,6 +2117,7 @@ static Value n_open(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
                 pyl_error(vm, EXC_TYPE, "open() got an unexpected keyword argument '%s'", kn->data);
         }
     }
+    path = (Str *)v_ptr(ARG(0));
     bool binary = strchr(mode_c, 'b') != nullptr;
     bool writable = strchr(mode_c, 'w') != nullptr || strchr(mode_c, 'a') != nullptr || strchr(mode_c, '+') != nullptr;
     if (nl_empty && !binary) {
