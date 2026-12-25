@@ -212,6 +212,12 @@ struct X64 {
         u8(0xB6);
         emit_mem_disp(dst, base, disp);
     }
+    void store8(int base, int32_t disp, int src) {
+        if ((src >> 3) || (base >> 3) || (src & 7) >= 4)
+            u8(0x40 | ((src >> 3) << 2) | (base >> 3));
+        u8(0x88);
+        emit_mem_disp(src, base, disp);
+    }
     void load16z(int dst, int base, int32_t disp) {
         rex(0, dst >> 3, 0, base >> 3);
         u8(0x0F);
@@ -1881,12 +1887,23 @@ struct JitCompiler {
             a.cmp_ri32(R10, T_LIST);
             emit_return_if(CC_NE, pc);
             emit_load_int(RCX, (int)Bv, pc);
+            a.load32(R8, RAX, (int32_t)offsetof(List, size));
+            int l_nonneg = a.new_label();
+            a.test_rr(RCX, RCX);
+            a.jcc_label(CC_NS, l_nonneg);
+            a.alu_rr(0x01, RCX, R8);
+            a.bind_label(l_nonneg);
+            a.alu_rr(0x39, RCX, R8);
+            emit_return_if(CC_AE, pc);
             a.load64(RDX, RSI, (int32_t)(C * 8));
             a.mov_ri64(R10, V_UNDEF);
             a.alu_rr(0x39, RDX, R10);
             emit_return_if(CC_E, pc);
             a.load64(R9, RAX, (int32_t)offsetof(List, items));
             a.store64_idx(R9, RCX, RDX);
+            a.load8z(R10, RAX, (int32_t)offsetof(GCObject, flags));
+            a.alu_ri32(4, R10, ~(int32_t)mm::OBJ_FLAG_LIST_STRAT_MASK);
+            a.store8(RAX, (int32_t)offsetof(GCObject, flags), R10);
             a.mov_rr(R10, RDX);
             a.shr_ri8(R10, 48);
             a.cmp_ri32(R10, 0x7FFC);
