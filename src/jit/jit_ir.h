@@ -15,8 +15,9 @@ enum IRType : uint8_t {
     IRT_NONE = 0,
     IRT_INT = 1, // 拆箱 64 位有符号整数（值域 int48）
     IRT_DBL = 2, // 拆箱 IEEE 754 double
-    IRT_VAL = 3, // 装箱 NaN-Box Value
-    IRT_PTR = 4, // 裸指针（List*/Tuple*/Instance*/Value*）
+    IRT_VAL = 3,    // 装箱 NaN-Box Value
+    IRT_PTR = 4,    // 裸指针（List*/Tuple*/Instance*/Value*）
+    IRT_VTUPLE = 5, // 虚拟元组（逃逸分析未逃逸时零堆分配，Bailout 时物化）
 };
 
 enum IRCond : uint8_t {
@@ -93,6 +94,7 @@ enum IROp : uint16_t {
     IR_UNBOX_DBL, // op1 = IRT_VAL -> IRT_DBL (bail if not double)
     IR_BOX_INT,   // op1 = IRT_INT -> IRT_VAL
     IR_BOX_DBL,   // op1 = IRT_DBL -> IRT_VAL
+    IR_VTUPLE,    // aux = vtuple_id -> IRT_VTUPLE
     // 循环结构
     IR_LOOP,
     IR_PHI,  // op1 = init/preamble ref, op2 = backedge/body ref, aux = bc_reg
@@ -122,10 +124,15 @@ struct IRSnapshot {
     std::vector<IRSnapEntry> entries;
 };
 
+struct IRVTuple {
+    std::vector<IRRef> elems;
+};
+
 struct IROptStats {
     uint32_t peeled_guards = 0;
     uint32_t elided_fits48 = 0;
     uint32_t elided_bounds = 0;
+    uint32_t elided_allocs = 0;
     uint32_t dead_ops = 0;
 };
 
@@ -140,6 +147,7 @@ struct IRFunc {
     bool peeled = false;
     std::vector<IRInst> insns;
     std::vector<IRSnapshot> snaps;
+    std::vector<IRVTuple> vtuples;
     IROptStats stats;
 
     IRRef emit(IROp op, IRType t, IRRef o1 = IR_NONE, IRRef o2 = IR_NONE, uint32_t aux = 0, uint64_t imm = 0,

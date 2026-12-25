@@ -27,6 +27,9 @@ extern "C" int pyl_jit_backedge_due(VM *vm);
 extern "C" void pyl_jit_write_barrier_chunk(VM *vm, GCObject *holder, uint32_t chunk, Value v) {
     gc_barrier_chunk(*vm, holder, chunk, v);
 }
+extern "C" Value pyl_jit_materialize_tuple(VM *vm, const Value *elems, uint32_t len) {
+    return v_ptrv(pyl_new_tuple(*vm, elems, len));
+}
 
 #if defined(__x86_64__) || defined(_M_X64)
 namespace {

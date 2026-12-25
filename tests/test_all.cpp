@@ -9589,6 +9589,32 @@ static void test_jit_ir_opt_passes() {
   CHECK(any_nonneg);
 }
 
+static void test_jit_ir_virtual_tuple() {
+  using namespace pyl::jit;
+  IRFunc fn;
+  fn.entry_pc = 10;
+  fn.backedge_pc = 20;
+  fn.exit_pc = 21;
+  IRRef s_a = fn.emit(IR_SLOAD_INT, IRT_INT, IR_NONE, IR_NONE, 1, 0, 0);
+  IRRef s_b = fn.emit(IR_SLOAD_INT, IRT_INT, IR_NONE, IR_NONE, 2, 0, 0);
+  fn.loop_pos = (uint32_t)fn.insns.size();
+  fn.emit(IR_LOOP, IRT_NONE);
+  IRRef pa = fn.emit(IR_PHI, IRT_INT, s_a, s_a, 1);
+  IRRef pb = fn.emit(IR_PHI, IRT_INT, s_b, s_b, 2);
+  IRVTuple vt;
+  vt.elems = {pa, pb};
+  uint32_t vt_id = (uint32_t)fn.vtuples.size();
+  fn.vtuples.push_back(vt);
+  fn.stats.elided_allocs++;
+  IRRef vt_ref = fn.emit(IR_VTUPLE, IRT_VTUPLE, IR_NONE, IR_NONE, vt_id);
+  (void)vt_ref;
+  IRRef sum = fn.emit(IR_IADD, IRT_INT, pa, pb);
+  fn.insns[pa].op2 = sum;
+  fn.insns[pb].op2 = pa;
+  jit_ir_optimize(fn);
+  CHECK(fn.stats.elided_allocs >= 1);
+}
+
 int main(int argc, char** argv) {
   setvbuf(stdout, nullptr, _IONBF, 0);
   setvbuf(stderr, nullptr, _IONBF, 0);  // 2026-11-25：重定向到文件时 fprintf(stderr) 有缓冲，崩溃前的用例名会丢
@@ -9780,6 +9806,7 @@ int main(int argc, char** argv) {
     {"sys_exit", test_sys_exit},
     {"simd_backends", test_simd_backends},
     {"jit_ir_opt_passes", test_jit_ir_opt_passes},
+    {"jit_ir_virtual_tuple", test_jit_ir_virtual_tuple},
   };
   int ran_tests = 0;
   for (const Entry& e : T) {

@@ -39,8 +39,13 @@ void jit_ir_regalloc(const IRFunc &fn, RegAllocResult *out) {
             mark_use(ins.op2, n - 1);
         }
         if (ins.snap_id < fn.snaps.size()) {
-            for (const IRSnapEntry &e : fn.snaps[ins.snap_id].entries)
+            for (const IRSnapEntry &e : fn.snaps[ins.snap_id].entries) {
                 mark_use(e.ref, i);
+                if (e.ref < n && fn.insns[e.ref].op == IR_VTUPLE && fn.insns[e.ref].aux < fn.vtuples.size()) {
+                    for (IRRef er : fn.vtuples[fn.insns[e.ref].aux].elems)
+                        mark_use(er, i);
+                }
+            }
         }
     }
 
@@ -106,7 +111,7 @@ void jit_ir_regalloc(const IRFunc &fn, RegAllocResult *out) {
     for (uint32_t i = 0; i < n; i++) {
         expire(i);
         const IRInst &ins = fn.insns[i];
-        if ((ins.flags & 1u) || ins.type == IRT_NONE)
+        if ((ins.flags & 1u) || ins.type == IRT_NONE || ins.type == IRT_VTUPLE)
             continue;
         RegLoc &loc = out->locs[i];
         if (ins.type == IRT_DBL) {

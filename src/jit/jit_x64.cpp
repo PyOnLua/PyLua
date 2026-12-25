@@ -9,6 +9,7 @@
 namespace pyl {
 extern "C" int pyl_jit_backedge_due(VM *vm);
 extern "C" void pyl_jit_write_barrier_chunk(VM *vm, GCObject *holder, uint32_t chunk, Value v);
+extern "C" Value pyl_jit_materialize_tuple(VM *vm, const Value *elems, uint32_t len);
 } // namespace pyl
 
 namespace pyl {
@@ -424,7 +425,8 @@ struct X64Emitter {
     };
     std::vector<BailStub> stubs;
 
-    int32_t spill_disp(const RegLoc &l) const { return 120 + l.spill_off * 8; }
+    int32_t spill_base() const { return fn.vtuples.empty() ? 120 : 184; }
+    int32_t spill_disp(const RegLoc &l) const { return spill_base() + l.spill_off * 8; }
 
     void load_gpr(int dst, IRRef ref) {
         const RegLoc &l = ra.locs[ref];
@@ -619,7 +621,7 @@ struct X64Emitter {
         int32_t spills = ra.num_spills;
         if (spills & 1)
             spills++;
-        int32_t frame_bytes = 120 + spills * 8;
+        int32_t frame_bytes = spill_base() + spills * 8;
 
         epilogue = a.new_label();
         int loop_label = a.new_label();
@@ -1236,6 +1238,40 @@ struct X64Emitter {
                         a.movsd_store(RSI, (int32_t)e.bc_reg * 8, XMM0);
                     } else if (t == IRT_VAL) {
                         load_gpr(RAX, e.ref);
+                        a.store64(RSI, (int32_t)e.bc_reg * 8, RAX);
+                    } else if (t == IRT_VTUPLE && fn.insns[e.ref].aux < fn.vtuples.size()) {
+                        const IRVTuple &vt = fn.vtuples[fn.insns[e.ref].aux];
+                        for (size_t k = 0; k < vt.elems.size(); k++) {
+                            IRRef er = vt.elems[k];
+                            IRType et = fn.insns[er].type;
+                            if (et == IRT_INT) {
+                                load_gpr(RAX, er);
+                                a.mov_ri64(R10, 0x0000FFFFFFFFFFFFull);
+                                a.alu_rr(0x21, RAX, R10);
+                                a.mov_ri64(R10, TAG_INT48);
+                                a.alu_rr(0x09, RAX, R10);
+                            } else if (et == IRT_DBL) {
+                                load_xmm(XMM0, er);
+                                canon_xmm(XMM0);
+                                a.movq_r64_xmm(RAX, XMM0);
+                            } else {
+                                load_gpr(RAX, er);
+                            }
+                            a.store64(RSP, 120 + (int32_t)k * 8, RAX);
+                        }
+                        save_caller_regs();
+#ifdef _WIN32
+                        a.load64(RCX, RSP, 32);
+                        a.lea_ri(RDX, RSP, 120);
+                        a.mov_ri32(R8, (uint32_t)vt.elems.size());
+#else
+                        a.load64(RDI, RSP, 32);
+                        a.lea_ri(RSI, RSP, 120);
+                        a.mov_ri32(RDX, (uint32_t)vt.elems.size());
+#endif
+                        a.mov_ri64(RAX, (uint64_t)(uintptr_t)&pyl_jit_materialize_tuple);
+                        a.call_rax();
+                        restore_caller_regs();
                         a.store64(RSI, (int32_t)e.bc_reg * 8, RAX);
                     }
                 }

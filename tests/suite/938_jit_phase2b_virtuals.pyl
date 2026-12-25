@@ -1,0 +1,50 @@
+# Phase 2B: 虚拟元组（逃逸分析 / 分配消除）与 Bailout 延迟物化
+
+
+# 1. 循环内元组打包与解包 + 常量下标 + len()
+def test_vtuple_pack_unpack(n):
+    sx = 0
+    sy = 0
+    for i in range(n):
+        t = (i + 1, i * 2)
+        x, y = t
+        sx = sx + x + t[0]
+        sy = sy + y + len(t)
+    return sx, sy
+
+
+print('pack_unpack', test_vtuple_pack_unpack(100))
+
+
+# 2. 内联函数返回元组并在热循环中解包
+def step_pair(a, b):
+    return (a + b, a - b)
+
+
+def test_inline_return_tuple(n):
+    u = 1
+    v = 2
+    for i in range(n):
+        u, v = step_pair(u & 0xFF, v & 0xFF)
+    return u, v
+
+
+print('inline_tuple', test_inline_return_tuple(100))
+
+
+# 3. 虚拟元组存活期间发生 mid-loop bailout，必须正确物化为真实 tuple
+def test_vtuple_bailout(n, boom_at):
+    last_t = None
+    s = 0
+    for i in range(n):
+        t = (i, i + 10)
+        if i == boom_at:
+            last_t = t
+            s = s + (1 << 46) + (1 << 46)  # 触发 int48 溢出 bailout，t 必须被物化
+        else:
+            x, y = t
+            s = (s + x + y) & 0xFFFF
+    return s, last_t, type(last_t) is tuple
+
+
+print('bailout_mat', test_vtuple_bailout(100, 60))
