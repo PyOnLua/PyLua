@@ -662,7 +662,7 @@ pyl_value madb_build_row(const pyl_ApiV1 *api, pyl_vm *vm, const MadbField *fiel
         v_heap.reset((pyl_value *)malloc((size_t)n * sizeof(pyl_value)));
         if (!v_heap) {
             madb_raise_builtin(api, vm, "MemoryError", "out of memory");
-            return 0;
+            return PYL_UNDEF;
         }
         v = v_heap.get();
     }
@@ -684,7 +684,7 @@ pyl_value madb_build_row(const pyl_ApiV1 *api, pyl_vm *vm, const MadbField *fiel
             return PYL_UNDEF;
         }
         api->raise_value(vm, e);
-        return 0;
+        return PYL_UNDEF;
     }
     return r.out;
 }
