@@ -222,6 +222,8 @@ void jit_ir_optimize(IRFunc &fn);
 void jit_ir_regalloc(const IRFunc &fn, RegAllocResult *out);
 bool jit_ir_emit_x64(VM &vm, const IRFunc &fn, const RegAllocResult &ra, JitPublishFn publish, void *pub_ud,
                      JitCompiledOut *out);
+bool jit_ir_emit_arm64(VM &vm, const IRFunc &fn, const RegAllocResult &ra, JitPublishFn publish, void *pub_ud,
+                       JitCompiledOut *out);
 bool jit_ir_compile_loop(VM &vm, Proto *p, Value *sample_base, uint32_t H, uint32_t B, JitPublishFn publish,
                          void *pub_ud, JitCompiledOut *out);
 bool jit_ir_compile_bridge(VM &vm, Proto *p, Value *sample_base, uint32_t start_pc, uint32_t H, uint32_t B,

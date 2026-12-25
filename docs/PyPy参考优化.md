@@ -118,3 +118,13 @@ PyPy 最痛苦的地方在于必须 100% 兼容 CPython 的动态黑魔法，被
 ---
 
 如果你希望，我可以进一步针对 **Phase 0（语言约束清单与 Shape/失效机制改造）** 或 **Phase 1（`src/jit/` 轻量 IR + Loop Peeling 的详细数据结构与接口设计）** 展开具体设计文档，或直接开始按阶段实施。
+
+---
+
+## 五、实施进度记录（branch `fiber`）
+
+- **只读边界限制（已完成）**：`locals()`/`eval()`/`exec()` 禁止改写外层局部变量、`obj.__class__`/`Type.__bases__` 只读、`frame.f_builtins` 只读 `mappingproxy`、函数 `__code__`/`__closure__`/`__globals__` 只读（commit `13455e4f`）。
+- **Phase 0（已完成）**：Shape 实体化阈值 `SHAPE_MODEL_LIKE_THRESHOLD = 16`、`VM::builtins_epoch`/`jit_epoch` 写端失效、`pyl_jit_write_barrier_chunk` 内联写屏障（commit `68715503`）。
+- **Phase 1A / 1B（已完成）**：`src/jit/` 线性 SSA IR + 线性扫描溢出寄存器分配 + Loop Peeling + GVN/LICM + `__int128` `intbounds` 范围分析 + DCE（commits `40609028`、`8666470e`）。
+- **Phase 2A / 2B / 2C（已完成）**：Trace-time 函数/方法/内建函数内联 + 虚拟元组（`IRT_VTUPLE`/`IR_VTUPLE`）逃逸分析与冷路径物化 + 分支追踪与热 Guard Side-Exit Bridge 桥接编译（commits `b3979ec4`、`28a1f463`、`184e6ac3`）。
+- **Phase 3A / 3B / 3C（已完成）**：`List` 同质策略（`LIST_STRAT_INT48`/`DOUBLE`/`GENERIC`/`EMPTY`）+ GC 跳过标量扫描 + JIT `IR_GUARD_LIST_STRAT` 拆箱消除 + 逃逸元组 `IR_ALLOC_TUPLE` 快路径分配 + AArch64 后端 `src/jit/jit_arm64.cpp`。

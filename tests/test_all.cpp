@@ -9707,6 +9707,67 @@ static void test_jit_phase3b_alloc_fastpath() {
   CHECK(found_alloc);
 }
 
+static void test_jit_phase3c_arm64_backend() {
+  using namespace pyl;
+  using namespace pyl::jit;
+  VM* vm = vm_create();
+  CHECK(vm != nullptr);
+  IRFunc fn;
+  fn.entry_pc = 10;
+  fn.backedge_pc = 25;
+  fn.exit_pc = 26;
+  IRRef s_list = fn.emit(IR_SLOAD_VAL, IRT_VAL, IR_NONE, IR_NONE, 1, 0, 0);
+  IRRef s_i = fn.emit(IR_SLOAD_INT, IRT_INT, IR_NONE, IR_NONE, 2, 0, 0);
+  IRRef s_acc = fn.emit(IR_SLOAD_INT, IRT_INT, IR_NONE, IR_NONE, 3, 0, 0);
+  IRRef s_n = fn.emit(IR_SLOAD_INT, IRT_INT, IR_NONE, IR_NONE, 4, 0, 0);
+  fn.loop_pos = (uint32_t)fn.insns.size();
+  fn.emit(IR_LOOP, IRT_NONE);
+  IRRef pi = fn.emit(IR_PHI, IRT_INT, s_i, s_i, 2);
+  IRRef pacc = fn.emit(IR_PHI, IRT_INT, s_acc, s_acc, 3);
+  IRRef ptr = fn.emit(IR_GUARD_PTR_TT, IRT_PTR, s_list, IR_NONE, T_LIST, 0, 0);
+  fn.emit(IR_GUARD_LIST_STRAT, IRT_NONE, ptr, IR_NONE, (uint32_t)LIST_STRAT_INT48, 0, 0);
+  IRRef len = fn.emit(IR_LIST_LEN, IRT_INT, ptr);
+  IRRef items = fn.emit(IR_LIST_ITEMS, IRT_PTR, ptr);
+  IRRef nidx = fn.emit(IR_GUARD_RANGE, IRT_INT, pi, len, 0, 0, 0);
+  IRRef loaded = fn.emit(IR_ARRAY_LOAD, IRT_VAL, items, nidx);
+  IRRef elem = fn.emit(IR_UNBOX_INT, IRT_INT, loaded, IR_NONE, 0, 0, 0);
+  IRRef nacc = fn.emit(IR_IADD, IRT_INT, pacc, elem);
+  IRRef one = fn.emit(IR_KINT, IRT_INT, IR_NONE, IR_NONE, 0, 1);
+  IRRef ni = fn.emit(IR_IADD, IRT_INT, pi, one);
+  IRSnapshot br_snap;
+  br_snap.pc = 25;
+  br_snap.entries.push_back({2, ni});
+  br_snap.entries.push_back({3, nacc});
+  uint32_t snap_id = (uint32_t)fn.snaps.size();
+  fn.snaps.push_back(br_snap);
+  IRRef cmp_g = fn.emit(IR_GUARD_ICMP, IRT_NONE, ni, s_n, IC_LT, 0, snap_id);
+  fn.insns[cmp_g].flags |= IRF_BRIDGE_GUARD;
+  fn.insns[pi].op2 = ni;
+  fn.insns[pacc].op2 = nacc;
+
+  jit_ir_optimize(fn);
+  RegAllocResult ra;
+  jit_ir_regalloc(fn, &ra);
+
+  std::vector<uint8_t> buf;
+  auto pub = [](void* ud, const uint8_t* src, size_t sz, void** out_slab) -> uint8_t* {
+    auto* v = static_cast<std::vector<uint8_t>*>(ud);
+    v->assign(src, src + sz);
+    if (out_slab) *out_slab = nullptr;
+    return v->data();
+  };
+  JitCompiledOut out;
+  CHECK(jit_ir_emit_arm64(*vm, fn, ra, pub, &buf, &out));
+  CHECK(out.code != nullptr);
+  CHECK(out.code_size >= 16);
+  CHECK((out.code_size % 4) == 0);
+  uint32_t last_word = 0;
+  std::memcpy(&last_word, buf.data() + buf.size() - 4, 4);
+  CHECK(last_word == 0xD65F03C0u); // AArch64 RET
+  CHECK(!out.guard_exits.empty());
+  vm_destroy(vm);
+}
+
 int main(int argc, char** argv) {
   setvbuf(stdout, nullptr, _IONBF, 0);
   setvbuf(stderr, nullptr, _IONBF, 0);  // 2026-11-25：重定向到文件时 fprintf(stderr) 有缓冲，崩溃前的用例名会丢
@@ -9901,6 +9962,7 @@ int main(int argc, char** argv) {
     {"jit_ir_virtual_tuple", test_jit_ir_virtual_tuple},
     {"jit_phase3a_list_strategy", test_jit_phase3a_list_strategy},
     {"jit_phase3b_alloc_fastpath", test_jit_phase3b_alloc_fastpath},
+    {"jit_phase3c_arm64_backend", test_jit_phase3c_arm64_backend},
   };
   int ran_tests = 0;
   for (const Entry& e : T) {

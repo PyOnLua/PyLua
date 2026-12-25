@@ -544,7 +544,12 @@ bool finalize_exec_rx(uint8_t *p, size_t sz) {
     FlushInstructionCache(GetCurrentProcess(), p, sz);
     return true;
 #else
-    return mprotect(p, sz, PROT_READ | PROT_EXEC) == 0;
+    if (mprotect(p, sz, PROT_READ | PROT_EXEC) != 0)
+        return false;
+#if defined(__aarch64__) || defined(_M_ARM64)
+    __builtin___clear_cache(reinterpret_cast<char *>(p), reinterpret_cast<char *>(p) + sz);
+#endif
+    return true;
 #endif
 }
 void free_exec(uint8_t *p, size_t sz) {
