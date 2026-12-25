@@ -36,6 +36,7 @@ typedef HMODULE tls_lib_t;
 #else
 #include <dlfcn.h>
 #include <fcntl.h>
+#include <poll.h>
 #include <unistd.h>
 typedef void *tls_lib_t;
 #endif
@@ -348,24 +349,18 @@ static int tls_set_nonblocking(redisFD fd, int nb) {
 // 等待 fd 就绪：1=就绪 0=超时 -1=错误；timeout<0 无限等待
 static int tls_wait_fd(redisFD fd, int want_write, double timeout) {
     for (;;) {
-        fd_set rfds, wfds;
+#ifdef _WIN32
+        fd_set rfds, wfds, efds;
         FD_ZERO(&rfds);
         FD_ZERO(&wfds);
-#ifdef _WIN32
+        FD_ZERO(&efds);
         SOCKET s = (SOCKET)fd;
-        if (want_write)
+        if (want_write) {
             FD_SET(s, &wfds);
-        else
+            FD_SET(s, &efds);
+        } else {
             FD_SET(s, &rfds);
-        int nfds = 0;
-#else
-        int s = (int)fd;
-        if (want_write)
-            FD_SET(s, &wfds);
-        else
-            FD_SET(s, &rfds);
-        int nfds = s + 1;
-#endif
+        }
         struct timeval tv;
         struct timeval *ptv = NULL;
         if (timeout >= 0) {
@@ -377,7 +372,29 @@ static int tls_wait_fd(redisFD fd, int want_write, double timeout) {
                 tv.tv_usec = 0;
             ptv = &tv;
         }
-        int r = select(nfds, want_write ? NULL : &rfds, want_write ? &wfds : NULL, NULL, ptv);
+        int r = select(0, want_write ? NULL : &rfds, want_write ? &wfds : NULL, want_write ? &efds : NULL, ptv);
+        if (r > 0)
+            return 1;
+        if (r == 0)
+            return 0;
+        if (WSAGetLastError() == WSAEINTR)
+            continue;
+        return -1;
+#else
+        struct pollfd pfd;
+        pfd.fd = (int)fd;
+        pfd.events = want_write ? POLLOUT : POLLIN;
+        pfd.revents = 0;
+        int ms = -1;
+        if (timeout >= 0) {
+            if (timeout > 2100000.0)
+                timeout = 2100000.0;
+            double dms = timeout * 1000.0;
+            ms = dms >= (double)INT_MAX ? INT_MAX : (int)dms;
+            if (ms == 0 && timeout > 0.0)
+                ms = 1;
+        }
+        int r = poll(&pfd, 1, ms);
         if (r > 0)
             return 1;
         if (r == 0)
@@ -385,6 +402,7 @@ static int tls_wait_fd(redisFD fd, int want_write, double timeout) {
         if (errno == EINTR)
             continue;
         return -1;
+#endif
     }
 }
 
@@ -490,6 +508,29 @@ static ssize_t tls_read(redisContext *c, char *buf, size_t cap) {
         return -1;
     }
     if (e == TLS_SSL_ERROR_SYSCALL) {
+#ifdef _WIN32
+        int err = WSAGetLastError();
+        if (err == WSAEINTR)
+            return 0;
+        if (err == WSAEWOULDBLOCK) {
+            if (!(c->flags & REDIS_BLOCK))
+                return 0;
+            tls_set_err(*c, REDIS_ERR_TIMEOUT, "recv timeout");
+            return -1;
+        }
+        if (err == WSAETIMEDOUT) {
+            tls_set_err(*c, REDIS_ERR_TIMEOUT, "recv timeout");
+            return -1;
+        }
+        if (err == 0 || err == WSAECONNRESET) {
+            tls_set_err(*c, REDIS_ERR_EOF, "Server closed the connection");
+            return -1;
+        }
+        char ebuf[128];
+        snprintf(ebuf, sizeof ebuf, "WinSock error %d", err);
+        tls_set_err(*c, REDIS_ERR_IO, ebuf);
+        return -1;
+#else
         int err = errno;
         if (err == EINTR)
             return 0;
@@ -509,6 +550,7 @@ static ssize_t tls_read(redisContext *c, char *buf, size_t cap) {
         }
         tls_set_err(*c, REDIS_ERR_IO, strerror(err));
         return -1;
+#endif
     }
     tls_fail_ssl(*c, "SSL_read failed");
     return -1;
@@ -543,6 +585,19 @@ static ssize_t tls_write(redisContext *c) {
         return -1;
     }
     if (e == TLS_SSL_ERROR_SYSCALL) {
+#ifdef _WIN32
+        int err = WSAGetLastError();
+        if (err == WSAEINTR || (err == WSAEWOULDBLOCK && !(c->flags & REDIS_BLOCK)))
+            return 0;
+        if (err != 0) {
+            char ebuf[128];
+            snprintf(ebuf, sizeof ebuf, "WinSock error %d", err);
+            tls_set_err(*c, REDIS_ERR_IO, ebuf);
+        } else {
+            tls_set_err(*c, REDIS_ERR_IO, "SSL_write syscall error");
+        }
+        return -1;
+#else
         int err = errno;
         if (err == EINTR || ((err == EAGAIN || err == EWOULDBLOCK) && !(c->flags & REDIS_BLOCK)))
             return 0;
@@ -551,6 +606,7 @@ static ssize_t tls_write(redisContext *c) {
         else
             tls_set_err(*c, REDIS_ERR_IO, "SSL_write syscall error");
         return -1;
+#endif
     }
     tls_fail_ssl(*c, "SSL_write failed");
     return -1;
@@ -857,6 +913,10 @@ int redis_tls_attach(redisContext &c, const RedisTlsConfig &cfg, const char *hos
         return -1;
     }
     SSL *ssl = tc.ssl.get(); // 借用：供 OpenSSL C 接口使用
+    if ((uint64_t)c.fd > (uint64_t)INT_MAX) {
+        tls_set_err(c, REDIS_ERR_IO, "SOCKET handle out of range for SSL_set_fd");
+        return -1;
+    }
     if (g.SSL_set_fd(ssl, (int)c.fd) != 1) {
         tls_fail_ssl(c, "SSL_set_fd failed");
         return -1;

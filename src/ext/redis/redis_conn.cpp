@@ -8,6 +8,9 @@
 // ============================================================================
 #include "redis_internal.h"
 
+#ifndef _WIN32
+#include <poll.h>
+#endif
 #include <chrono>
 #include <math.h>
 #include <stdio.h>
@@ -35,24 +38,18 @@ void fail_write_or_read(const pyl_ApiV1 *api, pyl_vm *vm, ConnObj &co, const cha
 // 等待 fd 就绪：timeout<0 无限等待。返回 1=就绪 0=超时 -1=错误
 int wait_ready(redisFD fd, bool want_write, double timeout) {
     for (;;) {
-        fd_set rfds, wfds;
+#ifdef _WIN32
+        fd_set rfds, wfds, efds;
         FD_ZERO(&rfds);
         FD_ZERO(&wfds);
-#ifdef _WIN32
+        FD_ZERO(&efds);
         SOCKET s = (SOCKET)fd;
-        if (want_write)
+        if (want_write) {
             FD_SET(s, &wfds);
-        else
+            FD_SET(s, &efds);
+        } else {
             FD_SET(s, &rfds);
-        int nfds = 0;
-#else
-        int s = (int)fd;
-        if (want_write)
-            FD_SET(s, &wfds);
-        else
-            FD_SET(s, &rfds);
-        int nfds = s + 1;
-#endif
+        }
         struct timeval tv;
         struct timeval *ptv = NULL;
         if (timeout >= 0) {
@@ -64,7 +61,29 @@ int wait_ready(redisFD fd, bool want_write, double timeout) {
                 tv.tv_usec = 0;
             ptv = &tv;
         }
-        int r = select(nfds, want_write ? NULL : &rfds, want_write ? &wfds : NULL, NULL, ptv);
+        int r = select(0, want_write ? NULL : &rfds, want_write ? &wfds : NULL, want_write ? &efds : NULL, ptv);
+        if (r > 0)
+            return 1;
+        if (r == 0)
+            return 0;
+        if (WSAGetLastError() == WSAEINTR)
+            continue;
+        return -1;
+#else
+        struct pollfd pfd;
+        pfd.fd = (int)fd;
+        pfd.events = want_write ? POLLOUT : POLLIN;
+        pfd.revents = 0;
+        int ms = -1;
+        if (timeout >= 0) {
+            if (timeout > 2100000.0)
+                timeout = 2100000.0;
+            double dms = timeout * 1000.0;
+            ms = dms >= (double)INT_MAX ? INT_MAX : (int)dms;
+            if (ms == 0 && timeout > 0.0)
+                ms = 1;
+        }
+        int r = poll(&pfd, 1, ms);
         if (r > 0)
             return 1;
         if (r == 0)
@@ -72,6 +91,7 @@ int wait_ready(redisFD fd, bool want_write, double timeout) {
         if (errno == EINTR)
             continue;
         return -1;
+#endif
     }
 }
 
