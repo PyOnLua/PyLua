@@ -538,6 +538,63 @@ Value pyl_arith_inplace(VM &vm, Op op, Value a, Value b) {
     return pyl_arith(vm, op, a, b); // 回落：数值/不可变（str/bytes/tuple）重绑
 }
 
+// 重复填充：len<=4096 时先在栈上生成一个“len 整数倍且 <=4KiB”的周期块，再按块单遍写入目标
+// （避免倍增拷贝 ~2x 输出流量；对大结果尤其明显）；len==1 走 memset；更大周期回落倍增。
+static void seq_fill_repeated(char *dst, const char *pat, uint64_t len, uint64_t total) {
+    if (!total || !len)
+        return;
+    if (len == 1) {
+        memset(dst, (unsigned char)pat[0], (size_t)total);
+        return;
+    }
+    if (len == 2 || len == 4 || len == 8) { // 短周期：单遍 8 字节字写入（小端；目标平台均为小端）
+        uint64_t word = 0;
+        for (uint32_t i = 0; i < 8; i++)
+            word |= (uint64_t)(uint8_t)pat[i % (uint32_t)len] << (8 * i);
+        uint8_t *d = (uint8_t *)dst;
+        uint64_t off = 0;
+        while (off + 8 <= total) { // memcpy 支持非对齐写；8 是 len(2/4/8) 的倍数，相位恒为 0
+            memcpy(d + off, &word, 8);
+            off += 8;
+        }
+        uint32_t pi = 0;
+        while (off < total) {
+            d[off++] = (uint8_t)pat[pi];
+            if (++pi == (uint32_t)len)
+                pi = 0;
+        }
+        return;
+    }
+    constexpr uint64_t BLOCK_LIMIT = 4096;
+    if (len <= BLOCK_LIMIT) {
+        uint64_t block = (BLOCK_LIMIT / len) * len;
+        if (block > total)
+            block = total; // total 必为 len 的整数倍
+        char seed[BLOCK_LIMIT];
+        memcpy(seed, pat, (size_t)len);
+        uint64_t filled = len;
+        while (filled < block) {
+            uint64_t chunk = block - filled < filled ? block - filled : filled;
+            memcpy(seed + filled, seed, (size_t)chunk);
+            filled += chunk;
+        }
+        uint64_t off = 0;
+        while (off < total) {
+            uint64_t chunk = total - off < block ? total - off : block;
+            memcpy(dst + off, seed, (size_t)chunk);
+            off += chunk;
+        }
+        return;
+    }
+    memcpy(dst, pat, (size_t)len);
+    uint64_t sz = len;
+    while (sz < total) {
+        uint64_t chunk = total - sz < sz ? total - sz : sz;
+        memcpy(dst + sz, dst, (size_t)chunk);
+        sz += chunk;
+    }
+}
+
 static Value seq_repeat(VM &vm, Value a, int64_t n) {
     GCObject *o = v_ptr(a);
     constexpr uint64_t LIMIT = 0x3FFFFFFFull;
@@ -569,28 +626,15 @@ static Value seq_repeat(VM &vm, Value a, int64_t n) {
         Bytes *out = (Bytes *)gc_alloc_nozero(vm, T_BYTES, sizeof(Bytes) + (size_t)total);
         out->len = (uint32_t)total;
         out->hash = 0;
-        if (total) { // 自前缀倍增：与 T_STR 分支同法，避免按次数调用 memcpy
-            memcpy(out->data, v_bl_data(a), (size_t)len);
-            uint64_t sz = len;
-            while (sz < total) {
-                uint64_t chunk = total - sz < sz ? total - sz : sz;
-                memcpy(out->data + sz, out->data, (size_t)chunk);
-                sz += chunk;
-            }
-        }
+        if (total)
+            seq_fill_repeated(out->data, (const char *)v_bl_data(a), len, total);
         return v_ptrv(out);
     }
     case T_BYTEARRAY: {
         ByteArray *out = pyl_new_bytearray(vm, nullptr, 0);
         if (total) {
             bytearray_reserve(vm, out, (uint32_t)total);
-            memcpy(out->data, v_bl_data(a), (size_t)len);
-            uint64_t sz = len;
-            while (sz < total) {
-                uint64_t chunk = total - sz < sz ? total - sz : sz;
-                memcpy(out->data + sz, out->data, (size_t)chunk);
-                sz += chunk;
-            }
+            seq_fill_repeated((char *)out->data, (const char *)v_bl_data(a), len, total);
             out->size = (uint32_t)total;
         }
         return v_ptrv(out);
@@ -602,15 +646,8 @@ static Value seq_repeat(VM &vm, Value a, int64_t n) {
         const uint64_t cps = ascii ? 0 : (uint64_t)pyl_str_cplen_vm(vm, s) * (uint64_t)n;
         // 定长直建 + 自前缀倍增拷贝（同上方 bytes 分支）；原经 StrBuf 逐次 put，每段一次调用
         Str *out = pyl_str_alloc(vm, (uint32_t)total, !ascii);
-        if (total) {
-            memcpy(out->data, s->data, (size_t)len);
-            uint64_t sz = len;
-            while (sz < total) {
-                uint64_t chunk = total - sz < sz ? total - sz : sz;
-                memcpy(out->data + sz, out->data, (size_t)chunk);
-                sz += chunk;
-            }
-        }
+        if (total)
+            seq_fill_repeated(out->data, s->data, len, total);
         return v_ptrv(pyl_str_finalize(vm, out, (uint32_t)total, ascii, (uint32_t)cps));
     }
     case T_LIST: {

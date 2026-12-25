@@ -2813,10 +2813,10 @@ static void test_gc_large_only_major() {
   VM* vm = vm_create();
   const mm::HeapStats h0 = vm->gc.heap->stats();
   const char* src =
-      "base = 'x' * 20000\n"     // > large_obj_max(8192)：直接进老年代
-      "for i in range(1500):\n"  // 约 30 MB 大对象垃圾；期间几乎不分配小对象
+      "base = 'x' * 40000\n"     // > kLargeObjectThreshold(31 KiB)：直接进老年代
+      "for i in range(1500):\n"  // 约 60 MB 大对象垃圾；期间几乎不分配小对象
       "    t = base + 'y'\n"
-      "assert len(t) == 20001\n";
+      "assert len(t) == 40001\n";
   CHECK(pyl_run_source(*vm, src, (uint32_t)strlen(src), "<gc-large-only>") == 0);
   const mm::HeapStats h1 = vm->gc.heap->stats();
   CHECK(h1.major_count > h0.major_count); // 不经 minor 也触发了 major

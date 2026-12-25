@@ -2,7 +2,7 @@
 # 大对象，打印 GC 统计。单独成文件：PyOnLua 的 subprocess 在 cmd.exe 下不接受带换行的 -c 实参。
 import gc
 
-base = "x" * 20000            # > large_obj_max(8192)：直接进老年代
+base = "x" * 40000            # > kLargeObjectThreshold(31 KiB)：直接进老年代
 keep = base + "k"             # 存活的大对象：回收后内容须完好
 s0 = gc.stats()
 for i in range(3000):         # 约 60 MB 大对象垃圾，期间几乎不分配小对象
@@ -13,4 +13,4 @@ for i in range(3000):         # 约 60 MB 大对象垃圾，期间几乎不分�
 gc.collect()
 s1 = gc.stats()
 print(s1["major_count"] - s0["major_count"], s1["minor_count"] - s0["minor_count"],
-      s1["old_bytes"], len(keep), keep[20000])
+      s1["old_bytes"], len(keep), keep[40000])

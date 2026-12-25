@@ -66,7 +66,10 @@ inline constexpr size_t kFirstUsableLine = kBlockHeaderBytes / kLineBytes; // 8
 
 // 单个小对象上限（不得跨 Block；给 Hole 搜索留余量）。
 inline constexpr size_t kMaxSmallObjectBytes = kBlockBytes - kBlockHeaderBytes;
-inline constexpr size_t kLargeObjectThreshold = 8u * 1024u;
+// 2026-12-25：8 KiB -> kMaxSmallObjectBytes（31 KiB）。10–30 KiB 的临时 str/bytes 常见，
+// 进 Immix 后可由 minor 回收并复用 Block，避免 OldSpace 单对象大页的 malloc/页表/缺页成本；
+// 更大的对象（65 KiB/1 MiB）仍走 OldSpace 大页（含复用池）。
+inline constexpr size_t kLargeObjectThreshold = kMaxSmallObjectBytes;
 
 // 年龄：第 1 次 minor 后 = survival；第 2 次 minor 前尝试晋升。
 inline constexpr uint32_t kPromoteAfterMinors = 2;

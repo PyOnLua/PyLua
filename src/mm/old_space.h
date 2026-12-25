@@ -266,6 +266,14 @@ class OldSpace {
     OldPage *class_free_head_[kOldNumClasses]{}; // 每 class 有空闲槽的页链头
     OldPage *raw_free_head_[kOldNumClasses]{};   // 每 class 有空槽的原始块页链头
     OldPage *free_page_head_ = nullptr;          // 完全空闲的小页链（可跨 size-class 复用）
+    // 死大对象页复用池：raw/页元数据/页表项保留，重复大对象分配不再每次 malloc/map_insert/缺页。
+    // 上限按页数与字节双控；超出时先释放最旧页（见 evict_large_free_one）。
+    static constexpr size_t kLargeFreeMaxPages = 128;
+    static constexpr size_t kLargeFreeMaxBytes = size_t(16) << 20;
+    std::vector<OldPage *> large_free_pages_;
+    size_t large_free_bytes_ = 0;
+    void evict_large_free_one() noexcept;
+    void free_large_page(OldPage *pg) noexcept;
     uint32_t cur_arena_ = 0;
     size_t bytes_ = 0;
     uint64_t object_count_ = 0;

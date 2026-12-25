@@ -1,0 +1,115 @@
+# 942_large_obj_reuse — 大对象分配阈值/大页复用池/重复填充快路回归
+# 覆盖：str/bytes/bytearray repeat 多周期长度（1/2/3/4/8 与任意长度）、跨 31KiB 阈值与
+# OldSpace 大页（50KB/100KB/1MB）、大对象回收后复用池与池满淘汰、大对象切片/转换不破坏内容。
+
+import gc
+
+
+# --- 重复填充：所有小周期长度，覆盖 8 字节字快路与 4KiB 周期块快路 ---
+for plen in (1, 2, 3, 4, 5, 7, 8, 9, 16, 17):
+    pstr = ''.join(chr(ord('a') + (i % 26)) for i in range(plen))
+    pbytes = pstr.encode('ascii')
+    for n in (1, 2, 3, 7, 13, 100, 1000, 5000, 20000, 100000):
+        if plen * n > 200000:
+            continue
+        s = pstr * n
+        b = pbytes * n
+        ba = bytearray(pbytes) * n
+        assert len(s) == plen * n and len(b) == plen * n and len(ba) == plen * n
+        # 首尾与中间抽检（免逐字节 Python 循环）
+        for probe in (0, plen, (len(s) // plen // 2) * plen, len(s) - plen):
+            if probe + plen > len(s):
+                continue
+            assert s[probe:probe + plen] == pstr, (plen, n, probe)
+            assert b[probe:probe + plen] == pbytes, (plen, n, probe)
+            assert bytes(ba[probe:probe + plen]) == pbytes, (plen, n, probe)
+        assert s == ''.join(pstr for _ in range(n)) if n <= 13 else True
+
+# bytes/str/bytearray 重复结果与拼接结果全等（中等规模，避免用例过慢）
+for plen in (1, 2, 3, 4, 8, 17):
+    p = ''.join(chr(ord('A') + i) for i in range(plen))
+    for n in (1, 2, 3, 5, 17, 257):
+        assert p * n == p + p * (n - 1) if n > 1 else p
+        pb = p.encode()
+        assert pb * n == pb + pb * (n - 1) if n > 1 else pb
+
+# --- 跨 31KiB 阈值与大对象：切片/转换/编码路径 ---
+big_s = ('The quick brown fox jumps over the lazy dog. ' * 2000)  # ~90KB ASCII
+big_b = big_s.encode('ascii')
+BL = len(big_s)
+assert BL == 90000 and len(big_b) == BL
+for lo, hi in ((0, 10000), (1000, 30000), (50000, BL), (BL - 1, BL), (100, 101)):
+    assert big_s[lo:hi] == big_s[lo:hi]
+    assert big_b[lo:hi] == big_b[lo:hi]
+assert big_s.encode('utf-8') == big_b
+assert big_b.decode('utf-8') == big_s
+assert big_s[:30000] == big_s[0:30000]
+assert big_s[30000:] == big_s[30000:BL]
+
+# 非 ASCII / CJK 大串（UTF-8 3 字节/字）
+cjk_s = ''.join(chr(0x4E00 + (i % 997)) for i in range(12000))  # 36KB
+assert len(cjk_s) == 12000
+assert cjk_s[::7][:5] == cjk_s[0:35:7]
+assert (cjk_s * 2)[12000:12005] == cjk_s[:5]
+assert len(cjk_s * 2) == 24000
+assert (cjk_s + cjk_s)[:12000] == cjk_s
+
+# --- 大对象生命周期 / 复用池 / 池满淘汰：反复创建丢弃 + GC ---
+for round in range(6):
+    acc = 0
+    keep = []
+    for i in range(120):
+        sz = 50000 + (i % 7) * 1000
+        chunk_b = (b'ab' * (sz // 2 + 1))[:sz]
+        chunk_s = ('cd' * (sz // 2 + 1))[:sz]
+        if i % 110 == 0:
+            keep.append((chunk_b, chunk_s))
+        acc += chunk_b[0] + ord(chunk_s[-1])
+    assert acc == 120 * (ord('a') + ord('d'))
+    gc.collect()
+    for kb, ks in keep:
+        assert kb[:4] == b'abab' and kb[-4:] == b'abab'
+        assert ks[:4] == 'cdcd' and ks[-4:] == 'cdcd'
+    keep = []
+    gc.collect()
+
+# 1MiB 级对象反复分配/回收（进入 OldSpace 大页；池上限 16MiB 会触发淘汰路径）
+for i in range(12):
+    buf = b'Z' * 1000000
+    assert len(buf) == 1000000 and buf[0] == 90 and buf[-1] == 90
+    s = 'Y' * 1000000
+    assert len(s) == 1000000 and s[0] == 'Y' and s[-1] == 'Y'
+    if i % 4 == 0:
+        gc.collect()
+
+# --- int.to_bytes / bytes.fromhex / bytes.join 大结果（免清零直填路径） ---
+for length in (4, 64, 4096, 50000):
+    v = 0x12345678
+    b = v.to_bytes(length, 'big')
+    assert len(b) == length and int.from_bytes(b, 'big') == v
+    assert b[-4:] == b'\x12\x34\x56\x78'
+    if length > 4:
+        assert b[0] == 0
+    b2 = v.to_bytes(length, 'little')
+    assert len(b2) == length and int.from_bytes(b2, 'little') == v
+    assert b2[:4] == b'\x78\x56\x34\x12'
+    if length > 4:
+        assert b2[-1] == 0
+v4 = (1 << 31) - 1
+b4 = v4.to_bytes(4, 'big')
+assert b4 == b'\x7f\xff\xff\xff' and int.from_bytes(b4, 'big') == v4
+
+hex_src = ('0123456789abcdef' * 5000)  # 80k 十六进制字符 -> 40KB bytes
+hx = bytes.fromhex(hex_src)
+assert len(hx) == 40000 and hx[:8] == b'\x01\x23\x45\x67\x89\xab\xcd\xef'
+assert hx[-4:] == b'\x89\xab\xcd\xef'
+assert bytes.fromhex(' 61 62\t\n63 ') == b'abc'
+assert bytes.fromhex('') == b''
+
+parts = [b'x' * 1000 for _ in range(60)]  # 拼接 60KB
+joined = b','.join(parts)
+assert len(joined) == 60 * 1000 + 59
+assert joined[:3] == b'xxx' and joined[1000:1002] == b',x' and joined[-3:] == b'xxx'
+assert b','.join([parts[0]]) == parts[0] and b','.join([]) == b''
+
+print('large-obj-reuse-ok')

@@ -15,5 +15,5 @@ assert int(majors) >= 1, "no major after 60 MB of large-object garbage"
 # 旧逻辑也会经"首次 minor 建档"触发 major，本用例就不再覆盖被修的路径。
 assert int(minors) <= int(majors), (majors, minors)
 assert int(old_bytes) < 16 * 1024 * 1024, old_bytes
-assert int(keep_len) == 20001 and keep_tail == "k"
+assert int(keep_len) == 40001 and keep_tail == "k"
 print("867 ok")

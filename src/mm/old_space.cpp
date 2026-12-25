@@ -386,11 +386,86 @@ OldSpace::OldPage *OldSpace::alloc_small_page(uint32_t cid, bool is_raw) {
     return pg;
 }
 
+void OldSpace::free_large_page(OldPage *pg) noexcept {
+    if (!pg)
+        return;
+    if (pg->mapped)
+        erase_page_map(pg);
+    if (pg->raw)
+        alloc_->free(pg->raw, pg->raw_bytes);
+    alloc_->free(pg, sizeof(OldPage));
+}
+
+void OldSpace::evict_large_free_one() noexcept {
+    if (large_free_pages_.empty())
+        return;
+    OldPage *pg = large_free_pages_.front();
+    large_free_pages_.erase(large_free_pages_.begin());
+    large_free_bytes_ -= pg->raw_bytes;
+    free_large_page(pg);
+}
+
 OldSpace::OldPage *OldSpace::alloc_large_page(size_t size) {
     if (!alloc_ || !alloc_->valid())
         return nullptr;
     if (size > 0xFFFFFFFFu - kObjectAlign)
         return nullptr;
+    const size_t raw_need = size + kObjectAlign;
+    // 复用死大对象页：页元数据/raw/页表项保留，免 malloc+memset+map_insert+缺页。
+    // direct_alloc_（自定义分配器/故障注入/OOM 门禁）必须每次分配都经 alloc_fn，禁用复用池。
+    for (size_t i = direct_alloc_ ? 0 : large_free_pages_.size(); i-- > 0;) {
+        OldPage *pg = large_free_pages_[i];
+        if (pg->raw_bytes < raw_need)
+            continue;
+        if (pg->raw_bytes > raw_need * 2u + 4096u)
+            continue; // 过大页不用于小对象，避免池碎片化
+        if (track_page_map_ && !pg->mapped) {
+            uintptr_t inserted_last = pg->first_bucket - 1;
+            bool ok = true;
+            for (uintptr_t k = pg->first_bucket; k <= pg->last_bucket; ++k) {
+                if (!map_insert(k, pg)) {
+                    ok = false;
+                    break;
+                }
+                inserted_last = k;
+                if (k == ~uintptr_t(0))
+                    break;
+            }
+            if (!ok) {
+                if (inserted_last >= pg->first_bucket) {
+                    for (uintptr_t k = pg->first_bucket;; ++k) {
+                        map_erase_page(k, pg);
+                        if (k == inserted_last || k == ~uintptr_t(0))
+                            break;
+                    }
+                }
+                continue;
+            }
+            pg->mapped = 1;
+        }
+        large_free_pages_.erase(large_free_pages_.begin() + (ptrdiff_t)i);
+        large_free_bytes_ -= pg->raw_bytes;
+        pg->capacity = (uint32_t)size;
+        pg->obj_size = (uint32_t)size;
+        pg->obj_count = 1;
+        pg->alloc_cursor = 1;
+        pg->free_head = static_cast<uint32_t>(kFreeNone);
+        pg->live_count = 1;
+        pg->class_id = kOldLargeClass;
+        pg->in_sweep = 0;
+        pg->in_free_list = 0;
+        pg->pending_free = 0;
+        pg->is_raw = 0;
+        std::memset(pg->live_bits, 0, sizeof(pg->live_bits));
+        pg->live_bits[0] = 1;
+        try {
+            pages_.push_back(pg);
+        } catch (...) {
+            free_large_page(pg);
+            return nullptr;
+        }
+        return pg;
+    }
     const size_t raw_bytes = size + kObjectAlign;
     void *raw = alloc_->alloc(raw_bytes);
     if (!raw)
@@ -756,6 +831,15 @@ void OldSpace::destroy(Heap &heap) {
             alloc_->free(pg->raw, pg->raw_bytes);
         alloc_->free(pg, sizeof(OldPage));
     }
+    for (OldPage *pg : large_free_pages_) {
+        if (!pg)
+            continue;
+        if (pg->raw)
+            alloc_->free(pg->raw, pg->raw_bytes);
+        alloc_->free(pg, sizeof(OldPage));
+    }
+    large_free_pages_.clear();
+    large_free_bytes_ = 0;
     for (const OldArena &a : arenas_) {
         if (a.raw)
             alloc_->free(a.raw, kOldArenaBytes + kOldPageBytes);
@@ -940,8 +1024,28 @@ void OldSpace::finish_sweep() {
         if (pg->class_id == kOldLargeClass) {
             pg->in_sweep = 0;
             if (pg->pending_free == 1) {
-                pg->pending_free = 2; // 标记待删（raw 在重建 pages_ 后释放）
-                erase_page_map(pg);
+                // 先回收最旧缓存页给新死页腾位；池上限按页数与字节双控。
+                while (!large_free_pages_.empty() &&
+                       (large_free_pages_.size() >= kLargeFreeMaxPages ||
+                        large_free_bytes_ + pg->raw_bytes > kLargeFreeMaxBytes))
+                    evict_large_free_one();
+                bool pooled = false;
+                if (!direct_alloc_ && pg->raw_bytes <= kLargeFreeMaxBytes) {
+                    try {
+                        pg->pending_free = 3; // 复用池页（从 pages_ 摘除，不再释放）
+                        pg->live_bits[0] = 0;
+                        pg->live_count = 0;
+                        large_free_pages_.push_back(pg);
+                        large_free_bytes_ += pg->raw_bytes;
+                        pooled = true;
+                    } catch (...) {
+                        pg->pending_free = 1;
+                    }
+                }
+                if (!pooled) {
+                    pg->pending_free = 2; // 标记待删（raw 在重建 pages_ 后释放）
+                    erase_page_map(pg);
+                }
                 any_deleted = true;
             }
         } else if (pg->in_sweep) {

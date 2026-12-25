@@ -92,7 +92,7 @@ static Bytes *int64_to_bytes_impl(VM &vm, int64_t iv, int64_t length, bool signe
         need++;
     if ((uint64_t)need > (uint64_t)length)
         pyl_error(vm, EXC_OVERFLOW, "int too big to convert");
-    Bytes *out = (Bytes *)gc_alloc(vm, T_BYTES, sizeof(Bytes) + (size_t)length);
+    Bytes *out = (Bytes *)gc_alloc_nozero(vm, T_BYTES, sizeof(Bytes) + (size_t)length);
     out->len = (uint32_t)length;
     out->hash = 0;
     uint8_t *p = (uint8_t *)out->data;

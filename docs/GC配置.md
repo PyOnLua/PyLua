@@ -82,7 +82,7 @@ budget = max(step_debt × stepmul_pct / 100 + 1024, 64 KiB)
 
 ### 3.4 大对象阈值
 
-超过 `kLargeObjectThreshold`（默认 8 KiB）的对象直接进非移动老年代，不进 Immix、不参与复制；字符串族与 `kTypeNonMoving`/`kTypeLargeOnly` 类型同样直接老年代。
+超过 `kLargeObjectThreshold`（2026-12-25 起为 `kMaxSmallObjectBytes`，约 31 KiB）的对象直接进老年代大页，不进 Immix、不参与复制；`kTypeNonMoving`/`kTypeLargeOnly` 类型同样直接老年代。死大对象页在 major 清扫后进入 OldSpace 复用池（默认上限 128 页 / 16 MiB），重复分配同量级大对象无需每次 malloc/建页表；`direct_alloc_`（自定义分配器/故障注入/`PYLUA_NO_POOL`）下禁用复用池，保证每次分配都经 `alloc_fn`。
 
 ## 4. 软设置：请求值 vs 生效值
 

@@ -490,7 +490,7 @@ static Value m_file_read(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
     }
     if (n < 0 && f->binary && fsize >= 0 && sb.len == 0 && (uint64_t)fsize <= 0x7FFFFFFFull) {
         uint32_t want = (uint32_t)fsize;
-        Bytes *b = (Bytes *)gc_alloc(vm, T_BYTES, sizeof(Bytes) + want);
+        Bytes *b = (Bytes *)gc_alloc_nozero(vm, T_BYTES, sizeof(Bytes) + want);
         b->hash = 0;
         b->len = 0;
         uint32_t got = 0;
@@ -1218,7 +1218,7 @@ static Value m_bl_join(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
             b->size = w;
             return v_ptrv(b);
         }
-        Bytes *out = (Bytes *)gc_alloc(vm, T_BYTES, sizeof(Bytes) + total32);
+        Bytes *out = (Bytes *)gc_alloc_nozero(vm, T_BYTES, sizeof(Bytes) + total32);
         out->len = total32;
         out->hash = 0;
         uint32_t w = 0;
@@ -1523,7 +1523,7 @@ static Value m_bytes_fromhex(VM &vm, uint32_t args_base, int nargs, Handle<Dict>
     fromhex_arg(vm, ARG(0), &p, &n, &keep);
     // nogc: keep（memview 扁平化产物）与 b 未根，但到使用/返回之间无 safepoint
     uint32_t maxout = n / 2, w = 0;
-    Bytes *b = (Bytes *)gc_alloc(vm, T_BYTES, sizeof(Bytes) + maxout);
+    Bytes *b = (Bytes *)gc_alloc_nozero(vm, T_BYTES, sizeof(Bytes) + maxout);
     b->hash = 0;
     if (n) {
         uint8_t tmp = 0; // maxout==0（n==1）时不会写出完整字节，仅借用指针走校验/报错
