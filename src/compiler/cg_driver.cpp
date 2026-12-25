@@ -92,8 +92,10 @@ int pyl_inst_reg_hi(Instruction inst) {
         return mx(a + 1, b) + 1;
     case OP_SLICE_GET:
         return mx(a + 3, b) + 1;
-    case OP_CALL_KW:
-        return a + b + 1; // A=callee 基址，B=callee 后总槽数
+    case OP_CALL_KW: {
+        int minb = i_k(inst) ? 1 : 0;
+        return a + (b > minb ? b : minb) + 1; // A=callee 基址，B=callee 后总槽数
+    }
     case OP_ADDK:
     case OP_SUBK:
     case OP_MULK:
@@ -191,6 +193,8 @@ Proto *Codegen::compile_toplevel(Node *mod, const char *modname) {
         return nullptr;
     }
     p->module_name = pyl_str_c(vm, modname);
+    if (p->module_name)
+        gc_barrier(vm, (GCObject *)p, v_ptrv(p->module_name));
     return p;
 }
 

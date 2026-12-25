@@ -770,6 +770,8 @@ static Proto *deser_proto(VM &vm, Reader &r, int depth) {
     for (uint32_t i = 0; i < ncode; i++) {
         Instruction inst = code_at(i);
         Op iop = (Op)i_op(inst);
+        if ((uint32_t)iop >= OP_COUNT)
+            return nullptr;
         if (iop >= OP_FORLOOP_II && iop < OP_ADDK && iop != OP_SLICE_GET && iop != OP_CALL_KW)
             return nullptr; // 禁止 .plc 注入运行时 quickened 特化指令（SLICE_GET/CALL_KW 是编译器发射的正常指令）
         if (iop == OP_CALL_PY_EXACT || iop == OP_CALL_NATIVE_FAST)
@@ -801,7 +803,7 @@ static Proto *deser_proto(VM &vm, Reader &r, int depth) {
                 return nullptr;
             break;
         case OP_CALL_KW:
-            if (i_b(inst) < i_c(inst) || ((i_b(inst) - i_c(inst)) & 1))
+            if (i_b(inst) < i_c(inst) || ((i_b(inst) - i_c(inst)) & 1) || (i_k(inst) && i_c(inst) < 1))
                 return nullptr;
             break;
         case OP_ADDK:

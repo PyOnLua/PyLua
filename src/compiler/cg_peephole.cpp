@@ -302,6 +302,7 @@ void inst_rw(Instruction inst, uint64_t use[4], uint64_t def[4], int maxreg) {
             int before = c & 0x0F, after = (c >> 4) & 0x0F;
             for (int i = 0; i < before; i++)
                 D(a + i);
+            D(a + before);
             for (int j = 0; j < after; j++)
                 D(a + before + 1 + j);
         } else {
@@ -571,6 +572,10 @@ void compute_liveness(PeepCtx &pc, Live &lv) {
                 changed = true;
             }
         }
+    }
+    if (changed) {
+        std::fill(lv.in.begin(), lv.in.end(), ~0ull);
+        std::fill(lv.out.begin(), lv.out.end(), ~0ull);
     }
 }
 
@@ -1083,9 +1088,21 @@ void peephole(FnState *fs) {
                     kx = (int)bx;
             } else {
                 int32_t imm = i_sbx(ld);
-                int idx = fs->kint((int64_t)imm);
-                if (idx >= 0 && idx < 512)
-                    kx = idx;
+                if (fs->k.size() < 512) {
+                    int idx = fs->kint((int64_t)imm);
+                    if (fs->err && !fs->err->msg.empty())
+                        return;
+                    if (idx >= 0 && idx < 512)
+                        kx = idx;
+                } else {
+                    Value kv = pyl_int(fs->vm, (int64_t)imm);
+                    for (uint32_t ki = 0; ki < 512; ki++) {
+                        if (fs->k[ki] == kv) {
+                            kx = (int)ki;
+                            break;
+                        }
+                    }
+                }
             }
             if (kx < 0)
                 continue;

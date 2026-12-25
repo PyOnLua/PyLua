@@ -108,12 +108,22 @@ Proto *Codegen::finish_proto(FnState *fs, const char *name_c, int npos, Node *va
     Proto *p = (Proto *)gc_alloc(fs->vm, T_PROTO, sizeof(Proto));
     memset((char *)p + sizeof(GCObject), 0, sizeof(Proto) - sizeof(GCObject));
     p->name = name_c ? pyl_str_c(fs->vm, name_c) : nullptr;
+    if (p->name)
+        gc_barrier(fs->vm, (GCObject *)p, v_ptrv(p->name));
     p->source = fs->source;
+    if (p->source)
+        gc_barrier(fs->vm, (GCObject *)p, v_ptrv(p->source));
     p->module_name = nullptr;
     p->doc = fs->doc;
+    if (p->doc)
+        gc_barrier(fs->vm, (GCObject *)p, v_ptrv(p->doc));
     p->qualname = qual;
+    if (p->qualname)
+        gc_barrier(fs->vm, (GCObject *)p, v_ptrv(p->qualname));
     p->first_line = fs->first_line;
     p->annot = fs->annot;
+    if (p->annot)
+        gc_barrier(fs->vm, (GCObject *)p, v_ptrv(p->annot));
     p->code = (Instruction *)fs->vm.alloc_fn(fs->vm.alloc_ud, nullptr, 0, (fs->code.size() + 1) * sizeof(Instruction));
     if (!p->code) {
         *fs->err = {fs->cur_line, "out of memory"};
@@ -158,6 +168,10 @@ Proto *Codegen::finish_proto(FnState *fs, const char *name_c, int npos, Node *va
     }
     p->nprotos = (uint16_t)fs->protos.size();
     memcpy(p->protos, fs->protos.data(), fs->protos.size() * sizeof(Proto *));
+    for (uint16_t pi = 0; pi < p->nprotos; pi++) {
+        if (p->protos[pi])
+            gc_barrier(fs->vm, (GCObject *)p, v_ptrv(p->protos[pi]));
+    }
     if (fs->upvals.size() + 1 > 255) {
         *fs->err = {fs->cur_line, "too many upvalues"};
         return nullptr;
@@ -169,10 +183,14 @@ Proto *Codegen::finish_proto(FnState *fs, const char *name_c, int npos, Node *va
         return nullptr;
     }
     p->upvals[0] = {env_name, 0, 0};
+    if (env_name)
+        gc_barrier(fs->vm, (GCObject *)p, v_ptrv(env_name));
     for (size_t i = 0; i < fs->upvals.size(); i++) {
         p->upvals[i + 1].name = fs->upvals[i].name;
         p->upvals[i + 1].instack = fs->upvals[i].instack;
         p->upvals[i + 1].idx = fs->upvals[i].idx;
+        if (p->upvals[i + 1].name)
+            gc_barrier(fs->vm, (GCObject *)p, v_ptrv(p->upvals[i + 1].name));
     }
     p->nupvals = (uint8_t)(fs->upvals.size() + 1); // env 0 号（全部填充完再写计数）
     p->param_names = (Str **)fs->vm.alloc_fn(fs->vm.alloc_ud, nullptr, 0, (param_names.size() + 1) * sizeof(Str *));
@@ -182,6 +200,10 @@ Proto *Codegen::finish_proto(FnState *fs, const char *name_c, int npos, Node *va
     }
     p->nparam_names = (uint8_t)param_names.size();
     memcpy(p->param_names, param_names.data(), param_names.size() * sizeof(Str *));
+    for (uint8_t i = 0; i < p->nparam_names; i++) {
+        if (p->param_names[i])
+            gc_barrier(fs->vm, (GCObject *)p, v_ptrv(p->param_names[i]));
+    }
     p->kwonly_names = (Str **)fs->vm.alloc_fn(fs->vm.alloc_ud, nullptr, 0, (kwonly_names.size() + 1) * sizeof(Str *));
     if (!p->kwonly_names) {
         *fs->err = {fs->cur_line, "out of memory"};
@@ -189,6 +211,10 @@ Proto *Codegen::finish_proto(FnState *fs, const char *name_c, int npos, Node *va
     }
     p->nkwonly = (uint8_t)kwonly_names.size();
     memcpy(p->kwonly_names, kwonly_names.data(), kwonly_names.size() * sizeof(Str *));
+    for (uint8_t i = 0; i < p->nkwonly; i++) {
+        if (p->kwonly_names[i])
+            gc_barrier(fs->vm, (GCObject *)p, v_ptrv(p->kwonly_names[i]));
+    }
     p->nposonly = (uint8_t)nposonly;
     // v18：局部变量调试信息。唯一名表按 locals 顺序去重；条目带寄存器与生效区间。
     // "@" 开头是编译器合成名（推导式 @iter0/@acc、默认值 thunk 前缀等），不属于用户局部——
@@ -234,6 +260,10 @@ Proto *Codegen::finish_proto(FnState *fs, const char *name_c, int npos, Node *va
             }
             memcpy(p->varnames, vnames.data(), vnames.size() * sizeof(Str *));
             p->nvarnames = (uint16_t)vnames.size();
+            for (uint16_t vi = 0; vi < p->nvarnames; vi++) {
+                if (p->varnames[vi])
+                    gc_barrier(fs->vm, (GCObject *)p, v_ptrv(p->varnames[vi]));
+            }
         }
         if (!lvs.empty()) {
             p->localvars =

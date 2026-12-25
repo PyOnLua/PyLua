@@ -245,7 +245,12 @@ struct Codegen {
     template <class F> void for_each_fstr_sub(Node *e, F &&f) {
         // 格式说明（spec）内也可嵌套 {...} 子表达式（如 f"{x:{width}.{prec}}"）：
         // 作用域分析须同样下钻，否则其中海象泄漏/推导式/await 检查全部绕过（M9）。
-        auto scan_spec = [&](auto &&self, const std::string &sp) -> void {
+        auto scan_spec = [&](auto &&self, const std::string &sp, int spec_depth) -> void {
+            if (spec_depth >= 32) {
+                if (err.msg.empty())
+                    err = {e->line, "too many nested format specs"};
+                return;
+            }
             size_t i = 0;
             while (i < sp.size()) {
                 char c = sp[i];
@@ -334,7 +339,7 @@ struct Codegen {
                         }
                     }
                     if (!nested.empty())
-                        self(self, nested);
+                        self(self, nested, spec_depth + 1);
                     if (j < sp.size() && sp[j] == '}')
                         j++;
                     i = j;
@@ -354,7 +359,7 @@ struct Codegen {
                     f(sub);
             }
             if (!part.spec.empty())
-                scan_spec(scan_spec, part.spec);
+                scan_spec(scan_spec, part.spec, 0);
         }
     }
     // 推导式内的海象目标绑定到**包含作用域**（PEP 572）：只收集 NK_Walrus 目标，
