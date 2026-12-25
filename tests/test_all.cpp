@@ -5,6 +5,7 @@
 #include "core/strfind.h"     // str 搜索原语（2026-11-28 fastsearch 移植对拍）
 #include "core/fiber_event.h" // FiberEvent/EventPayload 属主 RAII 单测（裸指针整改轮）
 #include "host/pylua_api.h"   // 嵌入 API（Engine hold 根表单测，v0.13）
+#include "jit/jit_ir.h"       // Phase 1B IR 优化 Pass 单测
 #ifdef PYL_USE_MIMALLOC
 #include <mimalloc.h>         // 可选分配器后端（build.sh MIMALLOC=1）
 #endif
@@ -9553,6 +9554,41 @@ static void test_simd_backends() {
 #endif
 }
 
+static void test_jit_ir_opt_passes() {
+  using namespace pyl::jit;
+  IRFunc fn;
+  fn.entry_pc = 10;
+  fn.backedge_pc = 20;
+  fn.exit_pc = 21;
+  IRRef s_obj = fn.emit(IR_SLOAD_VAL, IRT_VAL, IR_NONE, IR_NONE, 1, 0, 0);
+  IRRef s_idx = fn.emit(IR_SLOAD_INT, IRT_INT, IR_NONE, IR_NONE, 2, 0, 0);
+  fn.loop_pos = (uint32_t)fn.insns.size();
+  fn.emit(IR_LOOP, IRT_NONE);
+  IRRef phi_idx = fn.emit(IR_PHI, IRT_INT, s_idx, s_idx, 2);
+  IRRef k3 = fn.emit(IR_KINT, IRT_INT, IR_NONE, IR_NONE, 0, 3);
+  IRRef masked = fn.emit(IR_IBAND, IRT_INT, phi_idx, k3);
+  IRRef k1 = fn.emit(IR_KINT, IRT_INT, IR_NONE, IR_NONE, 0, 1);
+  IRRef next_idx = fn.emit(IR_IADD, IRT_INT, masked, k1);
+  fn.emit(IR_FITS48, IRT_NONE, next_idx, IR_NONE, 0, 0, 0);
+  IRRef ptr = fn.emit(IR_GUARD_PTR_TT, IRT_PTR, s_obj, IR_NONE, T_LIST, 0, 0);
+  IRRef len = fn.emit(IR_LIST_LEN, IRT_INT, ptr);
+  IRRef items = fn.emit(IR_LIST_ITEMS, IRT_PTR, ptr);
+  IRRef nidx = fn.emit(IR_GUARD_RANGE, IRT_INT, masked, len, 0, 0, 0);
+  IRRef val = fn.emit(IR_ARRAY_LOAD, IRT_VAL, items, nidx);
+  (void)val;
+  fn.insns[phi_idx].op2 = next_idx;
+  jit_ir_optimize(fn);
+  CHECK(fn.peeled);
+  CHECK(fn.stats.peeled_guards >= 1);
+  CHECK(fn.stats.elided_fits48 >= 1);
+  bool any_nonneg = false;
+  for (const IRInst& ins : fn.insns) {
+    if (ins.op == IR_GUARD_RANGE && (ins.flags & 2u))
+      any_nonneg = true;
+  }
+  CHECK(any_nonneg);
+}
+
 int main(int argc, char** argv) {
   setvbuf(stdout, nullptr, _IONBF, 0);
   setvbuf(stderr, nullptr, _IONBF, 0);  // 2026-11-25：重定向到文件时 fprintf(stderr) 有缓冲，崩溃前的用例名会丢
@@ -9743,6 +9779,7 @@ int main(int argc, char** argv) {
     {"new_object_protected_fail", test_new_object_protected_fail},
     {"sys_exit", test_sys_exit},
     {"simd_backends", test_simd_backends},
+    {"jit_ir_opt_passes", test_jit_ir_opt_passes},
   };
   int ran_tests = 0;
   for (const Entry& e : T) {

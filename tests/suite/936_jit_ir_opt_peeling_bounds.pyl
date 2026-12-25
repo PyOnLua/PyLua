@@ -1,0 +1,56 @@
+# Phase 1B: Loop Peeling + GVN/LICM + intbounds 范围分析 + 动态 epoch 失效
+
+
+# 1. int48 溢出边界：循环内 (1 << 46) + (1 << 46) 必须触发 bailout 并晋升为 Int64
+def test_int48_overflow_bailout():
+    x = 1 << 46
+    s = 0
+    for i in range(100):
+        if i == 80:
+            s = x + x  # 2^47，超出 int48 上界 (2^47 - 1)，必须 bailout
+        else:
+            s = (s + (i & 7)) & 0xFFFF
+    return s
+
+
+print('int48_ovf', test_int48_overflow_bailout())
+
+
+# 2. Loop Peeling + GVN + nonneg_proven 索引 + Shape 属性读组合循环
+class Item:
+    def __init__(self, v):
+        self.v = v
+
+
+def test_peeling_gvn(n):
+    arr = [10, 20, 30, 40]
+    it = Item(5)
+    acc = 0
+    for i in range(n):
+        acc = acc + arr[i & 3] + it.v
+    return acc
+
+
+print('peel_gvn', test_peeling_gvn(120))
+
+
+# 3. 动态修改类属性触发 type_dict_epoch 失效并重编译（结果必须与新类定义一致）
+class Dyn:
+    scale = 2
+
+    def __init__(self, x):
+        self.x = x
+
+
+def run_dyn(d, n):
+    s = 0
+    for i in range(n):
+        s = s + d.x + (i & 3)
+    return s
+
+
+d = Dyn(10)
+r1 = run_dyn(d, 100)
+Dyn.extra = 99  # 触发 vm.type_dict_epoch++
+r2 = run_dyn(d, 100)
+print('dyn_epoch', r1, r2, d.extra)
