@@ -1,0 +1,36 @@
+# Phase 2C: 分支追踪与热 Guard Side-Exit Bridge 编译
+
+
+# 1. 交替 if/else（每 2 次迭代触发一次 side-exit，达阈值 16 后编译 Bridge 并原路接回主循环）
+def test_alt_if_else(n):
+    a = 0
+    b = 0
+    for i in range(n):
+        if i & 1:
+            a = a + i
+        else:
+            b = b + i * 2
+    return a, b
+
+
+print('alt', test_alt_if_else(200))
+
+
+# 2. if / elif / else 多分支 + break 提前退出
+def test_elif_break(n, stop_at):
+    s = 0
+    for i in range(n):
+        if i == stop_at:
+            s = s + 1000
+            break
+        elif i & 3 == 0:
+            s = s + 10
+        elif i & 3 == 1:
+            s = s + 20
+        else:
+            s = s + 1
+    return s
+
+
+print('elif_break', test_elif_break(200, 123))
+print('elif_full', test_elif_break(200, 999))

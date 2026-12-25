@@ -145,6 +145,8 @@ struct IRFunc {
     bool uses_type_epoch = false;
     bool uses_builtins_epoch = false;
     bool peeled = false;
+    bool is_bridge = false;
+    uint32_t bridge_exit_snap = 0xFFFFFFFFu;
     std::vector<IRInst> insns;
     std::vector<IRSnapshot> snaps;
     std::vector<IRVTuple> vtuples;
@@ -188,6 +190,11 @@ struct JitCtx {
     Proto *proto = nullptr;
     uint8_t *breaker = nullptr; // &vm->gc.eval_breaker
     Dict *env = nullptr;
+    int32_t exit_id = -1;
+};
+
+struct GuardExitInfo {
+    uint32_t bail_pc = 0;
 };
 
 struct JitCompiledOut {
@@ -196,15 +203,19 @@ struct JitCompiledOut {
     void *slab = nullptr;
     bool uses_type_epoch = false;
     bool uses_builtins_epoch = false;
+    std::vector<GuardExitInfo> guard_exits;
 };
 
 bool jit_ir_build_loop(VM &vm, Proto *p, Value *sample_base, uint32_t H, uint32_t B, IRFunc *out);
+bool jit_ir_build_bridge(VM &vm, Proto *p, Value *sample_base, uint32_t start_pc, uint32_t H, uint32_t B, IRFunc *out);
 void jit_ir_optimize(IRFunc &fn);
 void jit_ir_regalloc(const IRFunc &fn, RegAllocResult *out);
 bool jit_ir_emit_x64(VM &vm, const IRFunc &fn, const RegAllocResult &ra, JitPublishFn publish, void *pub_ud,
                      JitCompiledOut *out);
 bool jit_ir_compile_loop(VM &vm, Proto *p, Value *sample_base, uint32_t H, uint32_t B, JitPublishFn publish,
                          void *pub_ud, JitCompiledOut *out);
+bool jit_ir_compile_bridge(VM &vm, Proto *p, Value *sample_base, uint32_t start_pc, uint32_t H, uint32_t B,
+                           JitPublishFn publish, void *pub_ud, JitCompiledOut *out);
 
 } // namespace jit
 } // namespace pyl

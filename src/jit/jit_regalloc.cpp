@@ -48,6 +48,15 @@ void jit_ir_regalloc(const IRFunc &fn, RegAllocResult *out) {
             }
         }
     }
+    if (fn.is_bridge && fn.bridge_exit_snap < fn.snaps.size()) {
+        for (const IRSnapEntry &e : fn.snaps[fn.bridge_exit_snap].entries) {
+            mark_use(e.ref, n - 1);
+            if (e.ref < n && fn.insns[e.ref].op == IR_VTUPLE && fn.insns[e.ref].aux < fn.vtuples.size()) {
+                for (IRRef er : fn.vtuples[fn.insns[e.ref].aux].elems)
+                    mark_use(er, n - 1);
+            }
+        }
+    }
 
     // 在 IR_LOOP 之前定义且在循环内使用的 SSA 值，需在整个循环期间保持存活
     for (uint32_t i = 0; i < fn.loop_pos && i < n; i++) {

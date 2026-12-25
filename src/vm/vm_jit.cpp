@@ -63,6 +63,15 @@ struct JitSlab {
     std::atomic<uint32_t> live{0};
 };
 
+struct GuardExit {
+    uint32_t bail_pc = 0;
+    uint32_t fail_count = 0;
+    uint8_t *code = nullptr;
+    size_t code_size = 0;
+    JitSlab *slab = nullptr;
+    bool dead = false;
+};
+
 struct ProtoJit {
     uint32_t entry_pc = 0;
     uint32_t end_pc = 0;      // 区域右端（exclusive）
@@ -75,6 +84,8 @@ struct ProtoJit {
     uint32_t dep_builtins_epoch = 0;
     bool uses_type_epoch = false;
     bool uses_builtins_epoch = false;
+    GuardExit *exits = nullptr;
+    uint32_t num_exits = 0;
 };
 
 struct RelPatch {
@@ -3734,6 +3745,19 @@ struct JitCompiler {
                 pj->dep_type_epoch = vm.type_dict_epoch;
                 pj->uses_builtins_epoch = ir_out.uses_builtins_epoch;
                 pj->dep_builtins_epoch = vm.builtins_epoch;
+                if (!ir_out.guard_exits.empty()) {
+                    pj->num_exits = (uint32_t)ir_out.guard_exits.size();
+                    pj->exits = (GuardExit *)vm.alloc_fn(vm.alloc_ud, nullptr, 0,
+                                                         sizeof(GuardExit) * pj->num_exits);
+                    if (pj->exits) {
+                        for (uint32_t ei = 0; ei < pj->num_exits; ei++) {
+                            pj->exits[ei] = GuardExit{};
+                            pj->exits[ei].bail_pc = ir_out.guard_exits[ei].bail_pc;
+                        }
+                    } else {
+                        pj->num_exits = 0;
+                    }
+                }
                 if (jit_debug())
                     fprintf(stderr, "[jit] IR OK entry=%u end=%u bytes=%zu proto=%s\n", H, B + 1, ir_out.code_size,
                             p->name ? p->name->data : "?");
@@ -3909,7 +3933,31 @@ uint32_t pyl_jit_exec(VM &vm, Frame *ci, Proto *p, ProtoJit *pj) {
     }
     typedef uint32_t (*Fn)(JitCtx *);
     Fn fn = (Fn)(void *)pj->code;
-    return fn(&ctx);
+    for (int hop = 0; hop < 64; hop++) {
+        ctx.exit_id = -1;
+        uint32_t next_pc = fn(&ctx);
+        if (ctx.exit_id < 0 || (uint32_t)ctx.exit_id >= pj->num_exits || !pj->exits)
+            return next_pc;
+        GuardExit &gx = pj->exits[ctx.exit_id];
+        if (!gx.code && !gx.dead && ++gx.fail_count >= 16) {
+            jit::JitCompiledOut b_out;
+            if (jit::jit_ir_compile_bridge(vm, p, ci ? ci->base : nullptr, gx.bail_pc, pj->entry_pc,
+                                           pj->backedge_pc, jit_arena_publish_cb, nullptr, &b_out)) {
+                gx.code = b_out.code;
+                gx.code_size = b_out.code_size;
+                gx.slab = (JitSlab *)b_out.slab;
+            } else {
+                gx.dead = true;
+            }
+        }
+        if (!gx.code)
+            return next_pc;
+        Fn bfn = (Fn)(void *)gx.code;
+        uint32_t bnext = bfn(&ctx);
+        if (bnext != pj->entry_pc || vm.gc.eval_breaker || pyl_jit_backedge_due(&vm))
+            return bnext;
+    }
+    return pj->entry_pc;
 }
 
 bool pyl_jit_try_compile_with_base(VM &vm, Proto *p, uint32_t entry_pc, uint32_t backedge_pc, Value *sample_base) {
@@ -3970,6 +4018,17 @@ bool pyl_jit_try_run(VM &vm, Frame *ci, Proto *p, uint32_t entry_pc, uint32_t ba
     ProtoJit *pj = slot->jit;
     if (pj && ((pj->uses_type_epoch && pj->dep_type_epoch != vm.type_dict_epoch) ||
                (pj->uses_builtins_epoch && pj->dep_builtins_epoch != vm.builtins_epoch))) {
+        if (pj->exits) {
+            for (uint32_t ei = 0; ei < pj->num_exits; ei++) {
+                if (pj->exits[ei].slab)
+                    arena_release(pj->exits[ei].slab);
+                else if (pj->exits[ei].code)
+                    free_exec(pj->exits[ei].code, pj->exits[ei].code_size);
+            }
+            vm.alloc_fn(vm.alloc_ud, pj->exits, 0, 0);
+            pj->exits = nullptr;
+            pj->num_exits = 0;
+        }
         if (pj->slab) {
             arena_release(pj->slab);
             pj->slab = nullptr;
@@ -4037,6 +4096,17 @@ void pyl_jit_free_proto(VM &vm, Proto *p) {
         ProtoJit *pj = tbl->slots[i].jit;
         if (!pj)
             continue;
+        if (pj->exits) {
+            for (uint32_t ei = 0; ei < pj->num_exits; ei++) {
+                if (pj->exits[ei].slab)
+                    arena_release(pj->exits[ei].slab);
+                else if (pj->exits[ei].code)
+                    free_exec(pj->exits[ei].code, pj->exits[ei].code_size);
+            }
+            vm.alloc_fn(vm.alloc_ud, pj->exits, 0, 0);
+            pj->exits = nullptr;
+            pj->num_exits = 0;
+        }
         if (pj->slab) {
             arena_release(pj->slab);
             pj->slab = nullptr;

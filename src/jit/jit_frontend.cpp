@@ -501,6 +501,47 @@ struct IRBuilder {
                     mark_r(A + k, IRT_NONE, true);
                 break;
             }
+            case OP_FCMPLT:
+            case OP_FCMPLE:
+            case OP_FCMPGT:
+            case OP_FCMPGE:
+            case OP_FCMPEQ:
+            case OP_FCMPNE: {
+                if (depth != 0 || pc + 1 >= end_pc)
+                    return false;
+                Instruction h1 = cur_p->code[pc + 1];
+                if ((Op)i_op(h1) != OP_JMPF || i_a(h1) != C)
+                    return false;
+                int64_t tgt = (int64_t)pc + 2 + i_sbx(h1);
+                if (tgt <= (int64_t)pc + 1 || tgt > (int64_t)end_pc)
+                    return false;
+                mark_r(A, IRT_INT, false);
+                mark_r(Bv, IRT_INT, false);
+                pc++; // 跳过紧随其后的 JMPF
+                break;
+            }
+            case OP_JMPF:
+            case OP_JMPT: {
+                if (depth != 0)
+                    return false;
+                int64_t tgt = (int64_t)pc + 1 + i_sbx(inst);
+                if (tgt <= (int64_t)pc || tgt > (int64_t)end_pc)
+                    return false;
+                mark_r(A, IRT_INT, false);
+                break;
+            }
+            case OP_JMP: {
+                if (depth != 0)
+                    return false;
+                int64_t tgt = (int64_t)pc + 1 + i_sj(inst);
+                if (fn->is_bridge && (tgt == (int64_t)H || tgt > (int64_t)end_pc)) {
+                    return true;
+                }
+                if (tgt <= (int64_t)pc || tgt > (int64_t)end_pc)
+                    return false;
+                pc = (uint32_t)tgt - 1;
+                break;
+            }
             case OP_SELF: {
                 if (pc > start_pc && (Op)i_op(cur_p->code[pc - 1]) == OP_EXTEND)
                     return false;
@@ -1074,6 +1115,54 @@ struct IRBuilder {
                 pself[A].valid = false;
                 break;
             }
+            case OP_FCMPLT:
+            case OP_FCMPLE:
+            case OP_FCMPGT:
+            case OP_FCMPGE:
+            case OP_FCMPEQ:
+            case OP_FCMPNE: {
+                Instruction h1 = cur_p->code[pc + 1];
+                uint32_t tgt = (uint32_t)((int64_t)pc + 2 + i_sbx(h1));
+                IRCond cc = fcmp_to_cond(op);
+                uint32_t snap = make_snap(tgt);
+                if (cur_types[A] == IRT_DBL || cur_types[Bv] == IRT_DBL) {
+                    IRRef a = as_dbl(cur_regs[A], bail_pc);
+                    IRRef b = as_dbl(cur_regs[Bv], bail_pc);
+                    if (a == IR_NONE || b == IR_NONE)
+                        return false;
+                    IRRef g = fn->emit(IR_GUARD_DCMP, IRT_NONE, a, b, cc, 0, snap);
+                    fn->insns[g].flags |= 4u;
+                } else {
+                    IRRef a = as_int(cur_regs[A], bail_pc);
+                    IRRef b = as_int(cur_regs[Bv], bail_pc);
+                    if (a == IR_NONE || b == IR_NONE)
+                        return false;
+                    IRRef g = fn->emit(IR_GUARD_ICMP, IRT_NONE, a, b, cc, 0, snap);
+                    fn->insns[g].flags |= 4u;
+                }
+                pc++; // 跳过紧随其后的 JMPF
+                break;
+            }
+            case OP_JMPF:
+            case OP_JMPT: {
+                uint32_t tgt = (uint32_t)((int64_t)pc + 1 + i_sbx(inst));
+                uint32_t snap = make_snap(tgt);
+                IRRef cond = cur_regs[A];
+                if (cond == IR_NONE)
+                    return false;
+                IRRef g = fn->emit(op == OP_JMPF ? IR_GUARD_TRUE : IR_GUARD_FALSE, IRT_NONE, cond, IR_NONE, 0, 0, snap);
+                fn->insns[g].flags |= 4u;
+                break;
+            }
+            case OP_JMP: {
+                int64_t tgt = (int64_t)pc + 1 + i_sj(inst);
+                if (fn->is_bridge && (tgt == (int64_t)H || tgt > (int64_t)end_pc)) {
+                    fn->exit_pc = (uint32_t)tgt;
+                    return true;
+                }
+                pc = (uint32_t)tgt - 1;
+                break;
+            }
             default:
                 return false;
             }
@@ -1288,6 +1377,54 @@ struct IRBuilder {
         }
         return true;
     }
+
+    bool build_bridge(uint32_t start_pc) {
+        if (!p || start_pc >= B || B >= p->ncode)
+            return false;
+        fn->proto = p;
+        fn->entry_pc = H;
+        fn->backedge_pc = B;
+        fn->exit_pc = H;
+        fn->is_bridge = true;
+        fn->loop_pos = 0;
+
+        for (int r = 0; r < 256; r++) {
+            reg_type[r] = IRT_NONE;
+            reg_live[r] = false;
+            reg_written[r] = false;
+            reg_val[r] = IR_NONE;
+            phi_refs[r] = IR_NONE;
+        }
+        if (!scan_straight(p, start_pc, B, reg_type, reg_live, reg_written, 0))
+            return false;
+        for (int r = 0; r < 256; r++) {
+            if (!reg_live[r])
+                continue;
+            if (sample_base && (uint32_t)r < p->maxstack) {
+                Value sv = sample_base[r];
+                if (v_is_double(sv) && reg_type[r] != IRT_VAL)
+                    reg_type[r] = IRT_DBL;
+                else if (v_is_ptr(sv) || !v_is_int(sv))
+                    reg_type[r] = IRT_VAL;
+            }
+            if (reg_type[r] == IRT_NONE)
+                reg_type[r] = IRT_INT;
+        }
+        for (int r = 0; r < 256; r++) {
+            if (!reg_live[r])
+                continue;
+            IROp sop = (reg_type[r] == IRT_DBL) ? IR_SLOAD_DBL : (reg_type[r] == IRT_VAL ? IR_SLOAD_VAL : IR_SLOAD_INT);
+            uint32_t snap = (uint32_t)fn->snaps.size();
+            IRSnapshot s;
+            s.pc = start_pc;
+            fn->snaps.push_back(std::move(s));
+            reg_val[r] = fn->emit(sop, reg_type[r], IR_NONE, IR_NONE, (uint32_t)r, 0, snap);
+        }
+        if (!emit_body(p, start_pc, B, reg_val, reg_type, 0, 0xFFFFFFFFu))
+            return false;
+        fn->bridge_exit_snap = make_snap(fn->exit_pc);
+        return true;
+    }
 };
 
 } // namespace
@@ -1298,6 +1435,14 @@ bool jit_ir_build_loop(VM &vm, Proto *p, Value *sample_base, uint32_t H, uint32_
     *out = IRFunc{};
     IRBuilder b{vm, p, sample_base, H, B, 0, out};
     return b.build();
+}
+
+bool jit_ir_build_bridge(VM &vm, Proto *p, Value *sample_base, uint32_t start_pc, uint32_t H, uint32_t B, IRFunc *out) {
+    if (!out)
+        return false;
+    *out = IRFunc{};
+    IRBuilder b{vm, p, sample_base, H, B, 0, out};
+    return b.build_bridge(start_pc);
 }
 
 } // namespace jit

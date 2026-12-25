@@ -422,10 +422,12 @@ struct X64Emitter {
     struct BailStub {
         int label = -1;
         uint32_t snap_id = 0xFFFFFFFFu;
+        int32_t exit_id = -1;
     };
     std::vector<BailStub> stubs;
+    std::vector<GuardExitInfo> guard_exits;
 
-    int32_t spill_base() const { return fn.vtuples.empty() ? 120 : 184; }
+    int32_t spill_base() const { return fn.vtuples.empty() ? 136 : 200; }
     int32_t spill_disp(const RegLoc &l) const { return spill_base() + l.spill_off * 8; }
 
     void load_gpr(int dst, IRRef ref) {
@@ -469,13 +471,18 @@ struct X64Emitter {
         a.bind_label(l_ok);
     }
 
-    int add_bail(uint32_t snap_id) {
+    int add_bail(uint32_t snap_id, bool bridgeable = false) {
         int lbl = a.new_label();
-        stubs.push_back({lbl, snap_id});
+        int32_t eid = -1;
+        if (bridgeable && !fn.is_bridge && guard_exits.size() < 16 && snap_id < fn.snaps.size()) {
+            eid = (int32_t)guard_exits.size();
+            guard_exits.push_back({fn.snaps[snap_id].pc});
+        }
+        stubs.push_back({lbl, snap_id, eid});
         return lbl;
     }
 
-    void bail_if(int cc, uint32_t snap_id) { a.jcc_label(cc, add_bail(snap_id)); }
+    void bail_if(int cc, uint32_t snap_id, bool bridgeable = false) { a.jcc_label(cc, add_bail(snap_id, bridgeable)); }
 
     void save_caller_regs() {
         a.store64(RSP, 64, R11);
@@ -637,6 +644,7 @@ struct X64Emitter {
         a.sub_rsp(frame_bytes);
 
         a.mov_rr(RDX, ARG0_REG);
+        a.store64(RSP, 120, RDX); // JitCtx*
         a.load64(RAX, RDX, (int32_t)offsetof(JitCtx, vm));
         a.store64(RSP, 32, RAX);
         a.load64(RAX, RDX, (int32_t)offsetof(JitCtx, breaker));
@@ -948,14 +956,14 @@ struct X64Emitter {
                          : (ins.aux == IC_LE) ? CC_LE
                          : (ins.aux == IC_GT) ? CC_G
                                               : CC_GE;
-                bail_if(cc ^ 1, ins.snap_id);
+                bail_if(cc ^ 1, ins.snap_id, (ins.flags & 4u) != 0);
                 break;
             }
             case IR_GUARD_DCMP: {
                 load_xmm(XMM0, ins.op1);
                 load_xmm(XMM1, ins.op2);
                 a.ucomisd(XMM0, XMM1);
-                int bail = add_bail(ins.snap_id);
+                int bail = add_bail(ins.snap_id, (ins.flags & 4u) != 0);
                 if (ins.aux == IC_NE) {
                     int l_ok = a.new_label();
                     a.jcc_label(CC_P, l_ok);
@@ -969,6 +977,67 @@ struct X64Emitter {
                               : (ins.aux == IC_GT) ? CC_A
                                                    : CC_AE;
                     a.jcc_label(ucc ^ 1, bail);
+                }
+                break;
+            }
+            case IR_GUARD_TRUE:
+            case IR_GUARD_FALSE: {
+                bool want_true = (ins.op == IR_GUARD_TRUE);
+                bool br = (ins.flags & 4u) != 0;
+                IRType ct = fn.insns[ins.op1].type;
+                if (ct == IRT_INT) {
+                    load_gpr(RAX, ins.op1);
+                    a.test_rr(RAX, RAX);
+                    bail_if(want_true ? CC_E : CC_NE, ins.snap_id, br);
+                } else if (ct == IRT_DBL) {
+                    load_xmm(XMM0, ins.op1);
+                    a.xorpd(XMM1, XMM1);
+                    a.ucomisd(XMM0, XMM1);
+                    int bail = add_bail(ins.snap_id, br);
+                    if (want_true) {
+                        int l_ok = a.new_label();
+                        a.jcc_label(CC_P, l_ok);
+                        a.jcc_label(CC_E, bail);
+                        a.bind_label(l_ok);
+                    } else {
+                        a.jcc_label(CC_P, bail);
+                        a.jcc_label(CC_NE, bail);
+                    }
+                } else {
+                    load_gpr(RAX, ins.op1);
+                    a.mov_rr(R10, RAX);
+                    a.shr_ri8(R10, 48);
+                    a.cmp_ri32(R10, 0x7FFD);
+                    int l_not_int = a.new_label(), l_done = a.new_label();
+                    a.jcc_label(CC_NE, l_not_int);
+                    a.shl_ri8(RAX, 16);
+                    a.sar_ri8(RAX, 16);
+                    a.test_rr(RAX, RAX);
+                    bail_if(want_true ? CC_E : CC_NE, ins.snap_id, br);
+                    a.jmp_label(l_done);
+                    a.bind_label(l_not_int);
+                    a.mov_ri64(R10, TAG_SINGLE | 1);
+                    a.alu_rr(0x39, RAX, R10);
+                    int l_chk_f = a.new_label();
+                    a.jcc_label(CC_NE, l_chk_f);
+                    if (!want_true)
+                        a.jmp_label(add_bail(ins.snap_id, br));
+                    a.jmp_label(l_done);
+                    a.bind_label(l_chk_f);
+                    a.mov_ri64(R10, TAG_SINGLE | 2);
+                    a.alu_rr(0x39, RAX, R10);
+                    int l_chk_n = a.new_label();
+                    a.jcc_label(CC_NE, l_chk_n);
+                    if (want_true)
+                        a.jmp_label(add_bail(ins.snap_id, br));
+                    a.jmp_label(l_done);
+                    a.bind_label(l_chk_n);
+                    a.mov_ri64(R10, TAG_SINGLE);
+                    a.alu_rr(0x39, RAX, R10);
+                    bail_if(CC_NE, ins.snap_id, br);
+                    if (want_true)
+                        a.jmp_label(add_bail(ins.snap_id, br));
+                    a.bind_label(l_done);
                 }
                 break;
             }
@@ -1214,71 +1283,88 @@ struct X64Emitter {
             }
         }
 
-        // 回边 PHI 并行移动 + 跳回循环头
-        emit_phi_moves(true);
-        a.jmp_label(loop_label);
+        auto emit_flush_snap = [&](uint32_t snap_id) {
+            if (snap_id >= fn.snaps.size())
+                return;
+            const IRSnapshot &snap = fn.snaps[snap_id];
+            for (const IRSnapEntry &e : snap.entries) {
+                IRType t = fn.insns[e.ref].type;
+                if (t == IRT_INT) {
+                    load_gpr(RAX, e.ref);
+                    a.mov_ri64(R10, 0x0000FFFFFFFFFFFFull);
+                    a.alu_rr(0x21, RAX, R10);
+                    a.mov_ri64(R10, TAG_INT48);
+                    a.alu_rr(0x09, RAX, R10);
+                    a.store64(RSI, (int32_t)e.bc_reg * 8, RAX);
+                } else if (t == IRT_DBL) {
+                    load_xmm(XMM0, e.ref);
+                    canon_xmm(XMM0);
+                    a.movsd_store(RSI, (int32_t)e.bc_reg * 8, XMM0);
+                } else if (t == IRT_VAL) {
+                    load_gpr(RAX, e.ref);
+                    a.store64(RSI, (int32_t)e.bc_reg * 8, RAX);
+                } else if (t == IRT_VTUPLE && fn.insns[e.ref].aux < fn.vtuples.size()) {
+                    const IRVTuple &vt = fn.vtuples[fn.insns[e.ref].aux];
+                    for (size_t k = 0; k < vt.elems.size(); k++) {
+                        IRRef er = vt.elems[k];
+                        IRType et = fn.insns[er].type;
+                        if (et == IRT_INT) {
+                            load_gpr(RAX, er);
+                            a.mov_ri64(R10, 0x0000FFFFFFFFFFFFull);
+                            a.alu_rr(0x21, RAX, R10);
+                            a.mov_ri64(R10, TAG_INT48);
+                            a.alu_rr(0x09, RAX, R10);
+                        } else if (et == IRT_DBL) {
+                            load_xmm(XMM0, er);
+                            canon_xmm(XMM0);
+                            a.movq_r64_xmm(RAX, XMM0);
+                        } else {
+                            load_gpr(RAX, er);
+                        }
+                        a.store64(RSP, 136 + (int32_t)k * 8, RAX);
+                    }
+                    save_caller_regs();
+#ifdef _WIN32
+                    a.load64(RCX, RSP, 32);
+                    a.lea_ri(RDX, RSP, 136);
+                    a.mov_ri32(R8, (uint32_t)vt.elems.size());
+#else
+                    a.load64(RDI, RSP, 32);
+                    a.lea_ri(RSI, RSP, 136);
+                    a.mov_ri32(RDX, (uint32_t)vt.elems.size());
+#endif
+                    a.mov_ri64(RAX, (uint64_t)(uintptr_t)&pyl_jit_materialize_tuple);
+                    a.call_rax();
+                    restore_caller_regs();
+                    a.store64(RSI, (int32_t)e.bc_reg * 8, RAX);
+                }
+            }
+        };
+
+        if (fn.is_bridge) {
+            emit_flush_snap(fn.bridge_exit_snap);
+            a.load64(RCX, RSP, 120);
+            a.mov_ri32(RAX, (uint32_t)-1);
+            a.store32(RCX, (int32_t)offsetof(JitCtx, exit_id), RAX);
+            a.mov_ri32(RAX, fn.exit_pc);
+            a.jmp_label(epilogue);
+        } else {
+            // 回边 PHI 并行移动 + 跳回循环头
+            emit_phi_moves(true);
+            a.jmp_label(loop_label);
+        }
 
         // 冷路径 BailStub 写回快照
         for (const BailStub &st : stubs) {
             a.bind_label(st.label);
-            if (st.snap_id < fn.snaps.size()) {
-                const IRSnapshot &snap = fn.snaps[st.snap_id];
-                for (const IRSnapEntry &e : snap.entries) {
-                    IRType t = fn.insns[e.ref].type;
-                    if (t == IRT_INT) {
-                        load_gpr(RAX, e.ref);
-                        a.mov_ri64(R10, 0x0000FFFFFFFFFFFFull);
-                        a.alu_rr(0x21, RAX, R10);
-                        a.mov_ri64(R10, TAG_INT48);
-                        a.alu_rr(0x09, RAX, R10);
-                        a.store64(RSI, (int32_t)e.bc_reg * 8, RAX);
-                    } else if (t == IRT_DBL) {
-                        load_xmm(XMM0, e.ref);
-                        canon_xmm(XMM0);
-                        a.movsd_store(RSI, (int32_t)e.bc_reg * 8, XMM0);
-                    } else if (t == IRT_VAL) {
-                        load_gpr(RAX, e.ref);
-                        a.store64(RSI, (int32_t)e.bc_reg * 8, RAX);
-                    } else if (t == IRT_VTUPLE && fn.insns[e.ref].aux < fn.vtuples.size()) {
-                        const IRVTuple &vt = fn.vtuples[fn.insns[e.ref].aux];
-                        for (size_t k = 0; k < vt.elems.size(); k++) {
-                            IRRef er = vt.elems[k];
-                            IRType et = fn.insns[er].type;
-                            if (et == IRT_INT) {
-                                load_gpr(RAX, er);
-                                a.mov_ri64(R10, 0x0000FFFFFFFFFFFFull);
-                                a.alu_rr(0x21, RAX, R10);
-                                a.mov_ri64(R10, TAG_INT48);
-                                a.alu_rr(0x09, RAX, R10);
-                            } else if (et == IRT_DBL) {
-                                load_xmm(XMM0, er);
-                                canon_xmm(XMM0);
-                                a.movq_r64_xmm(RAX, XMM0);
-                            } else {
-                                load_gpr(RAX, er);
-                            }
-                            a.store64(RSP, 120 + (int32_t)k * 8, RAX);
-                        }
-                        save_caller_regs();
-#ifdef _WIN32
-                        a.load64(RCX, RSP, 32);
-                        a.lea_ri(RDX, RSP, 120);
-                        a.mov_ri32(R8, (uint32_t)vt.elems.size());
-#else
-                        a.load64(RDI, RSP, 32);
-                        a.lea_ri(RSI, RSP, 120);
-                        a.mov_ri32(RDX, (uint32_t)vt.elems.size());
-#endif
-                        a.mov_ri64(RAX, (uint64_t)(uintptr_t)&pyl_jit_materialize_tuple);
-                        a.call_rax();
-                        restore_caller_regs();
-                        a.store64(RSI, (int32_t)e.bc_reg * 8, RAX);
-                    }
-                }
-                a.mov_ri32(RAX, snap.pc);
-            } else {
+            emit_flush_snap(st.snap_id);
+            a.load64(RCX, RSP, 120);
+            a.mov_ri32(RAX, (uint32_t)st.exit_id);
+            a.store32(RCX, (int32_t)offsetof(JitCtx, exit_id), RAX);
+            if (st.snap_id < fn.snaps.size())
+                a.mov_ri32(RAX, fn.snaps[st.snap_id].pc);
+            else
                 a.mov_ri32(RAX, fn.entry_pc);
-            }
             a.jmp_label(epilogue);
         }
 
@@ -1304,7 +1390,7 @@ bool jit_ir_emit_x64(VM &vm, const IRFunc &fn, const RegAllocResult &ra, JitPubl
     (void)vm;
     if (!publish || !out)
         return false;
-    X64Emitter em{{}, fn, ra, -1, {}};
+    X64Emitter em{{}, fn, ra, -1, {}, {}};
     if (!em.emit())
         return false;
     void *slab = nullptr;
@@ -1316,6 +1402,7 @@ bool jit_ir_emit_x64(VM &vm, const IRFunc &fn, const RegAllocResult &ra, JitPubl
     out->slab = slab;
     out->uses_type_epoch = fn.uses_type_epoch;
     out->uses_builtins_epoch = fn.uses_builtins_epoch;
+    out->guard_exits = std::move(em.guard_exits);
     return true;
 }
 
@@ -1333,6 +1420,16 @@ bool jit_ir_compile_loop(VM &vm, Proto *p, Value *sample_base, uint32_t H, uint3
     if (!jit_ir_build_loop(vm, p, sample_base, H, B, &fn))
         return false;
     jit_ir_optimize(fn);
+    RegAllocResult ra;
+    jit_ir_regalloc(fn, &ra);
+    return jit_ir_emit_x64(vm, fn, ra, publish, pub_ud, out);
+}
+
+bool jit_ir_compile_bridge(VM &vm, Proto *p, Value *sample_base, uint32_t start_pc, uint32_t H, uint32_t B,
+                           JitPublishFn publish, void *pub_ud, JitCompiledOut *out) {
+    IRFunc fn;
+    if (!jit_ir_build_bridge(vm, p, sample_base, start_pc, H, B, &fn))
+        return false;
     RegAllocResult ra;
     jit_ir_regalloc(fn, &ra);
     return jit_ir_emit_x64(vm, fn, ra, publish, pub_ud, out);
