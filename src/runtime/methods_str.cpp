@@ -569,8 +569,18 @@ static Value m_str_join(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw) 
   MNEED(1, "join");
   if (nargs != 2) pyl_error(vm, EXC_TYPE, "join() takes exactly one argument (%d given)", nargs - 1);
   str_no_kw(vm, kw, "join");
-  Root<Str> ps(vm, methods_as_str(vm, MSELF, "join"));
   Value seq = MARG(1);
+  if (v_is_ptr(seq) && (v_ptr(seq)->tt == T_LIST || v_ptr(seq)->tt == T_TUPLE)) {
+    uint32_t cnt = v_ptr(seq)->tt == T_LIST ? ((List*)v_ptr(seq))->size : ((Tuple*)v_ptr(seq))->len;
+    if (cnt == 0)
+      return v_ptrv(pyl_str_new(vm, "", 0, false));
+    if (cnt == 1) {
+      Value only = v_ptr(seq)->tt == T_LIST ? ((List*)v_ptr(seq))->items[0] : ((Tuple*)v_ptr(seq))->items[0];
+      if (v_is_ptr(only) && v_ptr(only)->tt == T_STR)
+        return only; // CPython：单元素精确 str 原样返回
+    }
+  }
+  Root<Str> ps(vm, methods_as_str(vm, MSELF, "join"));
   Root<List> parts(vm, pyl_new_list(vm));
   uint64_t total = 0;
   bool all_ascii = (ps->h.marked & GC_ASCII) != 0;
@@ -930,6 +940,10 @@ static Value m_str_startswith(VM& vm, uint32_t args_base, int nargs, Handle<Dict
   str_no_kw(vm, kw, "startswith");
   Str* s = methods_as_str(vm, MSELF, "startswith");
   Value a = MARG(1);
+  if (nargs == 2 && v_is_ptr(a) && v_ptr(a)->tt == T_STR) {
+    Str* p = (Str*)v_ptr(a);
+    return (p->len <= s->len && memcmp(s->data, p->data, p->len) == 0) ? VAL_TRUE : VAL_FALSE;
+  }
   int64_t st, en; uint32_t bs, be;
   find_window(s, vm, args_base, nargs, "startswith", true, &st, &en, &bs, &be);
   if (v_is_ptr(a) && v_ptr(a)->tt == T_TUPLE) {
@@ -948,6 +962,10 @@ static Value m_str_endswith(VM& vm, uint32_t args_base, int nargs, Handle<Dict> 
   str_no_kw(vm, kw, "endswith");
   Str* s = methods_as_str(vm, MSELF, "endswith");
   Value a = MARG(1);
+  if (nargs == 2 && v_is_ptr(a) && v_ptr(a)->tt == T_STR) {
+    Str* p = (Str*)v_ptr(a);
+    return (p->len <= s->len && memcmp(s->data + s->len - p->len, p->data, p->len) == 0) ? VAL_TRUE : VAL_FALSE;
+  }
   int64_t st, en; uint32_t bs, be;
   find_window(s, vm, args_base, nargs, "endswith", true, &st, &en, &bs, &be);
   if (v_is_ptr(a) && v_ptr(a)->tt == T_TUPLE) {

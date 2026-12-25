@@ -1,0 +1,87 @@
+# 954_str_small_fastpaths — str.join 单元素/空、startswith/endswith 无参快路、encode/decode UTF-8 直通回归
+
+# ---- str.join ----
+assert ','.join([]) == ''
+assert ''.join([]) == ''
+assert ','.join(['a']) == 'a'
+assert '-'.join(('only',)) == 'only'
+assert ','.join(['a', 'b']) == 'a,b'
+assert ','.join(('a', 'b', 'c')) == 'a,b,c'
+assert ''.join(['ab', 'cd']) == 'abcd'
+assert '中'.join(['a', 'b']) == 'a中b'
+# 单元素非 str 仍报 TypeError
+try:
+    ','.join([1])
+    raise AssertionError('expected TypeError')
+except TypeError:
+    pass
+# 迭代器源（非 list/tuple）走通用路径
+assert ','.join(x for x in ('x', 'y')) == 'x,y'
+# 大量元素
+big = [str(i) for i in range(1000)]
+assert ','.join(big).startswith('0,1,2,') and len(big) == 1000
+assert len(','.join(big)) == sum(len(str(i)) for i in range(1000)) + 999
+
+# ---- startswith / endswith ----
+s = 'hello world'
+assert s.startswith('hello') and s.startswith('') and not s.startswith('world')
+assert s.startswith('world', 6) and not s.startswith('world', 5)
+assert s.endswith('world') and s.endswith('') and not s.endswith('hello')
+assert s.endswith('hello', 0, 5)
+assert s.startswith(('x', 'he')) and s.endswith(('x', 'ld'))
+assert not s.startswith(('x', 'y')) and not s.endswith(('x', 'y'))
+assert '中文abc'.startswith('中文') and '中文abc'.endswith('abc')
+assert 'abc中文'.endswith('中文') and not 'abc中'.endswith('中文')
+# start/end 越界/反向
+assert s.startswith('hello', 0, 5) and s.endswith('world', 6)
+assert not s.startswith('hello', 5, 2)
+try:
+    s.startswith(1)
+    raise AssertionError('expected TypeError')
+except TypeError:
+    pass
+try:
+    s.endswith(1)
+    raise AssertionError('expected TypeError')
+except TypeError:
+    pass
+
+# ---- str.encode / bytes.decode 默认与 'utf-8' 快通 ----
+for text in ('', 'abc', 'hello world', '中文测试', '混合 abc 中文', 'é\u0301'):
+    b = text.encode()
+    assert b == text.encode('utf-8') and b == text.encode('UTF-8')
+    assert b.decode() == text and b.decode('utf-8') == text and b.decode('UTF-8') == text
+assert 'abc'.encode() == b'abc'
+assert isinstance('abc'.encode(), bytes)
+assert b'abc'.decode() == 'abc'
+assert isinstance(b'abc'.decode(), str)
+assert len(('x' * 5000).encode()) == 5000
+assert ('中' * 5000).encode().decode() == '中' * 5000
+# 编码错误
+try:
+    '中'.encode('ascii')
+    raise AssertionError('expected UnicodeEncodeError')
+except UnicodeEncodeError:
+    pass
+try:
+    b'\xff'.decode()
+    raise AssertionError('expected UnicodeDecodeError')
+except UnicodeDecodeError:
+    pass
+try:
+    b'\xff'.decode('utf-8')
+    raise AssertionError('expected UnicodeDecodeError')
+except UnicodeDecodeError:
+    pass
+assert b'\xff'.decode('utf-8', 'replace') == '\ufffd'
+assert b'\xff'.decode('utf-8', 'ignore') == ''
+# 非 utf8 编码仍走 codec
+assert 'abc'.encode('utf-16').decode('utf-16') == 'abc'
+assert '中文'.encode('utf-16').decode('utf-16') == '中文'
+try:
+    'abc'.encode('utf-8', 'bad-errors')
+    raise AssertionError('expected ValueError')
+except ValueError:
+    pass
+
+print('str-small-fastpaths-ok')

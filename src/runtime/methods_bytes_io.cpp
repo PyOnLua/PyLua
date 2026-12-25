@@ -906,6 +906,12 @@ void codec_args(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw, Str *sel
     *errs = perrs.get();
 }
 Value m_str_encode(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
+    if ((!kw || !kw->elive) && (nargs == 1 || (nargs == 2 && v_is_ptr(MARG(1)) && v_ptr(MARG(1))->tt == T_STR &&
+                                                 pyl_enc_is_utf8((Str *)v_ptr(MARG(1)))))) {
+        // s.encode() / s.encode('utf-8')：str 内部即 UTF-8，零拷贝直出（encode 错误策略不影响合法 str）
+        Str *s = methods_as_str(vm, MSELF, "encode");
+        return v_ptrv(pyl_new_bytes(vm, s->data, s->len));
+    }
     Value encv, errsv;
     codec_args(vm, args_base, nargs, kw, pyl_str_c(vm, "encode"), &encv, &errsv);
     Root<Value> penc(vm, encv), perrs(vm, errsv);
@@ -914,6 +920,22 @@ Value m_str_encode(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
         pyl_codec_encode(vm, methods_as_str(vm, self, "encode"), (Str *)v_ptr(penc.get()), (Str *)v_ptr(perrs.get())));
 }
 static Value m_bl_decode(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
+    const bool utf8_arg = nargs == 2 && v_is_ptr(MARG(1)) && v_ptr(MARG(1))->tt == T_STR &&
+                          pyl_enc_is_utf8((Str *)v_ptr(MARG(1)));
+    if ((nargs == 1 || utf8_arg) && (!kw || !kw->elive)) {
+        Value self = MSELF;
+        const uint8_t *p = v_bl_data(self);
+        uint32_t n = v_bl_len(self);
+        if (str_bytes_are_ascii((const char *)p, n))
+            return v_ptrv(pyl_str_new_ascii(vm, (const char *)p, n));
+        if (::pyl::simd::validate_utf8((const char *)p, n)) {
+            Str *s = pyl_str_alloc(vm, n, true);
+            if (n)
+                memcpy(s->data, p, n);
+            return v_ptrv(pyl_str_finalize(vm, s, n, false, 0));
+        }
+        return v_ptrv(pyl_codec_decode(vm, p, n, pyl_str_c(vm, "utf-8"), pyl_str_c(vm, "strict")));
+    }
     Value encv, errsv;
     codec_args(vm, args_base, nargs, kw, pyl_str_c(vm, "decode"), &encv, &errsv);
     Root<Value> penc(vm, encv), perrs(vm, errsv);
