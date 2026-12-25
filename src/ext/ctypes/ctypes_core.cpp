@@ -1532,11 +1532,11 @@ typedef struct CtClo {
     const pyl_ApiV1 *api; // 蹦床期的 api 表（进程级 const——零宿主符号耦合的替代）
     pyl_vm *vm;
     CtState *st; // 所属 VM 的 _ctypes 状态（GC free 时归还闭包根空闲槽）
-    int32_t root_slot;
-    int32_t active;   // 回调执行中：盒被 GC 回收时延迟释放 C 资源（回调仍在用 c/clo）
-    int32_t dead;     // 盒已回收
-    int32_t deferred; // 已挂进 CtState.dead_clos（ffi_call 窗内延迟）
-    struct CtClo *next_dead;
+    int32_t root_slot = -1;
+    int32_t active = 0;   // 回调执行中：盒被 GC 回收时延迟释放 C 资源（回调仍在用 c/clo）
+    int32_t dead = 0;     // 盒已回收
+    int32_t deferred = 0; // 已挂进 CtState.dead_clos（ffi_call 窗内延迟）
+    struct CtClo *next_dead = nullptr;
 #ifdef _WIN32
     uint32_t owner_tid;
 #else

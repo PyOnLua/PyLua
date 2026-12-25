@@ -53,6 +53,8 @@ typedef struct x509_verify_param_st X509_VERIFY_PARAM;
 #define SSL_VERIFY_NONE 0
 #define SSL_VERIFY_PEER 1
 
+#define SSL_CTRL_MODE 33
+#define SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER 0x2
 #define SSL_CTRL_SET_TLSEXT_HOSTNAME 55
 #define TLSEXT_NAMETYPE_host_name 0
 #define SSL_CTRL_SET_MIN_PROTO_VERSION 123
@@ -1141,6 +1143,8 @@ static pyl_value f_ctx_new(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int na
         api->raise(vm, "_ssl: out of memory");
         return PYL_UNDEF;
     }
+    if (g.SSL_CTX_ctrl)
+        g.SSL_CTX_ctrl(ctx.get(), SSL_CTRL_MODE, SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER, NULL);
     co->ctx = std::move(ctx);
     pyl_value box;
     return pylua::new_object_protected(api, vm, &CTX_HOOKS, co, &box) ? PYL_UNDEF : box;
