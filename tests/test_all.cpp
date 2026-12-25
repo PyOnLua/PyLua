@@ -9668,6 +9668,45 @@ static void test_jit_phase3a_list_strategy() {
   CHECK(fn.stats.elided_unbox >= 1);
 }
 
+static void test_jit_phase3b_alloc_fastpath() {
+  using namespace pyl::jit;
+  IRFunc fn;
+  fn.entry_pc = 10;
+  fn.backedge_pc = 22;
+  fn.exit_pc = 23;
+  IRRef s_i = fn.emit(IR_SLOAD_INT, IRT_INT, IR_NONE, IR_NONE, 1, 0, 0);
+  IRRef s_n = fn.emit(IR_SLOAD_INT, IRT_INT, IR_NONE, IR_NONE, 2, 0, 0);
+  IRRef s_list = fn.emit(IR_SLOAD_VAL, IRT_VAL, IR_NONE, IR_NONE, 3, 0, 0);
+  fn.loop_pos = (uint32_t)fn.insns.size();
+  fn.emit(IR_LOOP, IRT_NONE);
+  IRRef pi = fn.emit(IR_PHI, IRT_INT, s_i, s_i, 1);
+  IRRef ptr = fn.emit(IR_GUARD_PTR_TT, IRT_PTR, s_list, IR_NONE, T_LIST, 0, 0);
+  IRRef len = fn.emit(IR_LIST_LEN, IRT_INT, ptr);
+  IRRef items = fn.emit(IR_LIST_ITEMS, IRT_PTR, ptr);
+  IRRef nidx = fn.emit(IR_GUARD_RANGE, IRT_INT, pi, len, 0, 0, 0);
+  IRVTuple vt;
+  IRRef one = fn.emit(IR_KINT, IRT_INT, IR_NONE, IR_NONE, 0, 1);
+  IRRef ip1 = fn.emit(IR_IADD, IRT_INT, pi, one);
+  vt.elems = {pi, ip1};
+  uint32_t vt_id = (uint32_t)fn.vtuples.size();
+  fn.vtuples.push_back(vt);
+  IRRef tup = fn.emit(IR_ALLOC_TUPLE, IRT_VAL, IR_NONE, IR_NONE, vt_id);
+  fn.emit(IR_ARRAY_STORE, IRT_NONE, items, nidx, tup, (uint64_t)ptr);
+  fn.emit(IR_GUARD_ICMP, IRT_NONE, ip1, s_n, IC_LT, 0, 0);
+  fn.insns[pi].op2 = ip1;
+  jit_ir_optimize(fn);
+  RegAllocResult ra;
+  jit_ir_regalloc(fn, &ra);
+  bool found_alloc = false;
+  for (size_t idx = 0; idx < fn.insns.size(); idx++) {
+    if (fn.insns[idx].op == IR_ALLOC_TUPLE) {
+      found_alloc = true;
+      CHECK(ra.locs[idx].reg >= 0 || ra.locs[idx].is_spill);
+    }
+  }
+  CHECK(found_alloc);
+}
+
 int main(int argc, char** argv) {
   setvbuf(stdout, nullptr, _IONBF, 0);
   setvbuf(stderr, nullptr, _IONBF, 0);  // 2026-11-25：重定向到文件时 fprintf(stderr) 有缓冲，崩溃前的用例名会丢
@@ -9861,6 +9900,7 @@ int main(int argc, char** argv) {
     {"jit_ir_opt_passes", test_jit_ir_opt_passes},
     {"jit_ir_virtual_tuple", test_jit_ir_virtual_tuple},
     {"jit_phase3a_list_strategy", test_jit_phase3a_list_strategy},
+    {"jit_phase3b_alloc_fastpath", test_jit_phase3b_alloc_fastpath},
   };
   int ran_tests = 0;
   for (const Entry& e : T) {

@@ -10,6 +10,7 @@ namespace pyl {
 extern "C" int pyl_jit_backedge_due(VM *vm);
 extern "C" void pyl_jit_write_barrier_chunk(VM *vm, GCObject *holder, uint32_t chunk, Value v);
 extern "C" Value pyl_jit_materialize_tuple(VM *vm, const Value *elems, uint32_t len);
+extern "C" Value pyl_jit_alloc_tuple_fast(VM *vm, const Value *elems, uint32_t len);
 } // namespace pyl
 
 namespace pyl {
@@ -766,6 +767,44 @@ struct X64Emitter {
                 a.movq_r64_xmm(RAX, XMM0);
                 store_gpr(i, RAX);
                 break;
+            case IR_ALLOC_TUPLE: {
+                if (ins.aux < fn.vtuples.size()) {
+                    const IRVTuple &vt = fn.vtuples[ins.aux];
+                    for (size_t k = 0; k < vt.elems.size(); k++) {
+                        IRRef er = vt.elems[k];
+                        IRType et = fn.insns[er].type;
+                        if (et == IRT_INT) {
+                            load_gpr(RAX, er);
+                            a.mov_ri64(R10, 0x0000FFFFFFFFFFFFull);
+                            a.alu_rr(0x21, RAX, R10);
+                            a.mov_ri64(R10, TAG_INT48);
+                            a.alu_rr(0x09, RAX, R10);
+                        } else if (et == IRT_DBL) {
+                            load_xmm(XMM0, er);
+                            canon_xmm(XMM0);
+                            a.movq_r64_xmm(RAX, XMM0);
+                        } else {
+                            load_gpr(RAX, er);
+                        }
+                        a.store64(RSP, 136 + (int32_t)k * 8, RAX);
+                    }
+                    save_caller_regs();
+#ifdef _WIN32
+                    a.load64(RCX, RSP, 32);
+                    a.lea_ri(RDX, RSP, 136);
+                    a.mov_ri32(R8, (uint32_t)vt.elems.size());
+#else
+                    a.load64(RDI, RSP, 32);
+                    a.lea_ri(RSI, RSP, 136);
+                    a.mov_ri32(RDX, (uint32_t)vt.elems.size());
+#endif
+                    a.mov_ri64(RAX, (uint64_t)(uintptr_t)&pyl_jit_alloc_tuple_fast);
+                    a.call_rax();
+                    restore_caller_regs();
+                    store_gpr(i, RAX);
+                }
+                break;
+            }
             case IR_I2D:
                 load_gpr(RAX, ins.op1);
                 a.cvtsi2sd(XMM0, RAX);

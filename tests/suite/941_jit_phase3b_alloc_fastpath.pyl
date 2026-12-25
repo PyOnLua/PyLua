@@ -1,0 +1,24 @@
+# Phase 3B: JIT fast-path allocation for escaping tuples (into list & instance) + GC
+class Box:
+    def __init__(self):
+        self.pair = (0, 0)
+
+def fill_pairs(out, n):
+    i = 0
+    while i < n:
+        out[i] = (i, i + 1)
+        i += 1
+
+def update_box(b, n):
+    i = 0
+    while i < n:
+        b.pair = (i, i * 2)
+        i += 1
+    return b.pair
+
+xs = [None] * 2000
+fill_pairs(xs, 2000)
+print(xs[0], xs[1234], xs[1999])
+
+b = Box()
+print(update_box(b, 5000))

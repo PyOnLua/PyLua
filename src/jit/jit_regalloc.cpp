@@ -33,6 +33,9 @@ void jit_ir_regalloc(const IRFunc &fn, RegAllocResult *out) {
             mark_use((IRRef)ins.imm64, i);
         } else if (ins.op == IR_SLOT_STORE) {
             mark_use((IRRef)ins.imm64, i);
+        } else if (ins.op == IR_ALLOC_TUPLE && ins.aux < fn.vtuples.size()) {
+            for (IRRef er : fn.vtuples[ins.aux].elems)
+                mark_use(er, i);
         }
         if (ins.op == IR_PHI && ins.op2 < n) {
             // 回边值必须存活到循环末尾（并行赋值处）

@@ -96,6 +96,7 @@ enum IROp : uint16_t {
     IR_BOX_INT,   // op1 = IRT_INT -> IRT_VAL
     IR_BOX_DBL,   // op1 = IRT_DBL -> IRT_VAL
     IR_VTUPLE,    // aux = vtuple_id -> IRT_VTUPLE
+    IR_ALLOC_TUPLE, // aux = vtuple_id -> IRT_VAL（逃逸虚拟元组快路径分配）
     // 循环结构
     IR_LOOP,
     IR_PHI,  // op1 = init/preamble ref, op2 = backedge/body ref, aux = bc_reg

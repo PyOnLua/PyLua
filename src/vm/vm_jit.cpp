@@ -30,6 +30,12 @@ extern "C" void pyl_jit_write_barrier_chunk(VM *vm, GCObject *holder, uint32_t c
 extern "C" Value pyl_jit_materialize_tuple(VM *vm, const Value *elems, uint32_t len) {
     return v_ptrv(pyl_new_tuple(*vm, elems, len));
 }
+extern "C" Value pyl_jit_alloc_tuple_fast(VM *vm, const Value *elems, uint32_t len) {
+    if (len == 0 && vm->empty_tuple)
+        return v_ptrv(vm->empty_tuple);
+    Tuple *t = pyl_new_tuple(*vm, elems, len);
+    return v_ptrv(t);
+}
 
 #if defined(__x86_64__) || defined(_M_X64)
 namespace {

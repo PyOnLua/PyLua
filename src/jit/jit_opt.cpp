@@ -87,7 +87,7 @@ static void pass_loop_peeling(IRFunc &fn) {
             pre.imm64 = (uint64_t)map_ref((IRRef)orig.imm64);
         } else if (orig.op == IR_SLOT_STORE) {
             pre.imm64 = (uint64_t)map_ref((IRRef)orig.imm64);
-        } else if (orig.op == IR_VTUPLE && orig.aux < fn.vtuples.size()) {
+        } else if ((orig.op == IR_VTUPLE || orig.op == IR_ALLOC_TUPLE) && orig.aux < fn.vtuples.size()) {
             IRVTuple nvt;
             nvt.elems.reserve(fn.vtuples[orig.aux].elems.size());
             for (IRRef er : fn.vtuples[orig.aux].elems)
@@ -135,7 +135,7 @@ static void pass_loop_peeling(IRFunc &fn) {
             b.imm64 = (uint64_t)bmap((IRRef)orig.imm64);
         } else if (orig.op == IR_SLOT_STORE) {
             b.imm64 = (uint64_t)bmap((IRRef)orig.imm64);
-        } else if (orig.op == IR_VTUPLE && orig.aux < fn.vtuples.size()) {
+        } else if ((orig.op == IR_VTUPLE || orig.op == IR_ALLOC_TUPLE) && orig.aux < fn.vtuples.size()) {
             IRVTuple nvt;
             nvt.elems.reserve(fn.vtuples[orig.aux].elems.size());
             for (IRRef er : fn.vtuples[orig.aux].elems)
@@ -224,7 +224,7 @@ static void pass_gvn_licm(IRFunc &fn) {
             ins.imm64 = (uint64_t)norm((IRRef)ins.imm64);
         } else if (ins.op == IR_SLOT_STORE) {
             ins.imm64 = (uint64_t)norm((IRRef)ins.imm64);
-        } else if (ins.op == IR_VTUPLE && ins.aux < fn.vtuples.size()) {
+        } else if ((ins.op == IR_VTUPLE || ins.op == IR_ALLOC_TUPLE) && ins.aux < fn.vtuples.size()) {
             for (IRRef &er : fn.vtuples[ins.aux].elems)
                 er = norm(er);
         }
@@ -440,7 +440,7 @@ static void pass_dce(IRFunc &fn) {
             self(self, (IRRef)ins.imm64);
         } else if (ins.op == IR_SLOT_STORE) {
             self(self, (IRRef)ins.imm64);
-        } else if (ins.op == IR_VTUPLE && ins.aux < fn.vtuples.size()) {
+        } else if ((ins.op == IR_VTUPLE || ins.op == IR_ALLOC_TUPLE) && ins.aux < fn.vtuples.size()) {
             for (IRRef er : fn.vtuples[ins.aux].elems)
                 self(self, er);
         }

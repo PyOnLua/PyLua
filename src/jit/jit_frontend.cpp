@@ -333,6 +333,8 @@ struct IRBuilder {
             return fn->emit(IR_BOX_INT, IRT_VAL, r);
         if (t == IRT_DBL)
             return fn->emit(IR_BOX_DBL, IRT_VAL, r);
+        if (t == IRT_VTUPLE)
+            return fn->emit(IR_ALLOC_TUPLE, IRT_VAL, IR_NONE, IR_NONE, fn->insns[r].aux);
         return IR_NONE;
     }
 
