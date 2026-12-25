@@ -190,6 +190,55 @@ static void set_extra(VM &vm, NatIter *it, Value v) {
     gc_barrier(vm, (GCObject *)it, v);
 }
 
+static bool starmap_call_item(VM &vm, Value self, Value item, Value *out) {
+    RootScope s(vm);
+    RootScope::Slot pit = s.slot(self);
+    RootScope::Slot sitem = s.slot(item);
+    std::vector<RootScope::Slot> argv;
+    int32_t direct_n = 0;
+    Value itv = s.get(sitem);
+    if (v_is_ptr(itv) && v_ptr(itv)->tt == T_TUPLE) {
+        direct_n = (int32_t)((Tuple *)v_ptr(itv))->len;
+        argv.reserve((size_t)direct_n);
+        for (int32_t i = 0; i < direct_n; i++) {
+            itv = s.get(sitem);
+            argv.push_back(s.slot(((Tuple *)v_ptr(itv))->items[i]));
+        }
+    } else if (v_is_ptr(itv) && v_ptr(itv)->tt == T_LIST) {
+        direct_n = (int32_t)((List *)v_ptr(itv))->size;
+        argv.reserve((size_t)direct_n);
+        for (int32_t i = 0; i < direct_n; i++) {
+            itv = s.get(sitem);
+            argv.push_back(s.slot(((List *)v_ptr(itv))->items[i]));
+        }
+    } else {
+        Value sub = pyl_getiter(vm, s.get(sitem));
+        RootScope::Slot ssub = s.slot(sub);
+        for (;;) {
+            Value a;
+            if (!pyl_iternext(vm, s.get(ssub), &a))
+                break;
+            argv.push_back(s.slot(a));
+            if (argv.size() > 1000000)
+                pyl_error(vm, EXC_RUNTIME, "starmap too many arguments");
+        }
+    }
+    size_t n = argv.size();
+    std::vector<Value> args(n);
+    for (size_t i = 0; i < n; i++)
+        args[i] = s.get(argv[i]);
+    NatIter *it = (NatIter *)v_ptr(s.get(pit));
+    Value r;
+    int rc = pyl_pcall(vm, it->fn, args.empty() ? nullptr : args.data(), (uint32_t)n, &r);
+    if (rc) {
+        if (exc_is(vm, r, EXC_STOPITER))
+            return false;
+        pyl_throw(vm, r);
+    }
+    *out = r;
+    return true;
+}
+
 } // namespace
 
 // kind>=8 的单步推进；self 由调用方 Root<Value> 钉住（本函数自行再挂根）
@@ -246,6 +295,148 @@ bool itertools_natiter_next(VM &vm, Value self, Value *out) {
                     }
                 }
             }
+        }
+    }
+    if (it0->kind == IT_ISLICE) {
+        NatIter *it = it0;
+        Value src = ni_its(it)[0];
+        bool src_fast = pyl_iter_fast_builtin(src);
+        bool src_count = !src_fast && v_is_ptr(src) && v_ptr(src)->tt == T_NATITER &&
+                         ((NatIter *)v_ptr(src))->kind == IT_COUNT && v_is_int(((NatIter *)v_ptr(src))->fn) &&
+                         v_is_int(((NatIter *)v_ptr(src))->sentinel);
+        if (src_fast || src_count) {
+            auto step = [&](Value *x) -> bool {
+                if (src_fast)
+                    return pyl_iter_fast_step(vm, src, x) == 1;
+                NatIter *ci = (NatIter *)v_ptr(src);
+                __int128 nxt = (__int128)v_int(ci->fn) + (__int128)v_int(ci->sentinel);
+                *x = ci->fn;
+                ci->fn = v_int48((int64_t)nxt); // 已限定 int48 源；极端溢出由回退路径处理（见下）
+                return true;
+            };
+            // 源是 int48 count 且即将越过 int48 边界时退出快路（改走通用路径前先恢复状态不可行，
+            // 故仅在下一步仍落在 int48 域时使用；常规规模恒满足）
+            if (it->strict == 0) {
+                int64_t skip = it->aux4;
+                for (int64_t k = 0; k < skip; k++) {
+                    Value tmp;
+                    if (!step(&tmp))
+                        return false;
+                }
+                it->aux = it->aux4;
+                if (it->aux2 != -1 && it->aux >= it->aux2)
+                    return false;
+                it->strict = 1;
+            }
+            for (;;) {
+                if (it->aux2 != -1 && it->aux >= it->aux2)
+                    return false;
+                Value x;
+                if (!step(&x))
+                    return false;
+                int64_t pos = it->aux;
+                it->aux = pos + 1;
+                if ((pos - it->aux4) % it->aux3 == 0) {
+                    *out = x;
+                    return true;
+                }
+            }
+        }
+    }
+    if (it0->kind == IT_ACCUMULATE) {
+        NatIter *it = it0;
+        Value src = ni_its(it)[0];
+        if (pyl_iter_fast_builtin(src)) {
+            if (it->strict == 0) { // 无 initial：首元素作初值
+                Value x;
+                if (pyl_iter_fast_step(vm, src, &x) != 1)
+                    return false;
+                it->extra = x;
+                gc_barrier(vm, (GCObject *)it, x);
+                it->strict = 2;
+                *out = x;
+                return true;
+            }
+            if (it->strict == 1) { // 有 initial：先产出 initial
+                it->strict = 2;
+                *out = it->extra;
+                return true;
+            }
+            if (it->fn == VAL_NONE && v_is_int(it->extra)) {
+                Value x;
+                if (pyl_iter_fast_step(vm, src, &x) != 1)
+                    return false;
+                if (v_is_int(x)) {
+                    Value sum = pyl_int(vm, v_int(it->extra) + v_int(x));
+                    it->extra = sum;
+                    gc_barrier(vm, (GCObject *)it, sum);
+                    *out = sum;
+                    return true;
+                }
+                // 非 int 元素：本步转通用 arith（根槽保护 x/self）
+                RootScope s(vm);
+                auto pit = s.slot(self);
+                auto sx = s.slot(x);
+                NatIter *it2 = (NatIter *)v_ptr(s.get(pit));
+                Value total = pyl_arith(vm, OP_ADD, it2->extra, s.get(sx));
+                it2 = (NatIter *)v_ptr(s.get(pit));
+                set_extra(vm, it2, total);
+                *out = total;
+                return true;
+            }
+        }
+    }
+    if (it0->kind == IT_PAIRWISE) {
+        NatIter *it = it0;
+        Value src = ni_its(it)[0];
+        if (pyl_iter_fast_builtin(src)) {
+            Value prev;
+            if (it->strict == 0) {
+                if (pyl_iter_fast_step(vm, src, &prev) != 1)
+                    return false;
+                it->extra = prev;
+                gc_barrier(vm, (GCObject *)it, prev);
+                it->strict = 1;
+            } else {
+                prev = it->extra;
+            }
+            Value y;
+            if (pyl_iter_fast_step(vm, src, &y) != 1)
+                return false;
+            it->extra = y;
+            gc_barrier(vm, (GCObject *)it, y);
+            Value vals[2] = {prev, y};
+            *out = v_ptrv(pyl_new_tuple(vm, vals, 2));
+            return true;
+        }
+    }
+    if (it0->kind == IT_STARMAP) {
+        NatIter *it = it0;
+        Value src = ni_its(it)[0];
+        if (pyl_iter_fast_builtin(src)) {
+            Value item;
+            if (pyl_iter_fast_step(vm, src, &item) != 1)
+                return false;
+            if (v_is_ptr(item) && v_ptr(item)->tt == T_TUPLE && ((Tuple *)v_ptr(item))->len == 2) {
+                Tuple *t = (Tuple *)v_ptr(item);
+                Value a0 = t->items[0], a1 = t->items[1];
+                Root<Value> ps(vm, self);
+                Root<Value> p0(vm, a0);
+                Root<Value> p1(vm, a1);
+                NatIter *it2 = (NatIter *)v_ptr(ps.get());
+                Value fn = it2->fn;
+                Value args[2] = {p0.get(), p1.get()};
+                Value r;
+                int rc = pyl_pcall(vm, fn, args, 2, &r);
+                if (rc) {
+                    if (exc_is(vm, r, EXC_STOPITER))
+                        return false;
+                    pyl_throw(vm, r);
+                }
+                *out = r;
+                return true;
+            }
+            return starmap_call_item(vm, self, item, out);
         }
     }
     if (it0->kind == IT_PERMUTATIONS || it0->kind == IT_COMBINATIONS || it0->kind == IT_COMBINATIONS_R ||

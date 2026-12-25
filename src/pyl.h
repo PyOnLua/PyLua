@@ -2603,6 +2603,11 @@ void pyl_delitem(VM &vm, Value obj, Value key);
 
 Value pyl_getiter(VM &vm, Value v);                // 迭代器/可迭代对象
 bool pyl_iternext(VM &vm, Value iter, Value *out); // false=耗尽；实例 __next__ 经此调用
+// 内建容器迭代器快路（T_ITER 源为 list/tuple/str/bytes/bytearray/range）：
+// 判定可快路 / 单步推进（1=产出，0=耗尽；不执行用户代码、不触发 GC）。
+bool pyl_iter_fast_builtin(Value iter);
+int pyl_iter_fast_step(VM &vm, Value iter, Value *out);
+bool pyl_is_builtin_ord(Value v); // v 是内建 ord 原生函数（map(ord, str) 特化用）
 // 惰性原生迭代器单步推进——定义在 runtime.cpp（用ScratchMem/pyl_pcall）。
 bool natiter_next(VM &vm, Value self, Value *out);
 // 原生迭代器构造（NatIter；_itertools 内核共用）与 kind>=8 的步进分派。

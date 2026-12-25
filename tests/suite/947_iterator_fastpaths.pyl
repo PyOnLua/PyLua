@@ -1,0 +1,141 @@
+# 947_iterator_fastpaths — map/filter/zip/enumerate、itertools accumulate/islice/pairwise/starmap 快路回归
+# 覆盖：内建容器源快路、用户函数异常/StopIteration、非快路源回退、边界（空/耗尽/交错/大参数）。
+
+import itertools
+
+
+def check_seq(a, b, label):
+    assert a == b, (label, a, b)
+
+
+# ---- map ----
+assert list(map(lambda x: x * 2, [1, 2, 3])) == [2, 4, 6]
+assert list(map(lambda x: x + 1, (10, 20))) == [11, 21]
+assert list(map(lambda x: x, range(5))) == [0, 1, 2, 3, 4]
+assert list(map(ord, 'abc')) == [97, 98, 99]
+assert list(map(ord, '')) == []
+assert list(map(ord, '中文A')) == [0x4E2D, 0x6587, 65]
+assert list(map(ord, '中文')) == [ord('中'), ord('文')]
+assert list(map(lambda c: c.upper(), 'aBc')) == ['A', 'B', 'C']
+assert list(map(lambda x: x & 1, b'\x01\x02\x03')) == [1, 0, 1]
+assert list(map(lambda x: x + 1, bytearray(b'\x01\x02'))) == [2, 3]
+# 用户函数抛 StopIteration 视为 map 耗尽（与引擎既有口径一致）
+def stop_on_3(x):
+    if x == 3:
+        raise StopIteration
+    return x
+assert list(map(stop_on_3, [1, 2, 3, 4, 5])) == [1, 2]
+# 普通异常透传
+try:
+    list(map(lambda x: 1 // x, [1, 0]))
+    raise AssertionError('expected ZeroDivisionError')
+except ZeroDivisionError:
+    pass
+# 非快路源（自定义迭代器）回退
+class MyIter:
+    def __init__(self, n):
+        self.i = 0
+        self.n = n
+    def __iter__(self):
+        return self
+    def __next__(self):
+        if self.i >= self.n:
+            raise StopIteration
+        v = self.i
+        self.i += 1
+        return v
+assert list(map(lambda x: x * 3, MyIter(4))) == [0, 3, 6, 9]
+
+# ---- filter ----
+assert list(filter(lambda x: x & 1, [1, 2, 3, 4])) == [1, 3]
+assert list(filter(None, [0, 1, '', 'a', [], [1], None, False, True])) == [1, 'a', [1], True]
+assert list(filter(lambda c: c != ' ', 'a b c')) == ['a', 'b', 'c']
+assert list(filter(None, range(6))) == [1, 2, 3, 4, 5]
+assert list(filter(lambda x: x > 0, MyIter(4))) == [1, 2, 3]
+assert list(filter(None, [])) == []
+
+# ---- zip ----
+assert list(zip([1, 2, 3], [4, 5, 6])) == [(1, 4), (2, 5), (3, 6)]
+assert list(zip([1, 2], [3])) == [(1, 3)]
+assert list(zip([], [1])) == []
+assert list(zip([1, 2], (3, 4), range(10, 14), 'ab', b'\x01\x02', bytearray(b'\x09\x08'))) == [
+    (1, 3, 10, 'a', 1, 9), (2, 4, 11, 'b', 2, 8)]
+# 超过 8 源走通用路径
+many = [list(range(9)) for _ in range(9)]
+assert len(list(zip(*many))) == 9 and list(zip(*many))[0] == (0,) * 9
+# strict zip（通用 strict 路径）
+assert list(zip([1, 2], [3, 4], strict=True)) == [(1, 3), (2, 4)]
+try:
+    list(zip([1, 2], [3], strict=True))
+    raise AssertionError('expected ValueError')
+except ValueError:
+    pass
+# 源含用户迭代器：通用路径
+assert list(zip(MyIter(3), [10, 20, 30])) == [(0, 10), (1, 20), (2, 30)]
+
+# ---- enumerate ----
+assert list(enumerate(['a', 'b'])) == [(0, 'a'), (1, 'b')]
+assert list(enumerate(['a', 'b'], 5)) == [(5, 'a'), (6, 'b')]
+assert list(enumerate([], 100)) == []
+assert list(enumerate(MyIter(3), -2)) == [(-2, 0), (-1, 1), (0, 2)]
+assert list(enumerate(range(5))) == [(i, i) for i in range(5)]
+
+# ---- itertools.accumulate ----
+assert list(itertools.accumulate([1, 2, 3, 4])) == [1, 3, 6, 10]
+assert list(itertools.accumulate([])) == []
+assert list(itertools.accumulate([5], initial=10)) == [10, 15]
+assert list(itertools.accumulate([1, 2, 3], initial=0)) == [0, 1, 3, 6]
+assert list(itertools.accumulate(['a', 'b', 'c'])) == ['a', 'ab', 'abc']
+assert list(itertools.accumulate([1, 2, 3], lambda a, b: a * b)) == [1, 2, 6]
+assert list(itertools.accumulate([1, 2, 3], lambda a, b: a - b)) == [1, -1, -4]
+# int 快路后接非 int 元素（本步回退 arith）
+assert list(itertools.accumulate([1, 2, 3.5])) == [1, 3, 6.5]
+assert list(itertools.accumulate([1.5, 2.5])) == [1.5, 4.0]
+assert list(itertools.accumulate((1, 2, 3))) == [1, 3, 6]
+assert list(itertools.accumulate(MyIter(4))) == [0, 1, 3, 6]
+
+# ---- itertools.islice ----
+c = itertools.count(10)
+assert list(itertools.islice(c, 5)) == [10, 11, 12, 13, 14]
+d = itertools.count(0, 2)
+assert list(itertools.islice(d, 2, 8, 2)) == [4, 8, 12]
+assert list(itertools.islice(itertools.count(), 0, 5, 1)) == [0, 1, 2, 3, 4]
+assert list(itertools.islice([0, 1, 2, 3, 4], 1, 4)) == [1, 2, 3]
+assert list(itertools.islice([0, 1, 2], 5)) == [0, 1, 2]
+assert list(itertools.islice([0, 1, 2], 5, 8)) == []
+assert list(itertools.islice(MyIter(6), 1, None, 2)) == [1, 3, 5]
+# count 源被消费后继续推进（共享状态）
+cnt = itertools.count(100)
+assert list(itertools.islice(cnt, 3)) == [100, 101, 102]
+assert next(cnt) == 103
+
+# ---- itertools.pairwise ----
+assert list(itertools.pairwise([1, 2, 3, 4])) == [(1, 2), (2, 3), (3, 4)]
+assert list(itertools.pairwise([7])) == []
+assert list(itertools.pairwise([])) == []
+assert list(itertools.pairwise('abcd')) == [('a', 'b'), ('b', 'c'), ('c', 'd')]
+assert list(itertools.pairwise(MyIter(4))) == [(0, 1), (1, 2), (2, 3)]
+
+# ---- itertools.starmap ----
+pairs = [(1, 2), (3, 4)]
+assert list(itertools.starmap(lambda a, b: a + b, pairs)) == [3, 7]
+assert list(itertools.starmap(lambda a, b: a * b, [[2, 5], [3, 4]])) == [10, 12]
+assert list(itertools.starmap(lambda: 9, [()])) == [9]
+assert list(itertools.starmap(lambda a: a + 1, [(5,), (6,)])) == [6, 7]
+assert list(itertools.starmap(lambda a, b, c: a + b + c, [(1, 2, 3), (4, 5, 6)])) == [6, 15]
+assert list(itertools.starmap(lambda *a: sum(a), [(1,), (1, 2), (1, 2, 3)])) == [1, 3, 6]
+assert list(itertools.starmap(lambda a, b: a - b, ((i, i + 1) for i in range(3)))) == [-1, -1, -1]
+assert list(itertools.starmap(lambda a: a, [])) == []
+# StopIteration 视为耗尽
+def bad_star(a, b):
+    if a == 2:
+        raise StopIteration
+    return a + b
+assert list(itertools.starmap(bad_star, [(1, 1), (2, 2), (3, 3)])) == [2]
+
+# ---- chain / repeat / count 快路互操作 ----
+assert list(itertools.chain([1, 2], (3,), 'ab')) == [1, 2, 3, 'a', 'b']
+assert list(itertools.islice(itertools.repeat('x'), 3)) == ['x', 'x', 'x']
+assert list(itertools.accumulate(itertools.islice(itertools.count(1), 4))) == [1, 3, 6, 10]
+
+print('iterator-fastpaths-ok')

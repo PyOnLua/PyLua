@@ -615,6 +615,118 @@ bool natiter_next(VM &vm, Value self, Value *out) {
             }
         }
     }
+    // ---- 内建容器源快路（map/filter/zip/enumerate）：源是 T_ITER(list/tuple/str/bytes/range)
+    // 时直接下标步进，去 RootScope/ScratchMem/通用 pyl_iternext 分派。map/filter 仍需用户函数
+    // 调用，用 Root<Value> 钉 self/元素；zip/enumerate 无用户代码/无 GC 点，零根槽。----
+    if (v_is_ptr(self) && v_ptr(self)->tt == T_NATITER) {
+        NatIter *it0 = (NatIter *)v_ptr(self);
+        if (it0->kind == 1 && it0->n == 1 && pyl_is_builtin_ord(it0->fn) && pyl_iter_fast_builtin(ni_its(it0)[0])) {
+            Value sv = ni_its(it0)[0];
+            if (v_is_ptr(sv) && v_ptr(sv)->tt == T_ITER) {
+                Iter *si = (Iter *)v_ptr(sv);
+                if (v_is_ptr(si->src) && v_ptr(si->src)->tt == T_STR) {
+                    Str *s = (Str *)v_ptr(si->src);
+                    if (si->pos >= (int64_t)s->len)
+                        return false;
+                    const char *p = s->data + si->pos;
+                    uint32_t cp, adv;
+                    if (s->h.marked & GC_ASCII) {
+                        cp = (uint8_t)*p;
+                        adv = 1;
+                    } else {
+                        cp = pyl_utf8_decode_tolerant(p, s->data + s->len, &adv);
+                        if (adv == 0)
+                            adv = 1;
+                    }
+                    si->pos += adv;
+                    *out = pyl_int(vm, (int64_t)cp);
+                    return true;
+                }
+            }
+        }
+        if (it0->kind == 1 && it0->n == 1 && pyl_iter_fast_builtin(ni_its(it0)[0])) {
+            Value sv = ni_its(it0)[0];
+            Value a;
+            if (pyl_iter_fast_step(vm, sv, &a) != 1)
+                return false;
+            Root<Value> ps(vm, self);
+            Root<Value> pa(vm, a);
+            NatIter *it = (NatIter *)v_ptr(ps.get());
+            Value fn = it->fn;
+            Value av = pa.get();
+            Value r;
+            int rc = pyl_pcall(vm, fn, &av, 1, &r);
+            if (rc) {
+                if (exc_is(vm, r, EXC_STOPITER))
+                    return false;
+                pyl_throw(vm, r);
+            }
+            *out = r;
+            return true;
+        }
+        if (it0->kind == 2 && it0->n == 1 && pyl_iter_fast_builtin(ni_its(it0)[0])) {
+            Root<Value> ps(vm, self);
+            for (;;) {
+                NatIter *it = (NatIter *)v_ptr(ps.get());
+                Value sv = ni_its(it)[0];
+                Value a;
+                if (pyl_iter_fast_step(vm, sv, &a) != 1)
+                    return false;
+                Root<Value> pa(vm, a);
+                it = (NatIter *)v_ptr(ps.get());
+                Value fn = it->fn;
+                bool keep;
+                if (fn == VAL_NONE) {
+                    keep = pyl_truthy(vm, pa.get());
+                } else {
+                    Value av = pa.get();
+                    Value r;
+                    int rc = pyl_pcall(vm, fn, &av, 1, &r);
+                    if (rc) {
+                        if (exc_is(vm, r, EXC_STOPITER))
+                            return false;
+                        pyl_throw(vm, r);
+                    }
+                    Root<Value> pr(vm, r);
+                    keep = pyl_truthy(vm, pr.get());
+                }
+                if (keep) {
+                    *out = pa.get();
+                    return true;
+                }
+            }
+        }
+        if (it0->kind == 3 && it0->strict == 0 && it0->n >= 1 && it0->n <= 8) {
+            bool all_fast = true;
+            for (int32_t i = 0; i < it0->n; i++) {
+                if (!pyl_iter_fast_builtin(ni_its(it0)[i])) {
+                    all_fast = false;
+                    break;
+                }
+            }
+            if (all_fast) {
+                Value args[8];
+                for (int32_t i = 0; i < it0->n; i++) {
+                    if (pyl_iter_fast_step(vm, ni_its(it0)[i], &args[i]) != 1)
+                        return false;
+                }
+                *out = v_ptrv(pyl_new_tuple(vm, args, (uint32_t)it0->n));
+                return true;
+            }
+        }
+        if (it0->kind == 5 && pyl_iter_fast_builtin(ni_its(it0)[0])) {
+            Value a;
+            if (pyl_iter_fast_step(vm, ni_its(it0)[0], &a) != 1)
+                return false;
+            int64_t idx = it0->aux;
+            if (idx == INT64_MAX)
+                pyl_error(vm, EXC_OVERFLOW, "enumerate counter overflow");
+            it0->aux = idx + 1;
+            Value kv[2] = {pyl_int(vm, idx), a};
+            *out = v_ptrv(pyl_new_tuple(vm, kv, 2));
+            return true;
+        }
+    }
     // 搬迁：self 本体可搬。it/its 是 C++ 裸指针，pyl_iternext/pyl_pcall/pyl_truthy/pyl_eq
     // 都是 GC 点——每轮回根槽重取（its 是变长内联数组，偏移随对象地址走，必须 ni_its(活体)）。
     RootScope s(vm);

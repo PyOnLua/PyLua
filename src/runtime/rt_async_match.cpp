@@ -631,6 +631,10 @@ static Value n_chr(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
     return v_ptrv(pyl_str_new(vm, buf, n, false));
 }
 
+static Value n_ord(VM &vm, uint32_t args_base, int nargs, Handle<Dict>);
+bool pyl_is_builtin_ord(Value v) {
+    return v_is_ptr(v) && v_ptr(v)->tt == T_NATIVE && ((Native *)v_ptr(v))->fn == &n_ord;
+}
 static Value n_ord(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
     NARGC(nargs, 1);
     if (!(v_is_ptr(ARG(0)) && v_ptr(ARG(0))->tt == T_STR))

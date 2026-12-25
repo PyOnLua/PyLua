@@ -3706,6 +3706,29 @@ static bool iter_builtin_next(VM &vm, Iter *it, Value *out) {
     }
 }
 
+bool pyl_iter_fast_builtin(Value iter) {
+    if (!v_is_ptr(iter) || v_ptr(iter)->tt != T_ITER)
+        return false;
+    Iter *it = (Iter *)v_ptr(iter);
+    if (!v_is_ptr(it->src))
+        return false;
+    switch (v_ptr(it->src)->tt) {
+    case T_LIST:
+    case T_TUPLE:
+    case T_STR:
+    case T_BYTES:
+    case T_BYTEARRAY:
+    case T_RANGE:
+        return true;
+    default:
+        return false;
+    }
+}
+int pyl_iter_fast_step(VM &vm, Value iter, Value *out) {
+    Iter *it = (Iter *)v_ptr(iter);
+    return iter_builtin_next(vm, it, out) ? 1 : 0;
+}
+
 enum class IterNextStatus : uint8_t { Got, Exhausted, Error };
 // 无二次 throw 内核：协程/实例 __next__ 的 Python 异常返回 Error 状态（不在此抛），由公开
 // pyl_iternext 边界统一转抛一次；其它分支（原生迭代器/插件钩子等）既有抛出行为原样传播。
