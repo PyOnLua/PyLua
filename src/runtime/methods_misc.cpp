@@ -621,6 +621,35 @@ static Value slot_forward(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw
         return payload_init_fill(vm, sd, args_base, nargs, kw);
     if (sd->fw == FW_INIT_NOOP)
         return VAL_NONE;
+    if (sd->kind == PK_DICT && sd->fw == FW_GETITEM) {
+        need(2);
+        Value selfv = ARG(0);
+        if (v_is_ptr(selfv) && v_ptr(selfv)->tt == T_INSTANCE) {
+            // dict 子类缺失键：CPython PyDict_GetItem 语义——未命中时若类定义 __missing__ 则调用它
+            // （返回值不回填字典；defaultdict 自己的 __missing__ 走 PK_DEFAULTDICT 分支）。
+            Root<Value> pself(vm, selfv), pkey(vm, ARG(1));
+            Value pl = payload_self(vm, pself.get(), PK_DICT, nm);
+            Root<Value> ppl(vm, pl);
+            Value out;
+            if (dict_get(vm, ::pyl::root_arg(vm, (Dict *)v_ptr(ppl.get())), pkey.get(), &out))
+                return out;
+            Type *st = ((Instance *)v_ptr(pself.get()))->type;
+            if (st && st->payload_kind == PK_DICT && st != vm.prim_types[PK_DICT]) {
+                Value mf = type_find_attr(vm, st, pyl_str_c(vm, "__missing__"));
+                if (mf != VAL_UNDEF) {
+                    if (v_is_ptr(mf) && v_ptr(mf)->tt == T_FUNCTION) {
+                        Value args[2] = {pself.get(), pkey.get()};
+                        return pyl_call(vm, mf, args, 2);
+                    }
+                    Value gfn = pyl_getattr(vm, pself.get(), pyl_str_c(vm, "__missing__"));
+                    Value args[1] = {pkey.get()};
+                    return pyl_call(vm, gfn, args, 1);
+                }
+            }
+            Str *r = pyl_repr(vm, pkey.get());
+            pyl_error(vm, EXC_KEY, "%s", r->data);
+        }
+    }
     if (sd->kind == PK_DEFAULTDICT && sd->fw == FW_GETITEM) {
         need(2);
         return pyl_defaultdict_getitem(vm, self, ARG(1));

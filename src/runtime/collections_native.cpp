@@ -726,7 +726,20 @@ Value pyl_defaultdict_missing(VM &vm, Value self, Value key) {
     if (factory == VAL_NONE)
         dd_raise_key(vm, pkey.get());
     Root<Value> pf(vm, factory);
-    Value v = pyl_call(vm, pf.get(), nullptr, 0);
+    Value v;
+    if (v_is_ptr(pf.get()) && v_ptr(pf.get())->tt == T_TYPE) {
+        Type *ft = (Type *)v_ptr(pf.get());
+        if (ft == vm.prim_types[PK_LIST])
+            v = v_ptrv(pyl_new_list(vm));
+        else if (ft == vm.prim_types[PK_DICT])
+            v = v_ptrv(pyl_new_dict(vm));
+        else if (ft == vm.prim_types[PK_SET])
+            v = v_ptrv(pyl_new_set(vm, false));
+        else
+            v = pyl_call(vm, pf.get(), nullptr, 0);
+    } else {
+        v = pyl_call(vm, pf.get(), nullptr, 0);
+    }
     Root<Value> pv(vm, v);
     dd = dd_of(vm, pself.get(), "__missing__");
     dict_set(vm, ::pyl::root_arg(vm, dd->d), pkey.get(), pv.get());

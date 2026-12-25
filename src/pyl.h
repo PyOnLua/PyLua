@@ -1226,7 +1226,9 @@ struct Frame {
     Value init_self;    // CI_INIT_RET 帧的 self（独立根：脚本可改写/绑定 *args 覆盖 base[0]）
     uint32_t func_slot; // 新 Fiber 架构槽位视图（与 func/base 同步；供 FiberCore 层使用）
     uint32_t base_slot;
+    uint32_t ret_slot;  // 2026-12-26 内联 continuation：RETURN 结果写回调用方槽（绝对下标）
     uint8_t flags;      // bit0 init-return, bit1 started（FiberCore 层标记）
+    uint8_t ret_active; // 1 = RETURN 写回 ret_slot（不覆盖 *func）；普通帧恒 0
 };
 // T_TYPE 构造免嵌套 pylV_execute：原地压入的 __init__ 帧标记。mon_id 位域划分：
 // [0,29] 帧 id、bit30 init 帧、bit31 started。调试 id 分配处必须保留 bit30。
@@ -2584,6 +2586,9 @@ Value pyl_lookup_special(VM &vm, Value self, Str *name);
 // 三描述符构造（prim_type_call PK_PROPERTY/PK_CLASSMETHOD/PK_STATICMETHOD 承接；pk 取 PrimKind）
 Value pyl_descr_construct(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw, uint8_t pk);
 int pyl_lookup_attr(VM &vm, Value obj, Str *name, Value *raw); // IC 消费：1=方法 2=值 3=慢路径（自身不重入）
+// super 代理的“未绑定方法”快查：只处理 obj 常规实例且 MRO 命中原始脚本/native 函数；
+// 描述符/可重入路径返回 false 由调用方回落完整 super_getattr。
+bool pyl_super_method_lookup(VM &vm, Super *sp, Str *name, Value *fn_out, Value *self_out);
 void pyl_prepare_throw(VM &vm, Value exc);                     // 登记 pending + 隐式 __context__，不抛
 [[noreturn]] void pyl_throw(VM &vm, Value exc);
 int pyl_pcall(VM &vm, Value f, Value *args, uint32_t nargs, Value *out); // 0 ok / 1 err(out=exc)

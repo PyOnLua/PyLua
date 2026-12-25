@@ -1533,8 +1533,54 @@ void rt_init_type_methods(VM &vm, Type *tp) {
     }
 }
 
+// __pyl_nt_new(cls, *field_values)：namedtuple 原生构造快路——一次 C 调用建载荷 tuple、
+// 建实例并逐字段写属性（等价原 tuple.__new__ + 逐字段 object.__setattr__）。
+static Value n_pyl_nt_new(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
+    if (nargs < 1)
+        pyl_error(vm, EXC_TYPE, "__pyl_nt_new() missing cls");
+    Value clsv = ARG(0);
+    if (!(v_is_ptr(clsv) && v_ptr(clsv)->tt == T_TYPE))
+        pyl_error(vm, EXC_TYPE, "__pyl_nt_new() argument 1 must be a class");
+    Type *t = (Type *)v_ptr(clsv);
+    Value names_v = VAL_UNDEF;
+    for (uint32_t mi = 0; mi < t->nmro && names_v == VAL_UNDEF; mi++) {
+        Dict *d = t->mro[mi]->dict;
+        if (d)
+            dict_get_str(vm, ::pyl::root_arg(vm, d), pyl_str_c(vm, "_fields"), &names_v);
+    }
+    if (!v_is_ptr(names_v) || v_ptr(names_v)->tt != T_TUPLE)
+        pyl_error(vm, EXC_TYPE, "__pyl_nt_new(): class has no _fields tuple");
+    RootScope scope(vm);
+    RootScope::Slot snames = scope.slot(names_v);
+    Tuple *names = (Tuple *)v_ptr(scope.get(snames));
+    uint32_t nf = names->len;
+    if ((uint32_t)(nargs - 1) != nf)
+        pyl_error(vm, EXC_TYPE, "__pyl_nt_new() expects %u field values, got %d", nf, nargs - 1);
+    Tuple *payload = pyl_new_tuple(vm, vm.co->vs.slots + args_base + 1, nf);
+    RootScope::Slot spayload = scope.slot(v_ptrv(payload));
+    Instance *in = (Instance *)gc_alloc(vm, T_INSTANCE, sizeof(Instance));
+    in->type = t;
+    gc_note_instance_finalizable(vm, (GCObject *)in);
+    gc_barrier(vm, (GCObject *)in, v_ptrv(t));
+    in->attrs_version = 0;
+    in->attrs = nullptr;
+    inst_set_payload(vm, in, scope.get(spayload));
+    RootScope::Slot pobj = scope.slot(v_ptrv(in));
+    for (uint32_t i = 0; i < nf; i++) {
+        Tuple *nm = (Tuple *)v_ptr(scope.get(snames));
+        if (!v_is_ptr(nm->items[i]) || v_ptr(nm->items[i])->tt != T_STR)
+            pyl_error(vm, EXC_TYPE, "__pyl_nt_new(): invalid field name");
+        Str *fname = (Str *)v_ptr(nm->items[i]);
+        Tuple *pl = (Tuple *)v_ptr(scope.get(spayload));
+        Value v = pl->items[i];
+        pyl_inst_setattr_generic(vm, scope.get(pobj), fname, v);
+    }
+    return scope.get(pobj);
+}
+
 void rt_reg_class(VM &vm) {
     rt_reg_native(vm, "__create_class__", n_create_class);
+    rt_reg_native(vm, "__pyl_nt_new", n_pyl_nt_new);
     rt_reg_native(vm, "__param_names__", n_param_names);
     rt_reg_native(vm, "__exc_match__", n_exc_match);
     rt_reg_native(vm, "__extend", n_extend);

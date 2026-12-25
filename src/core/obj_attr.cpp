@@ -1101,6 +1101,47 @@ int pyl_lookup_attr(VM &vm, Value obj, Str *name, Value *raw) {
     return 3;
 }
 
+// 下方 super_getattr 的只读快查（OP_SELF 用）：非 bind 形态、MRO 命中原始函数/native 才成功。
+bool pyl_super_method_lookup(VM &vm, Super *sp, Str *name, Value *fn_out, Value *self_out) {
+    Root<Super> rsp(vm, sp);
+    Root<Value> pname(vm, v_ptrv(name));
+    auto SP = [&]() -> Super * {
+        Value v = rsp.value();
+        return (v_is_ptr(v) && v_ptr(v)) ? (Super *)v_ptr(v) : nullptr;
+    };
+    auto NAME = [&]() -> Str * { return (Str *)v_ptr(pname.get()); };
+    if (v_is_ptr(SP()->bind))
+        return false;
+    Type *t = nullptr;
+    Value ob = SP()->obj;
+    if (v_is_ptr(ob) && v_ptr(ob)->tt == T_INSTANCE)
+        t = ((Instance *)v_ptr(ob))->type;
+    else if (v_is_ptr(ob) && v_ptr(ob)->tt == T_TYPE)
+        t = (Type *)v_ptr(ob);
+    if (!t)
+        return false;
+    uint32_t from = 0;
+    Type *cls = SP()->cls;
+    for (uint32_t i = 0; i < t->nmro; i++)
+        if (t->mro[i] == cls) {
+            from = i + 1;
+            break;
+        }
+    for (uint32_t j = from; j < t->nmro; j++) {
+        Dict *d = t->mro[j]->dict;
+        Value out;
+        if (!(d && dict_get_str(vm, ::pyl::root_arg(vm, d), NAME(), &out)))
+            continue;
+        if (v_is_ptr(out) && (v_ptr(out)->tt == T_FUNCTION || v_ptr(out)->tt == T_NATIVE)) {
+            *fn_out = out;
+            *self_out = SP()->obj; // 查找可重入搬迁：按根槽重取
+            return true;
+        }
+        return false; // 描述符/普通值：交完整 super_getattr
+    }
+    return false;
+}
+
 // super 代理属性查找：沿 obj 实际类型 MRO 中 cls 之后的区间
 static Value super_getattr(VM &vm, Handle<Super> hsp, Str *name) {
     Root<Super> sp(vm, hsp.value());

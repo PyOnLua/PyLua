@@ -8,11 +8,20 @@ _MISS = object()
 
 class Counter:
     def __init__(self, it=None, **kwds):
-        self._d = {}
+        d = {}
+        self._d = d
         if it is not None:
-            self.update(it)
+            t = type(it)
+            if t is list or t is tuple:
+                _count_elements(d, it)
+            elif hasattr(it, 'keys'):
+                for k in it.keys():
+                    d[k] = d.get(k, 0) + it[k]
+            else:
+                _count_elements(d, it)
         if kwds:
-            self.update(kwds)
+            for k in kwds:
+                d[k] = d.get(k, 0) + kwds[k]
     def __getitem__(self, k):
         return self._d.get(k, 0)
     def __setitem__(self, k, v):
@@ -272,10 +281,7 @@ def namedtuple(name, fields, *, rename=False, defaults=None, module=None,
     else:
         _tup = '(' + ', '.join(fl) + ')'
     _src = 'def __new__(' + _sig + '):\n'
-    _src = _src + '    __pyl_obj = __pyl_tnew(_cls, ' + _tup + ')\n'
-    for f in fl:
-        _src = _src + '    __pyl_setattr(__pyl_obj, ' + repr(f) + ', ' + f + ')\n'
-    _src = _src + '    return __pyl_obj\n'
+    _src = _src + '    return __pyl_nt_new(_cls' + (', ' + ', '.join(fl) if fl else '') + ')\n'
     exec(_src, _gen_ns)
     __new__ = _gen_ns['__new__']
     ns = {'__new__': __new__, '__repr__': __repr__, '__eq__': __eq__,

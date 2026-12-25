@@ -39,4 +39,44 @@ print('urllib', urllib.parse.quote('hello world/a?b=c&d=e', safe=''),
       urllib.parse.urlparse('https://u:p@example.com:8443/a?x=1#f').netloc,
       urllib.parse.unquote(urllib.parse.quote('héllo wörld')))
 print('ipaddress', str(ipaddress.ip_address('192.168.1.10')), int(ipaddress.ip_address('10.0.0.1')))
+
+
+class _MyDict(dict):
+    def __missing__(self, key):
+        return 'MISS:' + str(key)
+
+
+_md = _MyDict(a=1)
+print('dict_missing', _md['a'], _md['b'], len(_md))
+
+
+class _Prop:
+    def __init__(self, v):
+        self._v = v
+    @property
+    def v(self):
+        return self._v
+    @v.setter
+    def v(self, x):
+        self._v = x
+    def __getitem__(self, i):
+        return self._v + i
+
+
+_p = _Prop(1)
+_p.v = 10
+print('descr_cont', _p.v, _p[2])
+
+
+class _B:
+    def f(self):
+        return 1
+
+
+class _C(_B):
+    def f(self):
+        return super(_C, self).f() + 1
+
+
+print('super', _C().f())
 print('OK')

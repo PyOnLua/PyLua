@@ -389,6 +389,7 @@ static int push_pyframe_impl(VM &vm, uint32_t func_idx, Function *fn, uint32_t n
     // 打包进 base[0]，之后取就变成 tuple）。该槽已链入 co->ci，bind_args 内默认值 thunk 触发
     // 的 GC 会经 gc_trav_coroutine 的 init_self 根就地改写它。
     ci->init_self = init_ret ? co->vs.slots[func_idx + 1] : VAL_NONE;
+    ci->ret_active = 0;
     if (init_ret) {
         ci_set_init_ret(ci);
         ci->flags |= 0x01;
@@ -1785,7 +1786,24 @@ int pyl_call_status(VM &vm, Value f, Value *args, uint32_t nargs, Handle<Dict> k
     Value r = VAL_NONE;
     try {
         NativeDepthGuard native_guard(vm);
-        int pr = precall(vm, top, nargs, kw);
+        // 纯脚本定参无 kw 快路：pyl_call_status 入口已做 CallDepthGuard/ReentryGuard，
+        // 直接 push_pyframe 免 precall 二次守卫/分派（property/dunder/C 回调热路径）。
+        bool simple_script = false;
+        Function *sfn = nullptr;
+        if (!(kw && kw->elive) && vm.mon_any == 0) {
+            Value fv = co->vs.slots[top];
+            if (v_is_ptr(fv) && v_ptr(fv)->tt == T_FUNCTION) {
+                Function *f0 = (Function *)v_ptr(fv);
+                Proto *p0 = f0->p;
+                if (!(p0->flags & PF_GENERATOR) && nargs == p0->numparams && !p0->is_vararg && !p0->has_kwargs &&
+                    p0->nkwonly == 0) {
+                    simple_script = true;
+                    sfn = f0;
+                }
+            }
+        }
+        int pr = simple_script ? push_pyframe(vm, top, sfn, nargs, Handle<Dict>())
+                               : precall(vm, top, nargs, kw);
         if (pr == PRE_PY_FRAME) {
             // pylV_execute 正常路径把 PylThrown 收口为返回值；只有回溯诊断等极端路径会再抛。
             // 计数由 RAII 在异常路径也回退，否则 native/exec 深度永久漂移。

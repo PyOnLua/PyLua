@@ -1589,6 +1589,49 @@ static int vm_forloop_step_generic(VM &vm, Proto *proto, Instruction inst, Instr
     return 0;
 }
 
+// 2026-12-26 内联 continuation：把帧压在 caller frame_top 之上，RETURN 写回 ret_slot。
+// 调用方负责 SAVE_PC()；成功返回新帧，调用方更新 ci/base/proto/pc 后 DISPATCH_NEXT。
+static Frame *vm_push_cont(VM &vm, Function *fn, const uint32_t *arg_slots, uint32_t nargs, uint32_t ret_slot) {
+    Coroutine *co = vm.co;
+    Proto *p = fn->p;
+    check_frame_push_depth(vm, co, "vm_push_cont");
+    Frame *cur = co->ci;
+    uint32_t fi = co->vs.top < cur->frame_top ? cur->frame_top : co->vs.top;
+    stack_grow(vm, co, fi + 2 + nargs + p->maxstack);
+    Value *slots = co->vs.slots;
+    slots[fi] = v_ptrv(fn);
+    for (uint32_t i = 0; i < nargs; i++)
+        slots[fi + 1 + i] = slots[arg_slots[i]];
+    Frame *nci = frame_stack_push_fast(vm, co->fs);
+    nci->func = slots + fi;
+    nci->base = slots + fi + 1;
+    nci->func_slot = fi;
+    nci->base_slot = fi + 1;
+    nci->proto = p;
+    nci->saved_pc = p->code;
+    nci->next = nullptr;
+    nci->prev = co->ci;
+    co->ci->next = nci;
+    co->ci = nci;
+    co->active_frames++;
+    nci->frame_top = fi + 1 + p->maxstack;
+    nci->entry_top = fi;
+    nci->last_line = 0;
+    nci->mon_id = 0;
+    nci->init_self = VAL_NONE;
+    nci->ret_slot = ret_slot;
+    nci->flags = 0;
+    nci->ret_active = 1;
+    for (uint32_t i = fi + 1 + nargs; i < nci->frame_top; i++)
+        slots[i] = VAL_UNDEF;
+    if (nci->frame_top > co->vs.top) {
+        co->vs.top = nci->frame_top;
+        if (nci->frame_top > co->vs.dead_wm)
+            co->vs.dead_wm = nci->frame_top;
+    }
+    return nci;
+}
+
 ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
     vm.reentry_seq++;                   // 传不钉契约：自此可能跑脚本（指令尾 gc_check 可重入）
     uint32_t pause_depth0 = vm.pause_n; // 活动 GcPause 守卫本层深度：出口断言/落点恢复
@@ -2342,8 +2385,26 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                                             if (v_is_ptr(ce->descr) && v_ptr(ce->descr)->tt == T_WRAPPER &&
                                                 ((Wrapper *)v_ptr(ce->descr))->kind == W_PROPERTY &&
                                                 ((Wrapper *)v_ptr(ce->descr))->a != VAL_NONE) {
+                                                Value fget = ((Wrapper *)v_ptr(ce->descr))->a;
+                                                if (vm.mon_any == 0 && v_is_ptr(fget) &&
+                                                    v_ptr(fget)->tt == T_FUNCTION) {
+                                                    Function *gf = (Function *)v_ptr(fget);
+                                                    Proto *gp = gf->p;
+                                                    if (!(gp->flags & PF_GENERATOR) && gp->numparams == 1 &&
+                                                        !gp->is_vararg && !gp->has_kwargs && gp->nkwonly == 0) {
+                                                        uint32_t ab = (uint32_t)(base - vm.co->vs.slots);
+                                                        uint32_t ai[1] = {ab + (uint32_t)i_b(inst)};
+                                                        Frame *nci = vm_push_cont(vm, gf, ai, 1,
+                                                                                  ab + (uint32_t)i_a(inst));
+                                                        ci = nci;
+                                                        base = nci->base;
+                                                        proto = nci->proto;
+                                                        pc = proto->code;
+                                                        DISPATCH_NEXT();
+                                                    }
+                                                }
                                                 Value self = obj;
-                                                r = pyl_call(vm, ((Wrapper *)v_ptr(ce->descr))->a, &self, 1);
+                                                r = pyl_call(vm, fget, &self, 1);
                                             } else {
                                                 Value args[3] = {ce->descr, obj, v_ptrv(t12)};
                                                 r = pyl_call(vm, ce->get_fn, args, 3);
@@ -2947,6 +3008,26 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                                         (ce->kind & TF_HAS_SET) && ce->set_fn != VAL_UNDEF) {
                                         SAVE_PC();
                                         vm.ic_hits++;
+                                        if (v_is_ptr(ce->descr) && v_ptr(ce->descr)->tt == T_WRAPPER &&
+                                            ((Wrapper *)v_ptr(ce->descr))->kind == W_PROPERTY) {
+                                            Value fset = ((Wrapper *)v_ptr(ce->descr))->b;
+                                            if (vm.mon_any == 0 && v_is_ptr(fset) &&
+                                                v_ptr(fset)->tt == T_FUNCTION) {
+                                                Function *sf = (Function *)v_ptr(fset);
+                                                Proto *sp = sf->p;
+                                                if (!(sp->flags & PF_GENERATOR) && sp->numparams == 2 &&
+                                                    !sp->is_vararg && !sp->has_kwargs && sp->nkwonly == 0) {
+                                                    uint32_t ab = (uint32_t)(base - vm.co->vs.slots);
+                                                    uint32_t ai[2] = {ab + (uint32_t)i_b(inst), ab + (uint32_t)i_a(inst)};
+                                                    Frame *nci = vm_push_cont(vm, sf, ai, 2, 0xFFFFFFFFu);
+                                                    ci = nci;
+                                                    base = nci->base;
+                                                    proto = nci->proto;
+                                                    pc = proto->code;
+                                                    DISPATCH_NEXT();
+                                                }
+                                            }
+                                        }
                                         pyl_descr_set_call_fn(vm, ce->descr, ce->set_fn, obj, val);
                                         base = vm.co->ci->base;
                                         continue;
@@ -3147,11 +3228,36 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                                 R(i_a(inst)) = out;
                                 DISPATCH_NEXT();
                             }
+                            SAVE_PC();
+                            Value mv = pyl_defaultdict_missing(vm, ov, kv);
+                            base = vm.co->ci->base;
+                            R(i_a(inst)) = mv;
+                            DISPATCH_NEXT();
                         }
                     }
                     SAVE_PC();
                     chk_def(vm, R(i_b(inst)));
                     chk_def(vm, R(i_c(inst)));
+                    if (vm.mon_any == 0 && v_is_ptr(ov) && v_ptr(ov)->tt == T_INSTANCE) {
+                        Type *ot = ((Instance *)v_ptr(ov))->type;
+                        Value f = type_find_attr(vm, ot, pyl_rstr(vm, RID_GETITEM));
+                        if (v_is_ptr(f) && v_ptr(f)->tt == T_FUNCTION) {
+                            Function *gf = (Function *)v_ptr(f);
+                            Proto *gp = gf->p;
+                            if (!(gp->flags & PF_GENERATOR) && gp->numparams == 2 && !gp->is_vararg &&
+                                !gp->has_kwargs && gp->nkwonly == 0) {
+                                base = vm.co->ci->base;
+                                uint32_t ab = (uint32_t)(base - vm.co->vs.slots);
+                                uint32_t ai[2] = {ab + (uint32_t)i_b(inst), ab + (uint32_t)i_c(inst)};
+                                Frame *nci = vm_push_cont(vm, gf, ai, 2, ab + (uint32_t)i_a(inst));
+                                ci = nci;
+                                base = nci->base;
+                                proto = nci->proto;
+                                pc = proto->code;
+                                DISPATCH_NEXT();
+                            }
+                        }
+                    }
                     pyl_getitem(vm, ov, kv, i_a(inst)); // B 轨 dst
                     base = vm.co->ci->base;             // 用户 __getitem__ 可搬栈
                     continue;
@@ -3300,6 +3406,14 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                                 fp_m = (((uintptr_t)vtag(obj) + 1) << 40) | 2;
                             }
                             if (!gen_attrs && ic->key1 == fp_m && ic->key2 == (uintptr_t)name && ic->ver1 == ver_type) {
+                                if (!(v_is_ptr(obj) && v_ptr(obj)->tt == T_INSTANCE)) {
+                                    // 非实例（内建类型方法，如 str.split/list.append）：无实例字典遮蔽，
+                                    // 省 SAVE_PC/inst_attrs_miss_str/重取 base，直接写回方法+self。
+                                    vm.ic_hits++;
+                                    R(i_a(inst)) = ic->val;
+                                    R(i_a(inst) + 1) = obj;
+                                    DISPATCH_NEXT();
+                                }
                                 SAVE_PC();
                                 bool miss = inst_attrs_miss_str(vm, obj, name);
                                 base = vm.co->ci->base;
@@ -3313,8 +3427,116 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                             }
                             break;
                         }
+                        case 15: { // OP_SELF on T_SUPER：缓存 MRO 命中原始函数（常规 bind 形态）
+                            if (v_is_ptr(obj) && v_ptr(obj)->tt == T_SUPER) {
+                                Super *sp = (Super *)v_ptr(obj);
+                                Type *obt = nullptr;
+                                if (v_is_ptr(sp->obj) && v_ptr(sp->obj)->tt == T_INSTANCE)
+                                    obt = ((Instance *)v_ptr(sp->obj))->type;
+                                else if (v_is_ptr(sp->obj) && v_ptr(sp->obj)->tt == T_TYPE)
+                                    obt = (Type *)v_ptr(sp->obj);
+                                if (!v_is_ptr(sp->bind) && obt && ic->key1 == ic_ptr_key((const GCObject *)sp->cls) &&
+                                    ic->key2 == (uintptr_t)name && ic->ver1 == (uintptr_t)obt &&
+                                    ic->ver2 == type_mro_stamp(vm, obt)) {
+                                    vm.ic_hits++;
+                                    R(i_a(inst)) = ic->val;
+                                    R(i_a(inst) + 1) = sp->obj;
+                                    DISPATCH_NEXT();
+                                }
+                            }
+                            break;
+                        }
+                        case 16: { // OP_SELF on T_TYPE：classmethod/staticmethod/函数直查缓存
+                            if (v_is_ptr(obj) && v_ptr(obj)->tt == T_TYPE) {
+                                Type *t16 = (Type *)v_ptr(obj);
+                                uint64_t ver16 = ((uint64_t)vm.type_dict_epoch << 32) |
+                                                 (uint64_t)(type_mro_stamp(vm, t16) & 0xFFFFFFFFu);
+                                if (ic->key1 == ic_ptr_key((const GCObject *)t16) && ic->key2 == (uintptr_t)name &&
+                                    ic->ver1 == ver16) {
+                                    vm.ic_hits++;
+                                    R(i_a(inst)) = ic->val;
+                                    R(i_a(inst) + 1) = (ic->ver2 & 1) ? obj : VAL_NOSELF;
+                                    DISPATCH_NEXT();
+                                }
+                            }
+                            break;
+                        }
                         default:
                             break;
+                        }
+                    }
+                    // super 代理 / 类方法直查（2026-12-26）：免 pyl_getattr 全状态机与 Bound 分配。
+                    base = vm.co->ci->base;
+                    obj = base[i_b(inst)];
+                    name = (Str *)v_ptr(proto->k[kx]);
+                    if (v_is_ptr(obj)) {
+                        GCObject *oo = v_ptr(obj);
+                        if (oo->tt == T_SUPER) {
+                            Super *sp = (Super *)oo;
+                            Value fn = VAL_UNDEF, sv = VAL_NONE;
+                            if (pyl_super_method_lookup(vm, sp, name, &fn, &sv)) {
+                                Type *obt = nullptr;
+                                if (v_is_ptr(sp->obj) && v_ptr(sp->obj)->tt == T_INSTANCE)
+                                    obt = ((Instance *)v_ptr(sp->obj))->type;
+                                else if (v_is_ptr(sp->obj) && v_ptr(sp->obj)->tt == T_TYPE)
+                                    obt = (Type *)v_ptr(sp->obj);
+                                if (obt) {
+                                    ic->key1 = ic_ptr_key((const GCObject *)sp->cls);
+                                    ic->key2 = (uintptr_t)name;
+                                    ic->ver1 = (uintptr_t)obt;
+                                    ic->ver2 = type_mro_stamp(vm, obt);
+                                    ic->val = fn;
+                                    ic->kind = 15;
+                                    ic_fill(vm, ic);
+                                    gc_barrier(vm, (GCObject *)proto, fn);
+                                }
+                                base = vm.co->ci->base;
+                                vm.co->ci->base[i_a(inst)] = fn;
+                                vm.co->ci->base[i_a(inst) + 1] = sv;
+                                continue;
+                            }
+                        } else if (oo->tt == T_TYPE) {
+                            Type *t16 = (Type *)oo;
+                            Type *mt16 = t16->meta ? t16->meta : vm.prim_types[PK_TYPE];
+                            if (mt16 == vm.prim_types[PK_TYPE]) {
+                                Value cv = type_find_attr(vm, t16, name);
+                                Value rawf = VAL_UNDEF;
+                                bool needs = false, ok = false;
+                                if (v_is_ptr(cv)) {
+                                    GCObject *cvo = v_ptr(cv);
+                                    if (cvo->tt == T_WRAPPER) {
+                                        Wrapper *w = (Wrapper *)cvo;
+                                        if (w->kind == W_CLASSMETHOD) {
+                                            rawf = w->a;
+                                            needs = true;
+                                            ok = true;
+                                        } else if (w->kind == W_STATICMETHOD) {
+                                            rawf = w->a;
+                                            ok = true;
+                                        }
+                                    } else if (cvo->tt == T_FUNCTION || cvo->tt == T_NATIVE) {
+                                        rawf = cv;
+                                        ok = true;
+                                    }
+                                }
+                                if (ok) {
+                                    uint64_t ver16 = ((uint64_t)vm.type_dict_epoch << 32) |
+                                                     (uint64_t)(type_mro_stamp(vm, t16) & 0xFFFFFFFFu);
+                                    ic->key1 = ic_ptr_key((const GCObject *)t16);
+                                    ic->key2 = (uintptr_t)name;
+                                    ic->ver1 = ver16;
+                                    ic->ver2 = needs ? 1u : 0u;
+                                    ic->val = rawf;
+                                    ic->kind = 16;
+                                    ic_fill(vm, ic);
+                                    gc_barrier(vm, (GCObject *)proto, rawf);
+                                    base = vm.co->ci->base;
+                                    obj = base[i_b(inst)];
+                                    vm.co->ci->base[i_a(inst)] = rawf;
+                                    vm.co->ci->base[i_a(inst) + 1] = needs ? obj : VAL_NOSELF;
+                                    continue;
+                                }
+                            }
                         }
                     }
                     // 上方判断链可能已重入搬迁；进入慢路径前把 base/obj/name 重取到现态
@@ -3726,7 +3948,7 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                         uint64_t dbg0 = 0;
                         memcpy(&nci->last_line, &dbg0, sizeof dbg0);
                     }
-                    nci->init_self = VAL_NONE;
+                    nci->init_self = VAL_NONE; nci->ret_active = 0;
                     for (uint32_t i = fi + 1 + nargs; i < nci->frame_top; i++)
                         co->vs.slots[i] = VAL_UNDEF;
                     if (nci->frame_top > co->vs.top) {
@@ -3872,7 +4094,7 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                                         uint64_t dbg0 = 0;
                                         memcpy(&nci->last_line, &dbg0, sizeof dbg0);
                                     }
-                                    nci->init_self = VAL_NONE;
+                                    nci->init_self = VAL_NONE; nci->ret_active = 0;
                                     for (uint32_t i = fi + 1 + nargs; i < nci->frame_top; i++)
                                         co->vs.slots[i] = VAL_UNDEF;
                                     if (nci->frame_top > co->vs.top) {
@@ -3951,7 +4173,7 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                                             uint64_t dbg0 = 0;
                                             memcpy(&nci->last_line, &dbg0, sizeof dbg0);
                                         }
-                                        nci->init_self = VAL_NONE;
+                                        nci->init_self = VAL_NONE; nci->ret_active = 0;
                                         for (uint32_t i = fi + 1 + total; i < nci->frame_top; i++)
                                             co2->vs.slots[i] = VAL_UNDEF;
                                         if (nci->frame_top > co2->vs.top) {
@@ -4048,7 +4270,7 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                                             uint64_t dbg0 = 0;
                                             memcpy(&nci->last_line, &dbg0, sizeof dbg0);
                                         }
-                                        nci->init_self = VAL_NONE;
+                                        nci->init_self = VAL_NONE; nci->ret_active = 0;
                                         for (uint32_t i = fi + 1 + total; i < nci->frame_top; i++)
                                             co2->vs.slots[i] = VAL_UNDEF;
                                         if (nci->frame_top > co2->vs.top) {
@@ -4299,7 +4521,12 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                         for (Value *s = done->base; s < co->vs.slots + clear_end; s++)
                             *s = VAL_NONE;
                     }
-                    *done->func = out; // 写回 func 槽（归还节点前）
+                    if (done->ret_active) {
+                        if (done->ret_slot != 0xFFFFFFFFu)
+                            co->vs.slots[done->ret_slot] = out;
+                    } else {
+                        *done->func = out; // 写回 func 槽（归还节点前）
+                    }
                     ci_free(vm, done);
                     if (__builtin_expect(bad_init_ret, 0))
                         vm_throw_init_ret_error(vm, init_self_v, result);
