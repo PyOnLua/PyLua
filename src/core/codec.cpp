@@ -1285,6 +1285,8 @@ static Bytes *enc_utf16(VM &vm, Str *s, bool be, bool bom) {
     if ((s->h.marked & GC_ASCII) && s->len >= 16) {
         const size_t off = bom ? 2 : 0;
         const size_t total = off + (size_t)s->len * 2;
+        if (total > 0x7FFFFFFFull)
+            pyl_error(vm, EXC_OVERFLOW, "bytes too large");
         Bytes *r = (Bytes *)gc_alloc(vm, T_BYTES, sizeof(Bytes) + total);
         r->len = (uint32_t)total;
         r->hash = 0;
@@ -1321,6 +1323,8 @@ static Bytes *enc_utf32(VM &vm, Str *s, bool be, bool bom) {
     if ((s->h.marked & GC_ASCII) && s->len >= 16) {
         const size_t off = bom ? 4 : 0;
         const size_t total = off + (size_t)s->len * 4;
+        if (total > 0x7FFFFFFFull)
+            pyl_error(vm, EXC_OVERFLOW, "bytes too large");
         Bytes *r = (Bytes *)gc_alloc(vm, T_BYTES, sizeof(Bytes) + total);
         r->len = (uint32_t)total;
         r->hash = 0;
@@ -1367,7 +1371,7 @@ static Str *dec_utf16(VM &vm, const uint8_t *p, uint32_t n, bool be, bool allowB
         return be ? (uint32_t)((p[at] << 8) | p[at + 1]) : (uint32_t)((p[at + 1] << 8) | p[at]);
     };
     while (i + 1 < n) {
-        if (!be && n - i >= 32) {
+        if (!be && n - i >= 32 && (((uintptr_t)(p + i)) & 1u) == 0) {
             char tmp[256];
             uint32_t avail_units = (n - i) / 2;
             if (avail_units > 256)
@@ -1635,6 +1639,8 @@ Str *pyl_codec_decode(VM &vm, const uint8_t *p, uint32_t n, Str *enc, Str *error
                 return pyl_str_new_ascii(vm, (const char *)p, n); // 纯 ASCII 快路径
         }
         if (latin && n >= 16) {
+            if ((uint64_t)n * 2 > 0x7FFFFFFFull)
+                pyl_error(vm, EXC_OVERFLOW, "string too large");
             StrBuf sb;
             sb.init();
             SbGuard gsb(vm, sb);

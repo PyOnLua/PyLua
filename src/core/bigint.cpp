@@ -783,6 +783,8 @@ BigInt *bi_from_dec(VM &vm, const char *s, uint32_t n, bool *ok) {
 Str *bi_to_str(VM &vm, BigInt *b) {
     if (b->len == 0)
         return pyl_str_c(vm, "0");
+    if ((uint64_t)b->len * (uint64_t)b->len / 2 > BI_CONV_OPS_MAX)
+        pyl_error(vm, EXC_VALUE, "int exceeds string conversion limit");
     std::vector<uint32_t> mag(b->limbs, b->limbs + b->len);
     std::vector<uint64_t> chunks;
     chunks.reserve((size_t)b->len * 2 + 4);
@@ -918,6 +920,8 @@ Value big_arith(VM &vm, Op op, BigInt *a, BigInt *b) {
     case OP_MUL: {
         if (bi_is_zero(a) || bi_is_zero(b))
             return pyl_int(vm, 0);
+        if (30ull * ((uint64_t)a->len + (uint64_t)b->len) > BI_MAX_BITS)
+            pyl_error(vm, EXC_VALUE, "int exceeds max bit limit");
         BigInt *r = umul(vm, a, b);
         if (aneg != bneg)
             r->neg = 1;

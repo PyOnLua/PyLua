@@ -332,6 +332,14 @@ File *pyl_new_file(VM &vm, FILE *fp, bool writable, bool binary, Str *enc, Str *
     f->rbuf_on = 0;
     f->rbuf_len = 0;
     f->rbuf_pos = 0;
+    if (enc)
+        gc_barrier(vm, (GCObject *)f, v_ptrv(enc));
+    if (errs)
+        gc_barrier(vm, (GCObject *)f, v_ptrv(errs));
+    if (name)
+        gc_barrier(vm, (GCObject *)f, v_ptrv(name));
+    if (mode_s)
+        gc_barrier(vm, (GCObject *)f, v_ptrv(mode_s));
     return f;
 }
 

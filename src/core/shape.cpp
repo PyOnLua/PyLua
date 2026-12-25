@@ -25,6 +25,10 @@ Shape *shape_alloc(VM &vm, Shape *parent, Str *key, uint32_t slot, uint32_t nslo
     s->slot = slot;
     s->nslots = nslots;
     s->edges = nullptr;
+    if (parent)
+        gc_barrier(vm, (GCObject *)s, v_ptrv(parent));
+    if (key)
+        gc_barrier(vm, (GCObject *)s, v_ptrv(key));
     return s;
 }
 } // namespace

@@ -581,8 +581,12 @@ const uint8_t *mv_elem1(MemView *m, int64_t k) { // 非 static：methods.cpp 共
 const uint8_t *mv_flat_addr(MemView *m, int64_t k); // 定义见下（多维 C 序寻址）
 uint32_t mv_hash_bytes(MemView *m) {
     uint32_t isz = m->itemsize, n = m->len;
-    if (m->contig & 1)
-        return str_hash((const char *)m->data, n * isz);
+    if (m->contig & 1) {
+        uint64_t total = (uint64_t)n * (uint64_t)isz;
+        if (total <= 0xFFFFFFFFull)
+            return str_hash((const char *)m->data, (uint32_t)total);
+        return ::pyl::simd::hash_bytes((const char *)m->data, (size_t)total);
+    }
     uint64_t h = 1469598103934665603ull;
     for (uint32_t i = 0; i < n; i++) {
         // 多维非连续视图须按 C 序拉平寻址；mv_elem1 只对 1 维成立（旧版越界读）
