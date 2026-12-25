@@ -763,13 +763,21 @@ static inline uint64_t green_secs_to_ns(double secs) {
     return ns ? ns : 1;
 }
 
-// 在当前 GreenThread 内挂起到调度器（caller），恢复后读取 resume_arg。
-static Value green_suspend_current(VM &vm, Coroutine *cur) {
+static void fiber_check_can_suspend(VM &vm, Coroutine *cur) {
     Coroutine *caller = cur ? cur->prev : nullptr;
     Coroutine *caller_stackful = enclosing_stackful_caller(caller);
     if (!cur || cur == &vm.main_co || !caller || !cur->fiber_ctx || !caller_stackful || !caller_stackful->fiber_ctx)
         pyl_error(vm, EXC_RUNTIME, "greenthread wait outside scheduler");
-    fiber_check_not_nested(vm); // 双保险：各等待原语登记前已检查；此处不得再留下半登记状态
+    if (cur->no_switch_depth > 0)
+        pyl_error(vm, EXC_RUNTIME, "cannot switch during NoSwitchGuard");
+    fiber_check_not_nested(vm);
+}
+
+// 在当前 GreenThread 内挂起到调度器（caller），恢复后读取 resume_arg。
+static Value green_suspend_current(VM &vm, Coroutine *cur) {
+    fiber_check_can_suspend(vm, cur); // 双保险：各等待原语登记前已检查；此处不得再留下半登记状态
+    Coroutine *caller = cur->prev;
+    Coroutine *caller_stackful = enclosing_stackful_caller(caller);
     if (vm.gc.heap)
         vm.gc.heap->note_old_finalizable((GCObject *)cur);
     cur->status = CO_SUSPENDED;
@@ -794,6 +802,8 @@ static Value nf_sched_add(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
     co = scope.keep_nonmoving(co);
     if (co == &vm.main_co)
         pyl_error(vm, EXC_RUNTIME, "_sched_add: cannot schedule main fiber");
+    if (co->stackless)
+        pyl_error(vm, EXC_RUNTIME, "_sched_add: cannot schedule stackless generator");
     if (co->status != CO_NEW && co->status != CO_SUSPENDED)
         pyl_error(vm, EXC_RUNTIME, "_sched_add: fiber must be new or suspended");
     if (co->green_mode && co->green_state == 3)
@@ -1302,7 +1312,7 @@ static Value nf_sched_wait(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) 
             return v_ptrv(rla);
         }
     }
-    fiber_check_not_nested(vm); // 登记等待之前
+    fiber_check_can_suspend(vm, cur); // 登记等待之前
     GreenRt *rt = green_rt(vm);
     GreenWait w;
     w.waiter = cur;
@@ -1348,7 +1358,7 @@ static Value nf_sched_sleep(VM &vm, uint32_t args_base, int nargs, Handle<Dict>)
         pyl_error(vm, EXC_TYPE, "_sched_sleep(seconds): invalid duration");
     if (secs <= 0.0)
         return VAL_NONE;
-    fiber_check_not_nested(vm); // 登记等待之前（零时长快路径不受限）
+    fiber_check_can_suspend(vm, cur); // 登记等待之前（零时长快路径不受限）
     GreenRt *rt = green_rt(vm);
     GreenWait w;
     w.waiter = cur;
@@ -1407,7 +1417,7 @@ static Value nf_io_wait(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
             has_timeout = true;
         }
     }
-    fiber_check_not_nested(vm); // 登记 aio watch 之前
+    fiber_check_can_suspend(vm, cur); // 登记 aio watch 之前
     GreenRt *rt = green_rt(vm);
     uint64_t io_tok = rt->next_io_token++;
     if (pyl_aio_watch(vm, nullptr, (int)fd, (uint32_t)mask, (int64_t)io_tok, 0) != 0)
@@ -1521,7 +1531,7 @@ static Value nf_wq_wait(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
     }
     if (!(timeout_s >= 0.0))
         pyl_error(vm, EXC_VALUE, "_wq_wait: timeout must be >= 0");
-    fiber_check_not_nested(vm); // 登记等待之前
+    fiber_check_can_suspend(vm, cur); // 登记等待之前
     GreenRt *rt = green_rt(vm);
     if (rt->wait_queues.find(qid) == rt->wait_queues.end()) {
         if (qid >= rt->next_queue_id)
@@ -1577,7 +1587,7 @@ static Value nf_wq_wait_event(VM &vm, uint32_t args_base, int nargs, Handle<Dict
         cur->event_mailbox->clear();
         return VAL_NONE;
     }
-    fiber_check_not_nested(vm); // 登记等待之前
+    fiber_check_can_suspend(vm, cur); // 登记等待之前
     GreenWait w;
     w.waiter = cur;
     w.mode = 5;
@@ -2114,7 +2124,9 @@ static void event_deliver_one(VM &vm, VMEventDispatcher &d, FiberEvent &ev) {
             ev.payload.clear(); // 迟到事件：token 不匹配，忽略
             return;
         }
-        if (event_wake_waiting(vm, co, ev)) {
+        bool wakes_wait = (ev.wait_token != 0) ||
+                          (ev.type != FiberEventType::USER_MESSAGE && ev.type != FiberEventType::CONFIG_CHANGED);
+        if (wakes_wait && event_wake_waiting(vm, co, ev)) {
             ev.payload.clear();
             return;
         }
