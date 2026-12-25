@@ -580,6 +580,36 @@ static bool exact_len_fast(VM &vm, Value v, uint64_t *out) {
     }
 }
 
+// 无异常快路：越界返回 false；调用方（GETTABLE/显式下标）自行抛错或回退通用路径。
+bool pyl_str_try_getitem(VM &vm, Str *s, int64_t idx, Value *out) {
+    const uint32_t cplen = pyl_str_cplen_vm(vm, s);
+    if (idx < 0)
+        idx += (int64_t)cplen;
+    if (idx < 0 || idx >= (int64_t)cplen)
+        return false;
+    if (s->h.marked & GC_STR_SIDE) {
+        if (const uint32_t *offs = pyl_str_pos_offsets(vm, s)) {
+            uint32_t b0 = offs[(uint32_t)idx], b1 = offs[(uint32_t)idx + 1];
+            *out = v_ptrv(pyl_str_new_single(vm, s->data + b0, b1 - b0));
+            return true;
+        }
+    }
+    if (s->h.marked & GC_ASCII) {
+        const char *p = s->data + idx;
+        unsigned char c = (unsigned char)*p;
+        Str *cs = vm.small_char_strs[c];
+        if (!cs)
+            cs = pyl_str_new_single(vm, p, 1);
+        *out = v_ptrv(cs);
+        return true;
+    }
+    uint32_t b0 = pyl_str_cp_to_byte_vm(vm, s, (uint32_t)idx);
+    uint32_t adv = 1;
+    utf8_decode(s->data + b0, s->data + s->len, &adv);
+    *out = v_ptrv(pyl_str_new_single(vm, s->data + b0, adv));
+    return true;
+}
+
 // 精确 str 下标字符（无回调；构造结果有一次分配但不进入 GC 安全点）。
 static Value str_getitem_index(VM &vm, Str *s, int64_t idx) {
     uint32_t cplen = pyl_str_cplen_vm(vm, s);
@@ -590,15 +620,15 @@ static Value str_getitem_index(VM &vm, Str *s, int64_t idx) {
     if (s->h.marked & GC_STR_SIDE) {
         if (const uint32_t *offs = pyl_str_pos_offsets(vm, s)) {
             uint32_t b0 = offs[(uint32_t)idx], b1 = offs[(uint32_t)idx + 1];
-            return v_ptrv(pyl_str_new(vm, s->data + b0, b1 - b0, false));
+            return v_ptrv(pyl_str_new_single(vm, s->data + b0, b1 - b0));
         }
     }
     if (s->h.marked & GC_ASCII)
-        return v_ptrv(pyl_str_new(vm, s->data + idx, 1, false));
+        return v_ptrv(pyl_str_new_single(vm, s->data + idx, 1));
     uint32_t b0 = pyl_str_cp_to_byte_vm(vm, s, (uint32_t)idx);
     uint32_t adv = 1;
     utf8_decode(s->data + b0, s->data + s->len, &adv);
-    return v_ptrv(pyl_str_new(vm, s->data + b0, adv, false));
+    return v_ptrv(pyl_str_new_single(vm, s->data + b0, adv));
 }
 
 // 精确 int 索引：仅精确内建序列 + 精确 int（int48/bool/Int64），命中即完成或抛出原错误。
@@ -1522,6 +1552,219 @@ static inline void cp_copy(char *dst, const char *src, uint32_t n) {
         case 4: dst[0] = src[0]; dst[1] = src[1]; dst[2] = src[2]; dst[3] = src[3]; break;
         default: if (n) memcpy(dst, src, n);
     }
+}
+
+// ---- 精确内建切片快路（SLICE_GET 免 Slice 对象/免 pyl_getitem 分派；不跑用户代码） ----
+static bool slice_opt_int(Value v, bool *has, int64_t *out) {
+    if (v == VAL_NONE) {
+        *has = false;
+        return true;
+    }
+    if (v_is_int(v)) {
+        *has = true;
+        *out = v_int(v);
+        return true;
+    }
+    if (v_is_ptr(v) && v_ptr(v)->tt == T_INT64) {
+        *has = true;
+        *out = ((Int64 *)v_ptr(v))->v;
+        return true;
+    }
+    return false; // BigInt/float/自定义 __index__ 等：回退通用路径
+}
+// 与 slice_bounds 同语义（step 非 0，分量已确认是 int/None；无 VM/无回调/无根槽）。
+static void slice_bounds_fast(int64_t len, bool has_lo, int64_t lo, bool has_hi, int64_t hi, int64_t step,
+                              int64_t *out_lo, int64_t *out_hi) {
+    if (!has_lo)
+        lo = (step > 0) ? 0 : len - 1;
+    else if (lo < 0)
+        lo += len;
+    if (!has_hi)
+        hi = (step > 0) ? len : -1;
+    else if (hi < 0)
+        hi += len;
+    if (step > 0) {
+        if (lo < 0)
+            lo = 0;
+        if (lo > len)
+            lo = len;
+        if (hi < 0)
+            hi = 0;
+        if (hi > len)
+            hi = len;
+    } else {
+        if (lo < -1)
+            lo = -1;
+        if (lo > len - 1)
+            lo = len - 1;
+        if (hi < -1)
+            hi = -1;
+        if (hi > len - 1)
+            hi = len - 1;
+    }
+    *out_lo = lo;
+    *out_hi = hi;
+}
+// str 切片核心（已钳位边界）：st==1 定长直建；步长/反转路径 64 位下标快路 + 去边界判断。
+static Value slice_str_core_fast(VM &vm, Str *s, uint32_t cplen, int64_t lo, int64_t hi, int64_t st) {
+    const bool ascii_src = (s->h.marked & GC_ASCII) != 0;
+    if (st == 1) {
+        if (hi <= lo)
+            return v_ptrv(pyl_str_new(vm, "", 0, false));
+        auto sub = [&](const char *q, uint32_t nb, uint32_t cps) -> Value {
+            Str *r = pyl_str_alloc(vm, nb, !ascii_src);
+            if (nb)
+                memcpy(r->data, q, nb);
+            bool ascii = ascii_src ? true : str_bytes_are_ascii(r->data, nb);
+            return v_ptrv(pyl_str_finalize(vm, r, nb, ascii, cps));
+        };
+        if (s->h.marked & GC_STR_SIDE) {
+            if (const uint32_t *offs = pyl_str_pos_offsets(vm, s))
+                return sub(s->data + offs[(uint32_t)lo], offs[(uint32_t)hi] - offs[(uint32_t)lo],
+                           (uint32_t)(hi - lo));
+        }
+        if (cplen == s->len)
+            return sub(s->data + (size_t)lo, (uint32_t)(hi - lo), (uint32_t)(hi - lo));
+        uint32_t b0 = pyl_str_cp_to_byte_vm(vm, s, (uint32_t)lo);
+        uint32_t b1 = pyl_str_cp_to_byte_vm(vm, s, (uint32_t)hi);
+        return sub(s->data + b0, b1 >= b0 ? (b1 - b0) : 0u, (uint32_t)(hi - lo));
+    }
+    const uint32_t scnt = slice_count(lo, hi, st);
+    if (!scnt)
+        return v_ptrv(pyl_str_new(vm, "", 0, false));
+    const bool safe_mul = (scnt <= 1) || (st > -0x40000000ll && st < 0x40000000ll);
+    auto idx_at = [&](uint32_t k) -> int64_t {
+        return safe_mul ? lo + (int64_t)k * st : (int64_t)((__int128)lo + (__int128)k * (__int128)st);
+    };
+    if (ascii_src) { // 纯 ASCII：码点下标==字节偏移
+        Str *out = pyl_str_alloc(vm, scnt, false);
+        for (uint32_t k = 0; k < scnt; k++)
+            out->data[k] = s->data[(size_t)idx_at(k)];
+        return v_ptrv(pyl_str_finalize(vm, out, scnt, true));
+    }
+    if (s->h.marked & GC_STR_SIDE) {
+        const uint32_t *offs = pyl_str_pos_offsets(vm, s);
+        if (offs) {
+            size_t total = 0;
+            if (st == -1 && lo < (int64_t)cplen && (int64_t)scnt <= lo + 1) {
+                total = offs[(uint32_t)lo + 1] - offs[(uint32_t)(lo + 1 - (int64_t)scnt)];
+            } else {
+                for (uint32_t k = 0; k < scnt; k++) {
+                    uint32_t i = (uint32_t)idx_at(k);
+                    total += offs[i + 1] - offs[i];
+                }
+            }
+            if (total > 0x7FFFFFFFu)
+                pyl_error(vm, EXC_MEMORY, "string too large");
+            Str *out = pyl_str_alloc(vm, (uint32_t)total, true);
+            uint32_t w = 0;
+            for (uint32_t k = 0; k < scnt; k++) {
+                uint32_t i = (uint32_t)idx_at(k);
+                uint32_t b0 = offs[i], nb = offs[i + 1] - b0;
+                cp_copy(out->data + w, s->data + b0, nb);
+                w += nb;
+            }
+            bool ascii = str_bytes_are_ascii(out->data, w);
+            return v_ptrv(pyl_str_finalize(vm, out, w, ascii, scnt));
+        }
+    }
+    uint32_t cnt = cplen ? cplen : 1;
+    size_t blk_bytes = (size_t)cnt * (sizeof(const char *) + sizeof(uint32_t));
+    char *blk = (char *)gc_block_alloc_checked(vm, blk_bytes);
+    bslab_release_guard bguard(vm, blk, blk_bytes);
+    const char **offs = (const char **)blk;
+    uint32_t *advs = (uint32_t *)(blk + (size_t)cnt * sizeof(const char *));
+    const char *p = s->data, *e = s->data + s->len;
+    for (uint32_t i = 0; i < cplen; i++) {
+        offs[i] = p;
+        uint32_t adv;
+        utf8_decode(p, e, &adv);
+        advs[i] = adv;
+        p += adv;
+    }
+    size_t total = 0;
+    for (uint32_t k = 0; k < scnt; k++)
+        total += advs[(uint32_t)idx_at(k)];
+    if (total > 0x7FFFFFFFu)
+        pyl_error(vm, EXC_MEMORY, "string too large");
+    Str *out = pyl_str_alloc(vm, (uint32_t)total, true);
+    uint32_t w = 0;
+    for (uint32_t k = 0; k < scnt; k++) {
+        uint32_t i = (uint32_t)idx_at(k);
+        cp_copy(out->data + w, offs[i], advs[i]);
+        w += advs[i];
+    }
+    gc_block_free(vm, blk, blk_bytes);
+    bguard.release();
+    bool ascii = str_bytes_are_ascii(out->data, w);
+    return v_ptrv(pyl_str_finalize(vm, out, w, ascii, scnt));
+}
+
+bool pyl_slice_get_fast(VM &vm, Value obj, Value start, Value stop, Value step, Value *out) {
+    if (!v_is_ptr(obj))
+        return false;
+    const uint8_t tt = v_ptr(obj)->tt;
+    if (tt != T_STR && tt != T_BYTES && tt != T_BYTEARRAY)
+        return false;
+    bool has_lo = false, has_hi = false, has_st = false;
+    int64_t lo = 0, hi = 0, st = 1;
+    if (!slice_opt_int(start, &has_lo, &lo) || !slice_opt_int(stop, &has_hi, &hi) ||
+        !slice_opt_int(step, &has_st, &st))
+        return false;
+    if (!has_st)
+        st = 1;
+    if (st == 0)
+        return false; // 通用路径抛 "slice step cannot be zero"
+    if (tt == T_BYTES || tt == T_BYTEARRAY) {
+        const uint32_t n = v_bl_len(obj);
+        int64_t lo2, hi2;
+        slice_bounds_fast((int64_t)n, has_lo, lo, has_hi, hi, st, &lo2, &hi2);
+        const uint32_t cnt = slice_count(lo2, hi2, st);
+        const uint8_t *src = v_bl_data(obj);
+        if (tt == T_BYTES) {
+            Bytes *b = (Bytes *)gc_alloc_nozero(vm, T_BYTES, sizeof(Bytes) + cnt);
+            b->len = cnt;
+            b->hash = 0;
+            if (cnt) {
+                if (st == 1) {
+                    memcpy(b->data, src + lo2, cnt);
+                } else {
+                    const bool safe_mul = (cnt <= 1) || (st > -0x40000000ll && st < 0x40000000ll);
+                    for (uint32_t k = 0; k < cnt; k++) {
+                        int64_t i = safe_mul ? lo2 + (int64_t)k * st
+                                             : (int64_t)((__int128)lo2 + (__int128)k * (__int128)st);
+                        b->data[k] = (char)src[i];
+                    }
+                }
+            }
+            *out = v_ptrv(b);
+            return true;
+        }
+        ByteArray *ba = pyl_new_bytearray(vm, nullptr, 0);
+        if (cnt) {
+            bytearray_reserve(vm, ba, cnt);
+            if (st == 1) {
+                memcpy(ba->data, src + lo2, cnt);
+            } else {
+                const bool safe_mul = (cnt <= 1) || (st > -0x40000000ll && st < 0x40000000ll);
+                for (uint32_t k = 0; k < cnt; k++) {
+                    int64_t i = safe_mul ? lo2 + (int64_t)k * st
+                                         : (int64_t)((__int128)lo2 + (__int128)k * (__int128)st);
+                    ba->data[k] = src[i];
+                }
+            }
+            ba->size = cnt;
+        }
+        *out = v_ptrv(ba);
+        return true;
+    }
+    Str *s = (Str *)v_ptr(obj);
+    const bool ascii_src = (s->h.marked & GC_ASCII) != 0;
+    const uint32_t cplen = ascii_src ? s->len : pyl_str_cplen_vm(vm, s);
+    int64_t lo2, hi2;
+    slice_bounds_fast((int64_t)cplen, has_lo, lo, has_hi, hi, st, &lo2, &hi2);
+    *out = slice_str_core_fast(vm, s, cplen, lo2, hi2, st);
+    return true;
 }
 
 static Value slice_container(VM &vm, Value obj, Slice *sl) {
@@ -3357,10 +3600,20 @@ static bool iter_builtin_next(VM &vm, Iter *it, Value *out) {
         Str *s = (Str *)o;
         if (it->pos >= (int64_t)s->len)
             return false;
-        const char *p = s->data + it->pos, *e = s->data + s->len;
+        const char *p = s->data + it->pos;
+        if (s->h.marked & GC_ASCII) { // ASCII 码点 == 字节：直接常驻单例
+            unsigned char c = (unsigned char)*p;
+            Str *cs = vm.small_char_strs[c];
+            if (!cs)
+                cs = pyl_str_new_single(vm, p, 1);
+            *out = v_ptrv(cs);
+            it->pos++;
+            return true;
+        }
+        const char *e = s->data + s->len;
         uint32_t adv;
         utf8_decode(p, e, &adv);
-        *out = v_ptrv(pyl_str_new(vm, p, adv, false));
+        *out = v_ptrv(pyl_str_new_single(vm, p, adv));
         it->pos += adv;
         return true;
     }

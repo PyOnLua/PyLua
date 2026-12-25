@@ -293,6 +293,38 @@ Str *pyl_str_new_ascii(VM &vm, const char *p, uint32_t n) {
     return s;
 }
 
+Str *pyl_str_new_single(VM &vm, const char *p, uint32_t n) {
+    if (n == 1) {
+        unsigned char c = (unsigned char)p[0];
+        if (c < 128) {
+            if (Str *cs = vm.small_char_strs[c])
+                return cs;
+            Str *s = (Str *)gc_alloc_nozero(vm, T_STR, pyl_str_alloc_size(1, false));
+            s->hash = 0;
+            s->h.marked |= GC_ASCII;
+            s->len = 1;
+            s->data[0] = (char)c;
+            s->data[1] = 0;
+            str_char_store(vm, s);
+            return s;
+        }
+        return pyl_str_new(vm, p, n, false); // 非法/截断单字节：走容错通用建串
+    }
+    const bool ascii = false;
+    Str *s = (Str *)gc_alloc_nozero(vm, T_STR, pyl_str_alloc_size(n, !ascii));
+    s->hash = 0;
+    s->len = n;
+    if (ascii)
+        s->h.marked |= GC_ASCII;
+    if (n)
+        memcpy(s->data, p, n);
+    s->data[n] = 0;
+    if (!ascii)
+        pyl_str_cp_slot_set(s, 1); // 单个码点
+    str_char_store(vm, s);
+    return s;
+}
+
 // 运行期临时串（拼接/format 产物）：不驻留、不查池——直建（≤40B 强制驻留会撑爆驻留池）。
 // 单字节 ASCII 例外：仍走常驻单例，否则迭代/拼小段会产生非规范副本。
 Str *pyl_str_raw(VM &vm, const char *p, uint32_t n) {

@@ -1916,6 +1916,11 @@ struct VM {
     uint32_t str_pos_n;    // 活条目数
     uint32_t str_pos_tomb; // 墓碑数
     size_t str_pos_bytes;  // 所有活条目 offs 数组字节数（payload 记账/统计）
+    // 侧表直映缓存（4 槽）：命中免每步哈希探测；str_pos_gen 在插入/删除/清空时递增作废。
+    uint32_t str_pos_gen;
+    uint32_t str_pos_cache_tag[4];
+    Str *str_pos_cache_s[4];
+    const uint32_t *str_pos_cache_offs[4];
 };
 
 // IC 地址键校验：addr 最高位=键对象位于年轻代（比较 ic_young_epoch，minor 失效）；
@@ -2143,6 +2148,8 @@ void gc_registry_init();
 Str *pyl_str_new(VM &vm, const char *p, uint32_t n, bool intern = false);
 Str *pyl_str_raw(VM &vm, const char *p, uint32_t n); // 运行期临时串：不驻留
 Str *pyl_str_new_ascii(VM &vm, const char *p, uint32_t n); // 已知纯 ASCII 快建（跳过 ASCII 扫描）
+// 单码点快建：ASCII 单字节命中常驻单例；非 ASCII 已知是 1 个合法 UTF-8 码点时跳过通用建串检查/扫描。
+Str *pyl_str_new_single(VM &vm, const char *p, uint32_t n);
 // 定长直建（两段式）：alloc 按最终字节数分配未填内容的 Str；调用方紧接着写满 data[0..n) 再调
 // finalize 收尾（返回值才是结果：单字节 ASCII 回落常驻单例）。两步之间不得有分配/重入点。
 // may_non_ascii：结果是否可能含非 ASCII 字节（= 要不要尾部码点长度槽）。只有在输入能证明结果
@@ -2173,6 +2180,8 @@ bool pyl_str_pos_enable(VM &vm, Str *s);                      // 幂等；失败
 void pyl_str_pos_erase(VM &vm, Str *s);                       // 死亡删除；不分配、不抛错
 void pyl_str_pos_clear(VM &vm);                               // vm_destroy 整体清空
 const uint32_t *pyl_str_pos_offsets(VM &vm, Str *s);          // 仅返回 stride==1 全量偏移表；未启用/未找到返回 nullptr
+// 无异常 str 整数下标快路（越界返回 false，由调用方走通用错误路径）；命中为单码点缓存/快建。
+bool pyl_str_try_getitem(VM &vm, Str *s, int64_t idx, Value *out);
 uint32_t pyl_str_cplen_vm(VM &vm, Str *s);                    // 热路径码点计数：ASCII=len，否则尾部码点槽（0 则慢路径算好写回）
 uint32_t pyl_str_cp_to_byte_vm(VM &vm, Str *s, uint32_t cps); // 码点→字节偏移：全量表 O(1) / 自动步进检查点 O(1)+局部扫
 uint32_t pyl_str_byte_to_cp_vm(VM &vm, Str *s, uint32_t byte_off); // 字节偏移→码点下标：二分检查点+局部扫
@@ -2351,6 +2360,9 @@ Range *pyl_new_range(VM &vm, int64_t a, int64_t b, int64_t step);
 uint64_t range_count(Range *r);
 Slice *pyl_new_slice(VM &vm, Value start, Value stop, Value step);
 Value pyl_slice_indices(VM &vm, Handle<Slice> s, int64_t len); // slice.indices(length)（CPython AdjustIndices 同型）
+// SLICE_GET 快路：精确 str/bytes/bytearray + None/精确 int 分量时直接切片（不建 Slice 对象）；
+// 非法分量/step=0/越界错误情形返回 false，由调用方走通用 Slice + pyl_getitem 路径。
+bool pyl_slice_get_fast(VM &vm, Value obj, Value start, Value stop, Value step, Value *out);
 Set *pyl_new_set(VM &vm, bool frozen);
 Set *pyl_new_set_tmp(VM &vm, bool frozen);
 bool set_add(VM &vm, Handle<Set> s, Value v); // 已存在返回 false

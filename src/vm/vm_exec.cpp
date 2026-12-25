@@ -3006,6 +3006,23 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                         R(i_a(inst)) = t->items[idx];
                         DISPATCH_NEXT(); // tuple+int 快路径
                     }
+                    if (v_is_ptr(ov) && v_ptr(ov)->tt == T_STR && v_is_int(kv)) {
+                        Value outv;
+                        if (pyl_str_try_getitem(vm, (Str *)v_ptr(ov), v_int(kv), &outv)) {
+                            R(i_a(inst)) = outv;
+                            DISPATCH_NEXT(); // str[int] 热读：ASCII 单例/侧表缓存+单字符快建
+                        }
+                    }
+                    if (v_is_ptr(ov) && (v_ptr(ov)->tt == T_BYTES || v_ptr(ov)->tt == T_BYTEARRAY) && v_is_int(kv)) {
+                        uint32_t n = v_bl_len(ov);
+                        int64_t idx = v_int(kv);
+                        if (idx < 0)
+                            idx += (int64_t)n;
+                        if (idx >= 0 && idx < (int64_t)n) {
+                            R(i_a(inst)) = pyl_int(vm, v_bl_data(ov)[idx]);
+                            DISPATCH_NEXT(); // bytes/bytearray[int]：纯 int48 返回
+                        }
+                    }
                     if (v_is_ptr(ov) && v_ptr(ov)->tt == T_DICT && v_is_int(kv)) {
                         Value outv;
                         if (dict_try_get_fast((Dict *)v_ptr(ov), kv, &outv)) {
@@ -5836,11 +5853,17 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                     SAVE_PC();
                     uint32_t _a = i_a(inst);
                     Value ov = base[i_b(inst)];
+                    Value stv = base[_a + 1], spv = base[_a + 2], sav = base[_a + 3];
                     chk_def(vm, ov);
-                    chk_def(vm, base[_a + 1]);
-                    chk_def(vm, base[_a + 2]);
-                    chk_def(vm, base[_a + 3]);
-                    Slice *sl = pyl_new_slice(vm, base[_a + 1], base[_a + 2], base[_a + 3]);
+                    chk_def(vm, stv);
+                    chk_def(vm, spv);
+                    chk_def(vm, sav);
+                    Value fastv;
+                    if (pyl_slice_get_fast(vm, ov, stv, spv, sav, &fastv)) {
+                        R(i_a(inst)) = fastv; // 精确 str/bytes/bytearray 切片：免 Slice 对象与通用分派
+                        DISPATCH_NEXT();
+                    }
+                    Slice *sl = pyl_new_slice(vm, stv, spv, sav);
                     base[_a] = v_ptrv(sl); // 切片对象在 pyl_getitem 期间由目标槽挂根
                     pyl_getitem(vm, base[i_b(inst)], base[_a], _a); // B 轨 dst
                     base = vm.co->ci->base;                     // 用户 __getitem__ 可搬栈

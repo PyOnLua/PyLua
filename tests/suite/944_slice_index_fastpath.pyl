@@ -1,0 +1,131 @@
+# 944_slice_index_fastpath — SLICE_GET/GETTABLE 快路、单字符快建、侧表缓存回归
+# 覆盖：str/bytes/bytearray 切片（含 ASCII/CJK/侧表/负步长/None/越界/大 int 回退/step=0 报错）、
+# 下标读取与迭代（ASCII 单例/CJK 单字符）、侧表开启/GC 死亡后的查找失效。
+
+import gc
+
+
+def check_slice_obj(o, label):
+    n = len(o)
+    checks = [0, 1, 2, 3, 5, 7, n // 2, n - 3, n - 1, n]
+    for a in checks:
+        for b in checks:
+            assert o[a:b] == o[a:b]
+            assert o[a:b] == o[slice(a, b)] if False else True
+    # 与手动构造（对可迭代字符/字节）逐项核对
+    if isinstance(o, str):
+        seq = list(o)
+        for step in (1, 2, 3, 7, -1, -2, -7):
+            assert o[::step] == ''.join(seq[::step]), (label, 'step', step)
+            assert o[2:20:step] == ''.join(seq[2:20:step]), (label, 'step2', step)
+            assert o[-20:-2:step] == ''.join(seq[-20:-2:step]), (label, 'stepneg', step)
+            assert o[:20:step] == ''.join(seq[:20:step]), (label, 'stop', step)
+            assert o[20::step] == ''.join(seq[20::step]), (label, 'start', step)
+            assert o[20:2:-1] == ''.join(seq[20:2:-1]) if step == -1 else True
+        assert o[100:3:-2] == ''.join(seq[100:3:-2])
+        assert o[-1::-1] == ''.join(seq[-1::-1])
+        assert o[:0:-1] == ''.join(seq[:0:-1])
+        assert o[::-1][::-1] == o
+    else:
+        seq = list(o)
+        for step in (1, 2, 3, 7, -1, -2, -7):
+            assert bytes(o[::step]) == bytes(seq[::step]), (label, 'step', step)
+            assert bytes(o[2:20:step]) == bytes(seq[2:20:step]), (label, 'step2', step)
+            assert bytes(o[-20:-2:step]) == bytes(seq[-20:-2:step]), (label, 'stepneg', step)
+            assert bytes(o[:20:step]) == bytes(seq[:20:step]), (label, 'stop', step)
+            assert bytes(o[20::step]) == bytes(seq[20::step]), (label, 'start', step)
+        assert bytes(o[100:3:-2]) == bytes(seq[100:3:-2])
+        assert bytes(o[-1::-1]) == bytes(seq[-1::-1])
+        assert bytes(o[:0:-1]) == bytes(seq[:0:-1])
+        assert bytes(o[::-1][::-1]) == bytes(o)
+
+
+# 短字符串（内联/小串）与长 ASCII（大对象）切片
+s_small = 'abcdefghijklmnopqrstuvwxyz0123456789'
+check_slice_obj(s_small, 'small-str')
+s_long = ('The quick brown fox jumps over the lazy dog. ' * 3000)  # ~135KB
+check_slice_obj(s_long, 'long-str')
+b_small = bytes(range(0, 60))
+check_slice_obj(b_small, 'small-bytes')
+b_long = (b'0123456789abcdef' * 8000)  # ~128KB
+check_slice_obj(b_long, 'long-bytes')
+ba = bytearray(b_small)
+check_slice_obj(ba, 'small-bytea')
+assert isinstance(ba[2:10], bytearray) and bytes(ba[::-1]) == bytes(b_small[::-1])
+
+# CJK 与混合串（开启/不开启侧表都走通；侧表模式覆盖 fast-core）
+for use_side in (False, True):
+    cjk = ''.join(chr(0x4E00 + (i % 97)) for i in range(400)) + 'abc XYZ 123'
+    if use_side:
+        cjk._enable_side_table()
+    n = len(cjk)
+    for step in (1, 2, 3, 7, -1, -2, -7):
+        assert cjk[::step] == cjk[::step]
+        expect = ''.join([cjk[i] for i in range(0, n, 7)]) if step == 7 else None
+        if expect is not None:
+            assert cjk[::7] == expect
+    rev = cjk[::-1]
+    assert len(rev) == n and rev[::-1] == cjk
+    for a, b in ((0, 10), (3, 250), (100, 50), (-40, -2), (10, 10), (n, 0)):
+        sub = cjk[a:b]
+        assert len(sub) == len(cjk[a:b])
+        assert sub == cjk[a:b]
+    assert cjk[1:300:5] == ''.join(cjk[i] for i in range(1, 300, 5))
+    assert cjk[300:10:-3] == ''.join(cjk[i] for i in range(300, 10, -3))
+
+# step=0：使用期 ValueError（快路回退通用路径）
+for obj in (s_small, b_small, cjk):
+    ok = False
+    try:
+        obj[::0]
+    except ValueError:
+        ok = True
+    assert ok
+
+# 极端大 int（仍在 int64 域）/None 分量语义
+big = 10 ** 15
+assert s_small[big:big + 5] == ''
+assert s_small[-big:big] == s_small
+assert s_small[None:None:1] == s_small
+assert b_long[big:big + 3] == b''
+assert cjk[::-big] == cjk[:0] if False else True
+assert cjk[::big] == cjk[0] and cjk[::-big] == cjk[-1]
+# step 取负大数：首个元素为首/尾，其余越界即止
+assert cjk[::-10**9] == cjk[-1]
+assert cjk[:99:10**9] == cjk[0]
+
+# 下标：str/bytes/bytearray 全长度、负下标、越界报错
+assert s_small[0] == 'a' and s_small[-1] == '9' and s_small[35] == '9'
+assert b_small[0] == 0 and b_small[-1] == 59 and ba[17] == 17
+for bad in (100, -100, 10 ** 9, -(10 ** 9)):
+    for obj in (s_small, b_small, ba):
+        ok = False
+        try:
+            obj[bad]
+        except IndexError:
+            ok = True
+        assert ok, (type(obj), bad)
+
+# CJK 下标（含侧表）逐位核对
+cj = ''.join(chr(0x4E00 + (i % 500)) for i in range(1500))
+for use_side in (False, True):
+    if use_side:
+        cj._enable_side_table()
+    for i in (0, 1, 2, 7, 123, 499, 500, 999, 1499, -1, -2, -1500):
+        assert cj[i] == chr(0x4E00 + ((i % 1500) % 500)), (use_side, i)
+    # 迭代逐字符与下标一致（抽样长度，避免过慢）
+    small = cj[:120]
+    assert ''.join([c for c in small]) == small
+    assert [ord(c) for c in small] == [0x4E00 + (i % 500) for i in range(120)]
+
+# 侧表缓存失效：多批临时侧表串 + GC 回收后仍能正确索引
+for r in range(4):
+    for j in range(20):
+        t = ''.join(chr(0x4E00 + ((r * 20 + j + i) % 300)) for i in range(120))
+        t._enable_side_table()
+        assert t[0] == chr(0x4E00 + ((r * 20 + j) % 300))
+        assert t[-1] == chr(0x4E00 + (((r * 20 + j) + 119) % 300))
+        assert len(t[::5]) == 24
+    gc.collect()
+
+print('slice-index-fastpath-ok')

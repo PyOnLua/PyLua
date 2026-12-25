@@ -241,6 +241,8 @@ static bool str_pos_insert(VM &vm, Str *s, uint64_t uid, uint32_t cplen, uint32_
         e->cplen = cplen;
         e->stride = stride;
         e->offs = offs;
+        if (++vm.str_pos_gen == 0)
+            vm.str_pos_gen = 1;
         return true;
     }
     if ((uintptr_t)e->s == STR_POS_TOMB)
@@ -251,6 +253,8 @@ static bool str_pos_insert(VM &vm, Str *s, uint64_t uid, uint32_t cplen, uint32_
     e->stride = stride;
     e->offs = offs;
     vm.str_pos_n++;
+    if (++vm.str_pos_gen == 0)
+        vm.str_pos_gen = 1;
     return true;
 }
 
@@ -333,9 +337,13 @@ void pyl_str_pos_erase(VM &vm, Str *s) {
     if (vm.str_pos_n)
         vm.str_pos_n--;
     vm.str_pos_tomb++;
+    if (++vm.str_pos_gen == 0)
+        vm.str_pos_gen = 1;
 }
 
 void pyl_str_pos_clear(VM &vm) {
+    if (++vm.str_pos_gen == 0)
+        vm.str_pos_gen = 1;
     if (vm.str_pos) {
         for (uint32_t i = 0; i < vm.str_pos_cap; i++) {
             StrPosEnt &e = vm.str_pos[i];
@@ -360,9 +368,18 @@ void pyl_str_pos_clear(VM &vm) {
 const uint32_t *pyl_str_pos_offsets(VM &vm, Str *s) {
     if (!s || !(s->h.marked & GC_STR_SIDE))
         return nullptr;
+    const uint32_t slot = (uint32_t)(((uintptr_t)s >> 4) & 3u);
+    if (vm.str_pos_gen && vm.str_pos_cache_tag[slot] == vm.str_pos_gen && vm.str_pos_cache_s[slot] == s)
+        return vm.str_pos_cache_offs[slot];
     bool found = false;
     StrPosEnt *e = str_pos_slot(vm, s, &found);
-    return (found && e && e->stride == 1) ? e->offs : nullptr;
+    const uint32_t *res = (found && e && e->stride == 1) ? e->offs : nullptr;
+    if (res && vm.str_pos_gen) {
+        vm.str_pos_cache_tag[slot] = vm.str_pos_gen;
+        vm.str_pos_cache_s[slot] = s;
+        vm.str_pos_cache_offs[slot] = res;
+    }
+    return res;
 }
 
 uint32_t pyl_str_cplen_vm(VM &vm, Str *s) {
