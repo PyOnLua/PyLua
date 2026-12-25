@@ -198,9 +198,12 @@ static bool resolve_call_target(VM &vm, Proto *cur_p, uint32_t pc, Instruction i
         Value cv = VAL_UNDEF;
         if (ic.kind == 3)
             cv = ic.val;
-        else if (ic.kind == 5 && ic.key1)
-            cv = ((Entry *)(uintptr_t)(ic.key1 & 0x0000FFFFFFFFFFFFull))->v;
-        else
+        else if (ic.kind == 5 && ic.key1) {
+            Dict *env = (Dict *)(uintptr_t)(ic.key1 & 0x0000FFFFFFFFFFFFull);
+            if (!env || !env->entries || ic.aux >= env->esize)
+                return false;
+            cv = env->entries[ic.aux].v;
+        } else
             return false;
         if (!v_is_ptr(cv))
             return false;

@@ -1209,6 +1209,8 @@ struct X64Emitter {
             }
             case IR_GLOBAL_LOAD: {
                 uint16_t slot_idx = (uint16_t)ins.imm64;
+                uint32_t gpc = ins.aux;
+                uint32_t bx = i_bx(fn.proto->code[gpc]);
                 a.mov_ri64(R8, (uint64_t)(uintptr_t)&fn.proto->ics[slot_idx]);
                 a.load64(RCX, RSP, 32); // VM*
                 a.load16z(RAX, R8, (int32_t)offsetof(ICSlot, addr));
@@ -1223,34 +1225,54 @@ struct X64Emitter {
                 a.alu_rr(0x39, RAX, R10);
                 bail_if(CC_NE, ins.snap_id);
                 a.bind_label(l_ic_ok);
+                a.load64(RDX, RSP, 48); // env
+                a.test_rr(RDX, RDX);
+                bail_if(CC_E, ins.snap_id);
+                // key1 == (env | IC_PTR_BIT)
+                a.mov_ri64(R10, (uint64_t)((uintptr_t)1 << 63));
+                a.mov_rr(RAX, RDX);
+                a.alu_rr(0x09, RAX, R10);
+                a.load64(R10, R8, (int32_t)offsetof(ICSlot, key1));
+                a.alu_rr(0x39, RAX, R10);
+                bail_if(CC_NE, ins.snap_id);
+                // Load kval = fn.proto->k[bx] dynamically and verify key2 == v_ptr(kval)
+                a.mov_ri64(R9, (uint64_t)(uintptr_t)fn.proto);
+                a.load64(R9, R9, (int32_t)offsetof(Proto, k));
+                a.load64(R9, R9, (int32_t)(bx * 8));
+                a.mov_ri64(R10, 0x0000FFFFFFFFFFFFull);
+                a.mov_rr(RAX, R9);
+                a.alu_rr(0x21, RAX, R10);
+                a.load64(R10, R8, (int32_t)offsetof(ICSlot, key2));
+                a.alu_rr(0x39, RAX, R10);
+                bail_if(CC_NE, ins.snap_id);
+                // 64-bit env->gen == ic->ver1
+                a.load64(RAX, RDX, (int32_t)offsetof(Dict, gen));
+                a.load64(R10, R8, (int32_t)offsetof(ICSlot, ver1));
+                a.alu_rr(0x39, RAX, R10);
+                bail_if(CC_NE, ins.snap_id);
                 a.load8z(R10, R8, (int32_t)offsetof(ICSlot, kind));
                 int l_kind3 = a.new_label(), l_done = a.new_label();
                 a.cmp_ri32(R10, 5);
                 a.jcc_label(CC_NE, l_kind3);
-                a.load64(RDX, RSP, 48); // env
+                a.load32(RAX, R8, (int32_t)offsetof(ICSlot, aux));
+                a.load32(R10, RDX, (int32_t)offsetof(Dict, esize));
+                a.alu_rr(0x39, RAX, R10);
+                bail_if(CC_AE, ins.snap_id);
+                a.load64(RDX, RDX, (int32_t)offsetof(Dict, entries));
                 a.test_rr(RDX, RDX);
                 bail_if(CC_E, ins.snap_id);
-                a.load32(RAX, RDX, (int32_t)offsetof(Dict, version));
-                a.load32(R10, R8, (int32_t)offsetof(ICSlot, ver1));
-                a.alu_rr(0x39, RAX, R10);
+                a.shl_ri8(RAX, 4);
+                a.alu_rr(0x01, RDX, RAX);
+                a.load64(RAX, RDX, (int32_t)offsetof(Entry, k));
+                a.alu_rr(0x39, RAX, R9);
                 bail_if(CC_NE, ins.snap_id);
-                a.load64(RAX, R8, (int32_t)offsetof(ICSlot, key1));
-                a.test_rr(RAX, RAX);
-                bail_if(CC_E, ins.snap_id);
-                a.load64(RAX, RAX, (int32_t)offsetof(Entry, v));
+                a.load64(RAX, RDX, (int32_t)offsetof(Entry, v));
                 a.mov_ri64(R10, V_UNDEF);
                 a.alu_rr(0x39, RAX, R10);
                 bail_if(CC_E, ins.snap_id);
                 a.jmp_label(l_done);
                 a.bind_label(l_kind3);
                 a.cmp_ri32(R10, 3);
-                bail_if(CC_NE, ins.snap_id);
-                a.load64(RDX, RSP, 48);
-                a.test_rr(RDX, RDX);
-                bail_if(CC_E, ins.snap_id);
-                a.load32(RAX, RDX, (int32_t)offsetof(Dict, version));
-                a.load32(R10, R8, (int32_t)offsetof(ICSlot, ver1));
-                a.alu_rr(0x39, RAX, R10);
                 bail_if(CC_NE, ins.snap_id);
                 a.load64(RDX, RCX, (int32_t)offsetof(VM, builtins));
                 a.test_rr(RDX, RDX);
