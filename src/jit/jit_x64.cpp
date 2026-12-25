@@ -1145,6 +1145,18 @@ struct X64Emitter {
                 a.mov_ri64(R10, ins.imm64);
                 a.alu_rr(0x39, RAX, R10);
                 bail_if(CC_NE, ins.snap_id);
+                if (ins.op2 != IR_NONE) {
+                    a.load64(R9, RCX, (int32_t)offsetof(Instance, type));
+                    a.load32(RAX, R9, (int32_t)offsetof(Type, mro_epoch));
+                    a.load64(R8, RSP, 32); // VM*
+                    a.load32(R10, R8, (int32_t)offsetof(VM, type_dict_epoch));
+                    a.alu_rr(0x39, RAX, R10);
+                    bail_if(CC_NE, ins.snap_id);
+                    a.load32(RAX, R9, (int32_t)offsetof(Type, mro_stamp));
+                    load_gpr(R10, ins.op2);
+                    a.alu_rr(0x39, RAX, R10);
+                    bail_if(CC_NE, ins.snap_id);
+                }
                 a.mov_ri32(RAX, ins.aux);
                 a.load32(R10, RCX, (int32_t)offsetof(Instance, slot_cap));
                 a.alu_ri32(4, R10, 0x7FFFFFFF);

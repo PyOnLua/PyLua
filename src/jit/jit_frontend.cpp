@@ -724,6 +724,9 @@ struct IRBuilder {
                 bool is_div = (op == OP_DIV || op == OP_DIVK);
                 bool use_dbl = is_div || k_dbl_flag || cur_types[Bv] == IRT_DBL || (!isk && cur_types[C] == IRT_DBL);
                 if (use_dbl) {
+                    if (op != OP_ADD && op != OP_ADDK && op != OP_SUB && op != OP_SUBK &&
+                        op != OP_MUL && op != OP_MULK && op != OP_DIV && op != OP_DIVK)
+                        return false;
                     IRRef b = as_dbl(cur_regs[Bv], bail_pc);
                     IRRef c = isk ? (k_dbl_flag
                                          ? fn->emit(IR_KDBL, IRT_DBL, IR_NONE, IR_NONE, 0, (uint64_t)dv)
@@ -907,7 +910,8 @@ struct IRBuilder {
                     return false;
                 uint32_t snap = make_snap(bail_pc);
                 IRRef ptr = fn->emit(IR_GUARD_PTR_TT, IRT_PTR, obj, IR_NONE, T_INSTANCE, 0, snap);
-                fn->emit(IR_GUARD_SHAPE, IRT_NONE, ptr, IR_NONE, ic->aux, (uint64_t)(uintptr_t)shp, snap);
+                IRRef kstamp = fn->emit(IR_KINT, IRT_INT, IR_NONE, IR_NONE, 0, ic->ver1);
+                fn->emit(IR_GUARD_SHAPE, IRT_NONE, ptr, kstamp, ic->aux, (uint64_t)(uintptr_t)shp, snap);
                 fn->uses_type_epoch = true;
                 IRRef slots = fn->emit(IR_INST_SLOTS, IRT_PTR, ptr);
                 if (op == OP_GETFIELD) {
@@ -1008,7 +1012,19 @@ struct IRBuilder {
             case OP_SELF: {
                 uint16_t ic_idx = cur_p->ic_map[pc];
                 const ICSlot &ic = cur_p->ics[ic_idx];
+                if (!ic_live(vm, ic) || ic.kind != 7)
+                    return false;
                 Shape *shp = (Shape *)(uintptr_t)(ic.key1 & 0x0000FFFFFFFFFFFFull);
+                if (!shp)
+                    return false;
+                IRRef recv = as_val(cur_regs[Bv]);
+                if (recv == IR_NONE)
+                    return false;
+                uint32_t snap = make_snap(bail_pc);
+                IRRef rptr = fn->emit(IR_GUARD_PTR_TT, IRT_PTR, recv, IR_NONE, T_INSTANCE, 0, snap);
+                IRRef kstamp = fn->emit(IR_KINT, IRT_INT, IR_NONE, IR_NONE, 0, ic.ver1);
+                fn->emit(IR_GUARD_SHAPE, IRT_NONE, rptr, kstamp, 0, (uint64_t)(uintptr_t)shp, snap);
+                fn->uses_type_epoch = true;
                 pself[A] = {true, Bv, shp, (Function *)v_ptr(ic.val)};
                 cur_regs[A + 1] = cur_regs[Bv];
                 cur_regs[A] = fn->emit(IR_KVAL, IRT_VAL, IR_NONE, IR_NONE, 0, (uint64_t)ic.val);
