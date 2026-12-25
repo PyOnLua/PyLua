@@ -1784,11 +1784,12 @@ int pyl_call_status(VM &vm, Value f, Value *args, uint32_t nargs, Handle<Dict> k
     Frame *entry = co->ci;
     Value r = VAL_NONE;
     try {
+        NativeDepthGuard native_guard(vm);
         int pr = precall(vm, top, nargs, kw);
         if (pr == PRE_PY_FRAME) {
             // pylV_execute 正常路径把 PylThrown 收口为返回值；只有回溯诊断等极端路径会再抛。
             // 计数由 RAII 在异常路径也回退，否则 native/exec 深度永久漂移。
-            CallExecDepthGuard exec_guard(vm);
+            ExecDepthGuard exec_guard(vm);
             ExecOutcome ex = pylV_execute(vm, co->ci->proto->code, entry);
             if (ex.yielded) { // 非生成器帧路径不应 yield；防御性按错误处理
                 if (!vm.err_pending) {

@@ -89,6 +89,13 @@ struct ExecDepthGuard {
   ExecDepthGuard(const ExecDepthGuard&) = delete;
   ExecDepthGuard& operator=(const ExecDepthGuard&) = delete;
 };
+struct NativeDepthGuard {
+  VM& vm;
+  explicit NativeDepthGuard(VM& vm_) : vm(vm_) { vm.native_depth++; }
+  ~NativeDepthGuard() { if (vm.native_depth) vm.native_depth--; }
+  NativeDepthGuard(const NativeDepthGuard&) = delete;
+  NativeDepthGuard& operator=(const NativeDepthGuard&) = delete;
+};
 
 // ---- vm_coro.cpp ----
 void stack_grow_slow(VM& vm, Coroutine* co, uint32_t need);
