@@ -865,8 +865,8 @@ struct SerDec {
             if ((uint64_t)cnt * 4 > 0xFFFFFFFFull - sizeof(BigInt))
                 fail("bigint too large");
             charge_alloc((uint64_t)cnt * 4);
-            BigInt *b = (BigInt *)gc_alloc(vm, T_BIGINT, sizeof(BigInt) + (size_t)cnt * 4);
-            b->len = 0; // 半建窗防御：gc_alloc 不清零
+            BigInt *b = (BigInt *)gc_alloc_nozero(vm, T_BIGINT, sizeof(BigInt) + (size_t)cnt * 4);
+            b->len = 0; // 半建窗防御：nozero 分配不初始化载荷
             b->neg = 0;
             for (uint32_t k = 0; k < cnt; k++) {
                 uint64_t lim = uleb64();
@@ -897,10 +897,19 @@ struct SerDec {
         case ST_STR: {
             uint32_t ln = len32();
             const char *p = s + i;
+            if (ln > n - i)
+                fail("unexpected end");
+            i += ln;
+            if (str_bytes_are_ascii(p, ln)) { // 纯 ASCII：无需 UTF-8 校验/二次扫描
+                r = v_ptrv(pyl_str_new_ascii(vm, p, ln));
+                break;
+            }
             if (!utf8_valid_payload((const uint8_t *)p, ln))
                 fail("invalid UTF-8 in string");
-            i += ln;
-            r = v_ptrv(pyl_str_new(vm, p, ln, false));
+            Str *st = pyl_str_alloc(vm, ln, true);
+            if (ln)
+                memcpy(st->data, p, ln);
+            r = v_ptrv(pyl_str_finalize(vm, st, ln, false, 0));
             break;
         }
         case ST_DECIMAL: {
@@ -1058,7 +1067,9 @@ struct SerDec {
             for (uint32_t k = 0; k < cnt; k++) { // nogc: 入口已 gc.freeze，窗内不发生回收
                 Value key = dec(classes);
                 Value val = dec(classes);
-                dict_set(vm, ::pyl::root_arg(vm, d), key, val);
+                // int48/str 键且容量足够时直插（单次探测）；异型键/需扩容回退通用 dict_set
+                if (dict_try_set_fast(vm, d, key, val) == 0)
+                    dict_set(vm, ::pyl::root_arg(vm, d), key, val);
             }
             r = v_ptrv(d);
             break;

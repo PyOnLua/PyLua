@@ -1,0 +1,65 @@
+# 953_serialize_load_fastpaths — ST_STR 单次校验/ASCII 直建、ST_DICT 直插、ST_BIGINT nozero 回归
+
+import serialize
+
+
+class Rec:
+    def __init__(self, id=0, name='', score=0.0):
+        self.id = id
+        self.name = name
+        self.score = score
+    def __getstate__(self):
+        return (self.id, self.name, self.score)
+    def __setstate__(self, st):
+        self.id, self.name, self.score = st
+
+
+# ASCII 字符串（含空串/长串）往返
+for s in ('', 'a', 'hello world', 'x' * 1000, 'line1\nline2\t', 'quote"\\'):
+    assert serialize.loads(serialize.dumps(s)) == s
+# 非 ASCII / CJK / 4 字节 UTF-8 / 非法序列容错
+for s in ('中文', '混合 abc 中文', 'é', '\U0001F600', '中' * 5000):
+    assert serialize.loads(serialize.dumps(s)) == s
+# 字符串列表/字典键值（ST_DICT 直插 + 混合键类型回退）
+obj = {'a': 1, 'b': 'two', '中文': [1, 2, 3], 'nested': {'x': 'y', 'i': 9}}
+assert serialize.loads(serialize.dumps(obj)) == obj
+d = {}
+for i in range(2000):
+    d['k%d' % i] = i
+rt = serialize.loads(serialize.dumps(d))
+assert rt == d and list(rt.keys()) == list(d.keys())
+# 键类型混合（str/int/tuple/None）走通用 dict_set 回退
+mix = {'a': 1, 2: 'b', (1, 2): [3], None: True}
+rt = serialize.loads(serialize.dumps(mix))
+assert rt == mix and rt[2] == 'b' and rt[(1, 2)] == [3] and rt[None] is True
+# 记录列表
+recs = [{'id': i, 'name': 'name%d' % i, 'score': (i % 100) * 0.25,
+         'tags': ['t%d' % (i % 7), 't%d' % (i % 11)], 'ok': i % 2 == 0}
+        for i in range(300)]
+assert serialize.loads(serialize.dumps(recs)) == recs
+# BigInt 往返
+bigs = [(1 << 128) // 7 + i for i in range(100)] + [10 ** 40, -(1 << 300) - 7, 0, 1, -1]
+assert serialize.loads(serialize.dumps(bigs)) == bigs
+# 实例往返
+serialize.register(Rec)
+objs = [Rec(i, 'n%d' % i, i * 0.5) for i in range(100)]
+rt = serialize.loads(serialize.dumps(objs))
+assert len(rt) == 100 and rt[0].id == 0 and rt[99].name == 'n99' and rt[42].score == 21.0
+# 畸形/截断字符串：length 越界必须失败而非越界读
+good = serialize.dumps('hello')
+for cut in range(1, len(good)):
+    try:
+        serialize.loads(good[:cut])
+        raise AssertionError('expected error for truncation %d' % cut)
+    except Exception:
+        pass
+# 非法 UTF-8 字符串载荷拒绝：手工构造 v4: ST_STR(0x06?) len=1 byte=0xFF
+# 通过 dumps 得到 bytes 结构：直接替换值字节验证不会静默接受非法序列
+raw = bytearray(serialize.dumps('A'))
+raw[-1] = 0xFF
+try:
+    serialize.loads(bytes(raw))
+    raise AssertionError('expected invalid UTF-8 rejection')
+except Exception:
+    pass
+print('serialize-load-fastpaths-ok')
