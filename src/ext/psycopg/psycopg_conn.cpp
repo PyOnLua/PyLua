@@ -207,7 +207,7 @@ static int fill_params_cb(pyl_vm *vm, void *ud) {
         return -1;
     pg_params_fill(api, vm, pg_arg_or_kw(api, vm, 1, "param_values"),
                    prepared ? PYL_NONE : pg_arg_or_kw(api, vm, 2, "param_types"),
-                   prepared ? PYL_NONE : pg_arg_or_kw(api, vm, 3, "param_formats"), &q->p);
+                   pg_arg_or_kw(api, vm, prepared ? 2 : 3, "param_formats"), &q->p);
     if (api->pending(vm))
         return -1;
     return 0;
