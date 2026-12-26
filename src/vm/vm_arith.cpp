@@ -953,10 +953,10 @@ Value pyl_arith(VM &vm, Op op, Value a, Value b) {
                     X()->items->esize == nx && X()->items->head == 0) {
                     cloned_x = dict_clone_plain(vm, v_ptrv(out->items), v_ptrv(X()->items));
                 }
-                if (need > DICT_INLINE_ECAP)
+                if (need)
                     dict_reserve(vm, ::pyl::root_arg<Dict>(vm, out->items), need);
                 Dict *od = out->items;
-                bool cap_ok = need == 0 || need <= DICT_INLINE_ECAP ||
+                bool cap_ok = need == 0 ||
                               (od->ecap >= need && (uint64_t)od->icap >= (uint64_t)need * 2u);
                 bool failed = false;
                 if (cap_ok) {

@@ -429,8 +429,8 @@ struct Entry {
 };
 // 小型字典内联初始缓冲：首次 rehash 的 ecap<=4 时直接指向对象内尾区（随年轻代 bump/搬迁,
 // 死亡无需 free_payload）；扩容/变 generic 时外置到堆块。指针在 gc_relocate_fixup 中重定位。
-inline constexpr uint32_t DICT_INLINE_ECAP = 6;
-inline constexpr uint32_t DICT_INLINE_ICAP = 16;
+inline constexpr uint32_t DICT_INLINE_ECAP = 4;
+inline constexpr uint32_t DICT_INLINE_ICAP = 8;
 // generic：1=条目块在 ecap 个条目之后再接 ecap 个 uint64 的哈希备注区（与条目按下标平行），记"备注键"入表时算好的哈希。
 struct Dict {
     GCObject h;
