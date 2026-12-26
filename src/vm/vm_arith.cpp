@@ -948,16 +948,22 @@ Value pyl_arith(VM &vm, Op op, Value a, Value b) {
                     need = nx;
                 else
                     need = nx + ny;
-                if (need)
+                bool cloned_x = false;
+                if (op == OP_BOR && nx >= 16 && nx >= ny && X()->items->dead == 0 && !X()->items->generic &&
+                    X()->items->esize == nx && X()->items->head == 0) {
+                    cloned_x = dict_clone_plain(vm, v_ptrv(out->items), v_ptrv(X()->items));
+                }
+                if (need > DICT_INLINE_ECAP)
                     dict_reserve(vm, ::pyl::root_arg<Dict>(vm, out->items), need);
                 Dict *od = out->items;
-                bool cap_ok = need == 0 || (od->ecap >= need && (uint64_t)od->icap >= (uint64_t)need * 2u);
+                bool cap_ok = need == 0 || need <= DICT_INLINE_ECAP ||
+                              (od->ecap >= need && (uint64_t)od->icap >= (uint64_t)need * 2u);
                 bool failed = false;
                 if (cap_ok) {
                     NoGCGuard ng(vm);
                     Value vo;
                     if (op == OP_BOR) {
-                        for (int pass = 0; pass < 2 && !failed; pass++) {
+                        for (int pass = (cloned_x ? 1 : 0); pass < 2 && !failed; pass++) {
                             Set *s = pass == 0 ? X() : Y();
                             for (uint32_t i = 0; i < s->items->esize; i++) {
                                 Value k = s->items->entries[i].k;
