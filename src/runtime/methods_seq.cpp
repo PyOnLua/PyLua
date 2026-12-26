@@ -996,7 +996,7 @@ static Value m_agen_aclose(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) 
 }
 
 void methods_reg_seq(VM &vm) {
-    reg_method(vm, PK_LIST, "append", m_list_append);
+    reg_method(vm, PK_LIST, "append", m_list_append)->fast_id = NAT_FAST_LIST_APPEND;
     reg_method(vm, PK_LIST, "extend", m_list_extend);
     reg_method(vm, PK_LIST, "insert", m_list_insert);
     reg_method(vm, PK_LIST, "pop", m_list_pop);

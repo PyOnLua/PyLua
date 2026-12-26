@@ -733,6 +733,113 @@ static inline bool vm_try_native_fast(VM &vm, Native *n, uint32_t fi, uint32_t a
         gc_safepoint_blocked(vm);
         return true;
     }
+    case NAT_FAST_DICT_GET: {
+        if (eff_nargs != 2 && eff_nargs != 3)
+            return false;
+        Value dv = slots[fi + arg_off];
+        if (!v_is_ptr(dv) || v_ptr(dv)->tt != T_DICT)
+            return false;
+        Dict *d = (Dict *)v_ptr(dv);
+        if (d->elive == 0) {
+            slots[fi] = (eff_nargs == 3) ? slots[fi + arg_off + 2] : VAL_NONE;
+            return true;
+        }
+        Value out;
+        if (dict_try_get_fast(d, slots[fi + arg_off + 1], &out)) {
+            slots[fi] = out;
+            return true;
+        }
+        return false;
+    }
+    case NAT_FAST_DICT_SETDEFAULT: {
+        if (eff_nargs != 2 && eff_nargs != 3)
+            return false;
+        Value dv = slots[fi + arg_off];
+        if (!v_is_ptr(dv) || v_ptr(dv)->tt != T_DICT)
+            return false;
+        Value def = (eff_nargs == 3) ? slots[fi + arg_off + 2] : VAL_NONE;
+        Value out;
+        if (dict_try_setdefault_fast(vm, (Dict *)v_ptr(dv), slots[fi + arg_off + 1], def, &out)) {
+            slots[fi] = out;
+            return true;
+        }
+        return false;
+    }
+    case NAT_FAST_DICT_POP: {
+        if (eff_nargs != 2 && eff_nargs != 3)
+            return false;
+        Value dv = slots[fi + arg_off];
+        if (!v_is_ptr(dv) || v_ptr(dv)->tt != T_DICT)
+            return false;
+        Dict *d = (Dict *)v_ptr(dv);
+        Value k = slots[fi + arg_off + 1];
+        if (d->elive == 0) {
+            if (eff_nargs == 3) {
+                slots[fi] = slots[fi + arg_off + 2];
+                return true;
+            }
+            return false;
+        }
+        Value out;
+        if (dict_try_get_fast(d, k, &out)) {
+            bool found = false;
+            if (dict_try_del_fast(vm, d, k, &found) && found) {
+                slots[fi] = out;
+                return true;
+            }
+        }
+        return false;
+    }
+    case NAT_FAST_LIST_APPEND: {
+        if (eff_nargs != 2)
+            return false;
+        Value lv = slots[fi + arg_off];
+        if (!v_is_ptr(lv) || v_ptr(lv)->tt != T_LIST)
+            return false;
+        List *l = (List *)v_ptr(lv);
+        if (l->size >= l->cap)
+            return false;
+        Value v = slots[fi + arg_off + 1];
+        list_observe_val(l, v);
+        uint32_t idx = l->size++;
+        l->items[idx] = v;
+        gc_barrier_chunk(vm, (GCObject *)l, idx >> 6, v);
+        slots[fi] = VAL_NONE;
+        return true;
+    }
+    case NAT_FAST_SET_ADD: {
+        if (eff_nargs != 2)
+            return false;
+        Value sv = slots[fi + arg_off];
+        if (!v_is_ptr(sv) || v_ptr(sv)->tt != T_SET)
+            return false;
+        Set *s = (Set *)v_ptr(sv);
+        if (!s->frozen && dict_try_set_fast(vm, s->items, slots[fi + arg_off + 1], VAL_NONE) != 0) {
+            slots[fi] = VAL_NONE;
+            return true;
+        }
+        return false;
+    }
+    case NAT_FAST_SET_DISCARD: {
+        if (eff_nargs != 2)
+            return false;
+        Value sv = slots[fi + arg_off];
+        if (!v_is_ptr(sv) || v_ptr(sv)->tt != T_SET)
+            return false;
+        Set *s = (Set *)v_ptr(sv);
+        if (!s->frozen) {
+            if (s->items && s->items->elive == 0) {
+                slots[fi] = VAL_NONE;
+                return true;
+            }
+            bool found = false;
+            if (dict_try_del_fast(vm, s->items, slots[fi + arg_off + 1], &found)) {
+                slots[fi] = VAL_NONE;
+                return true;
+            }
+        }
+        return false;
+    }
     default:
         return false;
     }
@@ -3690,13 +3797,16 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                         }
                         if (!d->generic) {
                             uint32_t ei = 0;
-                            if (dict_try_set_fast(vm, d, kv, vv, &ei) != 0) {
-                                ic->key1 = ic_ptr_key((GCObject *)d);
-                                ic->key2 = (uintptr_t)key;
-                                ic->ver1 = d->gen;
-                                ic->aux = ei;
-                                ic->kind = 11;
-                                ic_fill(vm, ic);
+                            int sr = dict_try_set_fast(vm, d, kv, vv, &ei);
+                            if (sr != 0) {
+                                if (sr == 1) {
+                                    ic->key1 = ic_ptr_key((GCObject *)d);
+                                    ic->key2 = (uintptr_t)key;
+                                    ic->ver1 = d->gen;
+                                    ic->aux = ei;
+                                    ic->kind = 11;
+                                    ic_fill(vm, ic);
+                                }
                                 DISPATCH_NEXT();
                             }
                         }
@@ -4092,6 +4202,15 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                     Dict *d = pyl_new_dict_tmp(vm);
                     uint32_t n = i_b(inst);
                     uint32_t cap = i_c(inst); // C=预留条目数（codegen 字面量；crafted .plc 恒 0）
+                    if (n == 0 && cap <= DICT_INLINE_ECAP) {
+                        R(i_a(inst)) = v_ptrv(d);
+                        gc_safepoint_blocked(vm);
+                        if (__builtin_expect(vm.co->green_mode && vm.co->green_due, 0)) {
+                            if (pyl_green_preempt_take(vm, pc, ci))
+                                return ExecOutcome{VAL_NONE, 1};
+                        }
+                        DISPATCH_NEXT();
+                    }
                     if (cap)
                         dict_reserve(vm, ::pyl::root_arg(vm, d), cap); // 纯 payload 分配：无 GC 点，d 不入根
                     if (n) {
@@ -6854,6 +6973,26 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                             if (p >= (int64_t)d->esize) {
                                 it->pos = p;
                                 FORITER_STOP_TAIL();
+                            }
+                            Entry e0 = d->entries[p];
+                            Instruction next_inst = pc[1];
+                            if (__builtin_expect(vm.mon_active == 0 && i_op(next_inst) == OP_UNPACK_SEQUENCE &&
+                                                     i_k(next_inst) == 0 && i_c(next_inst) == 2 &&
+                                                     i_b(next_inst) == _b,
+                                                 1)) {
+                                it->pos = p + 1;
+                                uint32_t dst = i_a(next_inst);
+                                base[dst] = e0.k;
+                                base[dst + 1] = e0.v;
+                                pc += 2;
+                                if (__builtin_expect(gc_backedge_due(vm), 0)) {
+                                    ci->saved_pc = pc - 1;
+                                    gc_safepoint_blocked(vm);
+                                    if (pyl_green_preempt_take(vm, pc, ci))
+                                        return ExecOutcome{VAL_NONE, 1};
+                                    VM_BREAK();
+                                }
+                                DISPATCH_NEXT();
                             }
                             Tuple *t = pyl_new_tuple_n(vm, 2);
                             Value *nb = vm.co->ci->base;

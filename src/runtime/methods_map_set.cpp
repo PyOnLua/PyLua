@@ -530,13 +530,13 @@ static Value m_set_isdisjoint(VM &vm, uint32_t args_base, int nargs, Handle<Dict
 }
 
 void methods_reg_map_set(VM &vm) {
-    reg_method(vm, PK_DICT, "get", m_dict_get);
+    reg_method(vm, PK_DICT, "get", m_dict_get)->fast_id = NAT_FAST_DICT_GET;
     reg_method(vm, PK_DICT, "keys", m_dict_keys);
     reg_method(vm, PK_DICT, "values", m_dict_values);
     reg_method(vm, PK_DICT, "items", m_dict_items);
-    reg_method(vm, PK_DICT, "setdefault", m_dict_setdefault);
+    reg_method(vm, PK_DICT, "setdefault", m_dict_setdefault)->fast_id = NAT_FAST_DICT_SETDEFAULT;
     reg_method(vm, PK_DICT, "update", m_dict_update);
-    reg_method(vm, PK_DICT, "pop", m_dict_pop);
+    reg_method(vm, PK_DICT, "pop", m_dict_pop)->fast_id = NAT_FAST_DICT_POP;
     reg_method(vm, PK_DICT, "popitem", m_dict_popitem);
     reg_method(vm, PK_DICT, "clear", m_dict_clear);
     reg_method(vm, PK_DICT, "copy", m_dict_copy);
@@ -549,9 +549,9 @@ void methods_reg_map_set(VM &vm) {
     reg_method(vm, PK_MAPPINGPROXY, "copy", m_mp_copy);
 
     // memoryview（本次轮）：显式 dunder 属性访问包装（咽喉点协议本身不走方法表）
-    reg_method(vm, PK_SET, "add", m_set_add);
+    reg_method(vm, PK_SET, "add", m_set_add)->fast_id = NAT_FAST_SET_ADD;
     reg_method(vm, PK_SET, "remove", m_set_remove);
-    reg_method(vm, PK_SET, "discard", m_set_discard);
+    reg_method(vm, PK_SET, "discard", m_set_discard)->fast_id = NAT_FAST_SET_DISCARD;
     reg_method(vm, PK_SET, "pop", m_set_pop);
     reg_method(vm, PK_SET, "clear", m_set_clear);
     reg_method(vm, PK_SET, "copy", m_set_copy);
