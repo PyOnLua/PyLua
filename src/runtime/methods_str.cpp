@@ -422,6 +422,7 @@ static Str* strip_impl(VM& vm, uint32_t args_base, int nargs, int mode) {
     if (mode & 2) while (e > b && isws(s->data[e - 1])) e--;
   }
   (void)nargs;
+  if (b == 0 && e == s->len) return s;
   if (s->h.marked & GC_ASCII) return pyl_str_new_ascii(vm, s->data + b, e - b);
   return pyl_str_new(vm, s->data + b, e - b, false);
 }
@@ -841,6 +842,52 @@ static Value m_str_join(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw) 
 static Value m_str_splitlines(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
   if (nargs > 2)
     pyl_error(vm, EXC_TYPE, "splitlines() takes at most 1 argument (%d given)", nargs - 1);
+  if (nargs == 1 && (!kw || !kw->elive)) {
+    Str* s0 = methods_as_str(vm, MSELF, "splitlines");
+    if (s0->h.marked & GC_ASCII) {
+      Root<Str> ps(vm, s0);
+      Root<List> out(vm, pyl_new_list(vm));
+      const char* d = ps->data;
+      uint32_t n = ps->len, start = 0, i = 0;
+      while (i < n) {
+        char c = d[i];
+        if ((unsigned char)c > 0x1e) { i++; continue; }
+        bool boundary = c == '\n' || c == '\r' || c == '\v' || c == '\f' ||
+                        c == 0x1c || c == 0x1d || c == 0x1e;
+        if (!boundary) { i++; continue; }
+        uint32_t end = i, next = i + 1;
+        if (c == '\r' && next < n && d[next] == '\n') next++;
+        uint32_t ln = end - start;
+        Str* ls = nullptr;
+        if (ln > 64) {
+          ls = pyl_str_alloc(vm, ln, false);
+          d = ps->data;
+          memcpy(ls->data, d + start, ln);
+          ls = pyl_str_finalize(vm, ls, ln, true);
+        } else {
+          ls = pyl_str_new_ascii(vm, d + start, ln);
+          d = ps->data;
+        }
+        list_push(vm, out, v_ptrv(ls));
+        d = ps->data;
+        start = next;
+        i = next;
+      }
+      if (start < ps->len) {
+        uint32_t ln = ps->len - start;
+        Str* ls = nullptr;
+        if (ln > 64) {
+          ls = pyl_str_alloc(vm, ln, false);
+          memcpy(ls->data, ps->data + start, ln);
+          ls = pyl_str_finalize(vm, ls, ln, true);
+        } else {
+          ls = pyl_str_new_ascii(vm, ps->data + start, ln);
+        }
+        list_push(vm, out, v_ptrv(ls));
+      }
+      return out.value();
+    }
+  }
   Root<Value> pkw(vm, kw.value());
   auto KW = [&]() -> Handle<Dict> { return kw; };
   Value keepv = MNARG(1) ? MARG(1) : VAL_UNDEF;
@@ -1212,18 +1259,21 @@ static Value m_str_zfill(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw)
   int64_t w;
   if (!v_as_int64(vm, MARG(1), &w)) pyl_error(vm, EXC_TYPE, "zfill width must be int");
   uint32_t cplen = pyl_str_cplen_vm(vm, s);
-  // P1：原 w > 4096 静默返回原串——'9'.zfill(5000) 得 '9'（CPython产出 5000 字符）。
   if (w <= (int64_t)cplen) return v_ptrv(s);
   if (w > (1 << 24)) pyl_error(vm, EXC_VALUE, "width too large (max %d)", 1 << 24);
+  uint32_t pad = (uint32_t)(w - (int64_t)cplen);
+  uint32_t out_len = s->len + pad;
+  const bool ascii = (s->h.marked & GC_ASCII) != 0;
+  Str* out = pyl_str_alloc(vm, out_len, !ascii);
+  s = (Str*)v_ptr(MSELF);
   bool neg = s->len > 0 && (s->data[0] == '-' || s->data[0] == '+');
-  char sign = neg ? s->data[0] : 0;
-  StrBuf sb;
-  sb.init();
-  SbGuard sbg(vm, sb);
-  if (sign) sb.putc1(vm, sign);
-  for (int64_t i = 0; i < w - (int64_t)cplen; i++) sb.putc1(vm, '0');
-  sb.put(vm, s->data + (neg ? 1 : 0), s->len - (neg ? 1 : 0));
-  return v_ptrv(sb.finish(vm, false));
+  char* dst = out->data;
+  if (neg) *dst++ = s->data[0];
+  memset(dst, '0', pad);
+  dst += pad;
+  uint32_t tail = s->len - (neg ? 1u : 0u);
+  if (tail) memcpy(dst, s->data + (neg ? 1u : 0u), tail);
+  return v_ptrv(pyl_str_finalize(vm, out, out_len, ascii, ascii ? 0u : (uint32_t)w));
 }
 static Value just_impl(VM& vm, uint32_t args_base, int nargs, int mode) {
   MNEED(1, mode == 0 ? "ljust" : mode == 1 ? "rjust" : "center");
@@ -1234,41 +1284,55 @@ static Value just_impl(VM& vm, uint32_t args_base, int nargs, int mode) {
   Str* s = methods_as_str(vm, MSELF, "ljust");
   int64_t w;
   if (!v_as_int64(vm, MARG(1), &w)) pyl_error(vm, EXC_TYPE, "width must be int");
-  const char* fillp = " ";
+  char fillbuf[4] = {' ', 0, 0, 0};
   uint32_t filln = 1;
+  bool fill_ascii = true;
   if (MNARG(2)) {
     Str* f = methods_as_str(vm, MARG(2), "ljust");
     if (pyl_str_cplen_vm(vm, f) != 1)
       pyl_error(vm, EXC_TYPE, "The fill character must be exactly one character long");
-    fillp = f->data;
     filln = f->len;
+    fill_ascii = (f->h.marked & GC_ASCII) != 0;
+    if (filln <= 4) memcpy(fillbuf, f->data, filln);
   }
   (void)nargs;
   uint32_t cplen = pyl_str_cplen_vm(vm, s);
-  // P1：同 zfill——w > 4096 静默返回原串改为 16 Mi 域内正确填充、超限报错（对齐 % 路径 PCT_FIELD_MAX 口径）
   if (w <= (int64_t)cplen) return v_ptrv(s);
   if (w > (1 << 24)) pyl_error(vm, EXC_VALUE, "width too large (max %d)", 1 << 24);
-  StrBuf sb;
-  sb.init();
-  SbGuard sbg(vm, sb);
-  int64_t pad = w - (int64_t)cplen;
-  auto putfill = [&](int64_t n) {
-    for (int64_t i = 0; i < n; i++) sb.put(vm, fillp, filln);
+  uint32_t pad = (uint32_t)(w - (int64_t)cplen);
+  uint64_t out_len64 = (uint64_t)s->len + (uint64_t)pad * (uint64_t)filln;
+  if (out_len64 > 0x3FFFFFFFull) pyl_error(vm, EXC_OVERFLOW, "string too large");
+  uint32_t out_len = (uint32_t)out_len64;
+  const bool ascii = ((s->h.marked & GC_ASCII) != 0) && fill_ascii;
+  Str* out = pyl_str_alloc(vm, out_len, !ascii);
+  s = (Str*)v_ptr(MSELF);
+  char* dst = out->data;
+  auto write_fill = [&](char* p, uint32_t cnt) {
+    if (cnt == 0) return;
+    if (filln == 1) {
+      memset(p, (unsigned char)fillbuf[0], cnt);
+    } else {
+      for (uint32_t i = 0; i < cnt; i++) {
+        memcpy(p, fillbuf, filln);
+        p += filln;
+      }
+    }
   };
   if (mode == 0) {
-    sb.put(vm, s->data, s->len);
-    putfill(pad);
+    if (s->len) memcpy(dst, s->data, s->len);
+    write_fill(dst + s->len, pad);
   } else if (mode == 1) {
-    putfill(pad);
-    sb.put(vm, s->data, s->len);
+    write_fill(dst, pad);
+    if (s->len) memcpy(dst + (size_t)pad * filln, s->data, s->len);
   } else {
-    // 左补位 = pad/2 + (pad & width & 1)
-    int64_t left = pad / 2 + (pad & w & 1);
-    putfill(left);
-    sb.put(vm, s->data, s->len);
-    putfill(pad - left);
+    uint32_t left = pad / 2 + (pad & (uint32_t)w & 1u);
+    uint32_t right = pad - left;
+    write_fill(dst, left);
+    char* mid = dst + (size_t)left * filln;
+    if (s->len) memcpy(mid, s->data, s->len);
+    write_fill(mid + s->len, right);
   }
-  return v_ptrv(sb.finish(vm, false));
+  return v_ptrv(pyl_str_finalize(vm, out, out_len, ascii, ascii ? 0u : (uint32_t)w));
 }
 static Value m_str_ljust(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
   str_no_kw(vm, kw, "ljust");
@@ -1689,7 +1753,7 @@ static Value m_str_format(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw
 void methods_reg_str(VM& vm) {
   reg_method(vm, PK_STR, "upper", m_str_upper);
   reg_method(vm, PK_STR, "lower", m_str_lower);
-  reg_method(vm, PK_STR, "strip", m_str_strip);
+  reg_method(vm, PK_STR, "strip", m_str_strip)->fast_id = NAT_FAST_STR_STRIP;
   reg_method(vm, PK_STR, "lstrip", m_str_lstrip);
   reg_method(vm, PK_STR, "rstrip", m_str_rstrip);
   reg_method(vm, PK_STR, "split", m_str_split);
@@ -1702,7 +1766,7 @@ void methods_reg_str(VM& vm) {
   reg_method(vm, PK_STR, "rindex", m_str_rindex);
   reg_method(vm, PK_STR, "replace", m_str_replace);
   reg_method(vm, PK_STR, "insert_boundaries", m_str_insert_boundaries);  // 引擎专有：≡CPython s.replace('', to, count)
-  reg_method(vm, PK_STR, "startswith", m_str_startswith);
+  reg_method(vm, PK_STR, "startswith", m_str_startswith)->fast_id = NAT_FAST_STR_STARTSWITH;
   reg_method(vm, PK_STR, "endswith", m_str_endswith);
   reg_method(vm, PK_STR, "removeprefix", m_str_removeprefix);
   reg_method(vm, PK_STR, "removesuffix", m_str_removesuffix);

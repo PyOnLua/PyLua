@@ -5,8 +5,8 @@
 namespace pyl {
 
 // 方法表登记
-void reg_method(VM &vm, PrimKind k, const char *name, NativeFn fn) {
-    pyl_reg_native(vm, ::pyl::root_arg<Dict>(vm, vm.method_tables[k]), name, fn);
+Native *reg_method(VM &vm, PrimKind k, const char *name, NativeFn fn) {
+    return pyl_reg_native(vm, ::pyl::root_arg<Dict>(vm, vm.method_tables[k]), name, fn);
 }
 
 // 建 Native 并登记进任意 Dict 的唯一实身

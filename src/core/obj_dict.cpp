@@ -322,10 +322,19 @@ static inline void dict_after_delete(VM &vm, Dict *d, uint32_t ei) {
         while (d->head < d->esize && d->entries[d->head].k == VAL_UNDEF)
             d->head++;
     dict_trim_tail(d);
-    // 删除只产生墓碑；elive+dead 不变，不会破坏探测表负载不变式。仅清空后一次性压缩，
-    // 避免大批删除（del_add/pop）期间反复整表 rehash（CPython 亦不在删除时压缩）。
-    if (d->elive == 0 && d->dead > 8)
-        dict_rehash(vm, d, d->ecap);
+    // 删除只产生墓碑；elive+dead 不变，不会破坏探测表负载不变式。全删空时直接原地复位，
+    // 免去整表 rehash 分配与后续重插墓碑。
+    if (d->elive == 0 && d->dead > 0) {
+        d->esize = 0;
+        d->head = 0;
+        d->dead = 0;
+        if (d->index && d->icap) {
+            memset(d->index, 0, (size_t)d->icap * sizeof(uint32_t));
+            if (uint8_t *ctrl = dict_ctrl(d))
+                memset(ctrl, DICT_CTRL_EMPTY, (size_t)d->icap + 16);
+        }
+        return;
+    }
 }
 
 // 插入前的墓碑守护（dict_set / dict_set_str）：同一不变式 elive+dead ≤ icap/2 的另一半。

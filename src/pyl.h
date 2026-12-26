@@ -609,6 +609,8 @@ enum NativeFastId : uint8_t {
     NAT_FAST_ABS,
     NAT_FAST_ORD,
     NAT_FAST_ID,
+    NAT_FAST_STR_STARTSWITH,
+    NAT_FAST_STR_STRIP,
 };
 struct Native {
     GCObject h;
@@ -2238,7 +2240,7 @@ uint32_t pyl_str_cplen_vm(VM &vm, Str *s);                    // 热路径码点
 uint32_t pyl_str_cp_to_byte_vm(VM &vm, Str *s, uint32_t cps); // 码点→字节偏移：全量表 O(1) / 自动步进检查点 O(1)+局部扫
 uint32_t pyl_str_byte_to_cp_vm(VM &vm, Str *s, uint32_t byte_off); // 字节偏移→码点下标：二分检查点+局部扫
 void pyl_str_pos_check(VM &vm);                               // APICHECK 不变式校验（release 空操作）
-void reg_method(VM &vm, PrimKind k, const char *name, NativeFn fn);        // 方法表登记（methods.cpp）
+Native *reg_method(VM &vm, PrimKind k, const char *name, NativeFn fn); // 方法表登记（methods.cpp）
 // 建.Native 并登记进任意 Dict（builtins/模块 globals/类字典…）
 Native *pyl_reg_native(VM &vm, Handle<Dict> target, const char *name, NativeFn fn, void *user = nullptr);
 // 抛模块级异常类实例：类从 vm.modules[mod].globals[cls] 取，调用 cls(msg) 后 pyl_throw

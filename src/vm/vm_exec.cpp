@@ -654,6 +654,43 @@ static inline bool vm_try_native_fast(VM &vm, Native *n, uint32_t fi, uint32_t a
         }
         return false;
     }
+    case NAT_FAST_STR_STARTSWITH: {
+        if (eff_nargs != 2)
+            return false;
+        Value sv = slots[fi + arg_off];
+        Value pv = slots[fi + arg_off + 1];
+        if (!v_is_ptr(sv) || v_ptr(sv)->tt != T_STR || !v_is_ptr(pv) || v_ptr(pv)->tt != T_STR)
+            return false;
+        Str *s = (Str *)v_ptr(sv);
+        Str *p = (Str *)v_ptr(pv);
+        slots[fi] = (p->len <= s->len && memcmp(s->data, p->data, p->len) == 0) ? VAL_TRUE : VAL_FALSE;
+        return true;
+    }
+    case NAT_FAST_STR_STRIP: {
+        if (eff_nargs != 1)
+            return false;
+        Value sv = slots[fi + arg_off];
+        if (!v_is_ptr(sv) || v_ptr(sv)->tt != T_STR)
+            return false;
+        Str *s = (Str *)v_ptr(sv);
+        if (!(s->h.marked & mm::OBJ_ASCII))
+            return false;
+        uint32_t b = 0, e = s->len;
+        auto isws = [](char c) {
+            return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\v' || c == '\f';
+        };
+        while (b < e && isws(s->data[b]))
+            b++;
+        while (e > b && isws(s->data[e - 1]))
+            e--;
+        if (b == 0 && e == s->len) {
+            slots[fi] = sv;
+            return true;
+        }
+        slots[fi] = v_ptrv(pyl_str_new_ascii(vm, s->data + b, e - b));
+        gc_safepoint_blocked(vm);
+        return true;
+    }
     default:
         return false;
     }
@@ -5966,6 +6003,12 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                         R(i_a(inst)) = v_dbl(bv) == v_dbl(cv) ? VAL_TRUE : VAL_FALSE;
                         DISPATCH_NEXT();
                     }
+                    if (v_is_ptr(bv) && v_is_ptr(cv) && v_ptr(bv)->tt == T_STR && v_ptr(cv)->tt == T_STR) {
+                        Str *sa = (Str *)v_ptr(bv), *sb = (Str *)v_ptr(cv);
+                        bool eq = (sa == sb) || (sa->len == sb->len && (sa->len == 0 || memcmp(sa->data, sb->data, sa->len) == 0));
+                        R(i_a(inst)) = eq ? VAL_TRUE : VAL_FALSE;
+                        DISPATCH_NEXT();
+                    }
                     SAVE_PC();
                     chk_def(vm, bv);
                     chk_def(vm, cv);
@@ -5980,6 +6023,12 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                     }
                     if (v_is_double(bv) && v_is_double(cv)) {
                         R(i_a(inst)) = v_dbl(bv) != v_dbl(cv) ? VAL_TRUE : VAL_FALSE;
+                        DISPATCH_NEXT();
+                    }
+                    if (v_is_ptr(bv) && v_is_ptr(cv) && v_ptr(bv)->tt == T_STR && v_ptr(cv)->tt == T_STR) {
+                        Str *sa = (Str *)v_ptr(bv), *sb = (Str *)v_ptr(cv);
+                        bool eq = (sa == sb) || (sa->len == sb->len && (sa->len == 0 || memcmp(sa->data, sb->data, sa->len) == 0));
+                        R(i_a(inst)) = eq ? VAL_FALSE : VAL_TRUE;
                         DISPATCH_NEXT();
                     }
                     SAVE_PC();

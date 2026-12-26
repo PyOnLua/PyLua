@@ -1093,7 +1093,40 @@ static Value prim_type_call(VM &vm, Type *t, uint32_t args_base, int nargs, Hand
         if (v_is_ptr(a0) && v_ptr(a0)->tt == T_DICTVIEW) {
             Root<Value> ps(vm, a0);
             Dict *d0 = ((DictView *)v_ptr(ps.get()))->d;
+            uint8_t dkind = ((DictView *)v_ptr(ps.get()))->kind;
             List *nl = pyl_new_list_n(vm, d0->elive);
+            if (dkind != 2) {
+                DictView *dv = (DictView *)v_ptr(ps.get());
+                Dict *d = dv->d;
+                uint32_t esz = d->esize;
+                Entry *ents = d->entries;
+                Value *dst = nl->items;
+                uint32_t wrote = 0;
+                if (dkind == 0) {
+                    if (d->dead == 0) {
+                        for (uint32_t i = 0; i < esz; i++)
+                            dst[wrote++] = ents[i].k;
+                    } else {
+                        for (uint32_t i = 0; i < esz; i++)
+                            if (ents[i].k != VAL_UNDEF)
+                                dst[wrote++] = ents[i].k;
+                    }
+                } else {
+                    if (d->dead == 0) {
+                        for (uint32_t i = 0; i < esz; i++)
+                            dst[wrote++] = ents[i].v;
+                    } else {
+                        for (uint32_t i = 0; i < esz; i++)
+                            if (ents[i].k != VAL_UNDEF)
+                                dst[wrote++] = ents[i].v;
+                    }
+                }
+                nl->size = wrote;
+                if (wrote && gc_fill_barrier_needed(vm, (GCObject *)nl))
+                    for (uint32_t i = 0; i < wrote; i++)
+                        gc_barrier_chunk(vm, (GCObject *)nl, i >> 6, dst[i]);
+                return v_ptrv(nl);
+            }
             Root<List> out(vm, nl);
             uint32_t wrote = 0;
             for (uint32_t i = 0; i < d0->esize; i++) {
@@ -1104,25 +1137,20 @@ static Value prim_type_call(VM &vm, Type *t, uint32_t args_base, int nargs, Hand
                 Value k = d->entries[i].k;
                 if (k == VAL_UNDEF)
                     continue;
-                Value val;
-                if (dv->kind == 0)
-                    val = k;
-                else if (dv->kind == 1)
-                    val = d->entries[i].v;
-                else {
-                    Tuple *t = pyl_new_tuple_n(vm, 2);
-                    t->items[0] = k;
-                    t->items[1] = d->entries[i].v;
-                    t->len = 2;
-                    if (gc_fill_barrier_needed(vm, (GCObject *)t)) {
-                        gc_barrier_chunk(vm, (GCObject *)t, 0, k);
-                        gc_barrier_chunk(vm, (GCObject *)t, 0, d->entries[i].v);
-                    }
-                    val = v_ptrv(t);
+                Value kv = k, vv = d->entries[i].v;
+                Tuple *t = pyl_new_tuple_n(vm, 2);
+                t->items[0] = kv;
+                t->items[1] = vv;
+                t->len = 2;
+                if (gc_fill_barrier_needed(vm, (GCObject *)t)) {
+                    gc_barrier_chunk(vm, (GCObject *)t, 0, kv);
+                    gc_barrier_chunk(vm, (GCObject *)t, 0, vv);
                 }
+                Value val = v_ptrv(t);
                 List *l = (List *)v_ptr(out.value());
                 l->items[wrote] = val;
-                gc_barrier_chunk(vm, (GCObject *)l, wrote >> 6, val);
+                if (gc_fill_barrier_needed(vm, (GCObject *)l))
+                    gc_barrier_chunk(vm, (GCObject *)l, wrote >> 6, val);
                 wrote++;
             }
             List *l = (List *)v_ptr(out.value());
