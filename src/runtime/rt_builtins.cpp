@@ -2238,14 +2238,14 @@ static Value n_open(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
 
 void rt_reg_builtins(VM &vm) {
     rt_reg_native(vm, "print", n_print);
-    rt_reg_native(vm, "len", n_len);
+    rt_reg_native(vm, "len", n_len)->fast_id = NAT_FAST_LEN;
     rt_reg_native(vm, "repr", n_repr);
-    rt_reg_native(vm, "isinstance", n_isinstance);
+    rt_reg_native(vm, "isinstance", n_isinstance)->fast_id = NAT_FAST_ISINSTANCE;
     rt_reg_native(vm, "iter", n_iter);
     rt_reg_native(vm, "next", n_next);
     rt_reg_native(vm, "callable", n_callable);
     rt_reg_native(vm, "hash", n_hash);
-    rt_reg_native(vm, "id", n_id);
+    rt_reg_native(vm, "id", n_id)->fast_id = NAT_FAST_ID;
     rt_reg_native(vm, "format", n_format);
     rt_reg_native(vm, "super", n_super);
     rt_reg_native(vm, "open", n_open);

@@ -523,6 +523,26 @@ bool unwind_find(VM &vm, Frame *entry_ci, Frame **ci_io, Value **base_io, Proto 
         Frame *ci = vm.co->ci;
         if (ci == entry_ci)
             return false; // 本层 execute 责任边界
+        if (ci == frame_stack_base(vm.co->fs)) {
+            if (vm.co->inline_foriter) {
+                Coroutine *g = vm.co;
+                g->inline_foriter = 0;
+                vm.err = gen_stopiter_to_runtime(vm, vm.err);
+                g->yield_value = vm.err;
+                gc_barrier(vm, (GCObject *)g, g->yield_value);
+                g->err_flag = 1;
+                g->status = CO_DEAD;
+                Coroutine *caller = g->prev;
+                g->prev = nullptr;
+                co_finalize_dead(vm, g);
+                if (!caller)
+                    return false;
+                caller->status = CO_RUNNING;
+                vm.co = caller;
+                continue;
+            }
+            return false;
+        }
 
         Proto *p = ci->proto;
         if (p && ci->saved_pc > p->code) {

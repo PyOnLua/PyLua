@@ -104,7 +104,14 @@ static void bind_args_impl(VM &vm, uint32_t func_idx, Function *fn, uint32_t nar
     for (uint32_t i = np; i < params; i++)
         co->vs.slots[fb + i] = VAL_UNDEF;
     if (p->has_kwargs) {
-        co->vs.slots[fb + firstfree] = v_ptrv(pyl_new_dict(vm));
+        Dict *kd = pyl_new_dict(vm);
+        Value kv = v_ptrv(kd);
+        if (nkwp > 0) {
+            Root<Dict> pkd(vm, kd);
+            dict_reserve(vm, pkd.handle(), nkwp);
+            kv = pkd.value();
+        }
+        co->vs.slots[fb + firstfree] = kv;
         firstfree++;
     }
     uint32_t nkw = p->nkwonly;
@@ -193,8 +200,8 @@ static void bind_args_impl(VM &vm, uint32_t func_idx, Function *fn, uint32_t nar
             }
             if (!matched) {
                 if (p->has_kwargs) {
-                    dict_set(vm, ::pyl::root_arg(vm, (Dict *)v_ptr(co->vs.slots[fb + params + (p->is_vararg ? 1 : 0)])),
-                             kk, vv);
+                    dict_set_str(vm, ::pyl::root_arg(vm, (Dict *)v_ptr(co->vs.slots[fb + params + (p->is_vararg ? 1 : 0)])),
+                                 name, vv);
                 } else {
                     pyl_error(vm, EXC_TYPE, "%s() got an unexpected keyword argument '%s'",
                               p->qualname ? p->qualname->data : (p->name ? p->name->data : "<function>"), name->data);
@@ -1473,6 +1480,29 @@ int precall(VM &vm, uint32_t func_idx, uint32_t nargs, Handle<Dict> kw, uint32_t
     case T_FUNCTION: {
         Function *fn = (Function *)o;
         if (fn->p->flags & PF_GENERATOR) { // 生成器：创建即挂起，不执行
+            if (nargs <= 12) {
+                // 小参/零参生成器：实参直接写入协程初始 16 槽栈，免分配临时 List 对象
+                Coroutine *g = pyl_new_coroutine_tmp(vm, f, Handle<List>());
+                g->asyncgen = (fn->p->flags & PF_ASYNCGEN) ? 1 : 0;
+                g->stackless = 1;
+                g->gen_nargs = (uint16_t)nargs;
+                for (uint32_t i = 0; i < nargs; i++) {
+                    Value av = co->vs.slots[func_idx + 1 + i];
+                    g->vs.slots[1 + i] = av;
+                    gc_barrier(vm, (GCObject *)g, av);
+                }
+                uint32_t top_need = 1 + nargs;
+                if (kw) {
+                    g->vs.slots[1 + nargs] = kw.value();
+                    gc_barrier(vm, (GCObject *)g, kw.value());
+                    top_need = 2 + nargs;
+                }
+                if (top_need > g->vs.top)
+                    stack_raise_top(g, top_need, top_need);
+                co->vs.slots[func_idx] = v_ptrv(g);
+                gc_safepoint_blocked(vm);
+                return PRE_NATIVE_DONE;
+            }
             // 以下 la / g 建出即写回栈槽（g 引用 la），其间只有分配——不入根（_tmp）
             List *la = pyl_new_list_tmp(vm);
             // la 到被 g->gen_args 接住之前只有 push/pyl_new_coroutine_tmp 的分配——不是 GC 点

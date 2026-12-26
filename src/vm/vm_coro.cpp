@@ -752,13 +752,15 @@ static void coroutine_entry_body(VM &vm, Coroutine *co, bool stackless) {
     try {
         if (co->gen_func != VAL_NONE) { // 惰性首帧
             List *la = co->gen_args;
-            uint32_t n = la ? la->size : 0;
+            uint32_t n = la ? la->size : (uint32_t)co->gen_nargs;
             Function *fn = (Function *)v_ptr(co->gen_func);
             uint32_t frame_need = n + 2 + fn->p->maxstack;
             stack_grow(vm, co, frame_need < 16 ? 16 : frame_need);
             co->vs.slots[0] = co->gen_func;
-            for (uint32_t i = 0; i < n; i++)
-                co->vs.slots[1 + i] = la->items[i];
+            if (la) {
+                for (uint32_t i = 0; i < n; i++)
+                    co->vs.slots[1 + i] = la->items[i];
+            }
             Root<Dict> kwr(vm, VAL_NONE);
             if (co->vs.top == 2 + n && v_is_ptr(co->vs.slots[1 + n]) &&
                 v_ptr(co->vs.slots[1 + n])->tt == T_DICT) {
@@ -771,6 +773,7 @@ static void coroutine_entry_body(VM &vm, Coroutine *co, bool stackless) {
             stack_shrink_top(co, 1 + n);
             co->gen_func = VAL_NONE;
             co->gen_args = nullptr;
+            co->gen_nargs = 0;
             push_pyframe(vm, 0, fn, n, kw);
             co->yield_value = VAL_NONE;
             co->pc = co->ci->proto->code;
@@ -795,9 +798,11 @@ static void coroutine_entry_body(VM &vm, Coroutine *co, bool stackless) {
             pyl_addr_root_land(vm, addr0);
             if (ex.yielded) {
                 co->roots_n = co_roots_n0;
-                // 首次挂起起才可能需要在 GC 时执行 finally/close：挂接老年代终结候选表
-                if (vm.gc.heap)
+                // 首次挂起起才可能需要在 GC 时执行 finally/close：仅首次登记老年代终结候选表
+                if (!co->finalizer_registered && vm.gc.heap) {
                     vm.gc.heap->note_old_finalizable((GCObject *)co);
+                    co->finalizer_registered = 1;
+                }
                 if (stackless)
                     return; // 状态已留在 Coroutine（pc/ci/status/yield_value），调用方栈继续
                 Coroutine *caller = co->prev;

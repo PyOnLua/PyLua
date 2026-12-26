@@ -602,6 +602,14 @@ using NativeFn = Value (*)(VM &vm, uint32_t args_base, int nargs, Handle<Dict> k
 // Blocking Native：仅在 Worker Thread 执行；只接收/返回立即数 Value（不得触碰 VM/GC 对象）
 using BlockingNativeFn = int (*)(const Value *args, uint32_t nargs, Value *out);
 // user：宿主绑定层桥接载荷；user_free 非空表示 user 归本对象所有（GC 回收时调用，loadlib 的 ExtFn 用）
+enum NativeFastId : uint8_t {
+    NAT_FAST_NONE = 0,
+    NAT_FAST_LEN,
+    NAT_FAST_ISINSTANCE,
+    NAT_FAST_ABS,
+    NAT_FAST_ORD,
+    NAT_FAST_ID,
+};
 struct Native {
     GCObject h;
     Str *name;
@@ -611,6 +619,7 @@ struct Native {
     Value owner;
     uint32_t flags;       // NativeFlags
     uint8_t mode;         // NativeMode（SYNC/COOPERATIVE/BLOCKING）
+    uint8_t fast_id;      // NativeFastId（热路径内建零帧分派）
     BlockingNativeFn block_fn; // NATIVE_BLOCKING 专用 Worker 函数
 };
 struct Bound {
@@ -1397,6 +1406,10 @@ struct FiberCore {
     uint8_t may_young;
     uint8_t asyncgen;      // 1 = async generator（PF_ASYNCGEN）：协程对象提供 __aiter__/__anext__/asend/athrow/aclose
     uint8_t stackless;     // 1 = 普通生成器/async 协程：无 FiberContext C 栈开关，pyl_resume 直接在调用方栈驱动
+    uint8_t finalizer_registered = 0; // 1 = 已登记到 old_finalizable，避免每次 yield 重复登记
+    uint8_t inline_foriter = 0;       // 1 = 由 pylV_execute FORITER/FORLOOP 内联驱动，OP_YIELD/RETURN 直接切回 caller
+    uint16_t gen_nargs = 0;           // 内联存于 vs.slots[1..gen_nargs] 的初始位置实参数（免分配 gen_args List）
+    uint32_t inline_ret_slot = 0;     // inline_foriter=1 时写回 caller 的绝对槽位下标
     uint32_t co_roots_idx; // 在 vm.gc.co_roots 中的下标（O(1) 摘除；UINT32_MAX = 未登记）
     Upvalue *open_upvals;  // 本协程栈上的开放 upvalue 降序链（per-Coroutine）
     FiberContext *fiber_ctx = nullptr; // 平台 C 栈上下文（阶段3接入；lazy 创建）

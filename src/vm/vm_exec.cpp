@@ -513,6 +513,152 @@ static inline void vm_call_native_fast_store(VM &vm, Native *n, uint32_t fi, uin
     vm.co->vs.slots[fi] = r;
 }
 
+static inline bool vm_try_native_fast(VM &vm, Native *n, uint32_t fi, uint32_t arg_off, uint32_t eff_nargs) {
+    if (__builtin_expect(n->fast_id == NAT_FAST_NONE || vm.co->green_mode || vm.mon_any != 0, 1))
+        return false;
+    Value *slots = vm.co->vs.slots;
+    switch (n->fast_id) {
+    case NAT_FAST_LEN: {
+        if (eff_nargs != 1)
+            return false;
+        Value a0 = slots[fi + arg_off];
+        if (!v_is_ptr(a0))
+            return false;
+        GCObject *o = v_ptr(a0);
+        switch (o->tt) {
+        case T_LIST:
+            slots[fi] = v_int48(((List *)o)->size);
+            return true;
+        case T_TUPLE:
+            slots[fi] = v_int48(((Tuple *)o)->len);
+            return true;
+        case T_DICT:
+            slots[fi] = v_int48(((Dict *)o)->elive);
+            return true;
+        case T_SET:
+            slots[fi] = v_int48(((Set *)o)->items ? ((Set *)o)->items->elive : 0);
+            return true;
+        case T_BYTES:
+            slots[fi] = v_int48(((Bytes *)o)->len);
+            return true;
+        case T_BYTEARRAY:
+            slots[fi] = v_int48(((ByteArray *)o)->size);
+            return true;
+        case T_STR:
+            if (((Str *)o)->h.marked & mm::OBJ_ASCII) {
+                slots[fi] = v_int48(((Str *)o)->len);
+                return true;
+            }
+            return false;
+        default:
+            return false;
+        }
+    }
+    case NAT_FAST_ISINSTANCE: {
+        if (eff_nargs != 2)
+            return false;
+        Value x = slots[fi + arg_off];
+        Value cls = slots[fi + arg_off + 1];
+        if (!v_is_ptr(cls) || v_ptr(cls)->tt != T_TYPE)
+            return false;
+        Type *c = (Type *)v_ptr(cls);
+        Type *meta = c->meta ? c->meta : vm.prim_types[PK_TYPE];
+        if (meta != vm.prim_types[PK_TYPE])
+            return false;
+        uint8_t cpk = c->prim_kind;
+        if (cpk != 0xFF) {
+            if (!v_is_ptr(x)) {
+                if ((cpk == PK_INT && v_is_int(x)) || (cpk == PK_FLOAT && v_is_double(x)) ||
+                    (cpk == PK_NONE && v_is_none(x)) || (cpk == PK_BOOL && v_is_bool(x))) {
+                    slots[fi] = VAL_TRUE;
+                    return true;
+                }
+            } else {
+                uint8_t xtt = v_ptr(x)->tt;
+                if ((xtt == T_STR && cpk == PK_STR) || (xtt == T_LIST && cpk == PK_LIST) ||
+                    (xtt == T_DICT && cpk == PK_DICT) || (xtt == T_TUPLE && cpk == PK_TUPLE) ||
+                    (xtt == T_RANGE && cpk == PK_RANGE) || (xtt == T_BYTES && cpk == PK_BYTES) ||
+                    (xtt == T_BYTEARRAY && cpk == PK_BYTEARRAY) ||
+                    ((xtt == T_INT64 || xtt == T_BIGINT) && cpk == PK_INT) ||
+                    (xtt == T_TYPE && cpk == PK_TYPE)) {
+                    slots[fi] = VAL_TRUE;
+                    return true;
+                }
+            }
+        }
+        if (v_is_ptr(x) && v_ptr(x)->tt == T_INSTANCE) {
+            Type *xt = ((Instance *)v_ptr(x))->type;
+            if (xt == c) {
+                slots[fi] = VAL_TRUE;
+                return true;
+            }
+            for (uint32_t i = 0; i < xt->nmro; i++) {
+                if (xt->mro[i] == c) {
+                    slots[fi] = VAL_TRUE;
+                    return true;
+                }
+            }
+            slots[fi] = VAL_FALSE;
+            return true;
+        }
+        return false;
+    }
+    case NAT_FAST_ABS: {
+        if (eff_nargs != 1)
+            return false;
+        Value x = slots[fi + arg_off];
+        if (v_is_int(x)) {
+            int64_t v = v_int(x);
+            int64_t av = v < 0 ? -v : v;
+            if (i_fits48(av)) {
+                slots[fi] = v_int48(av);
+                return true;
+            }
+            return false;
+        }
+        if (v_is_double(x)) {
+            slots[fi] = v_dblv(fabs(v_dbl(x)));
+            return true;
+        }
+        return false;
+    }
+    case NAT_FAST_ORD: {
+        if (eff_nargs != 1)
+            return false;
+        Value x = slots[fi + arg_off];
+        if (v_is_ptr(x) && v_ptr(x)->tt == T_STR) {
+            Str *s = (Str *)v_ptr(x);
+            if (s->len == 1 && (uint8_t)s->data[0] < 0x80) {
+                slots[fi] = v_int48((uint8_t)s->data[0]);
+                return true;
+            }
+        }
+        return false;
+    }
+    case NAT_FAST_ID: {
+        if (eff_nargs != 1)
+            return false;
+        Value x = slots[fi + arg_off];
+        if (!v_is_ptr(x)) {
+            int64_t v = (int64_t)x;
+            if (i_fits48(v)) {
+                slots[fi] = v_int48(v);
+                return true;
+            }
+            return false;
+        }
+        uint64_t uid = gc_obj_uid(vm, v_ptr(x));
+        if (i_fits48((int64_t)uid)) {
+            slots[fi] = v_int48((int64_t)uid);
+            return true;
+        }
+        return false;
+    }
+    default:
+        return false;
+    }
+}
+
 enum TypeDunderBit : uint16_t {
     TD_INIT = 1u << 0,
     TD_NEXT = 1u << 1,
@@ -875,6 +1021,8 @@ static bool vm_try_land_same_frame(VM &vm, Coroutine *entry_co, uint32_t roots_n
         vm.mon->in_cb_mask = mon_cb0;
     if (vm.co == entry_co)
         vm.co->roots_n = roots_n0;
+    else
+        vm.co->roots_n = 0;
     if (vm.gc.heap)
         vm.gc.heap->errors().clear();
     if (__builtin_expect(vm.co->open_upvals != nullptr, 0))
@@ -3872,9 +4020,9 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                     } else if (sub == MISC_YIELD) {
                         SAVE_PC();
                         Coroutine *co = vm.co;
-                        if (!co->prev || !vm.resume_top)
+                        if (!co->prev || (!vm.resume_top && !co->inline_foriter))
                             pyl_error(vm, EXC_RUNTIME, "yield outside generator");
-                        if (vm.resume_top && vm.native_depth > vm.resume_top->native_depth)
+                        if (!co->inline_foriter && vm.resume_top && vm.native_depth > vm.resume_top->native_depth)
                             pyl_error(vm, EXC_RUNTIME, "cannot yield across a native call boundary");
                         Value yv = R(i_a(inst));
                         chk_def(vm, yv);
@@ -3888,6 +4036,23 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                         co->pc = pc;
                         co->ci = ci;
                         co->status = CO_SUSPENDED;
+                        if (__builtin_expect(co->inline_foriter != 0, 1)) {
+                            co->inline_foriter = 0;
+                            if (!co->finalizer_registered && vm.gc.heap) {
+                                vm.gc.heap->note_old_finalizable((GCObject *)co);
+                                co->finalizer_registered = 1;
+                            }
+                            Coroutine *caller = co->prev;
+                            co->prev = nullptr;
+                            caller->status = CO_RUNNING;
+                            vm.co = caller;
+                            caller->vs.slots[co->inline_ret_slot] = yv;
+                            ci = caller->ci;
+                            base = ci->base;
+                            proto = ci->proto;
+                            pc = caller->pc + 1;
+                            DISPATCH_NEXT();
+                        }
                         // 【2026-11-22 结构化退役】gc_suspend_touch 删除
                         co->yield_value = yv;
                         gc_barrier(vm, (GCObject *)co, co->yield_value);
@@ -4000,7 +4165,9 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                                          0))
                         goto L_CALL; // 运行时条件暂不满足：直接走通用路径（保留特化）
                     if (noself_skip) {
-                        memmove(vm.co->vs.slots + fi + 1, vm.co->vs.slots + fi + 2, (size_t)(nargs - 1) * sizeof(Value));
+                        if (nargs > 1)
+                            memmove(vm.co->vs.slots + fi + 1, vm.co->vs.slots + fi + 2,
+                                    (size_t)(nargs - 1) * sizeof(Value));
                         nargs -= 1;
                     }
                     Frame *nci = frame_stack_push_fast(vm, co->fs);
@@ -4051,6 +4218,8 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                     GCObject *co_ = v_ptr(callee);
                     uint32_t arg_off = noself_skip ? 2 : 1;
                     uint32_t eff_nargs = noself_skip ? (nargs - 1) : nargs;
+                    if (vm_try_native_fast(vm, (Native *)co_, fi, arg_off, eff_nargs))
+                        DISPATCH_NEXT();
                     stack_grow(vm, vm.co, fi + nargs + 2 + 64);
                     if (vm.co->vs.top < fi + nargs + 2)
                         stack_raise_top(vm.co, fi + nargs + 2, fi + 1 + nargs);
@@ -4106,6 +4275,8 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                         GCObject *co_ = v_ptr(callee);
                         uint32_t arg_off = noself_skip ? 2 : 1;
                         uint32_t eff_nargs = noself_skip ? (nargs - 1) : nargs;
+                        if (vm_try_native_fast(vm, (Native *)co_, fi, arg_off, eff_nargs))
+                            DISPATCH_NEXT();
                         stack_grow(vm, vm.co, fi + nargs + 2 + 64);
                         if (vm.co->vs.top < fi + nargs + 2)
                             stack_raise_top(vm.co, fi + nargs + 2, fi + 1 + nargs);
@@ -4131,7 +4302,9 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                         VM_BREAK();
                     }
                     if (noself_skip) {
-                        memmove(vm.co->vs.slots + fi + 1, vm.co->vs.slots + fi + 2, (size_t)(nargs - 1) * sizeof(Value));
+                        if (nargs > 1)
+                            memmove(vm.co->vs.slots + fi + 1, vm.co->vs.slots + fi + 2,
+                                    (size_t)(nargs - 1) * sizeof(Value));
                         nargs -= 1;
                     }
                     if (v_is_ptr(callee) && !mon_c_events_active_fast(vm)) {
@@ -4704,6 +4877,23 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                     }
 #endif
 
+                    if (__builtin_expect(co->inline_foriter != 0 && co->ci == frame_stack_base(co->fs), 0)) {
+                        co->inline_foriter = 0;
+                        co->yield_value = out;
+                        gc_barrier(vm, (GCObject *)co, out);
+                        co->err_flag = 0;
+                        co->status = CO_DEAD;
+                        Coroutine *caller = co->prev;
+                        co->prev = nullptr;
+                        co_finalize_dead(vm, co);
+                        caller->status = CO_RUNNING;
+                        vm.co = caller;
+                        ci = caller->ci;
+                        base = ci->base;
+                        proto = ci->proto;
+                        pc = caller->pc;
+                        DISPATCH_NEXT();
+                    }
                     if (co->ci == entry_ci || co->ci == frame_stack_base(co->fs)) {
                         pyl_gc_pause_exit_check(vm, pause_depth0, "pylV_execute");
                         return ExecOutcome{out, 0}; // init 帧：返回 self（pyl_call_kw(class) 直调路径）
@@ -5935,6 +6125,40 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                                     DISPATCH_NEXT();
                                 }
                             }
+                        } else if (v_is_ptr(itv) && v_ptr(itv)->tt == T_COROUTINE) {
+                            Coroutine *g = (Coroutine *)v_ptr(itv);
+                            if (g->stackless && !g->asyncgen && g->status == CO_SUSPENDED && !g->green_mode &&
+                                !g->err_flag && g->gen_func == VAL_NONE && g->ci &&
+                                g->ci != frame_stack_base(g->fs)) {
+                                if (__builtin_expect(gc_backedge_due(vm), 0)) {
+                                    gc_safepoint_blocked(vm);
+                                    if (pyl_green_preempt_take(vm, pc, ci))
+                                        return ExecOutcome{VAL_NONE, 1};
+                                    ci = vm.co->ci;
+                                    base = ci->base;
+                                    itv = base[i_a(inst)];
+                                    g = (v_is_ptr(itv) && v_ptr(itv)->tt == T_COROUTINE) ? (Coroutine *)v_ptr(itv)
+                                                                                           : nullptr;
+                                }
+                                if (g && g->status == CO_SUSPENDED && g->ci && g->ci != frame_stack_base(g->fs)) {
+                                    Coroutine *caller = vm.co;
+                                    caller->ci = ci;
+                                    caller->pc = pc;
+                                    caller->status = CO_NORMAL;
+                                    g->prev = caller;
+                                    g->status = CO_RUNNING;
+                                    g->may_young = 1;
+                                    g->resume_arg = VAL_NONE;
+                                    g->inline_foriter = 1;
+                                    g->inline_ret_slot = (uint32_t)(base - caller->vs.slots) + i_b(inst);
+                                    vm.co = g;
+                                    ci = g->ci;
+                                    base = ci->base;
+                                    proto = ci->proto;
+                                    pc = g->pc;
+                                    DISPATCH_NEXT();
+                                }
+                            }
                         }
                     }
                     if (vm_foriter_step_generic(vm, proto, inst, pc, base, true) != 0)
@@ -6002,6 +6226,40 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                                     base = nci->base;
                                     proto = nci->proto;
                                     pc = proto->code;
+                                    DISPATCH_NEXT();
+                                }
+                            }
+                        } else if (v_is_ptr(itv) && v_ptr(itv)->tt == T_COROUTINE) {
+                            Coroutine *g = (Coroutine *)v_ptr(itv);
+                            if (g->stackless && !g->asyncgen && g->status == CO_SUSPENDED && !g->green_mode &&
+                                !g->err_flag && g->gen_func == VAL_NONE && g->ci &&
+                                g->ci != frame_stack_base(g->fs)) {
+                                if (__builtin_expect(gc_backedge_due(vm), 0)) {
+                                    gc_safepoint_blocked(vm);
+                                    if (pyl_green_preempt_take(vm, pc, ci))
+                                        return ExecOutcome{VAL_NONE, 1};
+                                    ci = vm.co->ci;
+                                    base = ci->base;
+                                    itv = base[i_a(inst)];
+                                    g = (v_is_ptr(itv) && v_ptr(itv)->tt == T_COROUTINE) ? (Coroutine *)v_ptr(itv)
+                                                                                           : nullptr;
+                                }
+                                if (g && g->status == CO_SUSPENDED && g->ci && g->ci != frame_stack_base(g->fs)) {
+                                    Coroutine *caller = vm.co;
+                                    caller->ci = ci;
+                                    caller->pc = pc;
+                                    caller->status = CO_NORMAL;
+                                    g->prev = caller;
+                                    g->status = CO_RUNNING;
+                                    g->may_young = 1;
+                                    g->resume_arg = VAL_NONE;
+                                    g->inline_foriter = 1;
+                                    g->inline_ret_slot = (uint32_t)(base - caller->vs.slots) + i_b(inst);
+                                    vm.co = g;
+                                    ci = g->ci;
+                                    base = ci->base;
+                                    proto = ci->proto;
+                                    pc = g->pc;
                                     DISPATCH_NEXT();
                                 }
                             }
@@ -6677,11 +6935,22 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
             pyl_addr_root_land(vm, addr_root_n0);
             if (vm.mon)
                 vm.mon->in_cb_mask = mon_cb0;
-            if (vm.co == entry_co)
-                vm.co->roots_n = roots_n0;
             if (!vm.err_pending) {
                 vm.err = v_is_ptr(vm.mem_err) ? vm.mem_err : VAL_NONE;
                 vm.err_pending = 1;
+            }
+            while (vm.co && vm.co != entry_co && vm.co->inline_foriter) {
+                Coroutine *g = vm.co;
+                g->inline_foriter = 0;
+                g->yield_value = vm.err;
+                gc_barrier(vm, (GCObject *)g, g->yield_value);
+                g->err_flag = 1;
+                g->status = CO_DEAD;
+                Coroutine *caller = g->prev;
+                g->prev = nullptr;
+                co_finalize_dead(vm, g);
+                vm.co = caller ? caller : entry_co;
+                vm.co->status = CO_RUNNING;
             }
             if (vm.co == entry_co)
                 entry_co->roots_n = roots_n0;

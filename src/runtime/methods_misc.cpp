@@ -23,6 +23,7 @@ Native *pyl_reg_native(VM &vm, Handle<Dict> htarget, const char *name, NativeFn 
     n->user_free = nullptr;
     n->flags = 0;
     n->mode = NATIVE_SYNC;
+    n->fast_id = NAT_FAST_NONE;
     n->block_fn = nullptr;
     dict_set_str(vm, ::pyl::root_arg(vm, target), n->name, v_ptrv(n));
     return n; // n 已由 target 生根

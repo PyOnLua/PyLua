@@ -1077,9 +1077,9 @@ void rt_reg_async_match(VM &vm) {
     rt_reg_native(vm, "setattr", n_setattr);
     rt_reg_native(vm, "delattr", n_delattr);
     rt_reg_native(vm, "hasattr", n_hasattr);
-    rt_reg_native(vm, "abs", n_abs);
+    rt_reg_native(vm, "abs", n_abs)->fast_id = NAT_FAST_ABS;
     rt_reg_native(vm, "chr", n_chr);
-    rt_reg_native(vm, "ord", n_ord);
+    rt_reg_native(vm, "ord", n_ord)->fast_id = NAT_FAST_ORD;
     rt_reg_native(vm, "divmod", n_divmod);
     rt_reg_native(vm, "round", n_round);
 }
