@@ -1245,6 +1245,24 @@ struct X64Emitter {
                 emit_wb_call(RCX, RAX, RDX, l_skip);
                 break;
             }
+            case IR_UPVAL_LOAD: {
+                a.load64(RAX, RSP, 32); // VM*
+                a.load64(RAX, RAX, (int32_t)offsetof(VM, co));
+                a.load64(RAX, RAX, (int32_t)offsetof(Coroutine, ci));
+                a.load64(RAX, RAX, (int32_t)offsetof(Frame, func));
+                a.load64(RAX, RAX, 0); // *ci->func (Value)
+                a.mov_ri64(R10, 0x0000FFFFFFFFFFFFull);
+                a.alu_rr(0x21, RAX, R10); // Function*
+                a.load64(RAX, RAX, (int32_t)offsetof(Function, upvals));
+                a.load64(RAX, RAX, (int32_t)(ins.aux * 8)); // Upvalue*
+                a.load64(RAX, RAX, (int32_t)offsetof(Upvalue, slot));
+                a.load64(RAX, RAX, 0); // *uv->slot
+                a.mov_ri64(R10, V_UNDEF);
+                a.alu_rr(0x39, RAX, R10);
+                bail_if(CC_E, ins.snap_id);
+                store_gpr(i, RAX);
+                break;
+            }
             case IR_GLOBAL_LOAD: {
                 uint16_t slot_idx = (uint16_t)ins.imm64;
                 uint32_t gpc = ins.aux;

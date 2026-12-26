@@ -168,6 +168,7 @@ static bool can_inline_proto_body(Proto *cp) {
         case OP_GETTABLE:
         case OP_GETFIELD:
         case OP_GETGLOBAL:
+        case OP_GETUPVAL:
         case OP_LEN:
         case OP_NEWTUPLE:
             break;
@@ -490,6 +491,11 @@ struct IRBuilder {
                 if (!cur_p->ic_map || !cur_p->ics || cur_p->ic_map[pc] == 0xFFFFu)
                     return false;
                 if (i_bx(inst) >= cur_p->nk || !v_is_ptr(cur_p->k[i_bx(inst)]))
+                    return false;
+                mark_r(A, IRT_VAL, true);
+                break;
+            case OP_GETUPVAL:
+                if (depth > 0 || Bv >= cur_p->nupvals)
                     return false;
                 mark_r(A, IRT_VAL, true);
                 break;
@@ -946,6 +952,19 @@ struct IRBuilder {
                 }
                 uint32_t snap = make_snap(bail_pc);
                 IRRef loaded = fn->emit(IR_GLOBAL_LOAD, IRT_VAL, IR_NONE, IR_NONE, pc, (uint64_t)ic_idx, snap);
+                if (cur_types[A] == IRT_INT)
+                    cur_regs[A] = as_int(loaded, bail_pc);
+                else if (cur_types[A] == IRT_DBL)
+                    cur_regs[A] = as_dbl(loaded, bail_pc);
+                else
+                    cur_regs[A] = loaded;
+                break;
+            }
+            case OP_GETUPVAL: {
+                if (depth > 0 || Bv >= cur_p->nupvals)
+                    return false;
+                uint32_t snap = make_snap(bail_pc);
+                IRRef loaded = fn->emit(IR_UPVAL_LOAD, IRT_VAL, IR_NONE, IR_NONE, Bv, 0, snap);
                 if (cur_types[A] == IRT_INT)
                     cur_regs[A] = as_int(loaded, bail_pc);
                 else if (cur_types[A] == IRT_DBL)

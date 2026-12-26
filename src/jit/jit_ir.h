@@ -89,6 +89,7 @@ enum IROp : uint16_t {
     IR_SLOT_LOAD,   // op1 = Value*, aux = slot_idx -> IRT_VAL
     IR_SLOT_STORE,  // op1 = Value*, op2 = val (IRT_VAL), aux = slot_idx, imm64 = holder_inst (IRRef)
     IR_GLOBAL_LOAD, // aux = pc, imm64 = ic_slot_idx -> IRT_VAL
+    IR_UPVAL_LOAD,  // aux = upval_idx, snap_id = bail_snap -> IRT_VAL
     IR_LEN_VAL,     // op1 = IRT_VAL -> IRT_INT
     // 盒化/拆箱转换
     IR_UNBOX_INT, // op1 = IRT_VAL -> IRT_INT (bail if not int48)

@@ -2119,9 +2119,128 @@ static inline int vm_foriter_try_fast(VM &vm, Instruction inst, Frame *&ci, Valu
                 pc = g->pc;
                 return 1;
             }
+        } else if (g->stackless && !g->asyncgen && g->status == CO_NEW && !g->green_mode && !g->err_flag &&
+                   g->gen_func != VAL_NONE && v_is_ptr(g->gen_func) && v_ptr(g->gen_func)->tt == T_FUNCTION) {
+            List *la = g->gen_args;
+            uint32_t n = la ? la->size : (uint32_t)g->gen_nargs;
+            if (g->vs.top <= 1 + n) {
+                Function *gfn = (Function *)v_ptr(g->gen_func);
+                Proto *gp = gfn->p;
+                if (n == gp->numparams && !gp->is_vararg && !gp->has_kwargs && gp->nkwonly == 0) {
+                    if (__builtin_expect(gc_backedge_due(vm), 0)) {
+                        gc_safepoint_blocked(vm);
+                        if (pyl_green_preempt_take(vm, pc, ci))
+                            return 2;
+                        ci = vm.co->ci;
+                        base = ci->base;
+                        itv = base[i_a(inst)];
+                        g = (v_is_ptr(itv) && v_ptr(itv)->tt == T_COROUTINE) ? (Coroutine *)v_ptr(itv) : nullptr;
+                        if (!g || !g->stackless || g->asyncgen || g->status != CO_NEW || g->green_mode ||
+                            g->err_flag || !v_is_ptr(g->gen_func) || v_ptr(g->gen_func)->tt != T_FUNCTION)
+                            return 0;
+                        la = g->gen_args;
+                        n = la ? la->size : (uint32_t)g->gen_nargs;
+                        if (g->vs.top > 1 + n)
+                            return 0;
+                        gfn = (Function *)v_ptr(g->gen_func);
+                        gp = gfn->p;
+                        if (n != gp->numparams || gp->is_vararg || gp->has_kwargs || gp->nkwonly != 0)
+                            return 0;
+                    }
+                    uint32_t frame_need = 1 + gp->maxstack;
+                    if (frame_need > g->vs.size) {
+                        Root<Value> pg(vm, v_ptrv(g));
+                        stack_grow(vm, g, frame_need);
+                        g = (Coroutine *)v_ptr(pg.get());
+                        ci = vm.co->ci;
+                        base = ci->base;
+                        la = g->gen_args;
+                        gfn = (Function *)v_ptr(g->gen_func);
+                        gp = gfn->p;
+                    }
+                    g->vs.slots[0] = g->gen_func;
+                    if (la) {
+                        for (uint32_t i = 0; i < n; i++)
+                            g->vs.slots[1 + i] = la->items[i];
+                    }
+                    g->gen_func = VAL_NONE;
+                    g->gen_args = nullptr;
+                    g->gen_nargs = 0;
+                    g->yield_value = VAL_NONE;
+                    Frame *nci = frame_stack_push_fast(vm, g->fs);
+                    nci->func = g->vs.slots;
+                    nci->base = g->vs.slots + 1;
+                    nci->func_slot = 0;
+                    nci->base_slot = 1;
+                    nci->proto = gp;
+                    nci->saved_pc = gp->code;
+                    nci->next = nullptr;
+                    nci->prev = g->ci;
+                    g->ci->next = nci;
+                    g->ci = nci;
+                    g->active_frames = 1;
+                    nci->frame_top = 1 + gp->maxstack;
+                    nci->entry_top = 0;
+                    {
+                        uint64_t dbg0 = 0;
+                        memcpy(&nci->last_line, &dbg0, sizeof dbg0);
+                    }
+                    nci->init_self = VAL_NONE;
+                    nci->ret_active = 0;
+                    for (uint32_t i = 1 + n; i < nci->frame_top; i++)
+                        g->vs.slots[i] = VAL_UNDEF;
+                    if (nci->frame_top > g->vs.top) {
+                        g->vs.top = nci->frame_top;
+                        if (nci->frame_top > g->vs.dead_wm)
+                            g->vs.dead_wm = nci->frame_top;
+                    }
+                    Coroutine *caller = vm.co;
+                    caller->ci = ci;
+                    caller->pc = pc;
+                    caller->status = CO_NORMAL;
+                    g->prev = caller;
+                    g->status = CO_RUNNING;
+                    g->may_young = 1;
+                    g->resume_arg = VAL_NONE;
+                    g->inline_foriter = 1;
+                    g->inline_ret_slot = (uint32_t)(base - caller->vs.slots) + i_b(inst);
+                    vm.co = g;
+                    ci = nci;
+                    base = nci->base;
+                    proto = gp;
+                    pc = gp->code;
+                    return 1;
+                }
+            }
         }
     }
     return 0;
+}
+
+static inline bool vm_getiter_inst_gen_fast(VM &vm, Value srcv, uint32_t dst_reg) {
+    if (vm.mon_any != 0 || !v_is_ptr(srcv) || v_ptr(srcv)->tt != T_INSTANCE)
+        return false;
+    Type *t = ((Instance *)v_ptr(srcv))->type;
+    Value iterf = type_dunder_get(vm, t, &Type::d_iter, TD_ITER, RID_ITER);
+    if (!v_is_ptr(iterf) || v_ptr(iterf)->tt != T_FUNCTION)
+        return false;
+    Function *fn = (Function *)v_ptr(iterf);
+    Proto *p = fn->p;
+    if ((p->flags & PF_GENERATOR) && !(p->flags & (PF_ASYNCGEN | PF_ASYNC)) && p->numparams == 1 && !p->is_vararg &&
+        !p->has_kwargs && p->nkwonly == 0) {
+        Root<Value> r_src(vm, srcv);
+        Root<Value> r_fn(vm, iterf);
+        Coroutine *g = pyl_new_coroutine_tmp(vm, r_fn.get(), Handle<List>());
+        g->stackless = 1;
+        g->gen_nargs = 1;
+        g->vs.slots[0] = r_fn.get();
+        g->vs.slots[1] = r_src.get();
+        g->vs.top = 2;
+        g->may_young = 1;
+        vm.co->ci->base[dst_reg] = v_ptrv(g);
+        return true;
+    }
+    return false;
 }
 
 ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
@@ -6385,7 +6504,8 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                 VM_CASE(GETITER) {
                     SAVE_PC();
                     chk_def(vm, R(i_b(inst)));
-                    pyl_getiter(vm, base[i_b(inst)], i_a(inst)); // B 轨 dst
+                    if (!vm_getiter_inst_gen_fast(vm, base[i_b(inst)], i_a(inst)))
+                        pyl_getiter(vm, base[i_b(inst)], i_a(inst)); // B 轨 dst
 
                     VM_BREAK();
                 }
@@ -6423,7 +6543,8 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                             vm.co->ci->base[_a + i] = i_fits48(vs[i]) ? v_int48(vs[i]) : pyl_int(vm, vs[i]);
                         VM_BREAK();
                     }
-                    pyl_getiter(vm, srcv, _a); // B 轨 dst
+                    if (!vm_getiter_inst_gen_fast(vm, srcv, _a))
+                        pyl_getiter(vm, srcv, _a); // B 轨 dst
 
                     VM_BREAK();
                 }

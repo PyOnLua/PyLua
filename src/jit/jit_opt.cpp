@@ -183,6 +183,7 @@ static bool is_cse_eligible(IROp op) {
     case IR_TUPLE_ITEMS:
     case IR_INST_SLOTS:
     case IR_GLOBAL_LOAD:
+    case IR_UPVAL_LOAD:
         return true;
     default:
         return false;

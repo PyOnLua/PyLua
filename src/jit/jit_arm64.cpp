@@ -748,6 +748,24 @@ struct Arm64Emitter {
                 a.bind_label(l_skip);
                 break;
             }
+            case IR_UPVAL_LOAD: {
+                a.ldr64(X9, 31, 72); // VM*
+                a.ldr64(X9, X9, (int32_t)offsetof(VM, co));
+                a.ldr64(X9, X9, (int32_t)offsetof(Coroutine, ci));
+                a.ldr64(X9, X9, (int32_t)offsetof(Frame, func));
+                a.ldr64(X9, X9, 0); // *ci->func (Value)
+                a.mov_i64(X10, 0x0000FFFFFFFFFFFFull);
+                a.and_rrr(X9, X9, X10); // Function*
+                a.ldr64(X9, X9, (int32_t)offsetof(Function, upvals));
+                a.ldr64(X9, X9, (int32_t)(ins.aux * 8)); // Upvalue*
+                a.ldr64(X9, X9, (int32_t)offsetof(Upvalue, slot));
+                a.ldr64(X9, X9, 0); // *uv->slot
+                a.mov_i64(X10, V_UNDEF);
+                a.cmp_rr(X9, X10);
+                bail_if(AC_EQ, ins.snap_id);
+                store_gpr(i, X9);
+                break;
+            }
             case IR_ALLOC_TUPLE:
                 if (ins.aux < fn.vtuples.size()) {
                     const IRVTuple &vt = fn.vtuples[ins.aux];
