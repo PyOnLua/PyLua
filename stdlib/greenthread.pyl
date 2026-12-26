@@ -337,7 +337,10 @@ def wait_any_future(*futures, timeout=None):
     ws = WaitSet()
     for f in futures:
         ws.add(f)
-    got = ws.wait_one(timeout)
+    try:
+        got = ws.wait_one(timeout)
+    finally:
+        ws.clear()
     if got is None:
         return None
     return got[1]
@@ -1075,6 +1078,10 @@ class FiberBarrier:
                 if self._seq == marker and self._waiting > 0:
                     self._waiting -= 1
                 return False
+            except BaseException:
+                if self._seq == marker and self._waiting > 0:
+                    self._waiting -= 1
+                raise
         return True
 
 
@@ -1135,11 +1142,13 @@ class FiberGroup:
         mc = self._max_concurrency
         if mc is None:
             mc = _LIMITS['max_group_concurrency']
-        if mc > 0 and self.active_count >= mc:
+        alive = sum(1 for c in self.children if c.alive())
+        self.active_count = alive
+        if mc > 0 and alive >= mc:
             raise CapacityError('max_group_concurrency reached')
-        self.active_count += 1
         t = spawn(fn, *args, **kwargs)
         self.children.append(t)
+        self.active_count = alive + 1
         return t
 
     def cancel_all(self):
@@ -1163,6 +1172,7 @@ class FiberGroup:
             t._sync()
             if t.error is not None and self.first_error is None:
                 self.first_error = t.error
+        self.active_count = sum(1 for c in self.children if c.alive())
         return self.first_error
 
     def __enter__(self):
@@ -1313,8 +1323,6 @@ class Channel:
     def send_nowait(self, item):
         if self._closed:
             raise ChannelClosedError('channel closed')
-        if self.maxsize == 0:
-            return False
         rf = self._take_recv()
         if rf is not None:
             try:
@@ -1322,7 +1330,7 @@ class Channel:
             except BaseException:
                 pass
             return True
-        if len(self._buf) >= self.maxsize:
+        if self.maxsize == 0 or len(self._buf) >= self.maxsize:
             return False
         self._buf.append(item)
         return True

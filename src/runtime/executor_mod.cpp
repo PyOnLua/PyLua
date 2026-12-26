@@ -543,12 +543,26 @@ static Value ex_release(VM &vm, uint32_t ab, int nargs, Handle<Dict>) {
     if (nargs < 1)
         pyl_error(vm, EXC_TYPE, "executor release(exec_id)");
     uint64_t exec_id = arg_u64(vm, ab, nargs, 0, 0);
+    std::shared_ptr<ExecutorCore> core;
     {
         std::lock_guard<std::mutex> lk(ex_reg().mu);
-        ex_reg().cores.erase(exec_id);
+        auto it = ex_reg().cores.find(exec_id);
+        if (it != ex_reg().cores.end()) {
+            core = it->second;
+            ex_reg().cores.erase(it);
+        }
     }
-    if (vm.fiber_exec_rt)
-        ((FiberExecRuntime *)vm.fiber_exec_rt)->cores.erase(exec_id);
+    if (vm.fiber_exec_rt) {
+        auto *rt = (FiberExecRuntime *)vm.fiber_exec_rt;
+        if (!core) {
+            auto it = rt->cores.find(exec_id);
+            if (it != rt->cores.end())
+                core = it->second;
+        }
+        rt->cores.erase(exec_id);
+    }
+    if (core)
+        ex_stop_and_join(*core, true);
     return VAL_NONE;
 }
 

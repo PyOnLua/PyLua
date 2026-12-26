@@ -254,13 +254,13 @@ struct pyl_ApiV1 {
     // ---- v6 表尾追加：asyncio 事件桥 8 槽 ----
     // 把 fd 的可读/可写兴趣登记进本 VM 的 poller（仅 owner 线程）。
     // owner = 插件对象的 self（或 NULL）：GC 回收该对象时宿主自动摘除其全部登记。
-    // token 原样随事件回传（int64，宿主内部按 int 截断）。
+    // token 原样随事件回传（完整 64 位 int64）。
     // 无回调登记默认 one-shot（就绪一次即摘，事件进脚本队列、插件侧没有消费者时避免空转）；
     // 置 PYL_AIO_LEVEL 保持登记。需要真正"就绪回调"请用 aio_watch_cb。
     // 返回 0 = 成功，-1 = 失败（fd 不可等待；Windows 仅 socket）。
-    int (*aio_watch)(pyl_vm *, void *owner, int fd, uint32_t mask, int64_t token, uint32_t flags);
+    int (*aio_watch)(pyl_vm *, void *owner, intptr_t fd, uint32_t mask, int64_t token, uint32_t flags);
     // 摘除登记；返回后保证该 token 不再产生事件（同线程同步语义）。0 = 已摘除 / -1 = 无此项。
-    int (*aio_unwatch)(pyl_vm *, void *owner, int fd, uint32_t mask, int64_t token);
+    int (*aio_unwatch)(pyl_vm *, void *owner, intptr_t fd, uint32_t mask, int64_t token);
     // 取本 VM 的唤醒/投递句柄（仅 owner 线程；幂等；失败 NULL）。跨线程使用前先 aio_wake_ref。
     void *(*aio_warm)(pyl_vm *);
     // 任意线程：唤醒阻塞中的 poll。返回 1 = 已投递 / 0 = 无效或 VM 已销毁。
@@ -303,8 +303,8 @@ struct pyl_ApiV1 {
     // 否则 fd 持续就绪会反复回调）；PYL_AIO_ONESHOT 触发一次即摘。
     // 回调里 api->arg(vm, 0) = token（int）；回调期间对象 owner 保证存活（宿主已钉住该对象）。
     // 返回 0 = 成功，-1 = 失败。
-    int (*aio_watch_cb)(pyl_vm *, void *owner, int fd, uint32_t mask, int64_t token, uint32_t flags, pyl_cfun_t fn,
-                        void *user);
+    int (*aio_watch_cb)(pyl_vm *, void *owner, intptr_t fd, uint32_t mask, int64_t token, uint32_t flags,
+                        pyl_cfun_t fn, void *user);
 
     // ---- v7：精确根 safepoint 轮询 ----
     // 插件长循环每 N 次迭代调用；语义等同解释器 handler 尾 safepoint。

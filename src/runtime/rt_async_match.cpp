@@ -279,7 +279,7 @@ static Value aio_watch_bi(VM &vm, uint32_t ab, int nargs, Handle<Dict>) {
     if (!v_as_int64(vm, vm.co->vs.slots[ab], &fd) || !v_as_int64(vm, vm.co->vs.slots[ab + 1], &mask) ||
         !v_as_int64(vm, vm.co->vs.slots[ab + 2], &tok) || !v_as_int64(vm, vm.co->vs.slots[ab + 3], &flags))
         pyl_error(vm, EXC_TYPE, "__aio_watch expects (fd, mask, token, flags)");
-    return pyl_int(vm, pyl_aio_watch(vm, nullptr, (int)fd, (uint32_t)mask, tok, (uint32_t)flags));
+    return pyl_int(vm, pyl_aio_watch(vm, nullptr, (intptr_t)fd, (uint32_t)mask, tok, (uint32_t)flags));
 }
 static Value aio_unwatch_bi(VM &vm, uint32_t ab, int nargs, Handle<Dict>) {
     NARGC(nargs, 3);
@@ -287,7 +287,7 @@ static Value aio_unwatch_bi(VM &vm, uint32_t ab, int nargs, Handle<Dict>) {
     if (!v_as_int64(vm, vm.co->vs.slots[ab], &fd) || !v_as_int64(vm, vm.co->vs.slots[ab + 1], &mask) ||
         !v_as_int64(vm, vm.co->vs.slots[ab + 2], &tok))
         pyl_error(vm, EXC_TYPE, "__aio_unwatch expects (fd, mask, token)");
-    return pyl_int(vm, pyl_aio_unwatch(vm, nullptr, (int)fd, (uint32_t)mask, tok));
+    return pyl_int(vm, pyl_aio_unwatch(vm, nullptr, (intptr_t)fd, (uint32_t)mask, tok));
 }
 static Value aio_drain_posts_bi(VM &vm, uint32_t, int, Handle<Dict>) { return pyl_int(vm, pyl_aio_drain_posts(vm)); }
 static Value aio_set_running_bi(VM &vm, uint32_t ab, int nargs, Handle<Dict>) {

@@ -20,7 +20,12 @@
 
 namespace pyl {
 
-static inline size_t align_up_size(size_t v, size_t a) { return (v + a - 1) / a * a; }
+static inline bool align_up_size_checked(size_t v, size_t a, size_t *out) {
+    if (a == 0 || v > SIZE_MAX - (a - 1))
+        return false;
+    *out = (v + a - 1) / a * a;
+    return true;
+}
 
 static size_t page_size() {
 #ifdef _WIN32
@@ -76,8 +81,9 @@ FiberStack FiberStackAllocator::allocate(size_t stack_reserve, size_t stack_comm
         stack_reserve = DEFAULT_RESERVE;
     if (stack_commit == 0)
         stack_commit = DEFAULT_COMMIT;
-    stack_reserve = align_up_size(stack_reserve, ps);
-    stack_commit = align_up_size(stack_commit, ps);
+    if (!align_up_size_checked(stack_reserve, ps, &stack_reserve) ||
+        !align_up_size_checked(stack_commit, ps, &stack_commit))
+        return FiberStack{};
     if (stack_commit > stack_reserve)
         stack_commit = stack_reserve;
     size_t cls = classify(stack_reserve);
@@ -111,6 +117,8 @@ FiberStack FiberStackAllocator::allocate(size_t stack_reserve, size_t stack_comm
     s.committed = stack_commit;
     s.size_class = (uint8_t)cls;
     const size_t guard = ps;
+    if (stack_reserve > SIZE_MAX - guard)
+        return FiberStack{};
     const size_t map_size = stack_reserve + guard;
 #ifdef _WIN32
     void *mem = VirtualAlloc(nullptr, map_size, MEM_RESERVE, PAGE_NOACCESS);
@@ -169,7 +177,8 @@ bool FiberStackAllocator::grow_commit(FiberStack &stack, size_t need_bytes) {
     if (need_bytes <= stack.committed)
         return true;
     size_t ps = page_size();
-    need_bytes = align_up_size(need_bytes, ps);
+    if (!align_up_size_checked(need_bytes, ps, &need_bytes))
+        need_bytes = stack.reserve;
     if (need_bytes > stack.reserve)
         need_bytes = stack.reserve;
     if (need_bytes <= stack.committed)

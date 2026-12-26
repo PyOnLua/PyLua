@@ -238,9 +238,7 @@ class SSLContext:
             raise SSLError(r[1] or 'load_cert_chain failed')
 
     def load_verify_locations(self, cafile=None, capath=None, cadata=None):
-        if cadata is not None:
-            raise NotImplementedError('cadata is not supported')
-        r = self._ctx.load_verify_locations(cafile, capath)
+        r = self._ctx.load_verify_locations(cafile, capath, cadata)
         if not r[0]:
             raise SSLError(r[1] or 'load_verify_locations failed')
 
@@ -309,7 +307,7 @@ class SSLContext:
                 s.close()
             else:
                 try:
-                    _socket.close(fd)
+                    _socket.socket(family, typ, proto, fileno=fd).close()
                 except OSError:
                     pass
             raise
@@ -588,6 +586,8 @@ def wrap_socket(sock, keyfile=None, certfile=None, server_side=False,
     # legacy API：CPython 用 PROTOCOL_TLS（check_hostname=False），不能套
     # TLS_CLIENT/SERVER（前者与 verify_mode=CERT_NONE 冲突）。
     ctx = SSLContext(ssl_version if ssl_version else PROTOCOL_TLS)
+    if ciphers:
+        ctx.set_ciphers(ciphers)
     if certfile:
         ctx.load_cert_chain(certfile, keyfile)
     if ca_certs:

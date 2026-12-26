@@ -218,6 +218,7 @@ public:
 
 private:
     uint64_t next_id_ = 1;
+    size_t cancelled_count_ = 0;
     std::vector<TimerEntry> heap_;
     void bubble_up(size_t i);
     void bubble_down(size_t i);

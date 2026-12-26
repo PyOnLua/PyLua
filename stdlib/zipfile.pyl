@@ -199,7 +199,7 @@ class ZipFile:
         self.mode = mode
         self._compression = compression  # write()/writestr() 缺省压缩方法
         self.compresslevel = compresslevel
-        self._closed = False
+        self._closed = True
         self._replace_to = None
         self._names = []
         self._infos = {}
@@ -257,6 +257,7 @@ class ZipFile:
                 _zip_call(__zipw_begin, path)
         else:
             raise ValueError("ZipFile mode must be 'r', 'w', 'x' or 'a'")
+        self._closed = False
 
     def _load_rows(self, rows):
         for i, r in enumerate(rows):

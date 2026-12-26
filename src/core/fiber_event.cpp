@@ -96,6 +96,7 @@ void TimerService::remove_cancelled() {
             heap_[w++] = heap_[i];
     }
     heap_.resize(w);
+    cancelled_count_ = 0;
     for (size_t i = heap_.size() / 2; i > 0; --i)
         bubble_down(i - 1);
 }
@@ -105,7 +106,7 @@ uint64_t TimerService::add(uint64_t delay_ns, uint64_t interval_ns, uint64_t now
         now = now_ns();
     TimerEntry e;
     e.id = next_id_++;
-    e.deadline_ns = now + delay_ns;
+    e.deadline_ns = (delay_ns > UINT64_MAX - now) ? UINT64_MAX : now + delay_ns;
     e.interval_ns = interval_ns;
     heap_.push_back(e);
     bubble_up(heap_.size() - 1);
@@ -116,6 +117,9 @@ bool TimerService::cancel(uint64_t id) {
     for (auto &e : heap_) {
         if (e.id == id && !e.cancelled) {
             e.cancelled = true;
+            ++cancelled_count_;
+            if (cancelled_count_ >= 64 && cancelled_count_ * 2 >= heap_.size())
+                remove_cancelled();
             return true;
         }
     }
@@ -125,7 +129,7 @@ bool TimerService::cancel(uint64_t id) {
 void TimerService::poll(uint64_t now, std::vector<TimerEntry> &out) {
     if (now == 0)
         now = now_ns();
-    if (!heap_.empty() && heap_.front().cancelled) {
+    if (!heap_.empty() && (heap_.front().cancelled || (cancelled_count_ >= 64 && cancelled_count_ * 2 >= heap_.size()))) {
         remove_cancelled();
     }
     while (!heap_.empty() && heap_.front().deadline_ns <= now) {
@@ -134,11 +138,14 @@ void TimerService::poll(uint64_t now, std::vector<TimerEntry> &out) {
         heap_.pop_back();
         if (!heap_.empty())
             bubble_down(0);
-        if (e.cancelled)
+        if (e.cancelled) {
+            if (cancelled_count_ > 0)
+                --cancelled_count_;
             continue;
+        }
         out.push_back(e);
         if (e.interval_ns) {
-            e.deadline_ns = now + e.interval_ns;
+            e.deadline_ns = (e.interval_ns > UINT64_MAX - now) ? UINT64_MAX : now + e.interval_ns;
             heap_.push_back(e);
             bubble_up(heap_.size() - 1);
         }

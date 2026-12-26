@@ -286,7 +286,7 @@ static yyjson_mut_val *json_to_yy(VM &vm, yyjson_mut_doc *doc, Value v, int dept
                 Value kv0 = d->entries[k].k; // 位级先拷贝：strvalue 重入（用户 __str__）可
                 if (kv0 == VAL_UNDEF)
                     continue; // rehash/增删——重入后 entries 下标 k 不可信
-                if (!((v_is_ptr(kv0) && v_ptr(kv0)->tt == T_STR) || v_is_int(kv0) || v_is_double(kv0) ||
+                if (!((v_is_ptr(kv0) && v_ptr(kv0)->tt == T_STR) || v_is_int_kind(vm, kv0) || v_is_double(kv0) ||
                       v_is_bool(kv0) || v_is_none(kv0))) {
                     if (ctx.skipkeys)
                         continue;
@@ -328,7 +328,7 @@ static yyjson_mut_val *json_to_yy(VM &vm, yyjson_mut_doc *doc, Value v, int dept
                 Value kv0 = dcur->entries[k].k; // 位级先拷贝（同上：重入后下标失效）
                 if (kv0 == VAL_UNDEF)
                     continue;
-                if (!((v_is_ptr(kv0) && v_ptr(kv0)->tt == T_STR) || v_is_int(kv0) || v_is_double(kv0) ||
+                if (!((v_is_ptr(kv0) && v_ptr(kv0)->tt == T_STR) || v_is_int_kind(vm, kv0) || v_is_double(kv0) ||
                       v_is_bool(kv0) || v_is_none(kv0))) {
                     if (ctx.skipkeys)
                         continue;
@@ -438,8 +438,8 @@ static bool json_plain_tree(VM &vm, Value root) {
                 if (e.k == VAL_UNDEF)
                     continue;
                 Value k = e.k;
-                if (!((v_is_ptr(k) && v_ptr(k)->tt == T_STR) || v_is_int(k) || v_is_double(k) || v_is_bool(k) ||
-                      v_is_none(k)))
+                if (!((v_is_ptr(k) && v_ptr(k)->tt == T_STR) || v_is_int_kind(vm, k) || v_is_double(k) ||
+                      v_is_bool(k) || v_is_none(k)))
                     return false;
                 st.push_back(e.v);
             }

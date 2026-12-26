@@ -812,7 +812,7 @@ static int x_iternext(pyl_vm *v, pyl_value it, pyl_value *out, int *err) {
 }
 
 // ---- v6：asyncio 事件桥 ----
-static int x_aio_watch(pyl_vm *v, void *owner, int fd, uint32_t mask, int64_t token, uint32_t flags) {
+static int x_aio_watch(pyl_vm *v, void *owner, intptr_t fd, uint32_t mask, int64_t token, uint32_t flags) {
     VM &vm = as_vm(v);
     try {
         return pyl_aio_watch(vm, owner, fd, mask, token, flags);
@@ -821,8 +821,8 @@ static int x_aio_watch(pyl_vm *v, void *owner, int fd, uint32_t mask, int64_t to
         return -1;
     }
 }
-static int x_aio_watch_cb(pyl_vm *v, void *owner, int fd, uint32_t mask, int64_t token, uint32_t flags, pyl_cfun_t fn,
-                          void *user) {
+static int x_aio_watch_cb(pyl_vm *v, void *owner, intptr_t fd, uint32_t mask, int64_t token, uint32_t flags,
+                          pyl_cfun_t fn, void *user) {
     VM &vm = as_vm(v);
     try {
         PluginObj *owner_obj = (vm.ext_self && owner && vm.ext_self->self == owner) ? vm.ext_self : nullptr;
@@ -832,7 +832,7 @@ static int x_aio_watch_cb(pyl_vm *v, void *owner, int fd, uint32_t mask, int64_t
         return -1;
     }
 }
-static int x_aio_unwatch(pyl_vm *v, void *owner, int fd, uint32_t mask, int64_t token) {
+static int x_aio_unwatch(pyl_vm *v, void *owner, intptr_t fd, uint32_t mask, int64_t token) {
     VM &vm = as_vm(v);
     try {
         return pyl_aio_unwatch(vm, owner, fd, mask, token);

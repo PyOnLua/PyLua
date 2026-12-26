@@ -224,15 +224,17 @@ class PubSub:
 
     async def ssubscribe(self, *args, **kwargs):
         names = self._flatten(args)
+        handlers = {}
         for k in kwargs:
             names.append(k)
+            handlers[self._key(k)] = kwargs[k]
         if not names:
             return None
         await self._ensure_connection()
         self.connection.send_pubsub_command('SSUBSCRIBE', *names)
         for a in names:
             k = self._key(a)
-            self.shard_channels[k] = None
+            self.shard_channels[k] = handlers.get(k, None)
             self.pending_unsubscribe_shard_channels.discard(k)
         return None
 

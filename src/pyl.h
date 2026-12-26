@@ -736,6 +736,7 @@ struct TbFrame {
 struct InstanceExt {
     Value payload;
     void *host;
+    void (*host_free)(void *);
     Type *host_type;
     TbFrame *tb_frames;
     uint32_t tb_n;
@@ -1357,6 +1358,7 @@ struct FiberCore {
     Value yield_value; // resume 的返回值 / 错误值
     Value resume_arg;  // 传入的 send 值（RESUMEVAL 读取）
     Value pending_exc; // throw/close 注入：恢复点抛出
+    Value saved_last_exc; // 跨协程/Fiber 切换保存的 vm.last_exc
     uint8_t err_flag;  // 1: yield_value 是异常
     FiberCore *prev;   // 恢复者
     // 生成器懒启动
@@ -2856,10 +2858,10 @@ void pyl_aio_wake_unref(void *wake_handle);
 void pyl_aio_destroy(VM &vm);
 
 // ---- v6：asyncio 事件桥 ----
-int pyl_aio_watch(VM &vm, void *owner, int fd, uint32_t mask, int64_t token, uint32_t flags);
-int pyl_aio_watch_cb(VM &vm, void *owner, int fd, uint32_t mask, int64_t token, uint32_t flags, pyl_cfun_t fn,
+int pyl_aio_watch(VM &vm, void *owner, intptr_t fd, uint32_t mask, int64_t token, uint32_t flags);
+int pyl_aio_watch_cb(VM &vm, void *owner, intptr_t fd, uint32_t mask, int64_t token, uint32_t flags, pyl_cfun_t fn,
                      void *user, PluginObj *owner_obj = nullptr);
-int pyl_aio_unwatch(VM &vm, void *owner, int fd, uint32_t mask, int64_t token);
+int pyl_aio_unwatch(VM &vm, void *owner, intptr_t fd, uint32_t mask, int64_t token);
 int pyl_aio_post(void *wake_handle, void *owner, pyl_cfun_t fn, void *user, pyl_value payload, uint32_t flags);
 int pyl_aio_drain_posts(VM &vm); // 返回本次执行的回调数
 // GC 标记期枚举 aio_post 队列的 payload（回调只准置灰/改写槽，禁分配/禁 VM api；持 w->m 锁）

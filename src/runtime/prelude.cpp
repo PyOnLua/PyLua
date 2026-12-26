@@ -377,6 +377,22 @@ void rt_run_prelude(VM &vm) {
     // NotImplemented 单例：prelude 以脚本类 NotImplementedType 的唯一实例落入builtins
     vm.not_impl = VAL_NONE;
     dict_get_str(vm, ::pyl::root_arg(vm, vm.builtins), pyl_str_c(vm, "NotImplemented"), &vm.not_impl);
+
+    // 注册 builtins 模块（sys.modules['builtins']；globals 指向 vm.builtins，属性写删只读）
+    {
+        RootScope bscope(vm);
+        Module *bm = (Module *)gc_alloc(vm, T_MODULE, sizeof(Module));
+        bscope.pin(v_ptrv(bm));
+        bm->name = nullptr;
+        bm->globals = nullptr;
+        Str *bname = pyl_str_c(vm, "builtins");
+        bscope.pin(v_ptrv(bname));
+        bm->name = bname;
+        gc_barrier(vm, (GCObject *)bm, v_ptrv(bname));
+        bm->globals = vm.builtins;
+        gc_barrier(vm, (GCObject *)bm, v_ptrv(vm.builtins));
+        dict_set_str(vm, ::pyl::root_arg(vm, vm.modules), bname, v_ptrv(bm));
+    }
 }
 
 // 脚本标准库模块：以独立模块 env 编译/反序列化执行——与用户 .pyl 同一条语义路径（生成器/闭包/装饰器均可用）。

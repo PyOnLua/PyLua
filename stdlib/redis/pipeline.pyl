@@ -258,6 +258,9 @@ class Pipeline(Redis):
         try:
             for i in range(len(commands)):
                 args, options = commands[i]
+                if EMPTY_RESPONSE in options:
+                    responses.append(options[EMPTY_RESPONSE])
+                    continue
                 try:
                     responses.append(self.parse_response(connection, args[0], **options))
                 except ResponseError as e:

@@ -63,10 +63,10 @@ namespace {
 // 统一经这两个 helper 往返，避免混用 (SOCKET)fd 与 (SOCKET)(intptr_t)fd 在
 // 高位为 1 时一个零扩展、一个符号扩展。POSIX 下 fd 本身就是 int，恒等转发。
 #ifdef _WIN32
-static inline SOCKET fd_to_sock(int fd) { return (SOCKET)(uintptr_t)(unsigned int)fd; }
-static inline int sock_to_fd(SOCKET s) { return (int)(intptr_t)s; }
+static inline SOCKET fd_to_sock(intptr_t fd) { return (SOCKET)(uintptr_t)fd; }
+static inline intptr_t sock_to_fd(SOCKET s) { return (intptr_t)s; }
 #else
-static inline int fd_to_sock(int fd) { return fd; }
+static inline int fd_to_sock(intptr_t fd) { return (int)fd; }
 static inline int sock_to_fd(int s) { return s; }
 #endif
 
@@ -100,7 +100,7 @@ struct WatchFire {
     void *user;
     int64_t token;
     void *owner;
-    int fd;
+    intptr_t fd;
     uint32_t bit;
     PluginObj *owner_obj;
 };
@@ -141,7 +141,7 @@ struct AioWake;
 #ifdef AIO_BACKEND_IOCP
 // Windows 就绪轮询线程 → 事件循环线程的就绪命中项（gen 校验防陈旧快照）
 struct ReadyHit {
-    int fd;
+    intptr_t fd;
     short revents;
     uint64_t gen;
 };
@@ -151,9 +151,9 @@ struct AioState {
     bool inited = false;
     int next_token = 1;
     std::deque<AioEvent> events;
-    std::map<int, Watcher *> pending;             // token → watcher（挂起中）
-    std::map<int, FdEntry> fds;                   // POSIX: fd → 关注集（操作 watcher + v6 就绪登记）
-    std::map<int, std::vector<ReadyWatch>> ready; // v6 Windows: fd → 就绪登记（WSAPoll）
+    std::map<int, Watcher *> pending;                  // token → watcher（挂起中）
+    std::map<int, FdEntry> fds;                        // POSIX: fd → 关注集（操作 watcher + v6 就绪登记）
+    std::map<intptr_t, std::vector<ReadyWatch>> ready; // v6 Windows: fd → 就绪登记（WSAPoll）
     std::deque<WatchFire> fires;                  // v6：aio_watch_cb 待执行回调（poll 产生、poll_take 执行）
 #ifdef AIO_BACKEND_IOCP
     HANDLE iocp = nullptr;
@@ -640,7 +640,7 @@ bool iocp_dispatch(AioState &st, Watcher *w, BOOL ok, DWORD bytes, int wsa_err) 
 
 #ifdef AIO_BACKEND_IOCP
 // v6 就绪登记：处理单个 fd 的 revents（调用方持 ready_m 锁）
-static void win_ready_apply_locked(AioState &st, int fd, short re) {
+static void win_ready_apply_locked(AioState &st, intptr_t fd, short re) {
     auto it = st.ready.find(fd);
     if (it == st.ready.end())
         return;
@@ -710,7 +710,7 @@ static void win_wake_drain(AioState &st) {
 // 上等待（IOCP 完成 / 跨线程唤醒 / 就绪命中），不再固定 2ms 分片轮询。
 static void win_ready_thread_main(AioState *st) {
     std::vector<WSAPOLLFD> fds;
-    std::vector<int> keys;
+    std::vector<intptr_t> keys;
     std::vector<ReadyHit> hits;
     for (;;) {
         fds.clear();
@@ -889,7 +889,7 @@ bool win_poll_ready(AioState &st, int timeout_ms) {
     if (st.ready.empty())
         return false;
     std::vector<WSAPOLLFD> fds;
-    std::vector<int> keys;
+    std::vector<intptr_t> keys;
     {
         std::lock_guard<std::mutex> g(st.ready_m);
         for (auto &kv : st.ready) {
@@ -1696,14 +1696,21 @@ int pyl_aio_post(void *wake_handle, void *owner, pyl_cfun_t fn, void *user, pyl_
 }
 
 // v6：登记 fd 就绪兴趣（仅 owner 线程）。返回 0 成功 / -1 失败（fd 不可等待）。
-int pyl_aio_watch(VM &vm, void *owner, int fd, uint32_t mask, int64_t token, uint32_t flags) {
+int pyl_aio_watch(VM &vm, void *owner, intptr_t fd, uint32_t mask, int64_t token, uint32_t flags) {
     return pyl_aio_watch_cb(vm, owner, fd, mask, token, flags, nullptr, nullptr);
 }
 
-int pyl_aio_watch_cb(VM &vm, void *owner, int fd, uint32_t mask, int64_t token, uint32_t flags, pyl_cfun_t fn,
+int pyl_aio_watch_cb(VM &vm, void *owner, intptr_t fd, uint32_t mask, int64_t token, uint32_t flags, pyl_cfun_t fn,
                      void *user, PluginObj *owner_obj) {
-    if (fd < 0 || !(mask & (PYL_AIO_READ | PYL_AIO_WRITE)))
+    if (!(mask & (PYL_AIO_READ | PYL_AIO_WRITE)))
         return -1;
+#ifdef _WIN32
+    if (fd == (intptr_t)INVALID_SOCKET)
+        return -1;
+#else
+    if (fd < 0 || fd > INT_MAX)
+        return -1;
+#endif
     AioState &st = *aio_get(vm);
     if (!aio_init(st))
         return -1;
@@ -1721,23 +1728,24 @@ int pyl_aio_watch_cb(VM &vm, void *owner, int fd, uint32_t mask, int64_t token, 
     if (win_ready_ensure_thread(st))
         win_ready_kick(st);
 #else
+    int pfd = (int)fd;
     // fd 有效性先探一次（已关闭 → -1；epoll_ctl/kevent 注册失败必须回滚并报错）
-    if (fcntl(fd, F_GETFD) < 0)
+    if (fcntl(pfd, F_GETFD) < 0)
         return -1;
 #if defined(AIO_BACKEND_SELECT)
-    if (fd >= FD_SETSIZE)
+    if (pfd >= FD_SETSIZE)
         return -1; // select fd_set 位图越界不可等待
 #endif
-    st.fds[fd].rdy.push_back(r);
-    if (!fd_rearm(st, fd)) {
-        auto it = st.fds.find(fd);
+    st.fds[pfd].rdy.push_back(r);
+    if (!fd_rearm(st, pfd)) {
+        auto it = st.fds.find(pfd);
         if (it != st.fds.end()) {
             if (!it->second.rdy.empty())
                 it->second.rdy.pop_back();
             if (it->second.rd.empty() && it->second.wr.empty() && it->second.rdy.empty())
                 st.fds.erase(it);
             else
-                (void)fd_rearm(st, fd); // 恢复已有 watcher 的内核注册
+                (void)fd_rearm(st, pfd); // 恢复已有 watcher 的内核注册
         }
         return -1;
     }
@@ -1745,7 +1753,7 @@ int pyl_aio_watch_cb(VM &vm, void *owner, int fd, uint32_t mask, int64_t token, 
     return 0;
 }
 
-int pyl_aio_unwatch(VM &vm, void *owner, int fd, uint32_t mask, int64_t token) {
+int pyl_aio_unwatch(VM &vm, void *owner, intptr_t fd, uint32_t mask, int64_t token) {
     AioState *sp = (AioState *)vm.aio_state;
     if (!sp)
         return -1;
@@ -1779,7 +1787,10 @@ int pyl_aio_unwatch(VM &vm, void *owner, int fd, uint32_t mask, int64_t token) {
     if (hit)
         win_ready_kick(st);
 #else
-    auto it = st.fds.find(fd);
+    if (fd < 0 || fd > INT_MAX)
+        return -1;
+    int pfd = (int)fd;
+    auto it = st.fds.find(pfd);
     if (it != st.fds.end()) {
         auto &v = it->second.rdy;
         for (size_t i = 0; i < v.size();) {
@@ -1795,10 +1806,10 @@ int pyl_aio_unwatch(VM &vm, void *owner, int fd, uint32_t mask, int64_t token) {
             i++;
         }
         if (it->second.rd.empty() && it->second.wr.empty() && it->second.rdy.empty()) {
-            fd_rearm(st, fd); // 全空：先从 poller 注销
+            fd_rearm(st, pfd); // 全空：先从 poller 注销
             st.fds.erase(it);
         } else if (hit) {
-            fd_rearm(st, fd); // 掩码变化：重挂兴趣
+            fd_rearm(st, pfd); // 掩码变化：重挂兴趣
         }
     }
 #endif

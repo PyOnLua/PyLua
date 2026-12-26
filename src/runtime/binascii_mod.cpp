@@ -10,7 +10,9 @@
 #include "../pyl.h"
 
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -80,19 +82,19 @@ static Value bn_hexlify(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
         }
         return v_ptrv(out);
     }
-    int64_t step = bps < 0 ? -bps : bps;
-    if (step <= 0)
+    uint64_t step = bps < 0 ? (~(uint64_t)bps + 1u) : (uint64_t)bps;
+    if (step == 0)
         pyl_error(vm, EXC_VALUE, "bytes_per_sep cannot be zero");
     // 分组：正数从左按 step 个字节一组；负数从右对齐（首组 (n % step) 或 step）
     uint64_t ngroups;
     uint64_t first_group = 0;
     if (bps > 0) {
-        ngroups = (npairs + (uint64_t)step - 1) / (uint64_t)step;
-        first_group = (uint64_t)step;
+        ngroups = (npairs + step - 1) / step;
+        first_group = step;
     } else {
-        uint64_t rem = npairs % (uint64_t)step;
-        ngroups = (npairs + (uint64_t)step - 1) / (uint64_t)step;
-        first_group = rem ? rem : (uint64_t)step;
+        uint64_t rem = npairs % step;
+        ngroups = (npairs + step - 1) / step;
+        first_group = rem ? rem : step;
     }
     if (npairs == 0) {
         return v_ptrv(pyl_new_bytes(vm, nullptr, 0));
@@ -100,29 +102,27 @@ static Value bn_hexlify(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
     uint64_t total = npairs * 2 + (ngroups - 1);
     if (total > 0x3FFFFFFFull)
         pyl_error(vm, EXC_OVERFLOW, "hex string too large");
-    uint8_t *buf = (uint8_t *)malloc((size_t)total ? (size_t)total : 1);
+    std::unique_ptr<uint8_t, decltype(&std::free)> buf(
+        (uint8_t *)std::malloc((size_t)total ? (size_t)total : 1), &std::free);
     if (!buf)
         pyl_error(vm, EXC_MEMORY, "memory error");
     uint64_t w = 0, idx = 0; // idx = byte pos
-    uint64_t group_idx = 0;
     uint64_t cur_group = 0;
     uint64_t group_limit = first_group;
     uint64_t groups_done = 0;
     while (idx < npairs) {
         if (cur_group == group_limit && groups_done + 1 < ngroups) {
-            buf[w++] = sep[0];
+            buf.get()[w++] = sep[0];
             groups_done++;
             cur_group = 0;
-            group_limit = (uint64_t)step;
+            group_limit = step;
         }
         uint8_t b = d[idx++];
-        buf[w++] = (uint8_t)HEX_LC[b >> 4];
-        buf[w++] = (uint8_t)HEX_LC[b & 15];
+        buf.get()[w++] = (uint8_t)HEX_LC[b >> 4];
+        buf.get()[w++] = (uint8_t)HEX_LC[b & 15];
         cur_group++;
     }
-    Value r = v_ptrv(pyl_new_bytes(vm, buf, (uint32_t)w));
-    free(buf);
-    return r;
+    return v_ptrv(pyl_new_bytes(vm, buf.get(), (uint32_t)w));
 }
 
 static Value bn_unhexlify(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {

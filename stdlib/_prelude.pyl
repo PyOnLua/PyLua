@@ -902,7 +902,16 @@ def __agen_send_pump(ag, value):
             raise StopAsyncIteration
         if isinstance(r, __AsyncGenValue):
             return r.value
-        v = yield r
+        while True:
+            try:
+                v = yield r
+                break
+            except BaseException as e:
+                r = ag.throw(e)
+                if not __co_alive(ag):
+                    raise StopAsyncIteration
+                if isinstance(r, __AsyncGenValue):
+                    return r.value
 def __agen_athrow_pump(ag, exc):
     if not __co_alive(ag):
         raise exc
@@ -912,8 +921,12 @@ def __agen_athrow_pump(ag, exc):
             raise StopAsyncIteration
         if isinstance(r, __AsyncGenValue):
             return r.value
-        v = yield r
-        r = ag.send(v)
+        try:
+            v = yield r
+        except BaseException as e:
+            r = ag.throw(e)
+        else:
+            r = ag.send(v)
 def __agen_aclose_pump(ag):
     try:
         if not __co_alive(ag):
@@ -924,8 +937,12 @@ def __agen_aclose_pump(ag):
                 return None
             if isinstance(r, __AsyncGenValue):
                 raise RuntimeError('async generator ignored GeneratorExit')
-            v = yield r
-            r = ag.send(v)
+            try:
+                v = yield r
+            except BaseException as e:
+                r = ag.throw(e)
+            else:
+                r = ag.send(v)
     except (GeneratorExit, StopAsyncIteration):
         return None
 

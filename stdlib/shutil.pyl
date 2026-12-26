@@ -206,7 +206,7 @@ def rmtree(path, ignore_errors=False, onerror=None):
 
 def move(src, dst, *, copy_function=copy2):
     if os.path.isdir(dst):
-        dst = os.path.join(dst, os.path.basename(src))
+        dst = os.path.join(dst, os.path.basename(src.rstrip('/\\')))
     try:
         os.rename(src, dst)
         return dst

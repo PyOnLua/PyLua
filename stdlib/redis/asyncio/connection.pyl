@@ -271,14 +271,14 @@ class Connection(AbstractConnection):
             native_kwargs['server_hostname'] = self.server_hostname
         try:
             n = _native.async_connect(**native_kwargs)
-        except Exception:
+        except BaseException:
             self._closed = True
             raise
         self._native = n
         self._connect_fut = asyncio.get_running_loop().create_future()
         try:
             n.start(self._on_event)
-        except Exception:
+        except BaseException:
             self._drop_native()
             raise
         try:
@@ -290,7 +290,7 @@ class Connection(AbstractConnection):
                     raise rexc.TimeoutError('Timeout connecting to server')
             else:
                 await self._connect_fut
-        except Exception:
+        except BaseException:
             self._drop_native()
             raise
         self._transport_ok = True
@@ -302,7 +302,7 @@ class Connection(AbstractConnection):
                 self.next_health_check = self._health_check_time + self.health_check_interval
             else:
                 self.next_health_check = 0
-        except Exception:
+        except BaseException:
             self._abort_sync('Connection closed')
             raise
 

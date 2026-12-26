@@ -177,15 +177,15 @@ class SocketIO:
         return n
 
     def readline(self, size=-1):
-        limit = 65536 if size is None or size < 0 else size
-        if limit <= 0:
+        limit = None if size is None or size < 0 else size
+        if limit is not None and limit <= 0:
             return b''
         pieces = []
         total = 0
-        while total < limit:
+        while limit is None or total < limit:
             if not self._rbuf:
                 want = 65536
-                if want > limit - total:
+                if limit is not None and want > limit - total:
                     want = limit - total
                 chunk = self._sock.recv(want)
                 if not chunk:
@@ -193,7 +193,7 @@ class SocketIO:
                 self._rbuf = chunk
             idx = self._rbuf.find(b'\n')
             take = len(self._rbuf) if idx < 0 else idx + 1
-            if total + take > limit:
+            if limit is not None and total + take > limit:
                 take = limit - total
             piece = self._rbuf[:take]
             self._rbuf = self._rbuf[take:]
@@ -435,7 +435,7 @@ class socket:
             data = bytes(data)
         total = 0
         while total < len(data):
-            n = self.send(data[total:])
+            n = self.send(data[total:total + 262144])
             if n <= 0:
                 raise OSError(32, 'Broken pipe')
             total += n
@@ -687,10 +687,14 @@ def socketpair(family=None, type=SOCK_STREAM, proto=0):
 def listen(port=0, host='127.0.0.1'):
     """向后兼容的监听工厂：返回 (socket, 实际端口)。"""
     s = socket(AF_INET, SOCK_STREAM)
-    s.setsockopt(SOL_SOCKET, SO_REUSEADDR, 1)
-    s.bind((host, port))
-    s.listen(16)
-    return (s, s.getsockname()[1])
+    try:
+        s.setsockopt(SOL_SOCKET, SO_REUSEADDR, 1)
+        s.bind((host, port))
+        s.listen(16)
+        return (s, s.getsockname()[1])
+    except BaseException:
+        s.close()
+        raise
 
 
 try:

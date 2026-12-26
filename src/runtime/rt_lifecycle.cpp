@@ -468,6 +468,7 @@ VM *vm_create(void *(*alloc_fn_param)(void *, void *, size_t, size_t), void *all
     vm->main_co.held_lock_count = 0;
     vm->main_co.fiber_locals = nullptr;
     vm->main_co.fiber_cleanup = nullptr;
+    vm->main_co.saved_last_exc = VAL_NONE;
     vm->main_co.green_result = VAL_NONE;
     vm->main_co.green_error = VAL_NONE;
     vm->main_co.green_wake = VAL_NONE;

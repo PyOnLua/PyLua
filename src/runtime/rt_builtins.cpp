@@ -1677,6 +1677,52 @@ static Value n_globals(VM &vm, uint32_t, int nargs, Handle<Dict>) {
     return v_ptrv(env);
 }
 
+static Value n_locals(VM &vm, uint32_t, int nargs, Handle<Dict>) {
+    NARGC(nargs, 0);
+    Frame *ci = nullptr;
+    for (Frame *f = vm.co->ci; f; f = f->prev) {
+        if (f->func && v_is_ptr(*f->func) && v_ptr(*f->func)->tt == T_FUNCTION && f->proto) {
+            ci = f;
+            break;
+        }
+    }
+    if (!ci || (ci->proto->name && ci->proto->name->len == 8 && memcmp(ci->proto->name->data, "<module>", 8) == 0)) {
+        Dict *env = caller_env(vm);
+        if (!env)
+            pyl_error(vm, EXC_RUNTIME, "locals(): no module environment in scope");
+        return v_ptrv(pyl_new_mappingproxy(vm, env));
+    }
+    Proto *p = ci->proto;
+    uint32_t off = 0;
+    if (ci->saved_pc && p->code && ci->saved_pc >= p->code) {
+        uint32_t raw = (uint32_t)(ci->saved_pc - p->code);
+        off = raw > 0 ? raw - 1 : 0;
+    }
+    Dict *d = pyl_new_dict(vm);
+    if (!p->varnames || !p->localvars) {
+        for (uint32_t i = 0; i < p->nparam_names && i < p->maxstack; i++) {
+            Value v = ci->base[i];
+            if (v != VAL_UNDEF)
+                dict_set_str(vm, ::pyl::root_arg(vm, d), p->param_names[i], v);
+        }
+    } else {
+        for (uint32_t i = 0; i < p->nlocalvars; i++) {
+            const ProtoLocalVar &lv = p->localvars[i];
+            if (lv.name >= p->nvarnames)
+                continue;
+            if (off < lv.start || off >= lv.end)
+                continue;
+            if (lv.reg >= p->maxstack)
+                continue;
+            Value v = ci->base[lv.reg];
+            if (v == VAL_UNDEF)
+                continue;
+            dict_set_str(vm, ::pyl::root_arg(vm, d), p->varnames[lv.name], v);
+        }
+    }
+    return v_ptrv(pyl_new_mappingproxy(vm, d));
+}
+
 // vars([obj])：无参≡globals
 static Value n_vars(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
     if (nargs == 0) {
@@ -2220,6 +2266,7 @@ void rt_reg_builtins(VM &vm) {
     rt_reg_native(vm, "bin", n_bin);
     rt_reg_native(vm, "dir", n_dir);
     rt_reg_native(vm, "globals", n_globals);
+    rt_reg_native(vm, "locals", n_locals);
     rt_reg_native(vm, "vars", n_vars);
     rt_reg_native(vm, "ascii", n_ascii);
     rt_reg_native(vm, "assert_", n_assert);

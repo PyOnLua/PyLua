@@ -128,13 +128,18 @@ class Pipeline(Redis):
                 self.watching = False
                 self.connection_pool.discard(conn)
             raise
-        except BaseException:
+        except Exception:
             was_watching = self.watching
             self.connection = None
             self.watching = False
             self.connection_pool.discard(conn)
             if was_watching:
                 raise rexc.WatchError('A connection error occurred while watching one or more keys')
+            raise
+        except BaseException:
+            self.connection = None
+            self.watching = False
+            self.connection_pool.discard(conn)
             raise
         name = str_if_bytes(args[0]).upper()
         if name in UNWATCH_COMMANDS:

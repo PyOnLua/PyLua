@@ -2024,6 +2024,28 @@ static Value slice_container(VM &vm, Value obj, Slice *sl) {
     return pout.value();
 }
 
+static inline void slice_reclamp(int64_t n, int64_t *lo, int64_t *hi, int64_t st) {
+    if (st > 0) {
+        if (*lo < 0)
+            *lo = 0;
+        if (*lo > n)
+            *lo = n;
+        if (*hi < 0)
+            *hi = 0;
+        if (*hi > n)
+            *hi = n;
+    } else {
+        if (*lo < -1)
+            *lo = -1;
+        if (*lo > n - 1)
+            *lo = n - 1;
+        if (*hi < -1)
+            *hi = -1;
+        if (*hi > n - 1)
+            *hi = n - 1;
+    }
+}
+
 // ---------------- 切片赋值/删除（list） ----
 static void list_assign_slice(VM &vm, List *l, Slice *sl, Value val) {
     // 跨迭代/切片转换的裸指针窗口：本段只收集不搬迁（值物化与 __index__ 都可能 GC）
@@ -2044,9 +2066,10 @@ static void list_assign_slice(VM &vm, List *l, Slice *sl, Value val) {
     }
     int64_t lo, hi, st;
     slice_bounds(vm, (int64_t)l->size, ::pyl::root_arg(vm, rsl), &lo, &hi, &st);
+    uint32_t n = l->size;
+    slice_reclamp((int64_t)n, &lo, &hi, st);
     if (st == 1 && hi < lo)
         hi = lo; // CPython：ihigh < ilow 归一为 ilow（空正向区间=在 lo 处插入）
-    uint32_t n = l->size;
     if (st == 1) { // 连续区间替换：长度可变
         uint64_t keep_tail = n > (uint64_t)hi ? n - (uint64_t)hi : 0;
         uint64_t new_size = (uint64_t)lo + vals->size + keep_tail;
@@ -2083,9 +2106,11 @@ static void list_assign_slice(VM &vm, List *l, Slice *sl, Value val) {
 
 static void list_del_slice(VM &vm, List *l, Slice *sl) {
     MoveFreeze mf(vm); // slice_bounds 的 __index__ 可能 GC：本段只收集不搬迁
+    Root<Slice> rsl(vm, sl);
     int64_t lo, hi, st;
-    slice_bounds(vm, (int64_t)l->size, ::pyl::root_arg(vm, sl), &lo, &hi, &st);
+    slice_bounds(vm, (int64_t)l->size, ::pyl::root_arg(vm, rsl), &lo, &hi, &st);
     uint32_t n = l->size;
+    slice_reclamp((int64_t)n, &lo, &hi, st);
     if (st == 1) { // 连续区间删除
         if (lo >= hi)
             return;
@@ -2118,21 +2143,22 @@ static void list_del_slice(VM &vm, List *l, Slice *sl) {
 static void bytearray_assign_slice(VM &vm, Value selfv, Handle<Slice> hsl, Value val) {
     Root<Slice> sl(vm, hsl.value());
     Root<Value> pb(vm, selfv); // bytearray 可搬：迭代/取值回调里会跑 GC
+    Root<Value> rval(vm, val);
     Root<Slice> rsl(vm, sl.value());
     auto B = [&]() -> ByteArray * { return (ByteArray *)v_ptr(pb.get()); };
     uint32_t vlen;
     ByteArray *tmp = nullptr; // 迭代物化（bytes 族路径为 null，直读源）
     Root<Value> pin(vm, VAL_NONE);
-    if (v_is_byteslike(val) && !(v_is_ptr(val) && v_ptr(val) == (GCObject *)B())) {
-        vlen = v_bl_len(val);
+    if (v_is_byteslike(rval.get()) && !(v_is_ptr(rval.get()) && v_ptr(rval.get()) == (GCObject *)B())) {
+        vlen = v_bl_len(rval.get());
     } else {
-        if (v_is_byteslike(val)) {
+        if (v_is_byteslike(rval.get())) {
             tmp = pyl_new_bytearray(vm, B()->data, B()->size);
             pin.rebind(v_ptrv(tmp));
         } else {
             tmp = pyl_new_bytearray(vm, nullptr, 0);
             pin.rebind(v_ptrv(tmp));
-            IterGuard ig(vm, val);
+            IterGuard ig(vm, rval.get());
             Value out;
             while (true) {
                 if (!ig.next(&out))
@@ -2148,10 +2174,13 @@ static void bytearray_assign_slice(VM &vm, Value selfv, Handle<Slice> hsl, Value
     // 区间在右值物化之后按目标当前长度计算（同 list_assign_slice）：生成器回调里改了目标，不能再按陈旧的 lo/hi 写回
     int64_t lo, hi, st;
     slice_bounds(vm, (int64_t)B()->size, ::pyl::root_arg(vm, rsl), &lo, &hi, &st);
+    uint32_t n = B()->size;
+    slice_reclamp((int64_t)n, &lo, &hi, st);
     if (st == 1 && hi < lo)
         hi = lo;   // 同 list_assign_slice：空正向区间按插入处理
     if (st == 1) { // 连续区间替换：长度可变
-        uint32_t n = B()->size;
+        if (!tmp)
+            vlen = v_bl_len(rval.get());
         uint64_t keep_tail = n > (uint64_t)hi ? n - (uint64_t)hi : 0;
         uint64_t new_size = (uint64_t)lo + vlen + keep_tail;
         if (new_size > 0x3FFFFFFF)
@@ -2162,28 +2191,32 @@ static void bytearray_assign_slice(VM &vm, Value selfv, Handle<Slice> hsl, Value
         bytearray_reserve(vm, B(), need ? need : 1);
         if (keep_tail)
             memmove(B()->data + lo + vlen, B()->data + hi, (size_t)keep_tail);
-        const uint8_t *src = tmp ? ((ByteArray *)v_ptr(pin.get()))->data : v_bl_data(val);
+        const uint8_t *src = tmp ? ((ByteArray *)v_ptr(pin.get()))->data : v_bl_data(rval.get());
         if (vlen)
             memcpy(B()->data + lo, src, vlen);
         B()->size = need;
         return;
     }
     // 步长切片：槽数必须与值数一致；空区间槽数为 0（同 list_assign_slice）
+    if (!tmp)
+        vlen = v_bl_len(rval.get());
     uint64_t slots = slice_count(lo, hi, st);
     if (slots != vlen)
         pyl_error(vm, EXC_VALUE, "attempt to assign bytes of size %u to extended slice of size %llu", vlen,
                   (unsigned long long)slots);
-    const uint8_t *src = tmp ? ((ByteArray *)v_ptr(pin.get()))->data : v_bl_data(val);
+    const uint8_t *src = tmp ? ((ByteArray *)v_ptr(pin.get()))->data : v_bl_data(rval.get());
     for (uint64_t k = 0; k < slots; k++)
         B()->data[lo + (int64_t)((__int128)k * (__int128)st)] = src[k];
 }
 
 static void bytearray_del_slice(VM &vm, Value selfv, Slice *sl) {
     Root<Value> pb(vm, selfv); // bytearray 可搬：slice_bounds 的 __index__ 可搬走接收者
+    Root<Slice> rsl(vm, sl);
     auto B = [&]() -> ByteArray * { return (ByteArray *)v_ptr(pb.get()); };
     int64_t lo, hi, st;
-    slice_bounds(vm, (int64_t)B()->size, ::pyl::root_arg(vm, sl), &lo, &hi, &st);
+    slice_bounds(vm, (int64_t)B()->size, ::pyl::root_arg(vm, rsl), &lo, &hi, &st);
     uint32_t n = B()->size;
+    slice_reclamp((int64_t)n, &lo, &hi, st);
     if (st == 1) { // 连续区间删除
         if (lo >= hi)
             return;

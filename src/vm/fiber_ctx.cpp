@@ -178,8 +178,11 @@ struct FiberContextImpl {
 
 static thread_local FiberContextImpl *tls_running = nullptr;
 
-static inline size_t align_up(size_t v, size_t a) {
-    return (v + a - 1) / a * a;
+static inline bool align_up_checked(size_t v, size_t a, size_t *out) {
+    if (a == 0 || v > SIZE_MAX - (a - 1))
+        return false;
+    *out = (v + a - 1) / a * a;
+    return true;
 }
 
 static void raw_switch_to(FiberContextImpl &from, FiberContextImpl &to, bool exiting = false) {
@@ -398,7 +401,8 @@ bool FiberContext::create(Entry fn, void *arg, size_t stack_reserve, size_t stac
 #else
     long ps = sysconf(_SC_PAGESIZE);
     size_t page = ps > 0 ? (size_t)ps : 4096u;
-    stack_reserve = align_up(stack_reserve, page);
+    if (!align_up_checked(stack_reserve, page, &stack_reserve) || stack_reserve > SIZE_MAX - page)
+        return false;
     size_t map_size = stack_reserve + page; // 低地址一页 guard
     void *mem = mmap(nullptr, map_size, PROT_READ | PROT_WRITE,
                      MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
@@ -469,10 +473,12 @@ void FiberContext::destroy() {
     if (!impl_)
         return;
     if (tls_running == impl_.get()) {
-        // 禁止销毁当前运行上下文；保守处理为直接返回（调用方应切出后再销毁）。此处显式放弃 pimpl
-        // 属主以保持原有语义：引擎内唯一命中点是 vm_destroy 释放主上下文（审核 L-01，待单独处理）。
-        (void)impl_.release();
-        return;
+        if (!impl_->is_main) {
+            // 禁止销毁当前正在运行的非主 Fiber 上下文；保守跳过释放。
+            (void)impl_.release();
+            return;
+        }
+        tls_running = nullptr;
     }
     // 先把属主转移到局部：下方任何出口都不再留裸指针，pimpl 由 ~unique_ptr 释放。
     std::unique_ptr<FiberContextImpl> impl = std::move(impl_);

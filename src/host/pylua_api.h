@@ -178,6 +178,10 @@ template <typename T> struct HostArgPinImpl<std::optional<T>> {
     }
 };
 template <typename A, typename B> struct HostArgPinImpl<std::pair<A, B>> {
+    static_assert(!(HostTypeHasValue<A>::value && std::is_const_v<std::remove_reference_t<A>>),
+                  "std::pair first element containing pyl::Value cannot be const");
+    static_assert(!(HostTypeHasValue<B>::value && std::is_const_v<std::remove_reference_t<B>>),
+                  "std::pair second element containing pyl::Value cannot be const");
     using EA = std::remove_cv_t<std::remove_reference_t<A>>;
     using EB = std::remove_cv_t<std::remove_reference_t<B>>;
     static void pin(VM &vm, HostRootState &st, std::pair<A, B> &p) {
@@ -196,6 +200,8 @@ template <typename A, typename B> struct HostArgPinImpl<std::pair<A, B>> {
 template <typename... Ts> struct HostArgPinImpl<std::tuple<Ts...>> {
     template <size_t I> static void pin_one(VM &vm, HostRootState &st, std::tuple<Ts...> &t) {
         using ET = std::tuple_element_t<I, std::tuple<Ts...>>;
+        static_assert(!(HostTypeHasValue<ET>::value && std::is_const_v<std::remove_reference_t<ET>>),
+                      "std::tuple element containing pyl::Value cannot be const");
         if constexpr (HostTypeHasValue<ET>::value && !std::is_const_v<std::remove_reference_t<ET>>) {
             HostArgPinImpl<std::remove_cv_t<std::remove_reference_t<ET>>>::pin(vm, st, std::get<I>(t));
         } else {
@@ -1358,7 +1364,6 @@ class Engine {
                 Native *self = (Native *)v_ptr(vm.co->vs.slots[ab - 1]);
                 check_host_args(vm, self, nargs, sizeof...(Args) + 1, kw); // self + 构造实参
                 CtorBox *cb = (CtorBox *)self->user;
-                Engine *eng = cb->eng;
                 // self 先校验再构造：非本类实例直接 TypeError
                 Instance *in = host_self(vm, vm.co->vs.slots[ab], cb->owner, "__init__");
                 Type *ht0 = inst_host_type(in);
@@ -1366,8 +1371,7 @@ class Engine {
                     pyl_error(vm, EXC_TYPE, "cannot re-initialize native object with different host type");
                 Root<Value> pin_self(vm, v_ptrv(in));
                 return host_try_call(vm, [&]() -> Value {
-                    T *obj = construct_at<T, Args...>(vm, ab, std::index_sequence_for<Args...>{});
-                    eng->own_obj<T>(obj);
+                    std::unique_ptr<T> up(construct_at<T, Args...>(vm, ab, std::index_sequence_for<Args...>{}));
                     Instance *in2 = (Instance *)v_ptr(pin_self.get());
                     // 首建边屏障（同 pyl_setattr B2）。attrs/shape 共槽：shape 模式实例先物化，
                     // 否则写 attrs 会把 Shape* 当 Dict* 用。
@@ -1381,8 +1385,22 @@ class Engine {
                             gc_barrier(vm, (GCObject *)in2, v_ptrv(in2->attrs));
                         }
                     }
-                    inst_ensure_ext(vm, in2)->host = obj;   // 宿主指针放扩展块
+                    InstanceExt *ext = inst_ensure_ext(vm, in2);
                     inst_set_host_type(vm, in2, cb->owner); // 含写屏障
+                    if (ext->host && ext->host_free) {
+                        void *old_h = ext->host;
+                        void (*old_f)(void *) = ext->host_free;
+                        ext->host = nullptr;
+                        ext->host_free = nullptr;
+                        old_f(old_h);
+                    }
+                    ext->host = up.release(); // 宿主指针放扩展块，由 GC 回收时析构
+                    ext->host_free = +[](void *p) {
+                        try {
+                            delete static_cast<T *>(p);
+                        } catch (...) {
+                        }
+                    };
                     return VAL_NONE;
                 });
             };

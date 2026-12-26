@@ -76,6 +76,7 @@ InstanceExt *inst_ensure_ext(VM &vm, Instance *in) {
     }
     e->payload = VAL_UNDEF;
     e->host = nullptr;
+    e->host_free = nullptr;
     e->host_type = nullptr;
     e->tb_frames = nullptr;
     e->tb_n = 0;
@@ -115,6 +116,13 @@ void inst_free_ext(VM &vm, Instance *in) {
     if (!inst_has_ext(in))
         return;
     pyl_discard_lazy_traceback(vm, in);
+    if (in->ext->host && in->ext->host_free) {
+        void *hp = in->ext->host;
+        void (*hf)(void *) = in->ext->host_free;
+        in->ext->host = nullptr;
+        in->ext->host_free = nullptr;
+        hf(hp);
+    }
     gc_payload_sub(vm, sizeof(InstanceExt));
     gc_block_free(vm, in->ext, sizeof(InstanceExt));
     in->ext = nullptr;

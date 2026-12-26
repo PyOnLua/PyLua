@@ -6,6 +6,11 @@
 #include <cstdio>
 #include <string>
 #include <vector>
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#include <shellapi.h>
+#endif
 
 using namespace pyl;
 
@@ -29,19 +34,48 @@ static void print_version() {
 int main(int argc, char** argv) {
   try {
 #ifdef _WIN32
-  std::vector<std::string> u8_args((size_t)argc);
-  std::vector<char*> u8_argv((size_t)argc + 1, nullptr);
-  for (int i = 0; i < argc; i++) {
-    char* u = pyl_acp_to_u8(argv[i]);
-    if (u) {
-      u8_args[(size_t)i] = u;
-      free(u);
-    } else {
-      u8_args[(size_t)i] = argv[i];
+  std::vector<std::string> u8_args;
+  std::vector<char*> u8_argv;
+  int wargc = 0;
+  LPWSTR* wargv = CommandLineToArgvW(GetCommandLineW(), &wargc);
+  if (wargv && wargc > 0) {
+    u8_args.resize((size_t)wargc);
+    u8_argv.resize((size_t)wargc + 1, nullptr);
+    for (int i = 0; i < wargc; i++) {
+      char* u = pyl_wide_to_u8(wargv[i], (uint32_t)wcslen(wargv[i]));
+      if (u) {
+        u8_args[(size_t)i] = u;
+        free(u);
+      } else {
+        char* fb = i < argc ? pyl_acp_to_u8(argv[i]) : nullptr;
+        if (fb) {
+          u8_args[(size_t)i] = fb;
+          free(fb);
+        } else if (i < argc) {
+          u8_args[(size_t)i] = argv[i];
+        }
+      }
+      u8_argv[(size_t)i] = &u8_args[(size_t)i][0];
     }
-    u8_argv[(size_t)i] = &u8_args[(size_t)i][0];
+    LocalFree(wargv);
+    argc = wargc;
+    argv = u8_argv.data();
+  } else {
+    if (wargv) LocalFree(wargv);
+    u8_args.resize((size_t)argc);
+    u8_argv.resize((size_t)argc + 1, nullptr);
+    for (int i = 0; i < argc; i++) {
+      char* u = pyl_acp_to_u8(argv[i]);
+      if (u) {
+        u8_args[(size_t)i] = u;
+        free(u);
+      } else {
+        u8_args[(size_t)i] = argv[i];
+      }
+      u8_argv[(size_t)i] = &u8_args[(size_t)i][0];
+    }
+    argv = u8_argv.data();
   }
-  argv = u8_argv.data();
 #endif
   const char* file = nullptr;
   const char* out = nullptr;

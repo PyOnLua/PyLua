@@ -675,6 +675,13 @@ void pg_params_fill(const pyl_ApiV1 *api, pyl_vm *vm, pyl_value values_v, pyl_va
             p->formats[i] = (int)f;
         }
     }
+    for (i = 0; i < n; i++) {
+        if (p->values[i] && p->formats[i] == 0 && memchr(p->values[i], '\0', (size_t)p->lengths[i]) != nullptr) {
+            pg_raise_builtin(api, vm, "ValueError", "text parameter[%lld] must not contain null bytes",
+                             (long long)i);
+            return;
+        }
+    }
 }
 
 void pg_types_fill(const pyl_ApiV1 *api, pyl_vm *vm, pyl_value types_v, pylua::MallocPtr<lpq_oid[]> &out, int &out_n) {
@@ -785,6 +792,10 @@ static pyl_value escape_with_conn(const pyl_ApiV1 *api, pyl_vm *vm, lpq_conn *co
     from = pg_buffer_ptr(api, vm, data, "data", &n);
     if (api->pending(vm))
         return PYL_UNDEF;
+    if (from && memchr(from, '\0', n) != nullptr) {
+        pg_raise_builtin(api, vm, "ValueError", "%s() data must not contain null bytes", what);
+        return PYL_UNDEF;
+    }
     PgMemPtr<char> r(fn(conn, (const char *)(from ? from : ""), n)); // libpq 分配：PQfreemem 释放
     if (!r) {
         pg_raise_db(api, vm, "OperationalError", "%s failed", what);
@@ -812,6 +823,10 @@ pyl_value pg_escape_string(const pyl_ApiV1 *api, pyl_vm *vm, lpq_conn *conn, pyl
     from = pg_buffer_ptr(api, vm, data, "data", &n);
     if (api->pending(vm))
         return PYL_UNDEF;
+    if (from && memchr(from, '\0', n) != nullptr) {
+        pg_raise_builtin(api, vm, "ValueError", "escape_string() data must not contain null bytes");
+        return PYL_UNDEF;
+    }
     if (n > (SIZE_MAX - 1) / 2) {
         pg_raise_builtin(api, vm, "ValueError", "data too large to escape");
         return PYL_UNDEF;

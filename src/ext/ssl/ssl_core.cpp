@@ -117,9 +117,11 @@ typedef struct SslApi {
     X509 *(*d2i_X509)(X509 **, const unsigned char **, long);
     int (*X509_STORE_add_cert)(X509_STORE *, X509 *);
     BIO *(*BIO_new)(const void *);
+    BIO *(*BIO_new_mem_buf)(const void *, int);
     const void *(*BIO_s_mem)(void);
     int (*BIO_read)(BIO *, void *, int);
     int (*BIO_free)(BIO *);
+    X509 *(*PEM_read_bio_X509)(BIO *, X509 **, void *, void *);
     int (*ASN1_TIME_print)(BIO *, const ASN1_TIME *);
     int (*RAND_bytes)(unsigned char *, int);
     unsigned long (*ERR_get_error)(void);
@@ -305,9 +307,11 @@ static void api_init(void) {
     SYM(d2i_X509, "d2i_X509");
     SYM(X509_STORE_add_cert, "X509_STORE_add_cert");
     SYM(BIO_new, "BIO_new");
+    SYM(BIO_new_mem_buf, "BIO_new_mem_buf");
     SYM(BIO_s_mem, "BIO_s_mem");
     SYM(BIO_read, "BIO_read");
     SYM(BIO_free, "BIO_free");
+    SYM(PEM_read_bio_X509, "PEM_read_bio_X509");
     SYM(ASN1_TIME_print, "ASN1_TIME_print");
     SYM(RAND_bytes, "RAND_bytes");
     SYM(ERR_get_error, "ERR_get_error");
@@ -828,7 +832,85 @@ static pyl_value ctx_load_verify(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, 
         }
     }
     g.ERR_clear_error();
-    ok = g.SSL_CTX_load_verify_locations(co.ctx.get(), cafile[0] ? cafile : NULL, capath[0] ? capath : NULL) == 1;
+    ok = 1;
+    if (cafile[0] || capath[0]) {
+        ok = g.SSL_CTX_load_verify_locations(co.ctx.get(), cafile[0] ? cafile : NULL, capath[0] ? capath : NULL) == 1;
+    }
+    if (ok && nargs >= 3) {
+        pyl_value cadata = api->arg(vm, 2);
+        int ctype = api->type(vm, cadata);
+        if (ctype != PYL_T_NONE) {
+            X509_STORE *store = g.SSL_CTX_get_cert_store(co.ctx.get());
+            if (!store) {
+                ok = 0;
+            } else if (ctype == PYL_T_STR) {
+                size_t len = 0;
+                const char *pem = api->str_data(vm, cadata, &len);
+                if (!pem || len == 0 || len > (size_t)INT_MAX) {
+                    ok = 0;
+                } else {
+                    BioPtr bio(g.BIO_new_mem_buf(pem, (int)len));
+                    if (!bio) {
+                        ok = 0;
+                    } else {
+                        int added = 0;
+                        for (;;) {
+                            X509Ptr x(g.PEM_read_bio_X509(bio.get(), NULL, NULL, NULL));
+                            if (!x)
+                                break;
+                            if (g.X509_STORE_add_cert(store, x.get()) == 1) {
+                                added++;
+                            } else {
+                                unsigned long err = g.ERR_get_error();
+                                // X509_R_CERT_ALREADY_IN_HASH_TABLE == 101 (OpenSSL 3.x)
+                                if ((err & 0xFFFu) == 101u)
+                                    added++;
+                                else {
+                                    ok = 0;
+                                    break;
+                                }
+                            }
+                        }
+                        if (ok && added == 0)
+                            ok = 0;
+                    }
+                }
+            } else if (ctype == PYL_T_BYTES) {
+                size_t len = 0;
+                const unsigned char *der = (const unsigned char *)api->bytes_data(vm, cadata, &len);
+                if (!der || len == 0 || len > (size_t)LONG_MAX) {
+                    ok = 0;
+                } else {
+                    const unsigned char *p = der;
+                    const unsigned char *end = der + len;
+                    int added = 0;
+                    while (p < end) {
+                        X509Ptr x(g.d2i_X509(NULL, &p, (long)(end - p)));
+                        if (!x) {
+                            ok = 0;
+                            break;
+                        }
+                        if (g.X509_STORE_add_cert(store, x.get()) == 1) {
+                            added++;
+                        } else {
+                            unsigned long err = g.ERR_get_error();
+                            if ((err & 0xFFFu) == 101u)
+                                added++;
+                            else {
+                                ok = 0;
+                                break;
+                            }
+                        }
+                    }
+                    if (ok && added == 0)
+                        ok = 0;
+                }
+            } else {
+                api->raise(vm, "_ssl: cadata should be an ASCII str or bytes");
+                return PYL_UNDEF;
+            }
+        }
+    }
     return pair_msg(api, vm, ok);
 }
 

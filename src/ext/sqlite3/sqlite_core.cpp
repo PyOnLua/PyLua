@@ -1326,7 +1326,7 @@ static pyl_value cur_executemany(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, 
     cu.cur_sql.assign(sql, sqllen);
     cu.is_dml = sql_is_dml(sql, sqllen);
     cu.ncols = g.column_count(cu.st.get());
-    if (!cu.is_dml) {
+    if (!cu.is_dml || cu.ncols > 0) {
         cur_finalize_stmt(cu);
         cu.ncols = 0;
         raise_prog(api, vm, "executemany() can only execute DML statements.");
@@ -1392,9 +1392,11 @@ static pyl_value cur_executemany(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, 
             return PYL_UNDEF;
         }
         if (rc != SQL_DONE) {
-            if (rc == SQL_ROW)
-                rc = SQL_OK; // DML 不应产出行；防御
-            else {
+            if (rc == SQL_ROW) {
+                cur_finalize_stmt(cu);
+                raise_prog(api, vm, "executemany() can only execute DML statements.");
+                return PYL_UNDEF;
+            } else {
                 raise_sqlite(api, vm, cu.conn.get(), rc);
                 return PYL_UNDEF;
             }

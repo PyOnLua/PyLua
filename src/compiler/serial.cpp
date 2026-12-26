@@ -1079,6 +1079,8 @@ Proto *pyl_deserialize_buf(VM &vm, const uint8_t *data, size_t sz, const char *o
             uint64_t budget = (uint64_t)body_len * 24 + 8 * 1024 * 1024;
             r.budget = budget > 1024ull * 1024 * 1024 ? 1024ull * 1024 * 1024 : budget;
             p = deser_proto(vm, r);
+            if (p && (r.bad || r.pos != r.n))
+                p = nullptr;
         }
         vm.gc.freeze--;
         return p;

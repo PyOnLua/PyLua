@@ -92,7 +92,7 @@ static void deliver_notices(const pyl_ApiV1 *api, pyl_vm *vm, PgConn &c) {
         int err = 0;
         args[0] = pg_notice_wrap(api, vm, std::move(n)); // 失败：记录已释放、pending 已登记
         if (api->pending(vm))
-            continue;
+            break;
         // pcall 入口把 args 压栈成根——处理器执行期间无需额外 pin
         api->pcall(vm, c.notice_handler, args, 1, &err); // 处理器异常吞掉（同上游）
     }
@@ -288,11 +288,15 @@ static pyl_value finish_query(const pyl_ApiV1 *api, pyl_vm *vm, PgConn &c, PgRes
         char emsg[384];
         capture_conn_error(c, emsg, sizeof emsg);
         deliver_notices(api, vm, c);
+        if (api->pending(vm))
+            return PYL_UNDEF;
         raise_conn_error_captured(api, vm, what, emsg);
         return PYL_UNDEF;
     }
     // 先投递通知（可跑脚本、可 GC），再包 PGresult 盒：盒从创建到返回之间无 GC 点
     deliver_notices(api, vm, c);
+    if (api->pending(vm))
+        return PYL_UNDEF;
     return send ? PYL_NONE : pg_result_wrap(api, vm, std::move(r));
 }
 
@@ -389,6 +393,8 @@ static pyl_value conn_connect_poll(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab
     PG_UNUSED(ab, nargs, kw);
     r = g_pg.connect_poll(c->conn.get());
     deliver_notices(api, vm, *c);
+    if (api->pending(vm))
+        return PYL_UNDEF;
     return api->new_int(vm, (int64_t)r);
 }
 
@@ -431,6 +437,8 @@ static pyl_value conn_reset(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int n
     PG_UNUSED(ab, nargs, kw);
     g_pg.reset(c->conn.get());
     deliver_notices(api, vm, *c);
+    if (api->pending(vm))
+        return PYL_UNDEF;
     return PYL_NONE;
 }
 
@@ -454,6 +462,8 @@ static pyl_value conn_reset_poll(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, 
     PG_UNUSED(ab, nargs, kw);
     r = g_pg.reset_poll(c->conn.get());
     deliver_notices(api, vm, *c);
+    if (api->pending(vm))
+        return PYL_UNDEF;
     return api->new_int(vm, (int64_t)r);
 }
 
@@ -576,11 +586,15 @@ static pyl_value conn_get_result(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, 
     PgResPtr r(g_pg.get_result(c->conn.get()));
     if (!r) {
         deliver_notices(api, vm, *c);
+        if (api->pending(vm))
+            return PYL_UNDEF;
         return PYL_NONE;
     }
     {
         // 同 finish_query：先投递通知（可 GC），再包盒
         deliver_notices(api, vm, *c);
+        if (api->pending(vm))
+            return PYL_UNDEF;
         return pg_result_wrap(api, vm, std::move(r));
     }
 }
@@ -596,6 +610,8 @@ static pyl_value conn_consume_input(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t a
     if (ok != 1)
         capture_conn_error(*c, emsg, sizeof emsg);
     deliver_notices(api, vm, *c);
+    if (api->pending(vm))
+        return PYL_UNDEF;
     if (ok != 1) {
         raise_conn_error_captured(api, vm, "consuming input", emsg);
         return PYL_UNDEF;
@@ -611,6 +627,8 @@ static pyl_value conn_is_busy(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int
     PG_UNUSED(ab, nargs, kw);
     r = g_pg.is_busy(c->conn.get()); // 内部会消费输入，可能产生通知
     deliver_notices(api, vm, *c);
+    if (api->pending(vm))
+        return PYL_UNDEF;
     return api->new_int(vm, (int64_t)r);
 }
 
@@ -697,6 +715,8 @@ static pyl_value conn_take_notify(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab,
     PG_UNUSED(ab, nargs, kw);
     PgMemPtr<lpq_notify> n(g_pg.notifies(c->conn.get())); // libpq 分配：PQfreemem 释放
     deliver_notices(api, vm, *c);
+    if (api->pending(vm))
+        return PYL_UNDEF;
     if (!n)
         return PYL_NONE;
     {
@@ -730,10 +750,14 @@ static pyl_value conn_put_copy_data(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t a
         char emsg[384];
         capture_conn_error(*c, emsg, sizeof emsg);
         deliver_notices(api, vm, *c);
+        if (api->pending(vm))
+            return PYL_UNDEF;
         raise_conn_error_captured(api, vm, "sending copy data", emsg);
         return PYL_UNDEF;
     }
     deliver_notices(api, vm, *c);
+    if (api->pending(vm))
+        return PYL_UNDEF;
     return api->new_int(vm, (int64_t)rv);
 }
 
@@ -755,10 +779,14 @@ static pyl_value conn_put_copy_end(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab
         char emsg[384];
         capture_conn_error(*c, emsg, sizeof emsg);
         deliver_notices(api, vm, *c);
+        if (api->pending(vm))
+            return PYL_UNDEF;
         raise_conn_error_captured(api, vm, "sending copy end", emsg);
         return PYL_UNDEF;
     }
     deliver_notices(api, vm, *c);
+    if (api->pending(vm))
+        return PYL_UNDEF;
     return api->new_int(vm, (int64_t)rv);
 }
 
@@ -781,10 +809,14 @@ static pyl_value conn_get_copy_data(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t a
         char emsg[384];
         capture_conn_error(*c, emsg, sizeof emsg);
         deliver_notices(api, vm, *c);
+        if (api->pending(vm))
+            return PYL_UNDEF;
         raise_conn_error_captured(api, vm, "receiving copy data", emsg);
         return PYL_UNDEF;
     }
     deliver_notices(api, vm, *c);
+    if (api->pending(vm))
+        return PYL_UNDEF;
     items[0] = api->new_int(vm, (int64_t)nbytes);
     items[1] = (nbytes > 0 && buffer) ? api->new_bytes(vm, buffer, (size_t)nbytes) : api->new_bytes(vm, "", 0);
     return api->new_tuple(vm, items, 2);
@@ -853,10 +885,14 @@ static pyl_value conn_send_flush_request(const pyl_ApiV1 *api, pyl_vm *vm, uint3
         char emsg[384];
         capture_conn_error(*c, emsg, sizeof emsg);
         deliver_notices(api, vm, *c);
+        if (api->pending(vm))
+            return PYL_UNDEF;
         raise_conn_error_captured(api, vm, "flush request", emsg);
         return PYL_UNDEF;
     }
     deliver_notices(api, vm, *c);
+    if (api->pending(vm))
+        return PYL_UNDEF;
     return PYL_NONE;
 }
 
@@ -878,10 +914,14 @@ static pyl_value conn_encrypt_password(const pyl_ApiV1 *api, pyl_vm *vm, uint32_
         char emsg[384];
         capture_conn_error(*c, emsg, sizeof emsg);
         deliver_notices(api, vm, *c);
+        if (api->pending(vm))
+            return PYL_UNDEF;
         raise_conn_error_captured(api, vm, "password encryption", emsg);
         return PYL_UNDEF;
     }
     deliver_notices(api, vm, *c);
+    if (api->pending(vm))
+        return PYL_UNDEF;
     size_t len = strlen(out.get());
     return pg_take_buffer(api, vm, std::move(out), len);
 }
@@ -906,10 +946,14 @@ static pyl_value conn_change_password(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t
         char emsg[384];
         capture_conn_error(*c, emsg, sizeof emsg);
         deliver_notices(api, vm, *c);
+        if (api->pending(vm))
+            return PYL_UNDEF;
         raise_conn_error_captured(api, vm, "change password command", emsg);
         return PYL_UNDEF;
     }
     deliver_notices(api, vm, *c);
+    if (api->pending(vm))
+        return PYL_UNDEF;
     return PYL_NONE;
 }
 

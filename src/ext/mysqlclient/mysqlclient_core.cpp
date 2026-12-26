@@ -346,6 +346,8 @@ void mcl_arg_str(const pyl_ApiV1 *api, pyl_vm *vm, pyl_value v, std::string &out
         mcl_raise_builtin(api, vm, "TypeError", "%s expected str, not %s", argname, api->type_name(vm, v));
     size_t n = 0;
     const char *s = api->str_data(vm, v, &n);
+    if (s && memchr(s, '\0', n) != nullptr)
+        mcl_raise_builtin(api, vm, "ValueError", "%s must not contain null bytes", argname);
     out.assign(s ? s : "", n); // 指针只到下次 API 调用；立即拷贝
 }
 
@@ -391,7 +393,7 @@ int64_t mcl_arg_int(const pyl_ApiV1 *api, pyl_vm *vm, pyl_value v, const char *a
 // escape_string：db 非空时用连接字符集（real_escape_string），否则用无连接版（mysql_escape_string）
 pyl_value mcl_escape_bytes(const pyl_ApiV1 *api, pyl_vm *vm, madb_mysql *db, const std::string &in) {
     if (in.size() > (size_t)(INT_MAX / 2))
-        mcl_raise_builtin(api, vm, "DataError", "escape_string() input too large");
+        mcl_raise_db(api, vm, "DataError", "escape_string() input too large");
     std::vector<char> buf(in.size() * 2 + 1); // 库约定：至少 2*len+1
     unsigned long len;
     if (db)
@@ -560,6 +562,8 @@ static bool strdup_arg(const pyl_ApiV1 *api, pyl_vm *vm, pyl_value v, pylua::Mal
     if (api->type(vm, v) != PYL_T_STR)
         return false;
     s = api->str_data(vm, v, &n);
+    if (s && memchr(s, '\0', n) != nullptr)
+        return false;
     out.reset((char *)malloc(n + 1));
     if (!out)
         return false;
@@ -748,17 +752,20 @@ static pyl_value f_connect(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int na
                     break;
                 }
                 unsigned int u = (unsigned int)v;
-                g_mcl.optionsv(mysql.get(), o->opt, &u);
+                if (g_mcl.optionsv(mysql.get(), o->opt, &u) != 0)
+                    snprintf(ebuf, sizeof ebuf, "connect(): failed to set option '%s'", nbuf);
             } else if (o->kind == CO_SIZE) {
                 if (v < 0 || (uint64_t)v > ULONG_MAX) {
                     snprintf(ebuf, sizeof ebuf, "connect(): '%s' out of range", nbuf);
                     break;
                 }
                 unsigned long ul = (unsigned long)v;
-                g_mcl.optionsv(mysql.get(), o->opt, &ul);
+                if (g_mcl.optionsv(mysql.get(), o->opt, &ul) != 0)
+                    snprintf(ebuf, sizeof ebuf, "connect(): failed to set option '%s'", nbuf);
             } else {
                 madb_bool b = v ? 1 : 0;
-                g_mcl.optionsv(mysql.get(), o->opt, &b);
+                if (g_mcl.optionsv(mysql.get(), o->opt, &b) != 0)
+                    snprintf(ebuf, sizeof ebuf, "connect(): failed to set option '%s'", nbuf);
             }
             break;
         }
@@ -767,7 +774,10 @@ static pyl_value f_connect(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int na
             if (t == PYL_T_NONE)
                 break;
             if (!strdup_arg(api, vm, val, s, &ok)) {
-                snprintf(ebuf, sizeof ebuf, "connect(): '%s' must be a string", nbuf);
+                snprintf(ebuf, sizeof ebuf,
+                         (t == PYL_T_STR) ? "connect(): '%s' contains embedded null character"
+                                          : "connect(): '%s' must be a string",
+                         nbuf);
                 break;
             }
             if (sopts.size() >= 32) {
@@ -780,7 +790,8 @@ static pyl_value f_connect(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int na
                 charset_given = 1;
             else if (!strcmp(nbuf, "plugin_dir"))
                 plugdir_given = 1;
-            g_mcl.optionsv(mysql.get(), o->opt, sp);
+            if (g_mcl.optionsv(mysql.get(), o->opt, sp) != 0)
+                snprintf(ebuf, sizeof ebuf, "connect(): failed to set option '%s'", nbuf);
             break;
         }
         case CO_COMPRESS:
@@ -794,8 +805,8 @@ static pyl_value f_connect(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int na
             tr = api->truth(vm, val, &err);
             if (err)
                 return PYL_UNDEF;
-            if (tr)
-                g_mcl.optionsv(mysql.get(), o->opt, NULL);
+            if (tr && g_mcl.optionsv(mysql.get(), o->opt, NULL) != 0)
+                snprintf(ebuf, sizeof ebuf, "connect(): failed to set option '%s'", nbuf);
             break;
         }
         }

@@ -485,7 +485,9 @@ class Heap {
     uint64_t copy_bytes_total_ = 0;
     uint64_t promote_bytes_total_ = 0;
     uint64_t start_ns_ = 0;
+#ifdef PYLUA_APICHECK
     uint32_t no_gc_depth_ = 0;
+#endif
     uint16_t finalizer_depth_ = 0; // 终结器 drain 嵌套深度（防 __del__ 递归打穿 C 栈）
     uint32_t seen_interrupt_epoch_ = 0;
 };

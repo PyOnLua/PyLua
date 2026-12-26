@@ -18,6 +18,7 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#include <shellapi.h>
 #endif
 
 namespace fs = std::filesystem;
@@ -381,6 +382,82 @@ static void cli_run_atexit(VM* vm) {
   if (pyl_pcall_native(*vm, cli_atexit_body, nullptr, &exc) != 0)
     fprintf(stderr, "pylua: atexit handler failed: %s\n", pyl_type_name(*vm, exc));
 }
+static bool repl_read_line(std::string& out) {
+  out.clear();
+  char chunk[1024];
+  while (fgets(chunk, sizeof(chunk), stdin)) {
+    out += chunk;
+    if (!out.empty() && out.back() == '\n') return true;
+  }
+  return !out.empty();
+}
+
+static bool repl_needs_more(const std::string& buf, bool in_block) {
+  int parens = 0;
+  char quote = 0;
+  bool triple = false;
+  bool in_comment = false;
+  bool esc = false;
+  for (size_t i = 0; i < buf.size(); ++i) {
+    char c = buf[i];
+    if (in_comment) {
+      if (c == '\n') in_comment = false;
+      continue;
+    }
+    if (quote) {
+      if (esc) {
+        esc = false;
+      } else if (c == '\\') {
+        esc = true;
+      } else if (triple) {
+        if (c == quote && i + 2 < buf.size() && buf[i + 1] == quote && buf[i + 2] == quote) {
+          quote = 0;
+          triple = false;
+          i += 2;
+        }
+      } else if (c == quote || c == '\n') {
+        quote = 0;
+      }
+      continue;
+    }
+    if (c == '#') {
+      in_comment = true;
+    } else if (c == '\'' || c == '"') {
+      if (i + 2 < buf.size() && buf[i + 1] == c && buf[i + 2] == c) {
+        quote = c;
+        triple = true;
+        i += 2;
+      } else {
+        quote = c;
+        triple = false;
+      }
+    } else if (c == '(' || c == '[' || c == '{') {
+      parens++;
+    } else if (c == ')' || c == ']' || c == '}') {
+      parens--;
+    }
+  }
+  if (parens > 0 || quote != 0) return true;
+  size_t end = buf.size();
+  while (end > 0 && (buf[end - 1] == '\n' || buf[end - 1] == '\r')) end--;
+  char last = end > 0 ? buf[end - 1] : 0;
+  if (last == ':' || last == '\\') return true;
+  if (in_block) {
+    // 处于复合语句块中：需要空行（最新一行仅空白）才结束块
+    size_t ls = end;
+    while (ls > 0 && buf[ls - 1] != '\n') ls--;
+    bool blank = true;
+    for (size_t i = ls; i < end; ++i) {
+      if (buf[i] != ' ' && buf[i] != '\t') {
+        blank = false;
+        break;
+      }
+    }
+    if (!blank) return true;
+  }
+  return false;
+}
+
 static int repl() {
   VM* vm = cli_vm_create();
   if (!vm) {
@@ -399,23 +476,18 @@ static int repl() {
   // 运行期间由 pyl_run_source_env 的 RootScope 扎根，首轮后另经 __main__ Module.globals 持久可达。
   Dict* env = pyl_new_dict_old(*vm);
   std::string buf;
+  bool in_block = false;
   while (true) {
     fputs(buf.empty() ? ">>> " : "... ", stdout);
     fflush(stdout);
-    char line[1024];
-    if (!fgets(line, sizeof(line), stdin)) break;
+    std::string line;
+    if (!repl_read_line(line)) break;
     buf += line;
-    int parens = 0;
-    for (char c : buf) {
-      if (c == '(' || c == '[' || c == '{') parens++;
-      if (c == ')' || c == ']' || c == '}') parens--;
+    if (repl_needs_more(buf, in_block)) {
+      in_block = true;
+      continue;
     }
-    // 续行判定看"剥去尾换行"后的末字符（fgets 保留 \n）
-    size_t end = buf.size();
-    while (end > 0 && (buf[end - 1] == '\n' || buf[end - 1] == '\r')) end--;
-    char last = end > 0 ? buf[end - 1] : 0;
-    bool need_more = parens > 0 || last == ':' || last == '\\';
-    if (need_more) continue;
+    in_block = false;
     // 表达式自动回显：顶层为单表达式时执行 print(repr(buf))（AST 级判定，
     // 排除赋值/def/class 等语句；副作用仅在 wrapped 中发生一次）
     bool is_expr;
@@ -507,19 +579,48 @@ int main(int argc, char** argv) {
 #endif
   // 新轨：装载期错误走 PylThrown + 顶层 main 的 catch，不再设置非局部跳转锚。
 #ifdef _WIN32
-  std::vector<std::string> u8_args((size_t)argc);
-  std::vector<char*> u8_argv((size_t)argc + 1, nullptr);
-  for (int i = 0; i < argc; i++) {
-    char* u = pyl_acp_to_u8(argv[i]);
-    if (u) {
-      u8_args[(size_t)i] = u;
-      free(u);
-    } else {
-      u8_args[(size_t)i] = argv[i];
+  std::vector<std::string> u8_args;
+  std::vector<char*> u8_argv;
+  int wargc = 0;
+  LPWSTR* wargv = CommandLineToArgvW(GetCommandLineW(), &wargc);
+  if (wargv && wargc > 0) {
+    u8_args.resize((size_t)wargc);
+    u8_argv.resize((size_t)wargc + 1, nullptr);
+    for (int i = 0; i < wargc; i++) {
+      char* u = pyl_wide_to_u8(wargv[i], (uint32_t)wcslen(wargv[i]));
+      if (u) {
+        u8_args[(size_t)i] = u;
+        free(u);
+      } else {
+        char* fb = i < argc ? pyl_acp_to_u8(argv[i]) : nullptr;
+        if (fb) {
+          u8_args[(size_t)i] = fb;
+          free(fb);
+        } else if (i < argc) {
+          u8_args[(size_t)i] = argv[i];
+        }
+      }
+      u8_argv[(size_t)i] = &u8_args[(size_t)i][0];
     }
-    u8_argv[(size_t)i] = &u8_args[(size_t)i][0];
+    LocalFree(wargv);
+    argc = wargc;
+    argv = u8_argv.data();
+  } else {
+    if (wargv) LocalFree(wargv);
+    u8_args.resize((size_t)argc);
+    u8_argv.resize((size_t)argc + 1, nullptr);
+    for (int i = 0; i < argc; i++) {
+      char* u = pyl_acp_to_u8(argv[i]);
+      if (u) {
+        u8_args[(size_t)i] = u;
+        free(u);
+      } else {
+        u8_args[(size_t)i] = argv[i];
+      }
+      u8_argv[(size_t)i] = &u8_args[(size_t)i][0];
+    }
+    argv = u8_argv.data();
   }
-  argv = u8_argv.data();
 #endif
   const char* suite_dir = nullptr;
   const char* precompile_imports_arg = nullptr;

@@ -64,9 +64,27 @@ bool pyl_c_stack_over_budget(const VM &vm) {
 // ---- 预留虚拟地址栈（item 6）----
 // 每个协程 reserve 8MB 地址空间、按需 commit；栈基址永不变化，grow 不再搬移/translate。
 // commit 粒度按 4KB 页（512 Values）对齐。reserve 失败回退旧的 alloc_fn+搬移路径。
-static constexpr uint32_t STACK_COMMIT_GRAIN = 512;
+static uint32_t stack_commit_grain() {
+    static uint32_t grain = []() -> uint32_t {
+        size_t pg = 4096;
+#ifdef _WIN32
+        SYSTEM_INFO si;
+        GetSystemInfo(&si);
+        if (si.dwPageSize >= sizeof(Value))
+            pg = (size_t)si.dwPageSize;
+#else
+        long sz = sysconf(_SC_PAGESIZE);
+        if (sz > 0 && (size_t)sz >= sizeof(Value))
+            pg = (size_t)sz;
+#endif
+        uint32_t g = (uint32_t)(pg / sizeof(Value));
+        return g ? g : 512u;
+    }();
+    return grain;
+}
 static inline uint32_t stack_page_round(uint32_t n) {
-    return ((n + STACK_COMMIT_GRAIN - 1) / STACK_COMMIT_GRAIN) * STACK_COMMIT_GRAIN;
+    uint32_t g = stack_commit_grain();
+    return ((n + g - 1) / g) * g;
 }
 static bool stack_os_commit(Value *base, uint32_t oldsz, uint32_t newsz) {
     uint32_t from = stack_page_round(oldsz), to = stack_page_round(newsz);
@@ -393,6 +411,7 @@ Coroutine *pyl_new_coroutine_tmp(VM &vm, Value func, Handle<List> hargs) {
     co->resume_arg = VAL_NONE;
     co->yield_value = VAL_NONE;
     co->pending_exc = VAL_NONE;
+    co->saved_last_exc = VAL_NONE;
     co->err_flag = 0;
     co->asyncgen = 0;
     co->stackless = 0; // 默认 Fiber/GreenThread 栈式；普通生成器调用点显式置 1
@@ -476,6 +495,7 @@ void co_finalize_dead(VM &vm, Coroutine *co) {
     co->roots_n = 0;
     co->yield_value = VAL_NONE;
     co->pending_exc = VAL_NONE;
+    co->saved_last_exc = VAL_NONE;
     co->resume_arg = VAL_NONE;
     co->gen_func = VAL_NONE; // 死亡协程不再钉住 Function/参数表
     co->gen_args = nullptr;
@@ -485,25 +505,6 @@ void co_finalize_dead(VM &vm, Coroutine *co) {
     co->args = VAL_NONE;
     co->kw = VAL_NONE;
     co->result = VAL_NONE;
-}
-
-// 生成器/协程死亡出口公共体（pyl_resume 四处：未启动 throw 注入 / 首帧 bind_args错误 / 未捕获错误传播 / 正常耗尽）
-static Value co_die_exit(VM &vm, Coroutine *co, ResumeFrame *rf, Value val, bool err, bool *errored,
-                         bool pep479 = true) {
-    // 先恢复协程/恢复链状态再执行可分配的 PEP 479 转换，避免 OOM 异常 遗留悬垂 resume_top 栈指针
-    co_finalize_dead(vm, co);
-    co->err_flag = err ? 1 : 0;
-    if (err)
-        vm_clear_err_pending(vm);
-    vm.mon_throw = 0; // 未进入 execute 的注入（未启动生成器）不产生 PY_THROW 落点
-    vm.co = rf->caller;
-    vm.co->status = CO_RUNNING;
-    vm.co->roots_n = rf->roots_n0; // 生成器内的 RootScope 随死亡出口作废
-    vm.resume_top = rf->prev;
-    *errored = err;
-    if (err && pep479)
-        val = gen_stopiter_to_runtime(vm, val); // PEP 479：生成器体内逃出的 StopIteration
-    return val;                                 // 未根返回值：调用方必须立即写入扫描区/RootScope
 }
 
 static bool mon_py_resume_guarded(VM &vm, Frame *ci) {
@@ -613,6 +614,7 @@ bool pyl_green_preempt_take(VM &vm, Instruction *pc, Frame *ci) {
     co->status = CO_SUSPENDED;
     co->yield_value = VAL_NONE;
     co->err_flag = 0;
+    co->saved_last_exc = VAL_NONE;
     Coroutine *caller = co->prev;
     caller->status = CO_RUNNING;
     vm.co = caller;
@@ -918,6 +920,11 @@ Value pyl_resume(VM &vm, Coroutine *co, Value arg, bool *errored) {
     gc_barrier(vm, (GCObject *)co, arg);
     gc_assert_allowed(vm, "pyl_resume");
 
+    caller->saved_last_exc = vm.last_exc;
+    if (caller != &vm.main_co)
+        gc_barrier(vm, (GCObject *)caller, vm.last_exc);
+    vm.last_exc = co->saved_last_exc;
+
     uint32_t addr_root_n0 = vm.addr_root_n;
     uint16_t exec_d0 = vm.gc.exec_depth;
     uint32_t const mon_cb0 = vm.mon ? vm.mon->in_cb_mask : 0;
@@ -938,6 +945,9 @@ Value pyl_resume(VM &vm, Coroutine *co, Value arg, bool *errored) {
     }
 
     // 已切回 caller（yield 或死亡）；恢复 caller 的 VM/根水位。
+    co->saved_last_exc = (co->status == CO_DEAD) ? VAL_NONE : vm.last_exc;
+    gc_barrier(vm, (GCObject *)co, co->saved_last_exc);
+    vm.last_exc = caller->saved_last_exc;
     vm.co = caller;
     caller->status = CO_RUNNING;
     vm.resume_top = rf.prev;
@@ -953,6 +963,7 @@ Value pyl_resume(VM &vm, Coroutine *co, Value arg, bool *errored) {
         co->yield_value = VAL_NONE;
         co->resume_arg = VAL_NONE;
         co->pending_exc = VAL_NONE;
+        co->saved_last_exc = VAL_NONE;
         co->err_flag = 0;
     }
     return out;

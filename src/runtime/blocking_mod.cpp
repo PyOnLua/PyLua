@@ -201,6 +201,14 @@ int pyl_blocking_poll(VM &vm, uint64_t task_id, uint64_t *out, int *err) {
     if (err)
         *err = it->second.error;
     st->tasks.erase(it);
+    if (st->ready.size() > st->tasks.size() * 2 + 64) {
+        std::deque<uint64_t> compacted;
+        for (uint64_t id : st->ready) {
+            if (st->tasks.find(id) != st->tasks.end())
+                compacted.push_back(id);
+        }
+        st->ready.swap(compacted);
+    }
     return state;
 }
 

@@ -1627,6 +1627,8 @@ bool Heap::collect_minor(bool promote_all, bool no_move) {
                 mark_object(obj);
         }
         young_.for_each_object(&remark_young_cb, this);
+    } else if (saved_phase == Phase::MajorSweep) {
+        sweep_window_alloc_ += promoted_bytes_;
     }
     promoted_this_minor_.clear();
 

@@ -593,12 +593,11 @@ void peephole(FnState *fs) {
     pc.deleted.assign((size_t)n0, 0);
     pc.move_used.assign((size_t)n0, 0);
     memset(pc.local_mask, 0, sizeof pc.local_mask);
+    static_assert(PE_MAXR >= 256, "PE_MAXR must cover uint8_t register range");
     for (const LocalVar &lv : fs->locals)
-        if (lv.reg < PE_MAXR)
-            pc.local_mask[lv.reg] = 1;
+        pc.local_mask[lv.reg] = 1;
     for (const LocalVar &lv : fs->extra_locals)
-        if (lv.reg < PE_MAXR)
-            pc.local_mask[lv.reg] = 1;
+        pc.local_mask[lv.reg] = 1;
     int mr = (int)fs->nregs.peak;
     for (int i = 0; i < n0; i++) {
         int h = pyl_inst_reg_hi(fs->code[(size_t)i]);

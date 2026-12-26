@@ -143,6 +143,7 @@ class Executor:
             self._pump_wq = 0
             self._pump_fiber = None
             self._pump_started = False
+            self._released = False
             self._start_pump()
         else:
             self._exec_id = 0
@@ -153,6 +154,7 @@ class Executor:
             self._pump_wq = 0
             self._pump_fiber = None
             self._pump_started = False
+            self._released = False
 
     def is_remote(self):
         return self._exec_id != 0
@@ -229,10 +231,17 @@ class Executor:
                 fiber._wq_wait_event(self._pump_wq)
         finally:
             self._pump_started = False
-            try:
-                _ex.set_pump(self._exec_id, 0, 0)
-            except BaseException:
-                pass
+            if self._exec_id != 0 and not self._released:
+                try:
+                    _ex.set_pump(self._exec_id, 0, 0)
+                except BaseException:
+                    pass
+                if self._stopping and self._pending <= 0:
+                    self._released = True
+                    try:
+                        _ex.release(self._exec_id)
+                    except BaseException:
+                        pass
             if self._stopping and self._pending <= 0:
                 self._unregister_source()
 
@@ -267,6 +276,8 @@ class Executor:
                 pass
 
     def _collect_completed(self):
+        if self._released:
+            return
         while True:
             item = _ex.take_one(self._exec_id)
             if item is None:
@@ -341,24 +352,42 @@ class Executor:
             raise ExecutorBusy('executor task queue is full')
         self._pending += 1
         fut = self._make_future(tid)
-        self._futures[tid] = fut
         early = self._early.pop(tid, None)
         if early is not None:
             self._pending -= 1
             self._resolve_future(fut, early[0], early[1])
             if self._pending <= 0:
                 self._set_pump_active(False)
+        else:
+            self._futures[tid] = fut
         return fut
 
     def shutdown(self, wait=True):
         if self._exec_id == 0:
             self._stopping = True
             return
+        if self._stopping:
+            if wait and not self._released:
+                self._collect_completed()
+                if not self._pump_started:
+                    self._released = True
+                    try:
+                        _ex.set_pump(self._exec_id, 0, 0)
+                    except BaseException:
+                        pass
+                    _ex.release(self._exec_id)
+            return
         self._stopping = True
         _ex.shutdown(self._exec_id, 1 if wait else 0)
         if wait:
             self._collect_completed()
-            _ex.release(self._exec_id)
+            if not self._pump_started and not self._released:
+                self._released = True
+                try:
+                    _ex.set_pump(self._exec_id, 0, 0)
+                except BaseException:
+                    pass
+                _ex.release(self._exec_id)
         if self._pending <= 0:
             self._set_pump_active(False)
             self._unregister_source()
@@ -368,6 +397,18 @@ class Executor:
                 fiber._wq_wake_all(self._pump_wq)
             except BaseException:
                 pass
+        if wait and self._pump_fiber is not None:
+            try:
+                self._pump_fiber.join()
+            except BaseException:
+                pass
+            if not self._released:
+                self._released = True
+                try:
+                    _ex.set_pump(self._exec_id, 0, 0)
+                except BaseException:
+                    pass
+                _ex.release(self._exec_id)
 
     def __enter__(self):
         return self

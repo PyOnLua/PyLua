@@ -75,6 +75,8 @@ def _parse_json(s, parse_int, parse_float, parse_constant,
         raise TypeError('parse_int/parse_float/parse_constant must be callable')
 
     n = len(s)
+    if n >= 64 and hasattr(s, '_enable_side_table'):
+        s._enable_side_table()
     ws = ' \t\r\n'
 
     def skip(i):

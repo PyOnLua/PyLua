@@ -61,7 +61,7 @@ MCL_METHOD(conn_close) {
     (void)nargs;
     (void)kw;
     if (c->active || c->in_fetch)
-        mcl_raise_builtin(api, vm, "ProgrammingError", "Cannot close connection while operation is in progress");
+        mcl_raise_db(api, vm, "ProgrammingError", "Cannot close connection while operation is in progress");
     mcl_conn_close(c);
     return PYL_NONE;
     MCL_CATCH

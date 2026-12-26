@@ -473,6 +473,10 @@ pylua::MallocPtr<char[]> madb_arg_strdup_len(const pyl_ApiV1 *api, pyl_vm *vm, p
         return nullptr;
     }
     s = api->str_data(vm, v, &n);
+    if (s && memchr(s, '\0', n) != nullptr) {
+        madb_raise_builtin(api, vm, "ValueError", "%s must not contain null bytes", argname);
+        return nullptr;
+    }
     pylua::MallocPtr<char[]> out((char *)malloc(n + 1));
     if (!out) {
         madb_raise_builtin(api, vm, "MemoryError", "out of memory");
@@ -773,6 +777,8 @@ static pylua::MallocPtr<char[]> strdup_arg(const pyl_ApiV1 *api, pyl_vm *vm, pyl
     if (api->type(vm, v) != PYL_T_STR)
         return nullptr;
     s = api->str_data(vm, v, &n);
+    if (s && memchr(s, '\0', n) != nullptr)
+        return nullptr;
     pylua::MallocPtr<char[]> out((char *)malloc(n + 1));
     if (!out)
         return nullptr;
@@ -865,7 +871,10 @@ static pyl_value f_connect(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int na
                 break;
             carg[o->idx] = strdup_arg(api, vm, val, &ok); // 换持：旧副本随属主释放
             if (!ok)
-                snprintf(ebuf, sizeof ebuf, "connect(): '%s' must be a string", nbuf);
+                snprintf(ebuf, sizeof ebuf,
+                         (t == PYL_T_STR) ? "connect(): '%s' contains embedded null character"
+                                          : "connect(): '%s' must be a string",
+                         nbuf);
             break;
         case CO_PORT: {
             int64_t v = api->as_int(vm, val, &ok);
@@ -911,7 +920,8 @@ static pyl_value f_connect(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int na
                     break;
                 }
                 unsigned int u = (unsigned int)v;
-                g_ma.optionsv(mysql.get(), o->opt, &u);
+                if (g_ma.optionsv(mysql.get(), o->opt, &u) != 0)
+                    snprintf(ebuf, sizeof ebuf, "connect(): failed to set option '%s'", nbuf);
             } else if (o->kind == CO_SIZE) {
                 // 库按 unsigned long* 读该选项（Win64 上 32 位）：不得传 size_t*（64 位）
                 if (v < 0 || (uint64_t)v > (uint64_t)~(unsigned long)0) {
@@ -919,10 +929,12 @@ static pyl_value f_connect(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int na
                     break;
                 }
                 unsigned long ul = (unsigned long)v;
-                g_ma.optionsv(mysql.get(), o->opt, &ul);
+                if (g_ma.optionsv(mysql.get(), o->opt, &ul) != 0)
+                    snprintf(ebuf, sizeof ebuf, "connect(): failed to set option '%s'", nbuf);
             } else {
                 madb_bool b = v ? 1 : 0;
-                g_ma.optionsv(mysql.get(), o->opt, &b);
+                if (g_ma.optionsv(mysql.get(), o->opt, &b) != 0)
+                    snprintf(ebuf, sizeof ebuf, "connect(): failed to set option '%s'", nbuf);
             }
             break;
         }
@@ -931,7 +943,10 @@ static pyl_value f_connect(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int na
                 break;
             pylua::MallocPtr<char[]> s = strdup_arg(api, vm, val, &ok);
             if (!ok) {
-                snprintf(ebuf, sizeof ebuf, "connect(): '%s' must be a string", nbuf);
+                snprintf(ebuf, sizeof ebuf,
+                         (t == PYL_T_STR) ? "connect(): '%s' contains embedded null character"
+                                          : "connect(): '%s' must be a string",
+                         nbuf);
                 break;
             }
             if (nsopts >= (int)(sizeof sopts / sizeof sopts[0])) {
@@ -946,7 +961,8 @@ static pyl_value f_connect(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int na
                 charset_given = 1;
             else if (!strcmp(nbuf, "plugin_dir"))
                 plugdir_given = 1;
-            g_ma.optionsv(mysql.get(), o->opt, sp);
+            if (g_ma.optionsv(mysql.get(), o->opt, sp) != 0)
+                snprintf(ebuf, sizeof ebuf, "connect(): failed to set option '%s'", nbuf);
             break;
         }
         case CO_COMPRESS: {
@@ -959,8 +975,8 @@ static pyl_value f_connect(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int na
             tr = api->truth(vm, val, &err);
             if (err)
                 return PYL_UNDEF;
-            if (tr)
-                g_ma.optionsv(mysql.get(), MADB_OPT_COMPRESS, NULL);
+            if (tr && g_ma.optionsv(mysql.get(), MADB_OPT_COMPRESS, NULL) != 0)
+                snprintf(ebuf, sizeof ebuf, "connect(): failed to set option '%s'", nbuf);
             break;
         }
         }

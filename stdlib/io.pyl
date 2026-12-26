@@ -322,12 +322,18 @@ class TextIOWrapper(TextIOBase):
         self._chk()
         self._consume_pending_lf()
         if size is None or size < 0:
-            while self._more():
-                pass
-            s = self._buf
-            self._buf = ''
+            chunks = []
+            while True:
+                if self._buf:
+                    chunks.append(self._buf)
+                    self._buf = ''
+                if not self._more():
+                    break
+            if self._buf:
+                chunks.append(self._buf)
+                self._buf = ''
             self._skip_lf = False
-            return self._tr(s)
+            return self._tr(''.join(chunks))
         while len(self._buf) < size and self._more():
             pass
         s = self._buf[:size]
@@ -399,7 +405,11 @@ class TextIOWrapper(TextIOBase):
                 continue
             if not self._more():
                 line = self._buf
-                self._buf = ''
+                if size is not None and size >= 0 and len(line) > size:
+                    self._buf = line[size:]
+                    line = line[:size]
+                else:
+                    self._buf = ''
                 return self._tr(line)
 
     def readlines(self, hint=-1):
@@ -479,5 +489,5 @@ def open(file, mode='r', buffering=-1, encoding=None, errors=None,
          newline=None, closefd=True, opener=None):
     if 'b' in mode:
         return _open(file, mode, closefd=closefd, opener=opener)
-    raw = _open(file, mode + 'b', closefd=closefd, opener=opener)
+    raw = _open(file, mode.replace('t', '') + 'b', closefd=closefd, opener=opener)
     return TextIOWrapper(raw, encoding=encoding, errors=errors, newline=newline)

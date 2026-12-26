@@ -9,6 +9,7 @@
 
 #include <cstdlib>
 #include <cstring>
+#include <memory>
 #include <vector>
 
 namespace pyl {
@@ -942,22 +943,27 @@ static Value n_repeat(VM &vm, uint32_t ab, int nargs, Handle<Dict> kw) {
     RootScope s(vm);
     RootScope::Slot sobj = s.slot(PARG(0));
     int64_t times = -1;
+    bool infinite = true;
     if (nargs >= 2) {
         Value tv = PARG(1);
-        if (v_is_none(tv))
+        if (v_is_none(tv)) {
             times = -1;
-        else
+        } else {
+            infinite = false;
             times = as_int_arg(vm, tv, "repeat() times must be int or None");
+        }
     } else {
         Value tv;
         if (kw_get(vm, kw, "times", &tv)) {
-            if (v_is_none(tv))
+            if (v_is_none(tv)) {
                 times = -1;
-            else
+            } else {
+                infinite = false;
                 times = as_int_arg(vm, tv, "repeat() times must be int or None");
+            }
         }
     }
-    if (times >= 0 && times <= 0)
+    if (!infinite && times < 0)
         times = 0;
     return pyl_natiter_new(vm, IT_REPEAT, 0, s.get(sobj), VAL_NONE, 0, nullptr, times);
 }
@@ -992,7 +998,8 @@ static Value n_chain_from_iterable(VM &vm, uint32_t ab, int nargs, Handle<Dict>)
     RootScope s(vm);
     Value outer = pyl_getiter(vm, PARG(0));
     RootScope::Slot so = s.slot(outer);
-    return pyl_natiter_new(vm, IT_CHAIN_FROM_ITERABLE, 0, VAL_NONE, VAL_NONE, 1, &outer, 0);
+    Value sv = s.get(so);
+    return pyl_natiter_new(vm, IT_CHAIN_FROM_ITERABLE, 0, VAL_NONE, VAL_NONE, 1, &sv, 0);
 }
 
 static Value n_islice(VM &vm, uint32_t ab, int nargs, Handle<Dict>) {
@@ -1103,25 +1110,25 @@ static Value n_permutations(VM &vm, uint32_t ab, int nargs, Handle<Dict> kw) {
         r = n;
     if (r < 0)
         pyl_error(vm, EXC_VALUE, "r must be non-negative");
-    int64_t *st = nullptr;
+    std::unique_ptr<int64_t, decltype(&std::free)> st(nullptr, &std::free);
     if (r <= n) {
         size_t cnt = (size_t)(n + r);
         if (cnt == 0)
             cnt = 1;
-        st = (int64_t *)calloc(cnt, sizeof(int64_t));
+        st.reset((int64_t *)std::calloc(cnt, sizeof(int64_t)));
         if (!st)
             pyl_throw_oom(vm, cnt * sizeof(int64_t));
         for (int64_t i = 0; i < n; i++)
-            st[i] = i;
+            st.get()[i] = i;
         for (int64_t i = 0; i < r; i++)
-            st[n + i] = n - i;
+            st.get()[n + i] = n - i;
     }
     Value pool = s.get(spool);
     Value v = pyl_natiter_new(vm, IT_PERMUTATIONS, r <= n ? 1 : 0, VAL_NONE, VAL_NONE, 1, &pool, r);
     NatIter *ni = (NatIter *)v_ptr(v);
     ni->aux = r;
     ni->aux2 = n;
-    ni->state = st;
+    ni->state = st.release();
     return v;
 }
 
@@ -1143,21 +1150,21 @@ static Value n_combinations(VM &vm, uint32_t ab, int nargs, Handle<Dict> kw) {
     RootScope::Slot spool = materialize(vm, s, PARG(0));
     List *pl = (List *)v_ptr(s.get(spool));
     int64_t n = (int64_t)pl->size;
-    int64_t *st = nullptr;
+    std::unique_ptr<int64_t, decltype(&std::free)> st(nullptr, &std::free);
     if (r <= n) {
         size_t cnt = (size_t)r;
-        st = (int64_t *)calloc(cnt ? cnt : 1, sizeof(int64_t));
+        st.reset((int64_t *)std::calloc(cnt ? cnt : 1, sizeof(int64_t)));
         if (!st)
             pyl_throw_oom(vm, (cnt ? cnt : 1) * sizeof(int64_t));
         for (int64_t i = 0; i < r; i++)
-            st[i] = i;
+            st.get()[i] = i;
     }
     Value pool = s.get(spool);
     Value v = pyl_natiter_new(vm, IT_COMBINATIONS, r <= n ? 1 : 0, VAL_NONE, VAL_NONE, 1, &pool, r);
     NatIter *ni = (NatIter *)v_ptr(v);
     ni->aux = r;
     ni->aux2 = n;
-    ni->state = st;
+    ni->state = st.release();
     return v;
 }
 
@@ -1180,10 +1187,10 @@ static Value n_combinations_r(VM &vm, uint32_t ab, int nargs, Handle<Dict> kw) {
     List *pl = (List *)v_ptr(s.get(spool));
     int64_t n = (int64_t)pl->size;
     bool yieldable = !(n == 0 && r > 0);
-    int64_t *st = nullptr;
+    std::unique_ptr<int64_t, decltype(&std::free)> st(nullptr, &std::free);
     if (yieldable) {
         size_t cnt = (size_t)r;
-        st = (int64_t *)calloc(cnt ? cnt : 1, sizeof(int64_t));
+        st.reset((int64_t *)std::calloc(cnt ? cnt : 1, sizeof(int64_t)));
         if (!st)
             pyl_throw_oom(vm, (cnt ? cnt : 1) * sizeof(int64_t));
     }
@@ -1192,7 +1199,7 @@ static Value n_combinations_r(VM &vm, uint32_t ab, int nargs, Handle<Dict> kw) {
     NatIter *ni = (NatIter *)v_ptr(v);
     ni->aux = r;
     ni->aux2 = n;
-    ni->state = st;
+    ni->state = st.release();
     return v;
 }
 
@@ -1236,9 +1243,9 @@ static Value n_product(VM &vm, uint32_t ab, int nargs, Handle<Dict> kw) {
             break;
         }
     }
-    int64_t *st = nullptr;
+    std::unique_ptr<int64_t, decltype(&std::free)> st(nullptr, &std::free);
     if (n > 0) {
-        st = (int64_t *)calloc((size_t)n, sizeof(int64_t));
+        st.reset((int64_t *)std::calloc((size_t)n, sizeof(int64_t)));
         if (!st)
             pyl_throw_oom(vm, (size_t)n * sizeof(int64_t));
     }
@@ -1249,7 +1256,7 @@ static Value n_product(VM &vm, uint32_t ab, int nargs, Handle<Dict> kw) {
                               vals.empty() ? nullptr : vals.data(), empty ? -1 : 0);
     NatIter *ni = (NatIter *)v_ptr(v);
     ni->aux = empty ? -1 : 0;
-    ni->state = st;
+    ni->state = st.release();
     return v;
 }
 

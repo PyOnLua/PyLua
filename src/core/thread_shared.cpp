@@ -670,7 +670,7 @@ static inline bool ts_shared_sync_kind_ok(uint32_t kind) { return pyl_shared_kin
 // 等待期间按 ~25ms 分片释放 park.mu 调用 pyl_gc_poll；不跨 poll 保留派生数据指针（状态在 region 稳定内存）。
 template <class Pred>
 static int ts_park_wait(VM &vm, TsWaitPark &park, std::unique_lock<std::mutex> &lk, const TsTimeout &to,
-                        Pred pred) {
+                        Pred pred, bool allow_poll = true) {
     for (;;) {
         if (pred())
             return 1;
@@ -694,7 +694,8 @@ static int ts_park_wait(VM &vm, TsWaitPark &park, std::unique_lock<std::mutex> &
             return 0;
         // 分片到期且状态仍未满足：释放等待锁后响应 GC/Ctrl+C，再重新检查。
         lk.unlock();
-        pyl_gc_poll(vm);
+        if (allow_poll)
+            pyl_gc_poll(vm);
         lk.lock();
     }
 }
@@ -3268,7 +3269,7 @@ static bool ts_cond_bound_release(VM &vm, ThreadSharedRegion *mr, uint64_t me, b
 }
 
 // condition wait 重新获取绑定锁：1=成功，-1=shutdown，0=其他失败
-static int ts_cond_bound_reacquire(VM &vm, ThreadSharedRegion *mr, uint64_t me) {
+static int ts_cond_bound_reacquire(VM &vm, ThreadSharedRegion *mr, uint64_t me, bool allow_poll = true) {
     auto park = ts_get_park(mr);
     std::unique_lock<std::mutex> lk(park->mu);
     TsTimeout inf;
@@ -3278,7 +3279,7 @@ static int ts_cond_bound_reacquire(VM &vm, ThreadSharedRegion *mr, uint64_t me) 
             c->depth++;
             return 1;
         }
-        int wr = ts_park_wait(vm, *park, lk, inf, [&] { return c->state == 0; });
+        int wr = ts_park_wait(vm, *park, lk, inf, [&] { return c->state == 0; }, allow_poll);
         if (wr == 1) {
             c->state = 1;
             c->owner_token = me;
@@ -3292,7 +3293,7 @@ static int ts_cond_bound_reacquire(VM &vm, ThreadSharedRegion *mr, uint64_t me) 
         c->state = 1;
         return 1;
     }
-    int wr = ts_park_wait(vm, *park, lk, inf, [&] { return c->state == 0; });
+    int wr = ts_park_wait(vm, *park, lk, inf, [&] { return c->state == 0; }, allow_poll);
     if (wr == 1) {
         c->state = 1;
         return 1;
@@ -3325,13 +3326,16 @@ struct TsCondRelockGuard {
     ~TsCondRelockGuard() {
         if (!active)
             return;
-        int ra = ts_cond_bound_reacquire(vm, mr, me);
-        if (ra == 1 && rec) {
-            auto mpark = ts_get_park(mr);
-            std::lock_guard<std::mutex> lk(mpark->mu);
-            TsRecursiveMutexCtrl *mc = ts_ctrl_of<TsRecursiveMutexCtrl>(mr);
-            if (mc->state == 1 && mc->owner_token == me)
-                mc->depth = saved_depth;
+        try {
+            int ra = ts_cond_bound_reacquire(vm, mr, me, false);
+            if (ra == 1 && rec) {
+                auto mpark = ts_get_park(mr);
+                std::lock_guard<std::mutex> lk(mpark->mu);
+                TsRecursiveMutexCtrl *mc = ts_ctrl_of<TsRecursiveMutexCtrl>(mr);
+                if (mc->state == 1 && mc->owner_token == me)
+                    mc->depth = saved_depth;
+            }
+        } catch (...) {
         }
     }
 };

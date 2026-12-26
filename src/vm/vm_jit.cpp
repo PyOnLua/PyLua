@@ -629,11 +629,27 @@ struct TlJitSlab {
 
 thread_local TlJitSlab tl_jit_slab;
 
+static size_t os_page_size() {
+    static size_t cached = []() -> size_t {
+#ifdef _WIN32
+        SYSTEM_INFO si;
+        GetSystemInfo(&si);
+        return si.dwPageSize ? (size_t)si.dwPageSize : size_t(4096);
+#else
+        long sz = sysconf(_SC_PAGESIZE);
+        return sz > 0 ? (size_t)sz : size_t(4096);
+#endif
+    }();
+    return cached;
+}
+
 uint8_t *arena_publish(const uint8_t *src, size_t sz, JitSlab **out_slab) {
-    constexpr size_t kSlabSize = 64 * 1024;
+    const size_t pg = os_page_size();
+    const size_t pg_mask = pg - 1;
+    const size_t kSlabSize = (size_t(64 * 1024) + pg_mask) & ~pg_mask;
     size_t aligned = (sz + 15) & ~size_t(15);
     if (aligned > kSlabSize / 2) {
-        size_t cap = (aligned + 4095) & ~size_t(4095);
+        size_t cap = (aligned + pg_mask) & ~pg_mask;
         uint8_t *mem = alloc_exec_rw(cap);
         if (!mem)
             return nullptr;
@@ -687,8 +703,8 @@ uint8_t *arena_publish(const uint8_t *src, size_t sz, JitSlab **out_slab) {
     }
     size_t rx_off = 0, rx_len = s->cap;
     if (!is_new_slab) {
-        rx_off = s->used & ~size_t(4095);
-        rx_len = ((s->used + aligned + 4095) & ~size_t(4095)) - rx_off;
+        rx_off = s->used & ~pg_mask;
+        rx_len = ((s->used + aligned + pg_mask) & ~pg_mask) - rx_off;
         if (!set_exec_rw(s->base + rx_off, rx_len))
             return nullptr;
     }
@@ -3791,7 +3807,7 @@ struct JitCompiler {
                 pj->uses_type_epoch = ir_out.uses_type_epoch;
                 pj->dep_type_epoch = vm.type_dict_epoch;
                 pj->uses_builtins_epoch = ir_out.uses_builtins_epoch;
-                pj->dep_builtins_epoch = vm.builtins_epoch;
+                pj->dep_builtins_epoch = vm.builtins ? vm.builtins->version : vm.builtins_epoch;
                 pj->uses_young_ic = ir_out.uses_young_ic;
                 pj->dep_young_epoch = vm.ic_young_epoch;
                 if (!ir_out.guard_exits.empty()) {
@@ -3985,8 +4001,11 @@ uint32_t pyl_jit_exec(VM &vm, Frame *ci, Proto *p, ProtoJit *pj) {
     for (int hop = 0; hop < 64; hop++) {
         ctx.exit_id = -1;
         uint32_t next_pc = fn(&ctx);
-        if (next_pc == 0xFFFFFFFEu)
+        if (next_pc == 0xFFFFFFFEu) {
+            if (ci && p && p->code)
+                ci->saved_pc = p->code + pj->entry_pc + 1;
             pyl_throw_oom(vm, sizeof(Tuple));
+        }
         if (ctx.exit_id < 0 || (uint32_t)ctx.exit_id >= pj->num_exits || !pj->exits)
             return next_pc;
         GuardExit &gx = pj->exits[ctx.exit_id];
@@ -3997,6 +4016,18 @@ uint32_t pyl_jit_exec(VM &vm, Frame *ci, Proto *p, ProtoJit *pj) {
                 gx.code = b_out.code;
                 gx.code_size = b_out.code_size;
                 gx.slab = (JitSlab *)b_out.slab;
+                if (b_out.uses_type_epoch && !pj->uses_type_epoch) {
+                    pj->uses_type_epoch = true;
+                    pj->dep_type_epoch = vm.type_dict_epoch;
+                }
+                if (b_out.uses_builtins_epoch && !pj->uses_builtins_epoch) {
+                    pj->uses_builtins_epoch = true;
+                    pj->dep_builtins_epoch = vm.builtins ? vm.builtins->version : vm.builtins_epoch;
+                }
+                if (b_out.uses_young_ic && !pj->uses_young_ic) {
+                    pj->uses_young_ic = true;
+                    pj->dep_young_epoch = vm.ic_young_epoch;
+                }
             } else {
                 gx.dead = true;
             }
@@ -4005,8 +4036,11 @@ uint32_t pyl_jit_exec(VM &vm, Frame *ci, Proto *p, ProtoJit *pj) {
             return next_pc;
         Fn bfn = (Fn)(void *)gx.code;
         uint32_t bnext = bfn(&ctx);
-        if (bnext == 0xFFFFFFFEu)
+        if (bnext == 0xFFFFFFFEu) {
+            if (ci && p && p->code)
+                ci->saved_pc = p->code + pj->entry_pc + 1;
             pyl_throw_oom(vm, sizeof(Tuple));
+        }
         if (bnext != pj->entry_pc || vm.gc.eval_breaker || pyl_jit_backedge_due(&vm))
             return bnext;
     }
@@ -4070,7 +4104,8 @@ bool pyl_jit_try_run(VM &vm, Frame *ci, Proto *p, uint32_t entry_pc, uint32_t ba
         return false;
     ProtoJit *pj = slot->jit;
     if (pj && ((pj->uses_type_epoch && pj->dep_type_epoch != vm.type_dict_epoch) ||
-               (pj->uses_builtins_epoch && pj->dep_builtins_epoch != vm.builtins_epoch) ||
+               (pj->uses_builtins_epoch &&
+                pj->dep_builtins_epoch != (vm.builtins ? vm.builtins->version : vm.builtins_epoch)) ||
                (pj->uses_young_ic && pj->dep_young_epoch != vm.ic_young_epoch))) {
         if (pj->exits) {
             for (uint32_t ei = 0; ei < pj->num_exits; ei++) {

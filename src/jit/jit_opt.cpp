@@ -256,6 +256,10 @@ static void pass_gvn_licm(IRFunc &fn) {
             }
         }
     }
+    if (fn.is_bridge && fn.bridge_exit_snap < fn.snaps.size()) {
+        for (IRSnapEntry &e : fn.snaps[fn.bridge_exit_snap].entries)
+            e.ref = norm(e.ref);
+    }
 }
 
 // Pass 3: intbounds 整数范围分析
@@ -457,6 +461,10 @@ static void pass_dce(IRFunc &fn) {
             ins.op == IR_SLOT_STORE || ins.op == IR_POLL || ins.op == IR_LOOP || ins.op == IR_FITS48) {
             mark(mark, i);
         }
+    }
+    if (fn.is_bridge && fn.bridge_exit_snap < fn.snaps.size()) {
+        for (const IRSnapEntry &e : fn.snaps[fn.bridge_exit_snap].entries)
+            mark(mark, e.ref);
     }
 
     for (uint32_t i = 0; i < n; i++) {

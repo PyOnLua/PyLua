@@ -183,9 +183,10 @@ static Value mm_factorial(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
             return int_u64_val(vm, factors[0]);
         RootScope scope(vm);
         RootScope::Slot sacc = scope.slot(int_u64_val(vm, factors[0]));
+        RootScope::Slot sf = scope.slot(VAL_NONE);
         for (int k = 1; k < nf; k++) {
             Value fv = int_u64_val(vm, factors[k]);
-            RootScope::Slot sf = scope.slot(fv);
+            scope.set(sf, fv);
             Value prod = big_arith(vm, OP_MUL, bi_of_value(vm, scope.get(sacc)), bi_of_value(vm, scope.get(sf)));
             scope.set(sacc, prod);
             if ((k & 7) == 0)

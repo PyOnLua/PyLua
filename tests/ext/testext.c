@@ -856,7 +856,7 @@ static pyl_value f_v6_watch(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
     if (!o1 || !o2 || !o3) api->raise(vm, "v6_watch: int args required");
     return PYL_UNDEF;
   }
-  return api->new_int(vm, api->aio_watch(vm, NULL, (int)fd, (uint32_t)mask, tok, 0));
+  return api->new_int(vm, api->aio_watch(vm, NULL, (intptr_t)fd, (uint32_t)mask, tok, 0));
 }
 
 static pyl_value f_v6_watch_flags(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
@@ -875,7 +875,7 @@ static pyl_value f_v6_watch_flags(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
     if (!o1 || !o2 || !o3 || !o4) api->raise(vm, "v6_watch_flags: int args required");
     return PYL_UNDEF;
   }
-  return api->new_int(vm, api->aio_watch(vm, NULL, (int)fd, (uint32_t)mask, tok, (uint32_t)fl));
+  return api->new_int(vm, api->aio_watch(vm, NULL, (intptr_t)fd, (uint32_t)mask, tok, (uint32_t)fl));
 }
 
 static pyl_value f_v6_unwatch(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
@@ -893,7 +893,7 @@ static pyl_value f_v6_unwatch(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
     if (!o1 || !o2 || !o3) api->raise(vm, "v6_unwatch: int args required");
     return PYL_UNDEF;
   }
-  return api->new_int(vm, api->aio_unwatch(vm, NULL, (int)fd, (uint32_t)mask, tok));
+  return api->new_int(vm, api->aio_unwatch(vm, NULL, (intptr_t)fd, (uint32_t)mask, tok));
 }
 
 // --- SelfBox：self_value / plugin_self 的取值面 ---
@@ -1185,7 +1185,7 @@ static pyl_value postprobe_watch(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
     if (!o1 || !o2 || !o3) api->raise(vm, "watch: int args required");
     return 0;
   }
-  return api->new_int(vm, api->aio_watch(vm, p, (int)fd, (uint32_t)mask, tok, 0));
+  return api->new_int(vm, api->aio_watch(vm, p, (intptr_t)fd, (uint32_t)mask, tok, 0));
 }
 
 // aio_watch_cb：就绪回调在循环线程执行（默认电平触发；回调里可 unwatch/消费）
@@ -1204,7 +1204,7 @@ static pyl_value postprobe_arm(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
     if (!o1 || !o2) api->raise(vm, "arm: int args required");
     return 0;
   }
-  return api->new_int(vm, api->aio_watch_cb(vm, p, (int)fd, PYL_AIO_READ, tok, 0,
+  return api->new_int(vm, api->aio_watch_cb(vm, p, (intptr_t)fd, PYL_AIO_READ, tok, 0,
                                             watch_fire_cb, p));
 }
 

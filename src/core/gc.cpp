@@ -555,6 +555,7 @@ static void gc_trav_coroutine(mm::Heap &heap, GCObject *o, mm::SlotVisitor &v) {
     gc_mark_value(v, &co->resume_arg);
     gc_mark_value(v, &co->yield_value);
     gc_mark_value(v, &co->pending_exc);
+    gc_mark_value(v, &co->saved_last_exc);
     if (co->status != CO_DEAD) {
         if (co->fiber_locals)
             gc_mark_obj(v, &co->fiber_locals);
@@ -654,6 +655,7 @@ static void gc_rescan_coroutines_minor(VM &vm) {
         scan_slot(&co->resume_arg, &young);
         scan_slot(&co->yield_value, &young);
         scan_slot(&co->pending_exc, &young);
+        scan_slot(&co->saved_last_exc, &young);
         if (co->gen_args)
             gc_mark_obj(vm, &co->gen_args);
         if (co->fiber_locals)
@@ -832,6 +834,8 @@ static void gc_mark_roots(VM &vm, bool minor) {
         gc_mark_obj(vm, &vm.main_co.fiber_cleanup);
     if (v_is_ptr(vm.main_co.green_context))
         gc_mark_value(vm, &vm.main_co.green_context);
+    if (v_is_ptr(vm.main_co.saved_last_exc))
+        gc_mark_value(vm, &vm.main_co.saved_last_exc);
     if (vm.main_co.event_mailbox) {
         for (auto &ev : vm.main_co.event_mailbox->events)
             if (ev.vm_value != VAL_NONE)

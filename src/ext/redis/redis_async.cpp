@@ -181,7 +181,7 @@ struct AsyncConn {
     pyl_vm *vm = nullptr;
     std::string host;
     int port = 0;
-    int fd = -1;
+    intptr_t fd = -1;
     int read_armed = 0;
     int write_armed = 0;
     uint32_t write_mask = 0; // 实际登记的 mask（Windows 非阻塞 connect 期读+写）
@@ -385,11 +385,11 @@ void ev_add_read(void *data) {
     if (!a || a->destroying || a->read_armed || !a->ac || !a->api || !a->vm)
         return;
     redisFD fd = a->ac->c.fd;
-    if (fd == REDIS_INVALID_FD || (uint64_t)fd > (uint64_t)INT_MAX)
+    if (fd == REDIS_INVALID_FD)
         return;
-    if (a->api->aio_watch_cb(a->vm, a, (int)fd, PYL_AIO_READ, ASYNC_TOK_READ, PYL_AIO_LEVEL, watch_read_cb, a) != 0)
+    if (a->api->aio_watch_cb(a->vm, a, (intptr_t)fd, PYL_AIO_READ, ASYNC_TOK_READ, PYL_AIO_LEVEL, watch_read_cb, a) != 0)
         return;
-    a->fd = (int)fd;
+    a->fd = (intptr_t)fd;
     a->read_armed = 1;
 }
 
@@ -407,7 +407,7 @@ void ev_add_write(void *data) {
     if (!a || a->destroying || a->write_armed || !a->ac || !a->api || !a->vm)
         return;
     redisFD fd = a->ac->c.fd;
-    if (fd == REDIS_INVALID_FD || (uint64_t)fd > (uint64_t)INT_MAX)
+    if (fd == REDIS_INVALID_FD)
         return;
     uint32_t mask = PYL_AIO_WRITE;
 #ifdef _WIN32
@@ -416,9 +416,9 @@ void ev_add_write(void *data) {
     if (!(a->ac->c.flags & REDIS_CONNECTED))
         mask |= PYL_AIO_READ;
 #endif
-    if (a->api->aio_watch_cb(a->vm, a, (int)fd, mask, ASYNC_TOK_WRITE, PYL_AIO_LEVEL, watch_write_cb, a) != 0)
+    if (a->api->aio_watch_cb(a->vm, a, (intptr_t)fd, mask, ASYNC_TOK_WRITE, PYL_AIO_LEVEL, watch_write_cb, a) != 0)
         return;
-    a->fd = (int)fd;
+    a->fd = (intptr_t)fd;
     a->write_mask = mask;
     a->write_armed = 1;
 }

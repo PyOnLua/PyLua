@@ -609,6 +609,9 @@ struct X64Emitter {
         a.shr_ri8(R10, 48);
         a.cmp_ri32(R10, 0x7FFC);
         a.jcc_label(CC_NE, l_skip);
+        a.load16z(R10, holder_reg, (int32_t)offsetof(GCObject, marked));
+        a.alu_ri32(4, R10, (int32_t)(mm::OBJ_OLD | 2u));
+        a.jcc_label(CC_E, l_skip);
         a.shr_ri8(chunk_reg, 6);
         save_caller_regs();
         // 注意：参数可能在 RAX/RCX/RDX/R8/R9/R10，先安全搬运到 R8/R9/R10 再入 ABI 槽
@@ -1518,7 +1521,7 @@ bool jit_ir_emit_x64(VM &vm, const IRFunc &fn, const RegAllocResult &ra, JitPubl
     (void)vm;
     if (!publish || !out)
         return false;
-    X64Emitter em{{}, fn, ra, -1, {}, {}};
+    X64Emitter em{{}, fn, ra, -1, -1, {}, {}};
     if (!em.emit())
         return false;
     void *slab = nullptr;

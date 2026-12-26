@@ -9846,6 +9846,210 @@ static void test_jit_phase3c_arm64_backend() {
   vm_destroy(vm);
 }
 
+static void test_audit_2026_12_26_fixes() {
+  mark("[audit26] enter\n");
+  // 1. P0 slice mutation via __index__ (list & bytearray) + bare annotation + stdlib fixes
+  {
+    VM* vm = vm_create();
+    const char* src =
+        "import sys, gc, itertools, json, binascii\n"
+        "# 1a. list_assign_slice / bytearray_assign_slice with mutating RHS generator + GC\n"
+        "b = [10, 20, 30, 40]\n"
+        "def mut_list_gen():\n"
+        "    b.clear()\n"
+        "    gc.collect()\n"
+        "    yield 99\n"
+        "b[1:3] = mut_list_gen()\n"
+        "assert b == [99]\n"
+        "ba = bytearray(b'abcdef')\n"
+        "def mut_ba_gen():\n"
+        "    ba[:] = b''\n"
+        "    gc.collect()\n"
+        "    yield 65\n"
+        "ba[1:5] = mut_ba_gen()\n"
+        "assert ba == bytearray(b'A')\n"
+        "# 1b. vm.last_exc isolation across generator switches (with gc.collect)\n"
+        "def gen():\n"
+        "    try:\n"
+        "        1 / 0\n"
+        "    except ZeroDivisionError:\n"
+        "        gc.collect()\n"
+        "        assert sys.exc_info()[0] is ZeroDivisionError\n"
+        "        yield 1\n"
+        "        assert sys.exc_info()[0] is ZeroDivisionError\n"
+        "try:\n"
+        "    raise ValueError('outer')\n"
+        "except ValueError:\n"
+        "    g = gen()\n"
+        "    assert next(g) == 1\n"
+        "    gc.collect()\n"
+        "    assert sys.exc_info()[0] is ValueError\n"
+        "    def exhaust(it):\n"
+        "        try:\n"
+        "            next(it)\n"
+        "        except StopIteration:\n"
+        "            pass\n"
+        "    exhaust(g)\n"
+        "# 1c. Bare annotation local binding (PEP 526) & unevaluated walrus\n"
+        "g_var = 123\n"
+        "def bare_ann():\n"
+        "    x: int\n"
+        "    return x\n"
+        "got_unbound = False\n"
+        "try:\n"
+        "    bare_ann()\n"
+        "except NameError:\n"
+        "    got_unbound = True\n"
+        "assert got_unbound\n"
+        "w_loc = 99\n"
+        "def ann_walrus():\n"
+        "    a_loc: (w_loc := 42)\n"
+        "    return w_loc\n"
+        "assert ann_walrus() == 99\n"
+        "# 1d. itertools.repeat negative, json large int key, binascii INT64_MIN\n"
+        "assert list(itertools.repeat('x', -5)) == []\n"
+        "assert json.dumps({1 << 60: 1}) == '{\"1152921504606846976\": 1}'\n"
+        "hx = binascii.hexlify(b'abcd', b':', -9223372036854775808)\n"
+        "assert hx == b'61626364'\n"
+        "# 1e. mutable builtins module & read-only locals()\n"
+        "import builtins\n"
+        "assert builtins.len is len\n"
+        "assert builtins.locals is locals\n"
+        "assert 'len' in builtins.__dict__\n"
+        "builtins._audit26_tmp = 123\n"
+        "assert builtins._audit26_tmp == 123\n"
+        "del builtins._audit26_tmp\n"
+        "assert 'b' in locals()\n"
+        "def fn_locals_ro(p_arg=7):\n"
+        "    loc_x = 10\n"
+        "    loc_y = 20\n"
+        "    ls = locals()\n"
+        "    assert ls['p_arg'] == 7 and ls['loc_x'] == 10 and ls['loc_y'] == 20\n"
+        "    assert 'loc_x' in ls and len(ls) >= 3\n"
+        "    ro_set = False\n"
+        "    try:\n"
+        "        ls['loc_x'] = 99\n"
+        "    except TypeError:\n"
+        "        ro_set = True\n"
+        "    assert ro_set\n"
+        "    ro_del = False\n"
+        "    try:\n"
+        "        del ls['loc_x']\n"
+        "    except TypeError:\n"
+        "        ro_del = True\n"
+        "    assert ro_del\n"
+        "    return ls\n"
+        "res_ls = fn_locals_ro()\n"
+        "assert res_ls['loc_x'] == 10\n"
+        "# 1f. aio_watch / aio_unwatch with full 64-bit token\n"
+        "import socket\n"
+        "s1, s2 = socket.socketpair()\n"
+        "tok64 = (1 << 55) + 123\n"
+        "assert __aio_watch(s1.fileno(), 1, tok64, 0) == 0\n"
+        "assert __aio_unwatch(s1.fileno(), 1, tok64) == 0\n"
+        "s1.close()\n"
+        "s2.close()\n";
+    CHECK(pyl_run_source(*vm, src, (uint32_t)strlen(src), "<audit26-core>") == 0);
+    vm_destroy(vm);
+  }
+  // 2. .plc trailing garbage rejection
+  {
+    VM* vm = vm_create();
+    {
+      const char* src = "x = 1 + 2\n";
+      Proto* p = pyl_compile(*vm, src, (uint32_t)strlen(src), "<plc-trail>", "__main__");
+      CHECK(p != nullptr);
+      Root<Proto> rp(*vm, p);
+      const char* tmp_plc = "_audit26_trail.plc";
+      CHECK(pyl_serialize(*vm, p, tmp_plc, false, false));
+      FILE* fp = fopen(tmp_plc, "rb");
+      CHECK(fp != nullptr);
+      std::vector<uint8_t> buf;
+      if (fp) {
+        fseek(fp, 0, SEEK_END);
+        long sz = ftell(fp);
+        fseek(fp, 0, SEEK_SET);
+        if (sz > 0) {
+          buf.resize((size_t)sz);
+          CHECK(fread(buf.data(), 1, (size_t)sz, fp) == (size_t)sz);
+        }
+        fclose(fp);
+      }
+      std::filesystem::remove(tmp_plc);
+      buf.push_back(0xAA);
+      buf.push_back(0xBB);
+      Proto* bad = pyl_deserialize_buf(*vm, buf.data(), buf.size(), "<plc-trail>");
+      CHECK(bad == nullptr);
+    }
+    vm_destroy(vm);
+  }
+  // 3. Stdlib fixes: async gen CancelledError, io.open('rt'), greenthread, Executor, shutil
+  {
+    VM* vm = vm_create();
+    const char* src =
+        "import asyncio, io, os, shutil, greenthread, executor\n"
+        "# 3a. async gen try/finally on CancelledError\n"
+        "finally_ran = False\n"
+        "async def agen():\n"
+        "    global finally_ran\n"
+        "    try:\n"
+        "        yield 1\n"
+        "        await asyncio.sleep(10)\n"
+        "        yield 2\n"
+        "    finally:\n"
+        "        finally_ran = True\n"
+        "async def main_agen():\n"
+        "    g = agen()\n"
+        "    v = await g.__anext__()\n"
+        "    assert v == 1\n"
+        "    t = asyncio.create_task(g.__anext__())\n"
+        "    await asyncio.sleep(0)\n"
+        "    t.cancel()\n"
+        "    try:\n"
+        "        await t\n"
+        "    except asyncio.CancelledError:\n"
+        "        pass\n"
+        "asyncio.run(main_agen())\n"
+        "assert finally_ran\n"
+        "# 3b. io.open('rt')\n"
+        "f = io.open('_audit26_tmp.txt', 'wt', encoding='utf-8')\n"
+        "f.write('hello\\nworld')\n"
+        "f.close()\n"
+        "f2 = io.open('_audit26_tmp.txt', 'rt', encoding='utf-8')\n"
+        "assert f2.read() == 'hello\\nworld'\n"
+        "f2.close()\n"
+        "os.remove('_audit26_tmp.txt')\n"
+        "# 3c. greenthread Channel.send_nowait with waiting receiver on unbuffered channel\n"
+        "def main_gt():\n"
+        "    ch = greenthread.Channel(0)\n"
+        "    got_ch = []\n"
+        "    def rx():\n"
+        "        got_ch.append(ch.recv())\n"
+        "    t = greenthread.spawn(rx)\n"
+        "    while not ch._recvq:\n"
+        "        greenthread.sleep(0.001)\n"
+        "    assert ch.send_nowait(77) == True\n"
+        "    greenthread.join(t)\n"
+        "    assert got_ch == [77]\n"
+        "greenthread.spawn(main_gt)\n"
+        "greenthread.run()\n"
+        "# 3d. Executor double shutdown & wait=False\n"
+        "with executor.Executor(workers=1) as ex:\n"
+        "    ex.shutdown(wait=True)\n"
+        "ex2 = executor.Executor(workers=1)\n"
+        "ex2.shutdown(wait=False)\n"
+        "# 3e. shutil.move trailing slash\n"
+        "os.makedirs('_audit26_src', exist_ok=True)\n"
+        "os.makedirs('_audit26_dst', exist_ok=True)\n"
+        "res_mv = shutil.move('_audit26_src/', '_audit26_dst')\n"
+        "assert os.path.isdir('_audit26_dst/_audit26_src')\n"
+        "shutil.rmtree('_audit26_dst')\n";
+    CHECK(pyl_run_source(*vm, src, (uint32_t)strlen(src), "<audit26-stdlib>") == 0);
+    vm_destroy(vm);
+  }
+  mark("[audit26] done\n");
+}
+
 int main(int argc, char** argv) {
   setvbuf(stdout, nullptr, _IONBF, 0);
   setvbuf(stderr, nullptr, _IONBF, 0);  // 2026-11-25：重定向到文件时 fprintf(stderr) 有缓冲，崩溃前的用例名会丢
@@ -10042,6 +10246,7 @@ int main(int argc, char** argv) {
     {"jit_phase3a_list_strategy", test_jit_phase3a_list_strategy},
     {"jit_phase3b_alloc_fastpath", test_jit_phase3b_alloc_fastpath},
     {"jit_phase3c_arm64_backend", test_jit_phase3c_arm64_backend},
+    {"audit_2026_12_26_fixes", test_audit_2026_12_26_fixes},
   };
   int ran_tests = 0;
   for (const Entry& e : T) {

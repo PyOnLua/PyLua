@@ -85,17 +85,16 @@ void Codegen::collect_bound(Node *n, std::set<Str *> &bound, std::set<Str *> &gd
         }
         collect_bound(n->a, bound, gdecl, nldecl, order);
         return;
-    case NK_Ann:                // x: T [= v]（PEP 526）：带值才绑定名；注解式与值式按普通表达式下钻
+    case NK_Ann:                // x: T [= v]（PEP 526）：单名目标在作用域内绑定局部变量；未求值注解表达式不下钻
         if (!n->kids.empty()) { // 属性/下标注解目标：不绑定名，仅下钻目标/右值表达式
             collect_bound(n->kids[0], bound, gdecl, nldecl, order);
             collect_bound(n->b, bound, gdecl, nldecl, order);
             return;
         }
-        if (n->b && !bound.count(n->str)) {
+        if (n->str && !bound.count(n->str)) {
             bound.insert(n->str);
             order.push_back(n->str);
         }
-        collect_bound(n->a, bound, gdecl, nldecl, order);
         collect_bound(n->b, bound, gdecl, nldecl, order);
         return;
     case NK_TypeAlias: // type X = 值（PEP 695）：绑定别名名；右值按普通表达式下钻（类型参数属包装作用域）

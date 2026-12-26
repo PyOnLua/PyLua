@@ -161,9 +161,9 @@ def map_set(m, key, value):
 def map_get(m, key, default=None, as_str=False):
     """按键取值；缺失返回 default。as_str=True 时 bytes 值按 UTF-8 解码为 str。"""
     bk = _to_bytes(key)
-    if not m.contains(bk):
-        return default
     v = m.get(bk)
+    if v is None:
+        return default
     if as_str and isinstance(v, bytes):
         return v.decode('utf-8')
     return v
@@ -172,9 +172,9 @@ def map_get(m, key, default=None, as_str=False):
 def map_get_str(m, key, default=None):
     """按键取 str（值按 UTF-8 解码；缺失返回 default）。"""
     bk = _to_bytes(key)
-    if not m.contains(bk):
-        return default
     v = m.get(bk)
+    if v is None:
+        return default
     if isinstance(v, bytes):
         return v.decode('utf-8')
     return v

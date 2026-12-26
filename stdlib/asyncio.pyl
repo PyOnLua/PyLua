@@ -137,8 +137,13 @@ class Task(Future):
         self._task_name = None
         tasks = getattr(self._loop, '_tasks', None)
         if tasks is not None:
-            tasks.append(self)
+            tasks.add(self)
+        self.add_done_callback(self._on_task_done)
         self._loop.call_soon(self.__step, None)
+    def _on_task_done(self, _fut):
+        tasks = getattr(self._loop, '_tasks', None)
+        if tasks is not None:
+            tasks.discard(self)
     def get_context(self):
         return self._context
     def get_name(self):
@@ -239,7 +244,7 @@ class _EventLoop:
         self._writers = {}            # fd → (callback, args, token)：外来 fd 可写就绪登记（add_writer）
         self._tok_next = 1            # 就绪登记 token 分配（与 aio 操作 token 各自独立命名空间）
         self._exception_handler = None
-        self._tasks = []              # 本循环创建的 Task（asyncio.run 收尾取消用）
+        self._tasks = set()           # 本循环创建的未完成 Task（asyncio.run 收尾取消用）
     def set_exception_handler(self, handler):
         self._exception_handler = handler
     def get_exception_handler(self):
@@ -564,6 +569,10 @@ class Lock:
         try:
             await fut
         except CancelledError:
+            try:
+                self._waiters.remove(fut)
+            except ValueError:
+                pass
             # release() 已把所有权交接给本 fut：取消也要把锁交出去
             if getattr(fut, '_lock_granted', False):
                 self.release()
@@ -677,8 +686,8 @@ class Condition:
 
     async def wait(self):
         fut = get_event_loop().create_future()
-        self._waiters.append(fut)
         self.release()
+        self._waiters.append(fut)
         try:
             await fut
         finally:
@@ -756,7 +765,12 @@ class Queue:
             try:
                 await fut
             except CancelledError:
-                self._wake(self._putters)
+                try:
+                    self._putters.remove(fut)
+                except ValueError:
+                    pass
+                if not self.full():
+                    self._wake(self._putters)
                 raise
         self.put_nowait(item)
 
@@ -774,7 +788,12 @@ class Queue:
             try:
                 await fut
             except CancelledError:
-                self._wake(self._getters)
+                try:
+                    self._getters.remove(fut)
+                except ValueError:
+                    pass
+                if not self.empty():
+                    self._wake(self._getters)
                 raise
         return self.get_nowait()
 
@@ -793,7 +812,14 @@ class Queue:
             return
         fut = get_event_loop().create_future()
         self._joiners.append(fut)
-        await fut
+        try:
+            await fut
+        except CancelledError:
+            try:
+                self._joiners.remove(fut)
+            except ValueError:
+                pass
+            raise
 
     def __repr__(self):
         return '<%s maxsize=%d>' % (type(self).__name__, self._maxsize)

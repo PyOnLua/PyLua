@@ -279,7 +279,7 @@ struct GreenWait {
     uint64_t timer_id = 0;
     uint64_t queue_id = 0; // mode=5：原生 WaitQueue id
     uint64_t io_token = 0; // mode=7：aio 就绪登记 token
-    int io_fd = 0;
+    intptr_t io_fd = 0;
     uint32_t io_mask = 0;
     WaitNode node;       // 等待注册节点（token/单次完成协议）
     FiberWaitState state; // WaitState 可观测协议（type/token/pending/completed/result）
@@ -307,6 +307,7 @@ struct GreenRt {
     std::deque<Coroutine *> ready;
     std::vector<GreenWait> waits;
     std::vector<GreenTimer> timers_callbacks;
+    std::vector<uint32_t> free_timer_roots;
     std::unordered_map<uint64_t, GreenWaitQueue> wait_queues;
     uint64_t next_queue_id = 1;
     uint32_t wq_since_sweep = 0; // 自上次空闲清扫以来新建的 WaitQueue 数（每 512 个清扫一次）
@@ -562,6 +563,8 @@ static void green_timer_erase(VM &vm, GreenRt *rt, uint64_t id) {
             rt->timers_callbacks[i] = rt->timers_callbacks.back();
             rt->timers_callbacks.pop_back();
             green_timer_clear_root(vm, ridx);
+            if (ridx != UINT32_MAX)
+                rt->free_timer_roots.push_back(ridx);
             return;
         }
     }
@@ -917,6 +920,7 @@ static Value nf_sched_run(VM &vm, uint32_t, int, Handle<Dict>) {
                 bool ok = green_timer_invoke(vm, cb_root, &cb_err);
                 if (!ok) {
                     Root<Value> rerr(vm, cb_err);
+                    rt->timers.cancel(te.id);
                     green_timer_erase(vm, rt, te.id);
                     rt->running = false;
                     pyl_throw(vm, rerr.get());
@@ -1420,13 +1424,13 @@ static Value nf_io_wait(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
     fiber_check_can_suspend(vm, cur); // 登记 aio watch 之前
     GreenRt *rt = green_rt(vm);
     uint64_t io_tok = rt->next_io_token++;
-    if (pyl_aio_watch(vm, nullptr, (int)fd, (uint32_t)mask, (int64_t)io_tok, 0) != 0)
+    if (pyl_aio_watch(vm, nullptr, (intptr_t)fd, (uint32_t)mask, (int64_t)io_tok, 0) != 0)
         pyl_error(vm, EXC_IO, "cannot watch fd for fiber I/O");
     GreenWait w;
     w.waiter = cur;
     w.mode = 7;
     w.io_token = io_tok;
-    w.io_fd = (int)fd;
+    w.io_fd = (intptr_t)fd;
     w.io_mask = (uint32_t)mask;
     w.token = rt->next_token++;
     ensure_event_registered(vm, cur);
@@ -1740,12 +1744,25 @@ static Value nf_sched_timer_add(VM &vm, uint32_t args_base, int nargs, Handle<Di
     if (delay_ns == 0)
         delay_ns = 1;
     uint64_t interval_ns = green_secs_to_ns(interval);
-    uint32_t root_idx;
+    uint32_t root_idx = UINT32_MAX;
     {
         // 读长度与入表在同一 GC 自由窗口内：root_idx 必须是入表前的槽位。
         NoGCGuard ng(vm);
-        root_idx = rroots.raw(ng)->size;
-        list_push(vm, rroots.raw(ng), rentry.value());
+        List *rl = rroots.raw(ng);
+        while (!rt->free_timer_roots.empty()) {
+            uint32_t cand = rt->free_timer_roots.back();
+            rt->free_timer_roots.pop_back();
+            if (cand < rl->size) {
+                root_idx = cand;
+                rl->items[cand] = rentry.value();
+                gc_barrier_chunk(vm, (GCObject *)rl, cand >> 6, rentry.value());
+                break;
+            }
+        }
+        if (root_idx == UINT32_MAX) {
+            root_idx = rl->size;
+            list_push(vm, rl, rentry.value());
+        }
     }
     uint64_t id = rt->timers.add(delay_ns, interval_ns);
     GreenTimer gt;
