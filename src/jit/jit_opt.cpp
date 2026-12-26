@@ -418,8 +418,9 @@ static void pass_intbounds(IRFunc &fn) {
             }
         } else if (ins.op == IR_GUARD_RANGE && ins.op1 < n && ins.op2 < n) {
             if (cur_min[ins.op1] >= 0) {
-                ins.flags |= 2u; // nonneg_proven：跳过负索引修正
+                ins.flags |= IRF_NONNEG_PROVEN; // nonneg_proven：跳过负索引修正
                 if (cur_max[ins.op1] < cur_min[ins.op2]) {
+                    ins.flags |= IRF_UPPER_PROVEN;
                     fn.stats.elided_bounds++;
                 }
             }

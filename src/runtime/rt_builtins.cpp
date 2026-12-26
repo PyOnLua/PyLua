@@ -1352,6 +1352,72 @@ static Value n_max(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
 
 static Value n_sum(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
     NARGC(nargs, 1);
+    if (!kw && nargs <= 2 && v_is_ptr(ARG(0))) {
+        Value acc0 = nargs >= 2 ? ARG(1) : v_int48(0);
+        if (v_is_int(acc0)) {
+            int64_t init = v_int(acc0);
+            GCObject *seq = v_ptr(ARG(0));
+            if (seq->tt == T_LIST) {
+                List *l = (List *)seq;
+                if (l->size >= 32) {
+                    int64_t sum_out = 0;
+                    if (::pyl::simd::sum_int48_values(l->items, l->size, init, &sum_out))
+                        return v_int48(sum_out);
+                } else {
+                    int64_t s = init;
+                    bool ok = true;
+                    for (uint32_t i = 0; i < l->size; i++) {
+                        Value e = l->items[i];
+                        if (!v_is_int(e)) {
+                            ok = false;
+                            break;
+                        }
+                        s += v_int(e);
+                        if (!i_fits48(s)) {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    if (ok)
+                        return v_int48(s);
+                }
+            } else if (seq->tt == T_TUPLE) {
+                Tuple *t = (Tuple *)seq;
+                if (t->len >= 32) {
+                    int64_t sum_out = 0;
+                    if (::pyl::simd::sum_int48_values(t->items, t->len, init, &sum_out))
+                        return v_int48(sum_out);
+                } else {
+                    int64_t s = init;
+                    bool ok = true;
+                    for (uint32_t i = 0; i < t->len; i++) {
+                        Value e = t->items[i];
+                        if (!v_is_int(e)) {
+                            ok = false;
+                            break;
+                        }
+                        s += v_int(e);
+                        if (!i_fits48(s)) {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    if (ok)
+                        return v_int48(s);
+                }
+            } else if (seq->tt == T_RANGE) {
+                Range *r = (Range *)seq;
+                uint64_t cnt = range_count(r);
+                if (cnt <= (1ull << 32)) {
+                    __int128 c = (__int128)cnt;
+                    __int128 sum = c * (2 * (__int128)r->start + (c - 1) * (__int128)r->step) / 2;
+                    __int128 tot = (__int128)init + sum;
+                    if (tot >= (__int128)INT64_MIN && tot <= (__int128)INT64_MAX)
+                        return pyl_int(vm, (int64_t)tot);
+                }
+            }
+        }
+    }
     RootScope scope(vm);
     Root<Value> pkw(vm, kw.value());
     auto KW = [&]() -> Handle<Dict> { return kw; };

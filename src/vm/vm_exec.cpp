@@ -515,7 +515,7 @@ static inline void vm_call_native_fast_store(VM &vm, Native *n, uint32_t fi, uin
 }
 
 static inline bool vm_try_native_fast(VM &vm, Native *n, uint32_t fi, uint32_t arg_off, uint32_t eff_nargs) {
-    if (__builtin_expect(n->fast_id == NAT_FAST_NONE || vm.co->green_mode || vm.mon_any != 0, 1))
+    if (__builtin_expect(n->fast_id == NAT_FAST_NONE || vm.co->green_mode || vm.mon_any != 0, 0))
         return false;
     Value *slots = vm.co->vs.slots;
     switch (n->fast_id) {
@@ -4833,7 +4833,11 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                                     stack_grow(vm, vm.co, fi + nargs + 3 + 64);
                                     if (vm.co->vs.top < fi + nargs + 3)
                                         stack_raise_top(vm.co, fi + nargs + 3, fi + nargs + 2);
-                                    memmove(vm.co->vs.slots + fi + 2, vm.co->vs.slots + fi + 1, nargs * sizeof(Value));
+                                    if (nargs == 1)
+                                        vm.co->vs.slots[fi + 2] = vm.co->vs.slots[fi + 1];
+                                    else if (nargs)
+                                        memmove(vm.co->vs.slots + fi + 2, vm.co->vs.slots + fi + 1,
+                                                nargs * sizeof(Value));
                                     vm.co->vs.slots[fi + 1] = b->self;
                                     vm.co->vs.slots[fi] = b->func;
                                     Function *fn2 = (Function *)f2;
@@ -6300,10 +6304,30 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                     VM_BREAK();
                 }
                 VM_CASE(IN) {
+                    Value bv = base[i_b(inst)], cv = base[i_c(inst)];
+                    if (__builtin_expect(bv == VAL_UNDEF || cv == VAL_UNDEF, 0)) {
+                        SAVE_PC();
+                        chk_def(vm, bv);
+                        chk_def(vm, cv);
+                    }
+                    if (v_is_ptr(cv)) {
+                        uint8_t ctt = v_ptr(cv)->tt;
+                        if (ctt == T_DICT || ctt == T_SET) {
+                            Dict *d = (ctt == T_DICT) ? (Dict *)v_ptr(cv) : ((Set *)v_ptr(cv))->items;
+                            bool found = false;
+                            if (!d) {
+                                if (v_is_int(bv) || (v_is_ptr(bv) && v_ptr(bv)->tt == T_STR)) {
+                                    R(i_a(inst)) = VAL_FALSE;
+                                    DISPATCH_NEXT();
+                                }
+                            } else if (dict_try_has_fast(d, bv, &found)) {
+                                R(i_a(inst)) = found ? VAL_TRUE : VAL_FALSE;
+                                DISPATCH_NEXT();
+                            }
+                        }
+                    }
                     SAVE_PC();
-                    chk_def(vm, R(i_b(inst)));
-                    chk_def(vm, R(i_c(inst)));
-                    pyl_contains(vm, base[i_b(inst)], base[i_c(inst)], i_a(inst)); // B 轨 dst
+                    pyl_contains(vm, bv, cv, i_a(inst)); // B 轨 dst
 
                     VM_BREAK();
                 }

@@ -346,9 +346,26 @@ static Value m_deque_rotate(VM &vm, uint32_t args_base, int nargs, Handle<Dict>)
         k += (int64_t)dq->size;
     if (k) {
         uint32_t uk = (uint32_t)k;
-        deque_reverse_range(dq, 0, dq->size);
-        deque_reverse_range(dq, 0, uk);
-        deque_reverse_range(dq, uk, dq->size);
+        uint32_t mask = dq->cap - 1u;
+        if (dq->size == dq->cap) {
+            dq->head = (dq->head - uk) & mask;
+        } else if (uk <= dq->size - uk) {
+            for (uint32_t i = 0; i < uk; i++) {
+                uint32_t nh = (dq->head - 1u) & mask;
+                uint32_t tail = (dq->head + dq->size - 1u) & mask;
+                dq->items[nh] = dq->items[tail];
+                dq->items[tail] = VAL_NONE;
+                dq->head = nh;
+            }
+        } else {
+            uint32_t left = dq->size - uk;
+            for (uint32_t i = 0; i < left; i++) {
+                uint32_t tail_next = (dq->head + dq->size) & mask;
+                dq->items[tail_next] = dq->items[dq->head];
+                dq->items[dq->head] = VAL_NONE;
+                dq->head = (dq->head + 1u) & mask;
+            }
+        }
         gc_barrier_holder(vm, (GCObject *)dq);
     }
     return VAL_NONE;

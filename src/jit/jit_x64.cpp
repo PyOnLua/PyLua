@@ -1171,15 +1171,17 @@ struct X64Emitter {
             case IR_GUARD_RANGE:
                 load_gpr(RCX, ins.op1);
                 load_gpr(R8, ins.op2);
-                if (!(ins.flags & 2u)) {
+                if (!(ins.flags & IRF_NONNEG_PROVEN)) {
                     int l_nonneg = a.new_label();
                     a.test_rr(RCX, RCX);
                     a.jcc_label(CC_NS, l_nonneg);
                     a.alu_rr(0x01, RCX, R8);
                     a.bind_label(l_nonneg);
                 }
-                a.alu_rr(0x39, RCX, R8);
-                bail_if(CC_AE, ins.snap_id);
+                if (!((ins.flags & IRF_NONNEG_PROVEN) && (ins.flags & IRF_UPPER_PROVEN))) {
+                    a.alu_rr(0x39, RCX, R8);
+                    bail_if(CC_AE, ins.snap_id);
+                }
                 store_gpr(i, RCX);
                 break;
             case IR_LIST_LEN:

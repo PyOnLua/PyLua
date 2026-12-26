@@ -102,18 +102,30 @@ static Value json_from_yy(VM &vm, yyjson_val *node) {
             yyjson_val *n = fr.node;
             int tp = yyjson_get_type(n);
             if (tp == YYJSON_TYPE_ARR) {
+                size_t an = yyjson_arr_size(n);
                 List *l = pyl_new_list(vm);
+                if (an > 4 && an <= 0x3FFFFFFFu) {
+                    Root<List> lr(vm, l);
+                    list_reserve(vm, lr, (uint32_t)an);
+                    l = (List *)v_ptr(lr.value());
+                }
                 st.pop_back();
                 FromYYFrame nf;
                 nf.kind = 1;
                 nf.list = l;
                 nf.arr_next = yyjson_arr_get_first(n);
-                nf.arr_rem = yyjson_arr_size(n);
+                nf.arr_rem = an;
                 st.push_back(nf);
                 continue;
             }
             if (tp == YYJSON_TYPE_OBJ) {
+                size_t on = yyjson_obj_size(n);
                 Dict *d = pyl_new_dict(vm);
+                if (on > DICT_INLINE_ECAP && on <= 0x3FFFFFFFu) {
+                    Root<Dict> dr(vm, d);
+                    dict_reserve(vm, dr.handle(), (uint32_t)on);
+                    d = (Dict *)v_ptr(dr.value());
+                }
                 st.pop_back();
                 FromYYFrame nf;
                 nf.kind = 2;
@@ -147,7 +159,7 @@ static Value json_from_yy(VM &vm, yyjson_val *node) {
             continue;
         }
         if (ret_ready) {
-            dict_set(vm, ::pyl::root_arg(vm, fr.dict), v_ptrv(fr.pending_key), ret);
+            dict_set_str(vm, ::pyl::root_arg(vm, fr.dict), fr.pending_key, ret);
             ret_ready = false;
             fr.pending_key = nullptr;
         }

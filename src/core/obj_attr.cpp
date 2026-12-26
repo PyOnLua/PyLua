@@ -592,8 +592,6 @@ static Value descr_dunder(VM &vm, Value descr, const char *name) {
 // 失效口径同 attr_cache：vm.type_dict_epoch 变即整槽作废；GC 只遍历当代 Value。
 bool pyl_descr_cache_get(VM &vm, Type *t, Str *name, Value *descr_out, Value *get_out, Value *set_out, Value *del_out,
                          uint32_t *kind_out) {
-    Root<Value> pname(vm, v_ptrv(name));
-    auto NAME = [&]() -> Str * { return (Str *)v_ptr(pname.get()); };
     uint32_t ep = vm.type_dict_epoch;
     DescrCacheEntry *ce = &t->descr_cache[str_hash_lazy(name) & (TYPE_DESCR_CACHE_SLOTS - 1)];
     if (ep && ce->name == name && ce->epoch == ep) {
@@ -606,6 +604,8 @@ bool pyl_descr_cache_get(VM &vm, Type *t, Str *name, Value *descr_out, Value *ge
         *kind_out = ce->kind;
         return true;
     }
+    Root<Value> pname(vm, v_ptrv(name));
+    auto NAME = [&]() -> Str * { return (Str *)v_ptr(pname.get()); };
     Value cv = type_find_attr(vm, t, name);
     name = NAME();
     uint32_t dk = v_is_ptr(cv) ? pyl_descr_kind(vm, cv) : 0;

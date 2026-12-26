@@ -109,6 +109,7 @@ enum IRFlags : uint8_t {
     IRF_NONNEG_PROVEN = 1u << 1,
     IRF_BRIDGE_GUARD = 1u << 2,
     IRF_NO_CHECK = 1u << 3, // IR_UNBOX_INT / IR_UNBOX_DBL 已由容器同质策略证明，省略 tag 检查
+    IRF_UPPER_PROVEN = 1u << 4, // IR_GUARD_RANGE 已证明 idx < len，省略上界 cmp/jae
 };
 
 struct IRInst {

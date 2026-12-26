@@ -105,6 +105,7 @@ struct PendingSelf {
     int recv_reg = -1;
     Shape *shp = nullptr;
     Function *fn = nullptr;
+    uint64_t stamp = 0;
 };
 
 struct CallTarget {
@@ -115,6 +116,7 @@ struct CallTarget {
     bool is_self_method = false;
     int self_recv_reg = -1;
     Shape *self_shp = nullptr;
+    uint64_t self_stamp = 0;
     uint16_t global_ic_idx = 0xFFFFu;
 };
 
@@ -246,6 +248,7 @@ static bool resolve_call_target(VM &vm, Proto *cur_p, uint32_t pc, Instruction i
         out->is_self_method = true;
         out->self_recv_reg = ps->recv_reg;
         out->self_shp = ps->shp;
+        out->self_stamp = ps->stamp;
         return true;
     }
 
@@ -577,7 +580,7 @@ struct IRBuilder {
                 mark_r(Bv, IRT_VAL, false);
                 mark_r(A, IRT_VAL, true);
                 mark_r(A + 1, IRT_VAL, true);
-                pself[A] = {true, Bv, shp, (Function *)v_ptr(ic.val)};
+                pself[A] = {true, Bv, shp, (Function *)v_ptr(ic.val), ic.ver1};
                 break;
             }
             case OP_CALL_GLOBAL:
@@ -1050,7 +1053,7 @@ struct IRBuilder {
                 fn->emit(IR_GUARD_SHAPE, IRT_NONE, rptr, kstamp, 0xFFFFFFFFu, (uint64_t)(uintptr_t)shp, snap);
                 fn->uses_type_epoch = true;
                 fn->uses_old_ic = true;
-                pself[A] = {true, Bv, shp, (Function *)v_ptr(ic.val)};
+                pself[A] = {true, Bv, shp, (Function *)v_ptr(ic.val), ic.ver1};
                 cur_regs[A + 1] = cur_regs[Bv];
                 cur_regs[A] = fn->emit(IR_KVAL, IRT_VAL, IR_NONE, IR_NONE, 0, (uint64_t)ic.val);
                 if (jit_val_is_young_movable(ic.val))
@@ -1132,7 +1135,8 @@ struct IRBuilder {
                     if (recv == IR_NONE)
                         return false;
                     IRRef rptr = fn->emit(IR_GUARD_PTR_TT, IRT_PTR, recv, IR_NONE, T_INSTANCE, 0, snap);
-                    fn->emit(IR_GUARD_SHAPE, IRT_NONE, rptr, IR_NONE, 0xFFFFFFFFu, (uint64_t)(uintptr_t)ct.self_shp, snap);
+                    IRRef kstamp = fn->emit(IR_KINT, IRT_INT, IR_NONE, IR_NONE, 0, ct.self_stamp);
+                    fn->emit(IR_GUARD_SHAPE, IRT_NONE, rptr, kstamp, 0xFFFFFFFFu, (uint64_t)(uintptr_t)ct.self_shp, snap);
                     fn->uses_type_epoch = true;
                     fn->uses_old_ic = true;
                 } else if (op == OP_CALL_GLOBAL) {

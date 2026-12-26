@@ -26,7 +26,14 @@ void jit_ir_regalloc(const IRFunc &fn, RegAllocResult *out) {
         const IRInst &ins = fn.insns[i];
         if (ins.flags & 1u)
             continue;
-        mark_use(ins.op1, i);
+        if (ins.op == IR_PHI) {
+            if (fn.loop_pos > 0)
+                mark_use(ins.op1, fn.loop_pos - 1);
+            else
+                mark_use(ins.op1, i);
+        } else {
+            mark_use(ins.op1, i);
+        }
         mark_use(ins.op2, i);
         if (ins.op == IR_ARRAY_STORE) {
             mark_use(ins.aux, i);
