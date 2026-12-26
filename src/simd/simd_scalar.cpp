@@ -322,19 +322,17 @@ bool scalar_sum_int48_values(const uint64_t *values, size_t count, int64_t init,
     constexpr uint64_t kTagInt = 0x7FFDuLL << 48;
     constexpr int64_t kMin48 = -(1ll << 47);
     constexpr int64_t kMax48 = (1ll << 47);
-    int64_t acc = init;
+    __int128 acc = init;
     for (size_t i = 0; i < count; ++i) {
         uint64_t v = values[i];
         if ((v & kTagMask) != kTagInt)
             return false;
         int64_t x = static_cast<int64_t>(v << 16) >> 16;
         acc += x;
-        if (acc < kMin48 || acc >= kMax48)
-            return false;
     }
     if (acc < kMin48 || acc >= kMax48)
         return false;
-    *out_sum = acc;
+    *out_sum = static_cast<int64_t>(acc);
     return true;
 }
 

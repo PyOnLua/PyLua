@@ -919,6 +919,8 @@ bool jit_ir_emit_arm64(VM &vm, const IRFunc &fn, const RegAllocResult &ra, JitPu
     out->slab = slab;
     out->uses_type_epoch = fn.uses_type_epoch;
     out->uses_builtins_epoch = fn.uses_builtins_epoch;
+    out->uses_young_ic = fn.uses_young_ic;
+    out->uses_old_ic = fn.uses_old_ic;
     out->guard_exits = std::move(em.guard_exits);
     return true;
 }

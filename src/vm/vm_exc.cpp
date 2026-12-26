@@ -527,7 +527,10 @@ bool unwind_find(VM &vm, Frame *entry_ci, Frame **ci_io, Value **base_io, Proto 
             if (vm.co->inline_foriter) {
                 Coroutine *g = vm.co;
                 g->inline_foriter = 0;
-                vm.err = gen_stopiter_to_runtime(vm, vm.err);
+                try {
+                    vm.err = gen_stopiter_to_runtime(vm, vm.err);
+                } catch (const PylThrown &) {
+                }
                 g->yield_value = vm.err;
                 gc_barrier(vm, (GCObject *)g, g->yield_value);
                 g->err_flag = 1;
@@ -537,6 +540,8 @@ bool unwind_find(VM &vm, Frame *entry_ci, Frame **ci_io, Value **base_io, Proto 
                 co_finalize_dead(vm, g);
                 if (!caller)
                     return false;
+                vm.last_exc = caller->saved_last_exc;
+                caller->saved_last_exc = VAL_NONE;
                 caller->status = CO_RUNNING;
                 vm.co = caller;
                 continue;
@@ -597,6 +602,8 @@ bool unwind_find(VM &vm, Frame *entry_ci, Frame **ci_io, Value **base_io, Proto 
                 for (Value *s = ci->base; s < vm.co->vs.slots + ci->entry_top; s++)
                     *s = VAL_NONE;
             }
+            if (ci->func >= vm.co->vs.slots + vm.co->vs.top)
+                *ci->func = VAL_NONE;
             ci_free(vm, ci);
             tb_pending_clear(vm);
             vm.tb.len = 0;
@@ -620,6 +627,8 @@ bool unwind_find(VM &vm, Frame *entry_ci, Frame **ci_io, Value **base_io, Proto 
             for (Value *s = ci->base; s < vm.co->vs.slots + ci->entry_top; s++)
                 *s = VAL_NONE;
         }
+        if (ci->ret_active && ci->func >= vm.co->vs.slots + vm.co->vs.top)
+            *ci->func = VAL_NONE;
         ci_free(vm, ci);
     }
 }

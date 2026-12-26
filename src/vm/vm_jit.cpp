@@ -106,9 +106,11 @@ struct ProtoJit {
     uint32_t dep_type_epoch = 0;
     uint32_t dep_builtins_epoch = 0;
     uint32_t dep_young_epoch = 0;
+    uint16_t dep_addr_epoch = 0;
     bool uses_type_epoch = false;
     bool uses_builtins_epoch = false;
     bool uses_young_ic = false;
+    bool uses_old_ic = false;
     GuardExit *exits = nullptr;
     uint32_t num_exits = 0;
 };
@@ -4013,6 +4015,8 @@ struct JitCompiler {
                 pj->dep_builtins_epoch = vm.builtins ? vm.builtins->version : vm.builtins_epoch;
                 pj->uses_young_ic = ir_out.uses_young_ic;
                 pj->dep_young_epoch = vm.ic_young_epoch;
+                pj->uses_old_ic = ir_out.uses_old_ic;
+                pj->dep_addr_epoch = vm.ic_addr_epoch;
                 if (!ir_out.guard_exits.empty()) {
                     pj->num_exits = (uint32_t)ir_out.guard_exits.size();
                     pj->exits = (GuardExit *)vm.alloc_fn(vm.alloc_ud, nullptr, 0,
@@ -4231,6 +4235,10 @@ uint32_t pyl_jit_exec(VM &vm, Frame *ci, Proto *p, ProtoJit *pj) {
                     pj->uses_young_ic = true;
                     pj->dep_young_epoch = vm.ic_young_epoch;
                 }
+                if (b_out.uses_old_ic && !pj->uses_old_ic) {
+                    pj->uses_old_ic = true;
+                    pj->dep_addr_epoch = vm.ic_addr_epoch;
+                }
             } else {
                 gx.dead = true;
             }
@@ -4309,7 +4317,8 @@ bool pyl_jit_try_run(VM &vm, Frame *ci, Proto *p, uint32_t entry_pc, uint32_t ba
     if (pj && ((pj->uses_type_epoch && pj->dep_type_epoch != vm.type_dict_epoch) ||
                (pj->uses_builtins_epoch &&
                 pj->dep_builtins_epoch != (vm.builtins ? vm.builtins->version : vm.builtins_epoch)) ||
-               (pj->uses_young_ic && pj->dep_young_epoch != vm.ic_young_epoch))) {
+               (pj->uses_young_ic && pj->dep_young_epoch != vm.ic_young_epoch) ||
+               (pj->uses_old_ic && pj->dep_addr_epoch != vm.ic_addr_epoch))) {
         if (pj->exits) {
             for (uint32_t ei = 0; ei < pj->num_exits; ei++) {
                 if (pj->exits[ei].slab)

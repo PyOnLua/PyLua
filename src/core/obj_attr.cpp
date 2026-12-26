@@ -1133,8 +1133,9 @@ bool pyl_super_method_lookup(VM &vm, Super *sp, Str *name, Value *fn_out, Value 
         if (!(d && dict_get_str(vm, ::pyl::root_arg(vm, d), NAME(), &out)))
             continue;
         if (v_is_ptr(out) && (v_ptr(out)->tt == T_FUNCTION || v_ptr(out)->tt == T_NATIVE)) {
+            Value ob2 = SP()->obj; // 查找可重入搬迁：按根槽重取
             *fn_out = out;
-            *self_out = SP()->obj; // 查找可重入搬迁：按根槽重取
+            *self_out = (v_is_ptr(ob2) && v_ptr(ob2)->tt == T_INSTANCE) ? ob2 : VAL_NOSELF;
             return true;
         }
         return false; // 描述符/普通值：交完整 super_getattr

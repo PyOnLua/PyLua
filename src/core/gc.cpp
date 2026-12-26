@@ -641,6 +641,16 @@ static void gc_rescan_coroutines_minor(VM &vm) {
             // 仍可能被脚本 GreenThread 引用（并为 _sched_state 读取），minor 必须同步标记。
             if (v_is_ptr(co->yield_value))
                 gc_mark_value(vm, &co->yield_value);
+            if (v_is_ptr(co->gen_func))
+                gc_mark_value(vm, &co->gen_func);
+            if (v_is_ptr(co->resume_arg))
+                gc_mark_value(vm, &co->resume_arg);
+            if (v_is_ptr(co->pending_exc))
+                gc_mark_value(vm, &co->pending_exc);
+            if (v_is_ptr(co->saved_last_exc))
+                gc_mark_value(vm, &co->saved_last_exc);
+            if (co->gen_args)
+                gc_mark_obj(vm, &co->gen_args);
             if (co->green_mode) {
                 if (v_is_ptr(co->green_result))
                     gc_mark_value(vm, &co->green_result);

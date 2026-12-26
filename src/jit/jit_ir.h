@@ -156,6 +156,7 @@ struct IRFunc {
     bool uses_type_epoch = false;
     bool uses_builtins_epoch = false;
     bool uses_young_ic = false;
+    bool uses_old_ic = false;
     bool peeled = false;
     bool is_bridge = false;
     uint32_t bridge_exit_snap = 0xFFFFFFFFu;
@@ -216,6 +217,7 @@ struct JitCompiledOut {
     bool uses_type_epoch = false;
     bool uses_builtins_epoch = false;
     bool uses_young_ic = false;
+    bool uses_old_ic = false;
     std::vector<GuardExitInfo> guard_exits;
 };
 

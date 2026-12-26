@@ -71,7 +71,7 @@ static inline IRCond fcmp_to_cond(Op op) {
 }
 
 static bool ic_live(VM &vm, const ICSlot &ic) {
-    if (!ic.valid)
+    if (ic.valid != vm.ic_epoch)
         return false;
     return (ic.addr & 0x8000u) ? (ic.addr == (uint16_t)(0x8000u | vm.ic_young_epoch))
                                 : (ic.addr == vm.ic_addr_epoch);
@@ -336,7 +336,7 @@ struct IRBuilder {
         return IR_NONE;
     }
 
-    IRRef as_val(IRRef r) {
+    IRRef as_val(IRRef r, uint32_t snap_pc = 0xFFFFFFFFu) {
         IRType t = fn->insns[r].type;
         if (t == IRT_VAL)
             return r;
@@ -344,8 +344,10 @@ struct IRBuilder {
             return fn->emit(IR_BOX_INT, IRT_VAL, r);
         if (t == IRT_DBL)
             return fn->emit(IR_BOX_DBL, IRT_VAL, r);
-        if (t == IRT_VTUPLE)
-            return fn->emit(IR_ALLOC_TUPLE, IRT_VAL, IR_NONE, IR_NONE, fn->insns[r].aux);
+        if (t == IRT_VTUPLE) {
+            uint32_t snap = (snap_pc != 0xFFFFFFFFu) ? make_snap(snap_pc) : 0xFFFFFFFFu;
+            return fn->emit(IR_ALLOC_TUPLE, IRT_VAL, IR_NONE, IR_NONE, fn->insns[r].aux, 0, snap);
+        }
         return IR_NONE;
     }
 
@@ -647,7 +649,7 @@ struct IRBuilder {
                 else if (cur_types[A] == IRT_DBL)
                     cur_regs[A] = as_dbl(src, bail_pc);
                 else
-                    cur_regs[A] = as_val(src);
+                    cur_regs[A] = as_val(src, bail_pc);
                 if (cur_regs[A] == IR_NONE)
                     return false;
                 break;
@@ -889,9 +891,9 @@ struct IRBuilder {
                 break;
             }
             case OP_SETTABLE: {
-                IRRef obj = as_val(cur_regs[A]);
+                IRRef obj = as_val(cur_regs[A], bail_pc);
                 IRRef idx = as_int(cur_regs[Bv], bail_pc);
-                IRRef val = as_val(cur_regs[C]);
+                IRRef val = as_val(cur_regs[C], bail_pc);
                 if (obj == IR_NONE || idx == IR_NONE || val == IR_NONE)
                     return false;
                 uint32_t snap = make_snap(bail_pc);
@@ -919,6 +921,7 @@ struct IRBuilder {
                 IRRef kstamp = fn->emit(IR_KINT, IRT_INT, IR_NONE, IR_NONE, 0, ic->ver1);
                 fn->emit(IR_GUARD_SHAPE, IRT_NONE, ptr, kstamp, ic->aux, (uint64_t)(uintptr_t)shp, snap);
                 fn->uses_type_epoch = true;
+                fn->uses_old_ic = true;
                 IRRef slots = fn->emit(IR_INST_SLOTS, IRT_PTR, ptr);
                 if (op == OP_GETFIELD) {
                     IRRef loaded = fn->emit(IR_SLOT_LOAD, IRT_VAL, slots, IR_NONE, ic->aux, 0, snap);
@@ -929,7 +932,7 @@ struct IRBuilder {
                     else
                         cur_regs[A] = loaded;
                 } else {
-                    IRRef val = as_val(cur_regs[A]);
+                    IRRef val = as_val(cur_regs[A], bail_pc);
                     if (val == IR_NONE)
                         return false;
                     fn->emit(IR_SLOT_STORE, IRT_NONE, slots, val, ic->aux, (uint64_t)ptr);
@@ -946,6 +949,8 @@ struct IRBuilder {
                     IRRef kref = fn->emit(IR_KVAL, IRT_VAL, IR_NONE, IR_NONE, 0, (uint64_t)ic.val);
                     if (jit_val_is_young_movable(ic.val))
                         fn->uses_young_ic = true;
+                    else if (v_is_ptr(ic.val))
+                        fn->uses_old_ic = true;
                     fn->uses_builtins_epoch = true;
                     cur_regs[A] = kref;
                     break;
@@ -1022,7 +1027,7 @@ struct IRBuilder {
                     else if (cur_types[A + k] == IRT_DBL)
                         cur_regs[A + k] = as_dbl(er, bail_pc);
                     else
-                        cur_regs[A + k] = as_val(er);
+                        cur_regs[A + k] = as_val(er, bail_pc);
                     if (cur_regs[A + k] == IR_NONE)
                         return false;
                 }
@@ -1042,13 +1047,16 @@ struct IRBuilder {
                 uint32_t snap = make_snap(bail_pc);
                 IRRef rptr = fn->emit(IR_GUARD_PTR_TT, IRT_PTR, recv, IR_NONE, T_INSTANCE, 0, snap);
                 IRRef kstamp = fn->emit(IR_KINT, IRT_INT, IR_NONE, IR_NONE, 0, ic.ver1);
-                fn->emit(IR_GUARD_SHAPE, IRT_NONE, rptr, kstamp, 0, (uint64_t)(uintptr_t)shp, snap);
+                fn->emit(IR_GUARD_SHAPE, IRT_NONE, rptr, kstamp, 0xFFFFFFFFu, (uint64_t)(uintptr_t)shp, snap);
                 fn->uses_type_epoch = true;
+                fn->uses_old_ic = true;
                 pself[A] = {true, Bv, shp, (Function *)v_ptr(ic.val)};
                 cur_regs[A + 1] = cur_regs[Bv];
                 cur_regs[A] = fn->emit(IR_KVAL, IRT_VAL, IR_NONE, IR_NONE, 0, (uint64_t)ic.val);
                 if (jit_val_is_young_movable(ic.val))
                     fn->uses_young_ic = true;
+                else if (v_is_ptr(ic.val))
+                    fn->uses_old_ic = true;
                 break;
             }
             case OP_CALL_GLOBAL:
@@ -1070,6 +1078,8 @@ struct IRBuilder {
                     fn->emit(IR_GUARD_VAL_EQ, IRT_NONE, cval, IR_NONE, 0, v_ptrv(ct.nat), snap);
                     if (jit_val_is_young_movable(v_ptrv(ct.nat)))
                         fn->uses_young_ic = true;
+                    else
+                        fn->uses_old_ic = true;
                     fn->uses_builtins_epoch = true;
                     IRRef res = IR_NONE;
                     if (ct.bi == BI_LEN) {
@@ -1122,8 +1132,9 @@ struct IRBuilder {
                     if (recv == IR_NONE)
                         return false;
                     IRRef rptr = fn->emit(IR_GUARD_PTR_TT, IRT_PTR, recv, IR_NONE, T_INSTANCE, 0, snap);
-                    fn->emit(IR_GUARD_SHAPE, IRT_NONE, rptr, IR_NONE, 0, (uint64_t)(uintptr_t)ct.self_shp, snap);
+                    fn->emit(IR_GUARD_SHAPE, IRT_NONE, rptr, IR_NONE, 0xFFFFFFFFu, (uint64_t)(uintptr_t)ct.self_shp, snap);
                     fn->uses_type_epoch = true;
+                    fn->uses_old_ic = true;
                 } else if (op == OP_CALL_GLOBAL) {
                     if (depth > 0)
                         return false;
@@ -1131,6 +1142,8 @@ struct IRBuilder {
                     fn->emit(IR_GUARD_VAL_EQ, IRT_NONE, gfn, IR_NONE, 0, v_ptrv(ct.py_fn), snap);
                     if (jit_val_is_young_movable(v_ptrv(ct.py_fn)))
                         fn->uses_young_ic = true;
+                    else
+                        fn->uses_old_ic = true;
                 } else {
                     IRRef cval = as_val(cur_regs[A]);
                     if (cval == IR_NONE)
@@ -1138,6 +1151,8 @@ struct IRBuilder {
                     fn->emit(IR_GUARD_VAL_EQ, IRT_NONE, cval, IR_NONE, 0, v_ptrv(ct.py_fn), snap);
                     if (jit_val_is_young_movable(v_ptrv(ct.py_fn)))
                         fn->uses_young_ic = true;
+                    else
+                        fn->uses_old_ic = true;
                 }
 
                 IRType child_types[256] = {};
@@ -1164,7 +1179,7 @@ struct IRBuilder {
                     else if (child_types[k] == IRT_DBL)
                         child_regs[k] = as_dbl(child_regs[k], bail_pc);
                     else
-                        child_regs[k] = as_val(child_regs[k]);
+                        child_regs[k] = as_val(child_regs[k], bail_pc);
                     if (child_regs[k] == IR_NONE)
                         return false;
                 }
@@ -1181,7 +1196,7 @@ struct IRBuilder {
                 else if (cur_types[A] == IRT_DBL)
                     cur_regs[A] = as_dbl(ret_ref, bail_pc);
                 else
-                    cur_regs[A] = as_val(ret_ref);
+                    cur_regs[A] = as_val(ret_ref, bail_pc);
                 pself[A].valid = false;
                 break;
             }

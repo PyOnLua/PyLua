@@ -1160,11 +1160,13 @@ struct X64Emitter {
                     a.alu_rr(0x39, RAX, R10);
                     bail_if(CC_NE, ins.snap_id);
                 }
-                a.mov_ri32(RAX, ins.aux);
-                a.load32(R10, RCX, (int32_t)offsetof(Instance, slot_cap));
-                a.alu_ri32(4, R10, 0x7FFFFFFF);
-                a.alu_rr(0x39, RAX, R10);
-                bail_if(CC_AE, ins.snap_id);
+                if (ins.aux != 0xFFFFFFFFu) {
+                    a.mov_ri32(RAX, ins.aux);
+                    a.load32(R10, RCX, (int32_t)offsetof(Instance, slot_cap));
+                    a.alu_ri32(4, R10, 0x7FFFFFFF);
+                    a.alu_rr(0x39, RAX, R10);
+                    bail_if(CC_AE, ins.snap_id);
+                }
                 break;
             case IR_GUARD_RANGE:
                 load_gpr(RCX, ins.op1);
@@ -1427,6 +1429,7 @@ struct X64Emitter {
             if (snap_id >= fn.snaps.size())
                 return;
             const IRSnapshot &snap = fn.snaps[snap_id];
+            // Pass 1: 先将所有非虚拟元组寄存器刷回 base[]，避免虚拟元组物化 OOM 留下半刷新栈帧
             for (const IRSnapEntry &e : snap.entries) {
                 IRType t = fn.insns[e.ref].type;
                 if (t == IRT_INT) {
@@ -1443,7 +1446,12 @@ struct X64Emitter {
                 } else if (t == IRT_VAL) {
                     load_gpr(RAX, e.ref);
                     a.store64(RSI, (int32_t)e.bc_reg * 8, RAX);
-                } else if (t == IRT_VTUPLE && fn.insns[e.ref].aux < fn.vtuples.size()) {
+                }
+            }
+            // Pass 2: 物化虚拟元组并写回 base[]
+            for (const IRSnapEntry &e : snap.entries) {
+                IRType t = fn.insns[e.ref].type;
+                if (t == IRT_VTUPLE && fn.insns[e.ref].aux < fn.vtuples.size()) {
                     const IRVTuple &vt = fn.vtuples[fn.insns[e.ref].aux];
                     for (size_t k = 0; k < vt.elems.size(); k++) {
                         IRRef er = vt.elems[k];
@@ -1552,6 +1560,7 @@ bool jit_ir_emit_x64(VM &vm, const IRFunc &fn, const RegAllocResult &ra, JitPubl
     out->uses_type_epoch = fn.uses_type_epoch;
     out->uses_builtins_epoch = fn.uses_builtins_epoch;
     out->uses_young_ic = fn.uses_young_ic;
+    out->uses_old_ic = fn.uses_old_ic;
     out->guard_exits = std::move(em.guard_exits);
     return true;
 }

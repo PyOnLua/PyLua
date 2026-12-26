@@ -376,8 +376,9 @@ bool FiberContext::create(Entry fn, void *arg, size_t stack_reserve, size_t stac
     if (stack_reserve < stack_commit)
         stack_reserve = stack_commit;
 #else
-    stack_reserve = align_up(stack_reserve, 4096);
-    stack_commit = align_up(stack_commit, 4096);
+    if (!align_up_checked(stack_reserve, 4096, &stack_reserve) ||
+        !align_up_checked(stack_commit, 4096, &stack_commit))
+        return false;
     if (stack_commit > stack_reserve)
         stack_commit = stack_reserve;
 #endif

@@ -2054,6 +2054,8 @@ static Frame *vm_push_cont(VM &vm, Function *fn, const uint32_t *arg_slots, uint
 // 返回：1 = 已切换帧（调用方直接 DISPATCH_NEXT），2 = green 抢占（返回 ExecOutcome{VAL_NONE,1}），0 = 回落通用路径。
 static inline int vm_foriter_try_fast(VM &vm, Instruction inst, Frame *&ci, Value *&base, Proto *&proto,
                                       Instruction *&pc) {
+    if (__builtin_expect(vm.mon_any != 0, 0))
+        return 0;
     Value itv = base[i_a(inst)];
     if (v_is_ptr(itv) && v_ptr(itv)->tt == T_INSTANCE) {
         Type *it = ((Instance *)v_ptr(itv))->type;
@@ -2067,14 +2069,26 @@ static inline int vm_foriter_try_fast(VM &vm, Instruction inst, Frame *&ci, Valu
                 np->nkwonly == 0 && co->active_frames < PYL_MAX_FRAME_DEPTH &&
                 (!vm.fiber_limits.max_frame_stack || co->active_frames < vm.fiber_limits.max_frame_stack)) {
                 if (__builtin_expect(gc_backedge_due(vm), 0)) {
+                    ci->saved_pc = pc;
                     gc_safepoint_blocked(vm);
                     if (pyl_green_preempt_take(vm, pc, ci))
                         return 2;
                     ci = vm.co->ci;
                     base = ci->base;
-                    nextf = type_dunder_get(vm, ((Instance *)v_ptr(base[i_a(inst)]))->type, &Type::d_next, TD_NEXT,
-                                            RID_NEXT);
+                    itv = base[i_a(inst)];
+                    if (!v_is_ptr(itv) || v_ptr(itv)->tt != T_INSTANCE)
+                        return 0;
+                    nextf = type_dunder_get(vm, ((Instance *)v_ptr(itv))->type, &Type::d_next, TD_NEXT, RID_NEXT);
+                    base = vm.co->ci->base;
+                    if (!v_is_ptr(nextf) || v_ptr(nextf)->tt != T_FUNCTION)
+                        return 0;
                     nf = (Function *)v_ptr(nextf);
+                    np = nf->p;
+                    co = vm.co;
+                    if ((np->flags & PF_GENERATOR) || np->numparams != 1 || np->is_vararg || np->has_kwargs ||
+                        np->nkwonly != 0 || co->active_frames >= PYL_MAX_FRAME_DEPTH ||
+                        (vm.fiber_limits.max_frame_stack && co->active_frames >= vm.fiber_limits.max_frame_stack))
+                        return 0;
                 }
                 ci->saved_pc = pc;
                 uint32_t ab = (uint32_t)(base - vm.co->vs.slots);
@@ -2093,6 +2107,7 @@ static inline int vm_foriter_try_fast(VM &vm, Instruction inst, Frame *&ci, Valu
         if (g->stackless && !g->asyncgen && g->status == CO_SUSPENDED && !g->green_mode && !g->err_flag &&
             g->gen_func == VAL_NONE && g->ci && g->ci != frame_stack_base(g->fs)) {
             if (__builtin_expect(gc_backedge_due(vm), 0)) {
+                ci->saved_pc = pc;
                 gc_safepoint_blocked(vm);
                 if (pyl_green_preempt_take(vm, pc, ci))
                     return 2;
@@ -2104,8 +2119,12 @@ static inline int vm_foriter_try_fast(VM &vm, Instruction inst, Frame *&ci, Valu
             if (g && g->status == CO_SUSPENDED && g->ci && g->ci != frame_stack_base(g->fs)) {
                 Coroutine *caller = vm.co;
                 caller->ci = ci;
+                ci->saved_pc = pc;
                 caller->pc = pc;
                 caller->status = CO_NORMAL;
+                caller->saved_last_exc = vm.last_exc;
+                gc_barrier(vm, (GCObject *)caller, caller->saved_last_exc);
+                vm.last_exc = g->saved_last_exc;
                 g->prev = caller;
                 g->status = CO_RUNNING;
                 g->may_young = 1;
@@ -2128,6 +2147,7 @@ static inline int vm_foriter_try_fast(VM &vm, Instruction inst, Frame *&ci, Valu
                 Proto *gp = gfn->p;
                 if (n == gp->numparams && !gp->is_vararg && !gp->has_kwargs && gp->nkwonly == 0) {
                     if (__builtin_expect(gc_backedge_due(vm), 0)) {
+                        ci->saved_pc = pc;
                         gc_safepoint_blocked(vm);
                         if (pyl_green_preempt_take(vm, pc, ci))
                             return 2;
@@ -2196,8 +2216,12 @@ static inline int vm_foriter_try_fast(VM &vm, Instruction inst, Frame *&ci, Valu
                     }
                     Coroutine *caller = vm.co;
                     caller->ci = ci;
+                    ci->saved_pc = pc;
                     caller->pc = pc;
                     caller->status = CO_NORMAL;
+                    caller->saved_last_exc = vm.last_exc;
+                    gc_barrier(vm, (GCObject *)caller, caller->saved_last_exc);
+                    vm.last_exc = g->saved_last_exc;
                     g->prev = caller;
                     g->status = CO_RUNNING;
                     g->may_young = 1;
@@ -2237,6 +2261,8 @@ static inline bool vm_getiter_inst_gen_fast(VM &vm, Value srcv, uint32_t dst_reg
         g->vs.slots[1] = r_src.get();
         g->vs.top = 2;
         g->may_young = 1;
+        gc_barrier(vm, (GCObject *)g, r_fn.get());
+        gc_barrier(vm, (GCObject *)g, r_src.get());
         vm.co->ci->base[dst_reg] = v_ptrv(g);
         return true;
     }
@@ -4045,11 +4071,9 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                         case 15: { // OP_SELF on T_SUPER：缓存 MRO 命中原始函数（常规 bind 形态）
                             if (v_is_ptr(obj) && v_ptr(obj)->tt == T_SUPER) {
                                 Super *sp = (Super *)v_ptr(obj);
-                                Type *obt = nullptr;
-                                if (v_is_ptr(sp->obj) && v_ptr(sp->obj)->tt == T_INSTANCE)
-                                    obt = ((Instance *)v_ptr(sp->obj))->type;
-                                else if (v_is_ptr(sp->obj) && v_ptr(sp->obj)->tt == T_TYPE)
-                                    obt = (Type *)v_ptr(sp->obj);
+                                Type *obt = (v_is_ptr(sp->obj) && v_ptr(sp->obj)->tt == T_INSTANCE)
+                                                ? ((Instance *)v_ptr(sp->obj))->type
+                                                : nullptr;
                                 if (!v_is_ptr(sp->bind) && obt && ic->key1 == ic_ptr_key((const GCObject *)sp->cls) &&
                                     ic->key2 == (uintptr_t)name && ic->ver1 == (uintptr_t)obt &&
                                     ic->ver2 == type_mro_stamp(vm, obt)) {
@@ -4090,11 +4114,9 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                             Super *sp = (Super *)oo;
                             Value fn = VAL_UNDEF, sv = VAL_NONE;
                             if (pyl_super_method_lookup(vm, sp, name, &fn, &sv)) {
-                                Type *obt = nullptr;
-                                if (v_is_ptr(sp->obj) && v_ptr(sp->obj)->tt == T_INSTANCE)
-                                    obt = ((Instance *)v_ptr(sp->obj))->type;
-                                else if (v_is_ptr(sp->obj) && v_ptr(sp->obj)->tt == T_TYPE)
-                                    obt = (Type *)v_ptr(sp->obj);
+                                Type *obt = (v_is_ptr(sp->obj) && v_ptr(sp->obj)->tt == T_INSTANCE)
+                                                ? ((Instance *)v_ptr(sp->obj))->type
+                                                : nullptr;
                                 if (obt) {
                                     ic->key1 = ic_ptr_key((const GCObject *)sp->cls);
                                     ic->key2 = (uintptr_t)name;
@@ -4462,6 +4484,10 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                             }
                             Coroutine *caller = co->prev;
                             co->prev = nullptr;
+                            co->saved_last_exc = vm.last_exc;
+                            gc_barrier(vm, (GCObject *)co, co->saved_last_exc);
+                            vm.last_exc = caller->saved_last_exc;
+                            caller->saved_last_exc = VAL_NONE;
                             caller->status = CO_RUNNING;
                             vm.co = caller;
                             caller->vs.slots[co->inline_ret_slot] = yv;
@@ -5001,7 +5027,11 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                                         if (vm.co->vs.top > vm.co->ci->frame_top)
                                             stack_shrink_top(vm.co, vm.co->ci->frame_top);
                                         gc_safepoint_blocked(vm);
-                                        DISPATCH_NEXT();
+                                        if (__builtin_expect(vm.co->green_mode && vm.co->green_due, 0)) {
+                                            if (pyl_green_preempt_take(vm, pc, ci))
+                                                return ExecOutcome{VAL_NONE, 1};
+                                        }
+                                        VM_BREAK();
                                     }
                                 } else if (v_is_ptr(init) && v_ptr(init)->tt == T_FUNCTION) {
                                     Function *fn2 = (Function *)v_ptr(init);
@@ -5268,6 +5298,8 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                     if (done->ret_active) {
                         if (done->ret_slot != 0xFFFFFFFFu)
                             co->vs.slots[done->ret_slot] = out;
+                        if (done->func >= co->vs.slots + co->vs.top)
+                            *done->func = VAL_NONE;
                     } else {
                         *done->func = out; // 写回 func 槽（归还节点前）
                     }
@@ -5298,6 +5330,8 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                         Coroutine *caller = co->prev;
                         co->prev = nullptr;
                         co_finalize_dead(vm, co);
+                        vm.last_exc = caller->saved_last_exc;
+                        caller->saved_last_exc = VAL_NONE;
                         caller->status = CO_RUNNING;
                         vm.co = caller;
                         ci = caller->ci;
