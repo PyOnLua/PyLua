@@ -1683,9 +1683,10 @@ bool dict_clone_plain(VM &vm, Value dst, Value src) {
         // 目标 entries 只按实际条目数分配/拷贝（源表可能 2x 预留且尾部空槽）；索引表按原 icap
         // 保留（槽位由 hash & (icap-1) 决定，不能直接缩小）。后续插入照常 rehash 扩容。
         const uint32_t tecap = sp->esize, sicap = sp->icap;
-        const size_t eb = dict_entries_bytes(tecap, false);
-        const size_t ib = dict_index_bytes(sicap);
         const bool inline_ok = tecap <= DICT_INLINE_ECAP && sicap <= DICT_INLINE_ICAP;
+        const size_t eb = dict_entries_bytes(tecap, false);
+        // 内联 index 无 SwissTable 控制区（dict_ctrl 对内联返回 nullptr），只拷贝 icap 个 uint32
+        const size_t ib = inline_ok ? ((size_t)sicap * sizeof(uint32_t)) : dict_index_bytes(sicap);
         Entry *ne = nullptr;
         uint32_t *ni = nullptr;
         if (inline_ok) {
