@@ -655,12 +655,7 @@ void *OldSpace::alloc_block(size_t size) noexcept {
     return base + static_cast<size_t>(idx) * pg->obj_size;
 }
 
-bool OldSpace::free_block(void *p, size_t size) noexcept {
-    if (!p)
-        return false;
-    OldPage *pg = map_find_for_addr(p);
-    if (!pg || !pg->is_raw)
-        return false; // 不是原始块（alloc_fn 块）：交给调用方按 alloc_fn 语义释放
+bool OldSpace::free_block_in_page(OldPage *pg, void *p, size_t size) noexcept {
     unsigned char *base = pg->base;
     const size_t off = static_cast<size_t>(static_cast<uint8_t *>(p) - base);
     const uint32_t idx = static_cast<uint32_t>(off / pg->obj_size);
@@ -704,13 +699,22 @@ bool OldSpace::owns_block(const void *p) const noexcept {
     return pg && pg->is_raw;
 }
 
+bool OldSpace::free_block(void *p, size_t size) noexcept {
+    if (!p)
+        return false;
+    OldPage *pg = map_find_for_addr(p);
+    if (!pg || !pg->is_raw)
+        return false; // 不是原始块（alloc_fn 块）：交给调用方按 alloc_fn 语义释放
+    return free_block_in_page(pg, p, size);
+}
+
 bool OldSpace::free_block_any(void *p) noexcept {
     if (!p)
         return false;
     OldPage *pg = map_find_for_addr(p);
     if (!pg || !pg->is_raw)
         return false;
-    return free_block(p, pg->obj_size); // obj_size 即类的槽位字节数，class_for_size(obj_size) 回到同类
+    return free_block_in_page(pg, p, pg->obj_size); // obj_size 即类的槽位字节数，class_for_size(obj_size) 回到同类
 }
 
 uint32_t OldSpace::raw_page_count() const noexcept {

@@ -301,6 +301,30 @@ enum TypeTag : uint8_t {
     T_COUNT
 };
 static_assert(sizeof(TypeTag) == 1, "TypeTag 必须是单字节（与 GCObject::tt 一致）");
+
+// 统一类型哈希特性表（单一权威来源，避免 key_needs_memo / dict_key_plain / hash_plain 漂移）
+enum TypeHashFlags : uint8_t {
+    THF_NONE = 0,
+    THF_NEEDS_MEMO = 1u << 0, // dict/set rehash 需保留备注哈希（防重入或跨表示漂移）
+    THF_NON_PLAIN = 1u << 1,  // 禁止进入 NoGCGuard 下的 dict_*_plain 快路径
+};
+struct TypeHashTable {
+    uint8_t f[T_COUNT]{};
+};
+inline constexpr TypeHashTable kTypeHashTable = []() constexpr {
+    TypeHashTable t{};
+    constexpr uint8_t kBoth = THF_NEEDS_MEMO | THF_NON_PLAIN;
+    t.f[T_INSTANCE] = kBoth;
+    t.f[T_TUPLE] = kBoth;
+    t.f[T_SET] = kBoth;
+    t.f[T_DECIMAL] = kBoth;
+    t.f[T_SLICE] = kBoth;
+    t.f[T_DATETIME] = kBoth;
+    t.f[T_TIMEDELTA] = kBoth;
+    t.f[T_PLUGIN] = kBoth;
+    return t;
+}();
+static_assert(sizeof(kTypeHashTable.f) == T_COUNT, "kTypeHashTable 必须覆盖全部 TypeTag");
 // 指针类型 tag（v11，定义与读写辅助函数在 src/mm/object.h）：tt == T_FORWARD 的 8 字节不是对象头，
 // 而是转发条目——tt 之后的 56 位是 Next 指针（年轻代搬迁后的旧副本指向新副本）。
 // 它不属于 [0, T_COUNT)，不进类型表；读对象头之前必须先排除它（GC 入口已全部按此顺序排好）。

@@ -625,12 +625,23 @@ GCObject *ImmixSpace::allocate(TypeTag tt, size_t size) {
                     overflow_->search_line = ostart + orun;
                     continue;
                 }
-                {
+                if (overflow_->search_line > kFirstUsableLine) {
+                    overflow_->search_line = static_cast<uint32_t>(kFirstUsableLine);
+                    if (find_hole(overflow_, need_lines, &ostart, &orun)) {
+                        overflow_->cursor = ostart * static_cast<uint32_t>(kLineBytes);
+                        overflow_->limit = (ostart + orun) * static_cast<uint32_t>(kLineBytes);
+                        overflow_->search_line = ostart + orun;
+                        continue;
+                    }
+                }
+                overflow_->list_next = nullptr;
+                if (block_has_free_line(overflow_)) {
+                    push_recyclable(overflow_);
+                } else {
                     const uint32_t old = overflow_->flags;
                     overflow_->flags = kBlockFull;
                     update_block_class(overflow_, old);
                 }
-                overflow_->list_next = nullptr;
                 overflow_ = nullptr;
             }
         }

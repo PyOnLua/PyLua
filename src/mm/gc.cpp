@@ -1052,41 +1052,50 @@ void Heap::trace_remembered(bool in_major_sweep) {
             } else {
                 std::vector<uint64_t> &bits = dit->second;
                 const size_t need = (chunks + 63u) / 64u;
+                bool resize_ok = true;
                 if (bits.size() < need) {
                     try {
                         bits.resize(need, ~uint64_t{0});
                     } catch (...) {
-                        gc_metadata_abort("OOM resizing dirty_chunks_ in trace_remembered");
+                        resize_ok = false;
+                        if (last_dirty_holder_ == holder) {
+                            last_dirty_holder_ = nullptr;
+                            last_dirty_bits_ = nullptr;
+                        }
+                        dirty_chunks_.erase(dit);
+                        holder->flags &= static_cast<uint8_t>(~OBJ_FLAG_DIRTY_TRACKED);
                     }
                 }
-                bool any_young = false;
-                for (size_t wi = 0; wi < bits.size(); ++wi) {
-                    uint64_t w = bits[wi];
-                    while (w) {
-                        const uint32_t b = mm_ctz64(w);
-                        w &= w - 1u;
-                        const uint64_t bit = uint64_t{1} << b;
-                        bits[wi] &= ~bit;
-                        const uint32_t chunk = (uint32_t)(wi * 64 + b);
-                        if (chunk >= chunks)
-                            continue;
-                        TraceRemCtx cctx{this, false};
-                        SlotVisitor cvisitor{&cctx, visit_rem_val, visit_rem_obj, visit_rem_vals};
-                        td.dirty_visit_chunk(*this, holder, cvisitor, chunk);
-                        dirty_chunk_scans_++;
-                        if (cctx.has_young) {
-                            bits[wi] |= bit;
-                            any_young = true;
+                if (resize_ok) {
+                    bool any_young = false;
+                    for (size_t wi = 0; wi < bits.size(); ++wi) {
+                        uint64_t w = bits[wi];
+                        while (w) {
+                            const uint32_t b = mm_ctz64(w);
+                            w &= w - 1u;
+                            const uint64_t bit = uint64_t{1} << b;
+                            bits[wi] &= ~bit;
+                            const uint32_t chunk = (uint32_t)(wi * 64 + b);
+                            if (chunk >= chunks)
+                                continue;
+                            TraceRemCtx cctx{this, false};
+                            SlotVisitor cvisitor{&cctx, visit_rem_val, visit_rem_obj, visit_rem_vals};
+                            td.dirty_visit_chunk(*this, holder, cvisitor, chunk);
+                            dirty_chunk_scans_++;
+                            if (cctx.has_young) {
+                                bits[wi] |= bit;
+                                any_young = true;
+                            }
                         }
                     }
+                    if (any_young) {
+                        push_or_abort(keep, holder);
+                    } else {
+                        holder->marked &= static_cast<uint16_t>(~OBJ_REMEMBERED);
+                        // 保留已清零的脏块位图（不 erase）：下次仅新写槽块置脏，避免又退化为全表扫描。
+                    }
+                    continue;
                 }
-                if (any_young) {
-                    push_or_abort(keep, holder);
-                } else {
-                    holder->marked &= static_cast<uint16_t>(~OBJ_REMEMBERED);
-                    // 保留已清零的脏块位图（不 erase）：下次仅新写槽块置脏，避免又退化为全表扫描。
-                }
-                continue;
             }
         }
         td.traverse(*this, holder, visitor);

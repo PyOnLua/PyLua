@@ -255,6 +255,7 @@ class OldSpace {
     static void push_page(OldPage **head, OldPage *pg) noexcept;
     static void remove_page(OldPage **head, OldPage *pg) noexcept;
     void erase_page_map(OldPage *pg) noexcept;
+    bool free_block_in_page(OldPage *pg, void *p, size_t size) noexcept;
 
     Allocator *alloc_ = nullptr;
     std::vector<OldArena> arenas_;

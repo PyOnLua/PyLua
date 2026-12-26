@@ -275,7 +275,7 @@ struct Arm64Emitter {
     // [0..63]    vtuple 刮擦区（8 个 Value）
     // [64..79]   saved ctx (X19..X21) 备份/常量: [64]=JitCtx*, [72]=VM*
     // [80..]     spill slots
-    int32_t spill_disp(const RegLoc &loc) const { return 80 + loc.spill_off; }
+    int32_t spill_disp(const RegLoc &loc) const { return 80 + loc.spill_off * 8; }
 
     void load_gpr(int dst, IRRef r) {
         const RegLoc &loc = ra.locs[r];
@@ -678,8 +678,10 @@ struct Arm64Emitter {
                     bail_if(AC_LT, ins.snap_id);
                     a.bind_label(l_ok);
                 }
-                a.cmp_rr(X9, X10);
-                bail_if(AC_CS, ins.snap_id);
+                if (!((ins.flags & IRF_NONNEG_PROVEN) && (ins.flags & IRF_UPPER_PROVEN))) {
+                    a.cmp_rr(X9, X10);
+                    bail_if(AC_CS, ins.snap_id);
+                }
                 store_gpr(i, X9);
                 break;
             }
@@ -742,6 +744,9 @@ struct Arm64Emitter {
                 load_gpr(X11, ins.op2);
                 a.str64(X11, X9, (int32_t)ins.aux * 8);
                 load_gpr(X12, (IRRef)ins.imm64);
+                a.ldr32(X10, X12, (int32_t)offsetof(Instance, attrs_version));
+                a.add_ri12(X10, X10, 1);
+                a.str32(X10, X12, (int32_t)offsetof(Instance, attrs_version));
                 a.mov_i64(X10, ins.aux);
                 int l_skip = a.new_label();
                 emit_wb_call(X12, X10, X11, l_skip);
