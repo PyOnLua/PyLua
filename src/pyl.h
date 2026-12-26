@@ -677,6 +677,19 @@ struct Type {
     DescrCacheEntry descr_cache[TYPE_DESCR_CACHE_SLOTS];
     Shape *shape_root; // 空布局根 shape（惰性建；属性名→槽位布局的转移起点）
     uint16_t shape_mat_count; // 实例物化计数：达到阈值才升级 TF_MODEL_LIKE
+    // 高频魔术方法直达缓存（免 attr_cache 哈希碰撞；随 vm.type_dict_epoch 整体失效，gc_trav_type 追踪）
+    uint32_t dunder_epoch;
+    uint16_t dunder_mask;
+    Value d_init;
+    Value d_next;
+    Value d_iter;
+    Value d_len;
+    Value d_add;
+    Value d_eq;
+    Value d_lt;
+    Value d_str;
+    Value d_repr;
+    Value d_contains;
 };
 // 构造点手清（gc_alloc 目前不保证清零；item 3 落地后仍是幂等保险）
 inline void type_attr_cache_init(Type *t) {
@@ -690,6 +703,18 @@ inline void type_attr_cache_init(Type *t) {
     t->shape_mat_count = 0;
     t->del_epoch = 0;
     t->descr_epoch = 0;
+    t->dunder_epoch = 0;
+    t->dunder_mask = 0;
+    t->d_init = VAL_UNDEF;
+    t->d_next = VAL_UNDEF;
+    t->d_iter = VAL_UNDEF;
+    t->d_len = VAL_UNDEF;
+    t->d_add = VAL_UNDEF;
+    t->d_eq = VAL_UNDEF;
+    t->d_lt = VAL_UNDEF;
+    t->d_str = VAL_UNDEF;
+    t->d_repr = VAL_UNDEF;
+    t->d_contains = VAL_UNDEF;
     for (int i = 0; i < TYPE_DESCR_CACHE_SLOTS; i++) {
         t->descr_cache[i].name = nullptr;
         t->descr_cache[i].descr = VAL_UNDEF;
@@ -1234,6 +1259,9 @@ struct Frame {
 // T_TYPE 构造免嵌套 pylV_execute：原地压入的 __init__ 帧标记。mon_id 位域划分：
 // [0,29] 帧 id、bit30 init 帧、bit31 started。调试 id 分配处必须保留 bit30。
 constexpr uint32_t CI_INIT_RET_BIT = 0x40000000u;
+constexpr uint8_t CI_FLAG_FORITER_NEXT = 0x04u;
+inline bool ci_foriter_next(const Frame *c) { return (c->flags & CI_FLAG_FORITER_NEXT) != 0; }
+inline void ci_set_foriter_next(Frame *c) { c->flags |= CI_FLAG_FORITER_NEXT; }
 inline bool ci_started(const Frame *c) { return (c->mon_id & 0x80000000u) != 0; }
 inline void ci_set_started(Frame *c, bool s) {
     if (s)
@@ -1752,6 +1780,9 @@ enum Rid : uint8_t {
     RID_MODULE,
     RID_INDEX,
     RID_CS_MISS,
+    RID_CONTEXT,
+    RID_CAUSE,
+    RID_SUPPRESS_CONTEXT,
     RID_COUNT
 };
 

@@ -496,6 +496,31 @@ static void gc_trav_type(mm::Heap &heap, GCObject *o, mm::SlotVisitor &v) {
             de.epoch = 0;
         }
     }
+    if (t->dunder_epoch != 0 && t->dunder_epoch == vm.type_dict_epoch) {
+        gc_mark_value(v, &t->d_init);
+        gc_mark_value(v, &t->d_next);
+        gc_mark_value(v, &t->d_iter);
+        gc_mark_value(v, &t->d_len);
+        gc_mark_value(v, &t->d_add);
+        gc_mark_value(v, &t->d_eq);
+        gc_mark_value(v, &t->d_lt);
+        gc_mark_value(v, &t->d_str);
+        gc_mark_value(v, &t->d_repr);
+        gc_mark_value(v, &t->d_contains);
+    } else if (t->dunder_epoch != 0) {
+        t->dunder_epoch = 0;
+        t->dunder_mask = 0;
+        t->d_init = VAL_UNDEF;
+        t->d_next = VAL_UNDEF;
+        t->d_iter = VAL_UNDEF;
+        t->d_len = VAL_UNDEF;
+        t->d_add = VAL_UNDEF;
+        t->d_eq = VAL_UNDEF;
+        t->d_lt = VAL_UNDEF;
+        t->d_str = VAL_UNDEF;
+        t->d_repr = VAL_UNDEF;
+        t->d_contains = VAL_UNDEF;
+    }
 }
 static void gc_trav_instance(mm::Heap &heap, GCObject *o, mm::SlotVisitor &v) {
     Instance *in = (Instance *)o;

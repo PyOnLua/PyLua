@@ -513,6 +513,64 @@ static inline void vm_call_native_fast_store(VM &vm, Native *n, uint32_t fi, uin
     vm.co->vs.slots[fi] = r;
 }
 
+enum TypeDunderBit : uint16_t {
+    TD_INIT = 1u << 0,
+    TD_NEXT = 1u << 1,
+    TD_ITER = 1u << 2,
+    TD_LEN  = 1u << 3,
+    TD_ADD  = 1u << 4,
+    TD_EQ   = 1u << 5,
+    TD_LT   = 1u << 6,
+    TD_STR  = 1u << 7,
+    TD_REPR = 1u << 8,
+    TD_CONTAINS = 1u << 9,
+};
+
+static PYL_MM_NOINLINE Value type_dunder_fill(VM &vm, Type *t, Value Type::*field, uint16_t bit, Rid rid) {
+    Root<Value> pt(vm, v_ptrv(t));
+    Value v = type_find_attr(vm, t, pyl_rstr(vm, rid));
+    Type *tnow = (Type *)v_ptr(pt.get());
+    uint32_t ep = vm.type_dict_epoch;
+    if (ep != 0) {
+        if (tnow->dunder_epoch != ep) {
+            tnow->dunder_epoch = ep;
+            tnow->dunder_mask = 0;
+            tnow->d_init = VAL_UNDEF;
+            tnow->d_next = VAL_UNDEF;
+            tnow->d_iter = VAL_UNDEF;
+            tnow->d_len = VAL_UNDEF;
+            tnow->d_add = VAL_UNDEF;
+            tnow->d_eq = VAL_UNDEF;
+            tnow->d_lt = VAL_UNDEF;
+            tnow->d_str = VAL_UNDEF;
+            tnow->d_repr = VAL_UNDEF;
+            tnow->d_contains = VAL_UNDEF;
+        }
+        tnow->*field = v;
+        tnow->dunder_mask |= bit;
+        if (v != VAL_UNDEF)
+            gc_barrier(vm, (GCObject *)tnow, v);
+    }
+    return v;
+}
+
+static inline Value type_dunder_get(VM &vm, Type *t, Value Type::*field, uint16_t bit, Rid rid) {
+    uint32_t ep = vm.type_dict_epoch;
+    if (__builtin_expect(ep != 0 && t->dunder_epoch == ep && (t->dunder_mask & bit) != 0, 1))
+        return t->*field;
+    return type_dunder_fill(vm, t, field, bit, rid);
+}
+
+static inline bool type_is_exc_base(VM &vm, Type *t) {
+    Type *base_t = vm.exc_types[EXC_BASE];
+    if (!base_t || !t)
+        return false;
+    for (uint32_t i = 0; i < t->nmro; i++)
+        if (t->mro[i] == base_t)
+            return true;
+    return false;
+}
+
 // GETGLOBAL 慢路径（IC 未命中）：供 OP_CALL_GLOBAL 复用，行为与 GETGLOBAL 慢路径逐行对齐。
 static PYL_MM_NOINLINE Value vm_get_global_slow(VM &vm, Frame *&ci, Value *&base, Proto *&proto, uint32_t pcidx,
                                                 uint32_t bx) {
@@ -3768,6 +3826,21 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                                 }
                                 VM_RAISE_IN_VM_EXC(v);
                             }
+                            if (v_is_ptr(v) && v_ptr(v)->tt == T_TYPE && type_is_exc_base(vm, (Type *)v_ptr(v))) {
+                                Value exc_inst = pyl_call(vm, v, nullptr, 0);
+                                if (v_is_ptr(exc_inst) && v_ptr(exc_inst)->tt == T_INSTANCE &&
+                                    exc_is(vm, exc_inst, EXC_BASE)) {
+                                    if (__builtin_expect(vm.mon_any == 0, 1)) {
+                                        uint32_t fault = (uint32_t)(pc - 1 - proto->code);
+                                        if (vm_try_land_same_frame(vm, entry_co, roots_n0, addr_root_n0, mon_cb0,
+                                                                   exc_inst, fault, ci, base, proto, pc)) {
+                                            ext = 0;
+                                            VM_BREAK();
+                                        }
+                                    }
+                                    VM_RAISE_IN_VM_EXC(exc_inst);
+                                }
+                            }
                         }
                         vm_op_raise(vm, inst);
                     } else if (sub == MISC_RERAISE) {
@@ -4318,6 +4391,92 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                                     VM_BREAK();
                                 }
                             }
+                        } else if (co_->tt == T_TYPE && !vm.mon_any) {
+                            Type *t = (Type *)co_;
+                            if (t->prim_kind == 0xFF && !(t->vm_flags & TF_HAS_NEW) &&
+                                (t->meta == nullptr || t->meta == vm.prim_types[PK_TYPE]) &&
+                                vm.meta_call_skip != callee && !type_is_meta(vm, t)) {
+                                Value init = type_dunder_get(vm, t, &Type::d_init, TD_INIT, RID_INIT);
+                                t = (Type *)v_ptr(vm.co->vs.slots[fi]);
+                                if (init == VAL_UNDEF) {
+                                    if (nargs == 0) {
+                                        Instance *in = (Instance *)gc_alloc_tmp(vm, T_INSTANCE, sizeof(Instance));
+                                        in->type = t;
+                                        gc_note_instance_finalizable(vm, (GCObject *)in);
+                                        gc_barrier(vm, (GCObject *)in, v_ptrv(t));
+                                        in->attrs_version = 0;
+                                        in->attrs = nullptr;
+                                        vm.co->vs.slots[fi] = v_ptrv(in);
+                                        if (vm.co->vs.top > vm.co->ci->frame_top)
+                                            stack_shrink_top(vm.co, vm.co->ci->frame_top);
+                                        gc_safepoint_blocked(vm);
+                                        DISPATCH_NEXT();
+                                    }
+                                } else if (v_is_ptr(init) && v_ptr(init)->tt == T_FUNCTION) {
+                                    Function *fn2 = (Function *)v_ptr(init);
+                                    Proto *p2 = fn2->p;
+                                    Coroutine *co2 = vm.co;
+                                    uint32_t total = nargs + 1;
+                                    if (!(p2->flags & PF_GENERATOR) && total == p2->numparams && !p2->is_vararg &&
+                                        !p2->has_kwargs && p2->nkwonly == 0 &&
+                                        co2->active_frames < PYL_MAX_FRAME_DEPTH &&
+                                        (!vm.fiber_limits.max_frame_stack ||
+                                         co2->active_frames < vm.fiber_limits.max_frame_stack) &&
+                                        fi + 1 + p2->maxstack <= co2->vs.size &&
+                                        fi + nargs + 3 <= co2->vs.size) {
+                                        {
+                                            Root<Value> pinit(vm, init);
+                                            Instance *in = (Instance *)gc_alloc_tmp(vm, T_INSTANCE, sizeof(Instance));
+                                            in->type = t;
+                                            gc_note_instance_finalizable(vm, (GCObject *)in);
+                                            gc_barrier(vm, (GCObject *)in, v_ptrv(t));
+                                            in->attrs_version = 0;
+                                            in->attrs = nullptr;
+                                            Value instv = v_ptrv(in);
+                                            co2 = vm.co;
+                                            for (uint32_t i = nargs; i >= 1; i--)
+                                                co2->vs.slots[fi + 1 + i] = co2->vs.slots[fi + i];
+                                            co2->vs.slots[fi + 1] = instv;
+                                            co2->vs.slots[fi] = pinit.get();
+                                            fn2 = (Function *)v_ptr(co2->vs.slots[fi]);
+                                            p2 = fn2->p;
+                                            Frame *nci = frame_stack_push_fast(vm, co2->fs);
+                                            nci->func = co2->vs.slots + fi;
+                                            nci->base = co2->vs.slots + fi + 1;
+                                            nci->func_slot = fi;
+                                            nci->base_slot = fi + 1;
+                                            nci->proto = p2;
+                                            nci->saved_pc = p2->code;
+                                            nci->next = nullptr;
+                                            nci->prev = co2->ci;
+                                            co2->ci->next = nci;
+                                            co2->ci = nci;
+                                            co2->active_frames++;
+                                            nci->frame_top = fi + 1 + p2->maxstack;
+                                            nci->entry_top = co2->vs.top;
+                                            {
+                                                uint64_t dbg0 = 0;
+                                                memcpy(&nci->last_line, &dbg0, sizeof dbg0);
+                                            }
+                                            nci->init_self = instv;
+                                            ci_set_init_ret(nci);
+                                            nci->ret_active = 0;
+                                            for (uint32_t i = fi + 1 + total; i < nci->frame_top; i++)
+                                                co2->vs.slots[i] = VAL_UNDEF;
+                                            if (nci->frame_top > co2->vs.top) {
+                                                co2->vs.top = nci->frame_top;
+                                                if (nci->frame_top > co2->vs.dead_wm)
+                                                    co2->vs.dead_wm = nci->frame_top;
+                                            }
+                                            ci = nci;
+                                            base = nci->base;
+                                            proto = p2;
+                                            pc = p2->code;
+                                        }
+                                        DISPATCH_NEXT();
+                                    }
+                                }
+                            }
                         }
                     }
                     int pre_rc;
@@ -4527,6 +4686,7 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                     } else {
                         *done->func = out; // 写回 func 槽（归还节点前）
                     }
+                    bool was_foriter_next = ci_foriter_next(done);
                     ci_free(vm, done);
                     if (__builtin_expect(bad_init_ret, 0))
                         vm_throw_init_ret_error(vm, init_self_v, result);
@@ -4555,7 +4715,7 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                         gc_safepoint_blocked(vm);
                         SYNC(); // gc_check 可经 drain 回调/缩容搬栈
                     }
-                    pc = ci->saved_pc;
+                    pc = was_foriter_next ? (ci->saved_pc + 1) : ci->saved_pc;
                     if (__builtin_expect(vm.co->green_mode && vm.co->green_due, 0)) {
                         if (pyl_green_preempt_take(vm, pc, ci))
                             return ExecOutcome{VAL_NONE, 1};
@@ -5738,6 +5898,45 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                     SAVE_PC();
                     if (vm.prof)
                         prof_sample(vm);
+                    if (__builtin_expect(vm.mon_any == 0 && !vm.prof, 1)) {
+                        Value itv = base[i_a(inst)];
+                        if (v_is_ptr(itv) && v_ptr(itv)->tt == T_INSTANCE) {
+                            Type *it = ((Instance *)v_ptr(itv))->type;
+                            Value nextf = type_dunder_get(vm, it, &Type::d_next, TD_NEXT, RID_NEXT);
+                            base = vm.co->ci->base;
+                            if (v_is_ptr(nextf) && v_ptr(nextf)->tt == T_FUNCTION) {
+                                Function *nf = (Function *)v_ptr(nextf);
+                                Proto *np = nf->p;
+                                Coroutine *co = vm.co;
+                                if (!(np->flags & PF_GENERATOR) && np->numparams == 1 && !np->is_vararg &&
+                                    !np->has_kwargs && np->nkwonly == 0 &&
+                                    co->active_frames < PYL_MAX_FRAME_DEPTH &&
+                                    (!vm.fiber_limits.max_frame_stack ||
+                                     co->active_frames < vm.fiber_limits.max_frame_stack)) {
+                                    if (__builtin_expect(gc_backedge_due(vm), 0)) {
+                                        gc_safepoint_blocked(vm);
+                                        if (pyl_green_preempt_take(vm, pc, ci))
+                                            return ExecOutcome{VAL_NONE, 1};
+                                        ci = vm.co->ci;
+                                        base = ci->base;
+                                        nextf = type_dunder_get(vm, ((Instance *)v_ptr(base[i_a(inst)]))->type,
+                                                                &Type::d_next, TD_NEXT, RID_NEXT);
+                                        nf = (Function *)v_ptr(nextf);
+                                    }
+                                    ci->saved_pc = pc;
+                                    uint32_t ab = (uint32_t)(base - vm.co->vs.slots);
+                                    uint32_t ai[1] = {ab + (uint32_t)i_a(inst)};
+                                    Frame *nci = vm_push_cont(vm, nf, ai, 1, ab + (uint32_t)i_b(inst));
+                                    ci_set_foriter_next(nci);
+                                    ci = nci;
+                                    base = nci->base;
+                                    proto = nci->proto;
+                                    pc = proto->code;
+                                    DISPATCH_NEXT();
+                                }
+                            }
+                        }
+                    }
                     if (vm_foriter_step_generic(vm, proto, inst, pc, base, true) != 0)
                         return ExecOutcome{VAL_NONE, 1};
                     VM_BREAK();
@@ -5769,6 +5968,45 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                     SAVE_PC();
                     if (vm.prof)
                         prof_sample(vm);
+                    if (__builtin_expect(vm.mon_any == 0 && !vm.prof, 1)) {
+                        Value itv = base[i_a(inst)];
+                        if (v_is_ptr(itv) && v_ptr(itv)->tt == T_INSTANCE) {
+                            Type *it = ((Instance *)v_ptr(itv))->type;
+                            Value nextf = type_dunder_get(vm, it, &Type::d_next, TD_NEXT, RID_NEXT);
+                            base = vm.co->ci->base;
+                            if (v_is_ptr(nextf) && v_ptr(nextf)->tt == T_FUNCTION) {
+                                Function *nf = (Function *)v_ptr(nextf);
+                                Proto *np = nf->p;
+                                Coroutine *co = vm.co;
+                                if (!(np->flags & PF_GENERATOR) && np->numparams == 1 && !np->is_vararg &&
+                                    !np->has_kwargs && np->nkwonly == 0 &&
+                                    co->active_frames < PYL_MAX_FRAME_DEPTH &&
+                                    (!vm.fiber_limits.max_frame_stack ||
+                                     co->active_frames < vm.fiber_limits.max_frame_stack)) {
+                                    if (__builtin_expect(gc_backedge_due(vm), 0)) {
+                                        gc_safepoint_blocked(vm);
+                                        if (pyl_green_preempt_take(vm, pc, ci))
+                                            return ExecOutcome{VAL_NONE, 1};
+                                        ci = vm.co->ci;
+                                        base = ci->base;
+                                        nextf = type_dunder_get(vm, ((Instance *)v_ptr(base[i_a(inst)]))->type,
+                                                                &Type::d_next, TD_NEXT, RID_NEXT);
+                                        nf = (Function *)v_ptr(nextf);
+                                    }
+                                    ci->saved_pc = pc;
+                                    uint32_t ab = (uint32_t)(base - vm.co->vs.slots);
+                                    uint32_t ai[1] = {ab + (uint32_t)i_a(inst)};
+                                    Frame *nci = vm_push_cont(vm, nf, ai, 1, ab + (uint32_t)i_b(inst));
+                                    ci_set_foriter_next(nci);
+                                    ci = nci;
+                                    base = nci->base;
+                                    proto = nci->proto;
+                                    pc = proto->code;
+                                    DISPATCH_NEXT();
+                                }
+                            }
+                        }
+                    }
                     if (vm_forloop_step_generic(vm, proto, inst, pc, base, true) != 0)
                         return ExecOutcome{VAL_NONE, 1};
                     VM_BREAK();

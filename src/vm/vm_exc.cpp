@@ -31,9 +31,15 @@ bool pyl_diag_extract_line(const char *buf, uint32_t len, uint32_t line, char *o
 // 同口径，恒新鲜）；native 溢出场景（pyl_error）顶帧 saved_pc 即发起调用的指令，在区间内则正确归属。嵌套 try 取 depth
 // 最大者（内层异常槽水位恒更高）。旧 .plc hend=0 → 区间空恒不命中（安全退化，无隐式链）。
 Value find_active_exc(VM &vm) {
-    for (Frame *ci = vm.co->ci; ci && ci != frame_stack_base(vm.co->fs); ci = ci->prev) {
+    Coroutine *co = vm.co;
+    Frame *base_ci = frame_stack_base(co->fs);
+    if (co->ci == base_ci)
+        return VAL_NONE;
+    if (co->active_frames <= 1 && (!co->ci->proto || !co->ci->proto->tryb || co->ci->proto->ntry == 0))
+        return VAL_NONE;
+    for (Frame *ci = co->ci; ci && ci != base_ci; ci = ci->prev) {
         Proto *p = ci->proto;
-        if (!p || !p->tryb || ci->saved_pc <= p->code)
+        if (!p || !p->tryb || !p->ntry || ci->saved_pc <= p->code)
             continue;
         uint32_t pc = (uint32_t)(ci->saved_pc - p->code) - 1;
         Value hit = VAL_NONE;
@@ -55,16 +61,20 @@ Value find_active_exc(VM &vm) {
     return VAL_NONE;
 }
 // 异常属性挂接（仅异常路径执行，窗口无安全点——同 pyl_make_exc 形态）
-void exc_link(VM &vm, Value exc, const char *key, Value val) {
+static void exc_link_str(VM &vm, Value exc, Str *key, Value val) {
     Instance *in = (Instance *)v_ptr(exc);
-    // shape 快速模式：先物化（args 等槽值并入字典），再挂属性；不可只建空 attrs
     pyl_inst_materialize(vm, exc);
-    // 键是驻留串：generic attrs 也只走 str 键直接探测，避免用户 __hash__/__eq__ 重入。
-    dict_set_str_internal(vm, ::pyl::root_arg(vm, in->attrs), pyl_str_c(vm, key), val);
+    dict_set_str_internal(vm, ::pyl::root_arg(vm, in->attrs), key, val);
+}
+void exc_link(VM &vm, Value exc, const char *key, Value val) {
+    exc_link_str(vm, exc, pyl_str_c(vm, key), val);
+}
+static bool exc_linked_str(VM &vm, Value exc, Str *key) {
+    Value d;
+    return pyl_inst_attr_get_internal(vm, exc, key, &d);
 }
 static bool exc_linked(VM &vm, Value exc, const char *key) {
-    Value d;
-    return pyl_inst_attr_get_internal(vm, exc, pyl_str_c(vm, key), &d);
+    return exc_linked_str(vm, exc, pyl_str_c(vm, key));
 }
 // PEP 479：StopIteration 逃出生成器/协程帧 → RuntimeError（原异常挂 __cause__/__context__）。
 // 旧版内联 resume 直接原样上抛，而 list() 走 pyl_resume 时又被 pyl_iternext 当耗尽吞掉——两条消费路径行为不一致。
@@ -84,11 +94,11 @@ void pyl_prepare_throw(VM &vm, Value exc) {
     // vm.err 是根，每步之后从根槽重载（审计-11 M5）。
     Value excv = vm.err;
     if (!(v_is_ptr(vm.mem_err) && excv == vm.mem_err) && v_is_ptr(excv) && v_ptr(excv)->tt == T_INSTANCE &&
-        !exc_linked(vm, excv, "__context__")) {
+        !exc_linked_str(vm, excv, pyl_rstr(vm, RID_CONTEXT))) {
         Value ctx = find_active_exc(vm);
         excv = vm.err;
         if (ctx != VAL_NONE && ctx != excv)
-            exc_link(vm, excv, "__context__", ctx);
+            exc_link_str(vm, excv, pyl_rstr(vm, RID_CONTEXT), ctx);
     }
 }
 [[noreturn]] void pyl_throw(VM &vm, Value exc) {
@@ -112,11 +122,11 @@ void pyl_set_pending_error(VM &vm, Value exc) {
     vm.err_pending = 1;
     Value excv = vm.err;
     if (!(v_is_ptr(vm.mem_err) && excv == vm.mem_err) && v_is_ptr(excv) && v_ptr(excv)->tt == T_INSTANCE &&
-        !exc_linked(vm, excv, "__context__")) {
+        !exc_linked_str(vm, excv, pyl_rstr(vm, RID_CONTEXT))) {
         Value ctx = find_active_exc(vm);
         excv = vm.err;
         if (ctx != VAL_NONE && ctx != excv)
-            exc_link(vm, excv, "__context__", ctx);
+            exc_link_str(vm, excv, pyl_rstr(vm, RID_CONTEXT), ctx);
     }
 }
 
@@ -386,22 +396,26 @@ bool tb_attach_frames(VM &vm, const TbFrame *frames, uint32_t n) {
         return false;
     if (v_is_ptr(vm.mem_err) && exc == vm.mem_err)
         return false;
-    RootScope scope(vm);
-    auto es = scope.slot(exc);
-    Instance *in = nullptr;
-    try {
-        Value ev = scope.get(es);
-        in = (Instance *)v_ptr(ev);
-        if (!in)
-            return false;
-        // 不物化 shape 异常：tb 帧存 InstanceExt，前缀查询兼容 shape 槽/字典两态；
-        // 真正读取 __traceback__ 时才由 pyl_materialize_lazy_traceback 物化。
-        inst_ensure_ext(vm, in);
-        ev = scope.get(es);
-        in = (Instance *)v_ptr(ev);
-    } catch (const PylThrown &) {
-        vm.err = scope.get(es);
+    Instance *in = (Instance *)v_ptr(exc);
+    if (!in)
         return false;
+    if (!inst_has_ext(in)) {
+        RootScope scope(vm);
+        auto es = scope.slot(exc);
+        try {
+            Value ev = scope.get(es);
+            in = (Instance *)v_ptr(ev);
+            if (!in)
+                return false;
+            // 不物化 shape 异常：tb 帧存 InstanceExt，前缀查询兼容 shape 槽/字典两态；
+            // 真正读取 __traceback__ 时才由 pyl_materialize_lazy_traceback 物化。
+            inst_ensure_ext(vm, in);
+            ev = scope.get(es);
+            in = (Instance *)v_ptr(ev);
+        } catch (const PylThrown &) {
+            vm.err = scope.get(es);
+            return false;
+        }
     }
     InstanceExt *ex = inst_has_ext(in) ? in->ext : nullptr;
     if (!ex)
@@ -427,7 +441,8 @@ bool tb_attach_frames(VM &vm, const TbFrame *frames, uint32_t n) {
         memcpy(arr, old_frames, (size_t)old_n * sizeof(TbFrame));
     memcpy(arr + old_n, frames, (size_t)add_n * sizeof(TbFrame));
     // 重抛：已物化的 __traceback__ 文本保存在 prefix，物化时前置拼接。
-    if (!old_n && ex->tb_prefix == VAL_NONE) {
+    // 仅有 args 单槽的全新异常（shape->depth <= 1 且无 attrs）不可能有 __traceback__，跳过查询。
+    if (!old_n && ex->tb_prefix == VAL_NONE && (in->attrs || (in->shape && in->shape->nslots > 1))) {
         Value tv = VAL_NONE;
         bool got = false;
         if (in->attrs) {
@@ -546,6 +561,32 @@ bool unwind_find(VM &vm, Frame *entry_ci, Frame **ci_io, Value **base_io, Proto 
             if (p->lines) {
                 tb_pending_push(vm, p, fault, false);
             }
+        }
+        if (ci_foriter_next(ci) && exc_is(vm, vm.err, EXC_STOPITER)) {
+            mon_unwind_frame(vm, ci);
+            if (__builtin_expect(vm.co->open_upvals != nullptr, 0))
+                close_upvals_from(vm, ci->base);
+            vm.co->ci = ci->prev;
+            if (vm.co->active_frames)
+                vm.co->active_frames--;
+            vm.co->ci->next = nullptr;
+            stack_shrink_top(vm.co, (vm.co->ci == frame_stack_base(vm.co->fs))
+                                        ? (uint32_t)(ci->func - vm.co->vs.slots)
+                                        : ci->entry_top);
+            if (vm.co->ci != frame_stack_base(vm.co->fs)) {
+                for (Value *s = ci->base; s < vm.co->vs.slots + ci->entry_top; s++)
+                    *s = VAL_NONE;
+            }
+            ci_free(vm, ci);
+            tb_pending_clear(vm);
+            vm.tb.len = 0;
+            vm_clear_err_pending(vm);
+            Frame *caller = vm.co->ci;
+            *ci_io = caller;
+            *base_io = caller->base;
+            *proto_io = caller->proto;
+            *pc_io = caller->saved_pc;
+            return true;
         }
         mon_unwind_frame(vm, ci); // 调试：PY_UNWIND + 帧缓存失效（须在归还 Frame 之前）
         if (__builtin_expect(vm.co->open_upvals != nullptr, 0))
