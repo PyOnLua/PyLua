@@ -145,6 +145,7 @@ static const char *opnames[OP_COUNT] = {
     "FORITER_LIST",
     "FORITER_TUPLE",
     "FORITER_BYTES",
+    "FORITER_STR",
     "FORITER_BYTEARRAY",
     "SLICE_GET",
     "CALL_KW",
@@ -688,6 +689,47 @@ static inline bool vm_try_native_fast(VM &vm, Native *n, uint32_t fi, uint32_t a
             return true;
         }
         slots[fi] = v_ptrv(pyl_str_new_ascii(vm, s->data + b, e - b));
+        gc_safepoint_blocked(vm);
+        return true;
+    }
+    case NAT_FAST_STR_ENCODE: {
+        if (eff_nargs != 1 && eff_nargs != 2)
+            return false;
+        if (eff_nargs == 2) {
+            Value ev = slots[fi + arg_off + 1];
+            if (!v_is_ptr(ev) || v_ptr(ev)->tt != T_STR || !pyl_enc_is_utf8((Str *)v_ptr(ev)))
+                return false;
+        }
+        Value sv = slots[fi + arg_off];
+        if (!v_is_ptr(sv) || v_ptr(sv)->tt != T_STR)
+            return false;
+        Str *s = (Str *)v_ptr(sv);
+        slots[fi] = v_ptrv(pyl_new_bytes(vm, s->data, s->len));
+        gc_safepoint_blocked(vm);
+        return true;
+    }
+    case NAT_FAST_BYTES_DECODE: {
+        if (eff_nargs != 1 && eff_nargs != 2)
+            return false;
+        if (eff_nargs == 2) {
+            Value ev = slots[fi + arg_off + 1];
+            if (!v_is_ptr(ev) || v_ptr(ev)->tt != T_STR || !pyl_enc_is_utf8((Str *)v_ptr(ev)))
+                return false;
+        }
+        Value bv = slots[fi + arg_off];
+        if (!v_is_ptr(bv) || v_ptr(bv)->tt != T_BYTES)
+            return false;
+        Bytes *b = (Bytes *)v_ptr(bv);
+        if (!::pyl::simd::is_ascii(b->data, b->len))
+            return false;
+        if (b->len > 64) {
+            Str *s = pyl_str_alloc(vm, b->len, false);
+            b = (Bytes *)v_ptr(slots[fi + arg_off]);
+            memcpy(s->data, b->data, b->len);
+            slots[fi] = v_ptrv(pyl_str_finalize(vm, s, b->len, true));
+        } else {
+            slots[fi] = v_ptrv(pyl_str_new_ascii(vm, b->data, b->len));
+        }
         gc_safepoint_blocked(vm);
         return true;
     }
@@ -1664,6 +1706,7 @@ static int vm_foriter_step_generic(VM &vm, Proto *proto, Instruction inst, Instr
                         ev = v_ptrv(cs);
                         have = true;
                     }
+                    qop = OP_FORITER_STR;
                 }
                 if (have) {
                     it->pos += 1;
@@ -2040,7 +2083,7 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
 #endif
 
 #ifdef PYL_COMPUTED_GOTO
-    static_assert(OP_COUNT == 110, "sync disp[] and 128-slot padding");
+    static_assert(OP_COUNT == 111, "sync disp[] and 128-slot padding");
 #define BAD8                                                                                                           \
     &&bad_opcode, &&bad_opcode, &&bad_opcode, &&bad_opcode, &&bad_opcode, &&bad_opcode, &&bad_opcode, &&bad_opcode
     static void *disp[128] = {
@@ -2125,6 +2168,7 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
         &&L_FORITER_LIST,
         &&L_FORITER_TUPLE,
         &&L_FORITER_BYTES,
+        &&L_FORITER_STR,
         &&L_FORITER_BYTEARRAY,
         &&L_SLICE_GET,
         &&L_CALL_KW,
@@ -2154,7 +2198,7 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
         &&L_CALL_GLOBAL,
         &&L_CALL_PY_EXACT,
         &&L_CALL_NATIVE_FAST,
-        BAD8, BAD8, &&bad_opcode, &&bad_opcode,
+        BAD8, BAD8, &&bad_opcode,
     };
 #undef BAD8
 #ifndef PYL_VM_TRACE
@@ -6550,6 +6594,55 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                         return ExecOutcome{VAL_NONE, 1};
                     VM_BREAK();
                 }
+                VM_CASE(FORITER_STR) {
+                    if (vm.prof)
+                        prof_sample(vm);
+                    uint32_t _b = i_b(inst);
+                    Value itv = base[i_a(inst)];
+                    if (v_is_ptr(itv) && v_ptr(itv)->tt == T_ITER) {
+                        Iter *it = (Iter *)v_ptr(itv);
+                        if (v_is_ptr(it->src) && v_ptr(it->src)->tt == T_STR &&
+                            (v_ptr(it->src)->marked & mm::OBJ_ASCII)) {
+                            Str *s = (Str *)v_ptr(it->src);
+                            int64_t pos = it->pos;
+                            if (pos < (int64_t)s->len) {
+                                uint8_t ch = (uint8_t)s->data[pos];
+                                Str *cs = vm.small_char_strs[ch];
+                                if (__builtin_expect(cs != nullptr, 1)) {
+                                    it->pos = pos + 1;
+                                    base[_b] = v_ptrv(cs);
+                                    bool reentered = false;
+                                    if (__builtin_expect(vm.mon_active != 0, 0)) {
+                                        mon_branch_event(vm, proto, (uint32_t)(pc - 1 - proto->code),
+                                                         (uint32_t)(pc + 1 - proto->code), false);
+                                        reentered = true;
+                                    }
+                                    pc += 1;
+                                    if (__builtin_expect(gc_backedge_due(vm), 0)) {
+                                        ci->saved_pc = pc - 1;
+                                        gc_safepoint_blocked(vm);
+                                        if (pyl_green_preempt_take(vm, pc, ci))
+                                            return ExecOutcome{VAL_NONE, 1};
+                                        reentered = true;
+                                    }
+                                    if (reentered) {
+                                        VM_BREAK();
+                                    }
+                                    DISPATCH_NEXT();
+                                }
+                            } else {
+                                if (__builtin_expect(vm.mon_active != 0, 0))
+                                    mon_stop_iteration(vm, proto, (uint32_t)(pc - 1 - proto->code), VAL_NONE);
+                                VM_BREAK();
+                            }
+                        }
+                    }
+                    SAVE_PC();
+                    quicken_deopt(vm, proto, (uint32_t)(pc - 1 - proto->code), inst, OP_FORITER);
+                    if (vm_foriter_step_generic(vm, proto, inst, pc, base, false) != 0)
+                        return ExecOutcome{VAL_NONE, 1};
+                    VM_BREAK();
+                }
                 VM_CASE(FORITER_BYTEARRAY) {
                     if (vm.prof)
                         prof_sample(vm);
@@ -6603,6 +6696,47 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                     chk_def(vm, stv);
                     chk_def(vm, spv);
                     chk_def(vm, sav);
+                    if (sav == VAL_NONE && v_is_ptr(ov) &&
+                        (stv == VAL_NONE || v_is_int(stv)) && (spv == VAL_NONE || v_is_int(spv))) {
+                        uint8_t ott = v_ptr(ov)->tt;
+                        if (ott == T_BYTES || (ott == T_STR && (v_ptr(ov)->marked & mm::OBJ_ASCII))) {
+                            int64_t len = (ott == T_BYTES) ? (int64_t)((Bytes *)v_ptr(ov))->len
+                                                         : (int64_t)((Str *)v_ptr(ov))->len;
+                            int64_t lo = (stv == VAL_NONE) ? 0 : v_int(stv);
+                            int64_t hi = (spv == VAL_NONE) ? len : v_int(spv);
+                            if (lo < 0) { lo += len; if (lo < 0) lo = 0; }
+                            else if (lo > len) lo = len;
+                            if (hi < 0) { hi += len; if (hi < 0) hi = 0; }
+                            else if (hi > len) hi = len;
+                            uint32_t cnt = (hi > lo) ? (uint32_t)(hi - lo) : 0u;
+                            if (ott == T_BYTES) {
+                                Bytes *b = (Bytes *)gc_alloc_nozero(vm, T_BYTES, sizeof(Bytes) + cnt);
+                                b->len = cnt;
+                                b->hash = 0;
+                                if (cnt) {
+                                    Bytes *srcb = (Bytes *)v_ptr(base[i_b(inst)]);
+                                    memcpy(b->data, srcb->data + lo, cnt);
+                                }
+                                R(_a) = v_ptrv(b);
+                                DISPATCH_NEXT();
+                            } else {
+                                if (cnt == (uint32_t)len) {
+                                    R(_a) = base[i_b(inst)];
+                                    DISPATCH_NEXT();
+                                }
+                                if (cnt > 64) {
+                                    Str *ns = pyl_str_alloc(vm, cnt, false);
+                                    Str *srcs = (Str *)v_ptr(base[i_b(inst)]);
+                                    memcpy(ns->data, srcs->data + lo, cnt);
+                                    R(_a) = v_ptrv(pyl_str_finalize(vm, ns, cnt, true));
+                                } else {
+                                    Str *srcs = (Str *)v_ptr(base[i_b(inst)]);
+                                    R(_a) = v_ptrv(pyl_str_new_ascii(vm, srcs->data + lo, cnt));
+                                }
+                                DISPATCH_NEXT();
+                            }
+                        }
+                    }
                     Value fastv;
                     if (pyl_slice_get_fast(vm, ov, stv, spv, sav, &fastv)) {
                         R(i_a(inst)) = fastv; // 精确 str/bytes/bytearray 切片：免 Slice 对象与通用分派

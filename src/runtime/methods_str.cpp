@@ -1795,7 +1795,7 @@ void methods_reg_str(VM& vm) {
   reg_method(vm, PK_STR, "byte_len", m_str_byte_len);  // 扩展：UTF-8 字节数（= s->len）
   reg_method(vm, PK_STR, "_enable_side_table", m_str_enable_side_table);  // 扩展：幂等启用码点位置侧表
 
-  reg_method(vm, PK_STR, "encode", m_str_encode);
+  reg_method(vm, PK_STR, "encode", m_str_encode)->fast_id = NAT_FAST_STR_ENCODE;
   reg_method(vm, PK_STR, "isidentifier", m_str_isidentifier);
 }
 

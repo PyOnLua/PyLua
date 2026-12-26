@@ -303,6 +303,12 @@ struct X64 {
         u8(0x24);
         u32((uint32_t)disp);
     }
+    void and_ri32(int reg, int32_t imm) {
+        rex(0, 0, 0, reg >> 3);
+        u8(0x81);
+        modrm(3, 4, reg);
+        u32((uint32_t)imm);
+    }
     void mov_m64_rsp_imm32(int32_t disp, int32_t imm) {
         rex(1, 0, 0, 0);
         u8(0xC7);
@@ -1083,6 +1089,7 @@ struct JitCompiler {
         case OP_FORITER_LIST:
         case OP_FORITER_TUPLE:
         case OP_FORITER_BYTES:
+        case OP_FORITER_STR:
             if (pc + 2 > B + 1)
                 return false;
             break;
@@ -1925,6 +1932,48 @@ struct JitCompiler {
             a.bind_label(l_exhaust);
             break;
         }
+        case OP_FORITER_STR: {
+            a.load64(RAX, RSI, (int32_t)(A * 8));
+            a.mov_rr(R10, RAX);
+            a.shr_ri8(R10, 48);
+            a.cmp_ri32(R10, 0x7FFC);
+            emit_return_if(CC_NE, pc);
+            a.alu_rr(0x21, RAX, RBP);
+            a.load8z(R10, RAX, (int32_t)offsetof(GCObject, tt));
+            a.cmp_ri32(R10, T_ITER);
+            emit_return_if(CC_NE, pc);
+            a.load64(RCX, RAX, (int32_t)offsetof(Iter, src));
+            a.mov_rr(R10, RCX);
+            a.shr_ri8(R10, 48);
+            a.cmp_ri32(R10, 0x7FFC);
+            emit_return_if(CC_NE, pc);
+            a.alu_rr(0x21, RCX, RBP);
+            a.load8z(R10, RCX, (int32_t)offsetof(GCObject, tt));
+            a.cmp_ri32(R10, T_STR);
+            emit_return_if(CC_NE, pc);
+            a.load8z(R10, RCX, (int32_t)offsetof(GCObject, marked));
+            a.and_ri32(R10, (int32_t)mm::OBJ_ASCII);
+            emit_return_if(CC_E, pc);
+            a.load64(RDX, RAX, (int32_t)offsetof(Iter, pos));
+            a.load32(R8, RCX, (int32_t)offsetof(Str, len));
+            int l_exhaust = a.new_label();
+            a.alu_rr(0x39, RDX, R8);
+            a.jcc_label(CC_AE, l_exhaust);
+            a.lea_ri(R8, RCX, (int32_t)offsetof(Str, data));
+            a.load8z_idx(R9, R8, RDX);
+            a.lea_ri(R10, RBX, (int32_t)offsetof(VM, small_char_strs));
+            a.load64_idx(R9, R10, R9);
+            a.alu_rr(0x85, R9, R9); // test R9, R9
+            emit_return_if(CC_E, pc);
+            a.mov_ri64(R10, 0x7FFC000000000000ull);
+            a.alu_rr(0x09, R9, R10);
+            a.inc_r(RDX);
+            a.store64(RAX, (int32_t)offsetof(Iter, pos), RDX);
+            a.store64(RSI, (int32_t)(Bv * 8), R9);
+            emit_jmp_pc(pc + 2);
+            a.bind_label(l_exhaust);
+            break;
+        }
         case OP_GETTABLE: {
             a.load64(RAX, RSI, (int32_t)(Bv * 8));
             a.mov_rr(R10, RAX);
@@ -2460,7 +2509,7 @@ struct JitCompiler {
         Op hop = (Op)i_op(hi);
         bool head_for = hop == OP_FORLOOP_II;
         bool head_seq = (hop == OP_FORLOOP_LIST || hop == OP_FORLOOP_TUPLE || hop == OP_FORITER_LIST ||
-                         hop == OP_FORITER_TUPLE || hop == OP_FORITER_BYTES);
+                         hop == OP_FORITER_TUPLE || hop == OP_FORITER_BYTES || hop == OP_FORITER_STR);
         bool head_fcmp = c_fcmp(hop);
         bool head_general = !head_for && !head_seq && !head_fcmp;
         uint32_t exit_target = 0;
@@ -2905,7 +2954,7 @@ struct JitCompiler {
                 mark_w(wA);
                 mark_w(wB);
             } else if (op == OP_FORLOOP_LIST || op == OP_FORLOOP_TUPLE || op == OP_FORITER_LIST ||
-                       op == OP_FORITER_TUPLE || op == OP_FORITER_BYTES) {
+                       op == OP_FORITER_TUPLE || op == OP_FORITER_BYTES || op == OP_FORITER_STR) {
                 mark_w(wB);
             } else if (op != OP_JMP && op != OP_JMPF && op != OP_JMPT && !c_fcmp(op) && op != OP_LOADNIL) {
                 mark_w(wA);
@@ -3079,6 +3128,61 @@ struct JitCompiler {
                 if (!header) {
                     emit_jmp_pc(pc + 2);
                     a.bind_label(l_exit);
+                }
+                return;
+            }
+            if (op == OP_FORITER_STR) {
+                int l_bail = add_bail_stub(pc, vb[0]);
+                int l_exit = add_bail_stub(exit_target, vb[0]);
+                int mB = cmreg(Bv);
+                if (mB >= 0) {
+                    a.jmp_label(l_bail);
+                } else {
+                    a.load64(RAX, RSI, A * 8);
+                    a.mov_rr(R10, RAX);
+                    a.shr_ri8(R10, 48);
+                    a.cmp_ri32(R10, 0x7FFC);
+                    a.jcc_label(CC_NE, l_bail);
+                    a.mov_ri64(R10, 0x0000FFFFFFFFFFFFull);
+                    a.alu_rr(0x21, RAX, R10);
+                    a.load8z(R10, RAX, (int32_t)offsetof(GCObject, tt));
+                    a.cmp_ri32(R10, T_ITER);
+                    a.jcc_label(CC_NE, l_bail);
+                    a.load64(RCX, RAX, (int32_t)offsetof(Iter, src));
+                    a.mov_rr(R10, RCX);
+                    a.shr_ri8(R10, 48);
+                    a.cmp_ri32(R10, 0x7FFC);
+                    a.jcc_label(CC_NE, l_bail);
+                    a.mov_ri64(R10, 0x0000FFFFFFFFFFFFull);
+                    a.alu_rr(0x21, RCX, R10);
+                    a.load8z(R10, RCX, (int32_t)offsetof(GCObject, tt));
+                    a.cmp_ri32(R10, T_STR);
+                    a.jcc_label(CC_NE, l_bail);
+                    a.load8z(R10, RCX, (int32_t)offsetof(GCObject, marked));
+                    a.and_ri32(R10, (int32_t)mm::OBJ_ASCII);
+                    a.jcc_label(CC_E, l_bail);
+                    a.load64(RDX, RAX, (int32_t)offsetof(Iter, pos));
+                    a.load32(R9, RCX, (int32_t)offsetof(Str, len));
+                    a.alu_rr(0x39, RDX, R9);
+                    a.jcc_label(CC_AE, l_exit);
+                    a.lea_ri(R9, RCX, (int32_t)offsetof(Str, data));
+                    a.load8z_idx(R9, R9, RDX);
+                    a.load64_rsp(R10, 32);
+                    a.lea_ri(R10, R10, (int32_t)offsetof(VM, small_char_strs));
+                    a.load64_idx(R9, R10, R9);
+                    a.alu_rr(0x85, R9, R9); // test R9, R9
+                    a.jcc_label(CC_E, l_bail);
+                    a.mov_ri64(R10, 0x7FFC000000000000ull);
+                    a.alu_rr(0x09, R9, R10);
+                    a.inc_r(RDX);
+                    a.store64(RAX, (int32_t)offsetof(Iter, pos), RDX);
+                    a.store64(RSI, Bv * 8, R9);
+                }
+                if (pc == H) {
+                    int l_cont = a.new_label();
+                    a.jmp_label(l_cont);
+                    a.bind_label(l_cont);
+                    pc += 1;
                 }
                 return;
             }

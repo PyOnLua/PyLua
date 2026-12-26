@@ -159,6 +159,7 @@ enum Op : uint8_t {
     OP_FORITER_LIST,
     OP_FORITER_TUPLE,
     OP_FORITER_BYTES,
+    OP_FORITER_STR,
     OP_FORITER_BYTEARRAY,
     OP_SLICE_GET, // 编译器发射：obj[a:b:c] 一步切片（A=结果及 A+1..A+3 起止步、B=obj）
     // 编译器发射：纯关键字调用（无 * / **）。A=callee 基址；B=callee 后总槽数（C+2*nkw）；C=前缀槽数
@@ -611,6 +612,8 @@ enum NativeFastId : uint8_t {
     NAT_FAST_ID,
     NAT_FAST_STR_STARTSWITH,
     NAT_FAST_STR_STRIP,
+    NAT_FAST_STR_ENCODE,
+    NAT_FAST_BYTES_DECODE,
 };
 struct Native {
     GCObject h;

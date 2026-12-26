@@ -927,8 +927,15 @@ static Value m_bl_decode(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw)
         Value self = MSELF;
         const uint8_t *p = v_bl_data(self);
         uint32_t n = v_bl_len(self);
-        if (str_bytes_are_ascii((const char *)p, n))
+        if (str_bytes_are_ascii((const char *)p, n)) {
+            if (n > 64) {
+                Str *s = pyl_str_alloc(vm, n, false);
+                const uint8_t *p2 = v_bl_data(self);
+                memcpy(s->data, p2, n);
+                return v_ptrv(pyl_str_finalize(vm, s, n, true));
+            }
             return v_ptrv(pyl_str_new_ascii(vm, (const char *)p, n));
+        }
         if (::pyl::simd::validate_utf8((const char *)p, n)) {
             Str *s = pyl_str_alloc(vm, n, true);
             if (n)
@@ -1857,7 +1864,7 @@ void methods_reg_bytes_io(VM &vm) {
     reg_method(vm, PK_MEMVIEW, "__eq__", m_mv_dunder_eq);
     reg_method(vm, PK_MEMVIEW, "__ne__", m_mv_dunder_ne);
 
-    reg_method(vm, PK_BYTES, "decode", m_bl_decode);
+    reg_method(vm, PK_BYTES, "decode", m_bl_decode)->fast_id = NAT_FAST_BYTES_DECODE;
     reg_method(vm, PK_BYTES, "hex", m_bl_hex);
     reg_method(vm, PK_BYTES, "isascii", m_bl_isascii);
     reg_method(vm, PK_BYTES, "translate", m_bl_translate);
