@@ -10050,6 +10050,69 @@ static void test_audit_2026_12_26_fixes() {
   mark("[audit26] done\n");
 }
 
+static void test_audit_2026_12_27_phase1() {
+  mark("[audit27-p1] enter\n");
+  VM* vm = vm_create();
+  const char* src =
+      "import datetime, gc, re, sys\n"
+      "# 1. datetime / timedelta dict & set rehash (>12 keys)\n"
+      "dts = [datetime.datetime(2026, 1, 1, 0, 0, i) for i in range(16)]\n"
+      "d_dt = {dt: i for i, dt in enumerate(dts)}\n"
+      "s_dt = set(dts)\n"
+      "for i, dt in enumerate(dts):\n"
+      "    assert d_dt[dt] == i\n"
+      "    assert dt in s_dt\n"
+      "tds = [datetime.timedelta(seconds=i) for i in range(16)]\n"
+      "d_td = {td: i for i, td in enumerate(tds)}\n"
+      "s_td = set(tds)\n"
+      "for i, td in enumerate(tds):\n"
+      "    assert d_td[td] == i\n"
+      "    assert td in s_td\n"
+      "# 2. inline_foriter exception unwind & sys.exc_info() isolation\n"
+      "class GenBox:\n"
+      "    def __iter__(self):\n"
+      "        yield 1\n"
+      "        try:\n"
+      "            raise ValueError('inner')\n"
+      "        except ValueError:\n"
+      "            pass\n"
+      "        yield 2\n"
+      "        raise RuntimeError('boom')\n"
+      "got = []\n"
+      "try:\n"
+      "    try:\n"
+      "        raise KeyError('outer')\n"
+      "    except KeyError:\n"
+      "        for x in GenBox():\n"
+      "            got.append(x)\n"
+      "except RuntimeError as e:\n"
+      "    assert str(e) == 'boom'\n"
+      "assert got == [1, 2]\n"
+      "# 3. super(Sub, Sub).method unbound call\n"
+      "class BaseS:\n"
+      "    def f(self, v):\n"
+      "        return v + 10\n"
+      "class SubS(BaseS):\n"
+      "    pass\n"
+      "assert super(SubS, SubS).f(SubS(), 5) == 15\n"
+      "# 4. str.zfill / re.search / bytes.replace\n"
+      "assert ('ab' * 1).zfill(5) == '000ab'\n"
+      "assert re.compile('b').search('abc', 0, 3).group(0) == 'b'\n"
+      "assert b'abc'.replace(b'a', b'x', 1) == b'xbc'\n"
+      "# 5. expandtabs OverflowError\n"
+      "ok_ov = False\n"
+      "try:\n"
+      "    '\\t'.expandtabs(10**15)\n"
+      "except OverflowError:\n"
+      "    ok_ov = True\n"
+      "assert ok_ov\n"
+      "# 6. sum() intermediate int48 overflow\n"
+      "assert sum([(1 << 47) - 1, 1, -1]) == (1 << 47) - 1\n";
+  CHECK(pyl_run_source(*vm, src, (uint32_t)strlen(src), "<audit27-phase1>") == 0);
+  vm_destroy(vm);
+  mark("[audit27-p1] done\n");
+}
+
 int main(int argc, char** argv) {
   setvbuf(stdout, nullptr, _IONBF, 0);
   setvbuf(stderr, nullptr, _IONBF, 0);  // 2026-11-25：重定向到文件时 fprintf(stderr) 有缓冲，崩溃前的用例名会丢
@@ -10247,6 +10310,7 @@ int main(int argc, char** argv) {
     {"jit_phase3b_alloc_fastpath", test_jit_phase3b_alloc_fastpath},
     {"jit_phase3c_arm64_backend", test_jit_phase3c_arm64_backend},
     {"audit_2026_12_26_fixes", test_audit_2026_12_26_fixes},
+    {"audit_2026_12_27_phase1", test_audit_2026_12_27_phase1},
   };
   int ran_tests = 0;
   for (const Entry& e : T) {

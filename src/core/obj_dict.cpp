@@ -14,7 +14,8 @@ static inline bool key_needs_memo(Value k) {
         return false;
     uint8_t t = v_ptr(k)->tt;
     return t == T_INSTANCE || t == T_TUPLE || t == T_SET || t == T_DECIMAL ||
-           t == T_SLICE; // slice 三槽位可为任意值（3.12+ 不收窄）——分量 __hash__ 可能跑用户代码
+           t == T_SLICE || t == T_DATETIME || t == T_TIMEDELTA ||
+           t == T_PLUGIN; // slice/datetime/timedelta/plugin __hash__ 可分配或跑用户代码
 }
 static inline uint64_t *dict_memo(Dict *d) { // nullptr=无备注区
     return d->generic ? (uint64_t *)(d->entries + d->ecap) : nullptr;
@@ -696,7 +697,8 @@ static inline bool dict_key_plain(Value k) {
     if (!v_is_ptr(k))
         return true;
     uint8_t t = v_ptr(k)->tt;
-    return !(t == T_INSTANCE || t == T_TUPLE || t == T_SET || t == T_DECIMAL || t == T_SLICE || t == T_PLUGIN);
+    return !(t == T_INSTANCE || t == T_TUPLE || t == T_SET || t == T_DECIMAL || t == T_SLICE || t == T_DATETIME ||
+             t == T_TIMEDELTA || t == T_PLUGIN);
 }
 
 static bool dict_get_plain(VM &vm, Handle<Dict> hd, Value k, Value *out, bool *applied) {

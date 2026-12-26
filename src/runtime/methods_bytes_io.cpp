@@ -228,12 +228,14 @@ static Value m_mv_index(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
 static Value m_mv_hex(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
     MemView *m = (MemView *)v_ptr(MSELF);
     mv_check_live(vm, m);
-    Value sepv = VAL_UNDEF;
     int64_t bps = 1;
-    if (nargs >= 2)
-        sepv = MARG(1);
     if (nargs >= 3 && !v_as_int64(vm, MARG(2), &bps))
         pyl_error(vm, EXC_TYPE, "bytes_per_sep must be an integer");
+    m = (MemView *)v_ptr(MSELF);
+    mv_check_live(vm, m);
+    Value sepv = VAL_UNDEF;
+    if (nargs >= 2)
+        sepv = MARG(1);
     int sep = -1;
     if (!v_is_none(sepv) && sepv != VAL_UNDEF) {
         if (v_is_ptr(sepv) && v_ptr(sepv)->tt == T_STR) {
@@ -462,6 +464,8 @@ static Value m_file_read(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
     int64_t n = -1;
     if (MNARG(1) && MARG(1) != VAL_NONE && (!v_as_int64(vm, MARG(1), &n) || n < 0))
         pyl_error(vm, EXC_TYPE, "read size must be non-negative int");
+    f = as_file(vm, MSELF);
+    file_check_readable(vm, f);
     StrBuf sb;
     sb.init();
     SbGuard sbg(vm, sb);
@@ -777,6 +781,8 @@ static Value m_file_seek(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
         pyl_error(vm, EXC_TYPE, "seek whence must be int");
     if (whence < 0 || whence > 2)
         pyl_error(vm, EXC_VALUE, "invalid whence");
+    f = as_file(vm, MSELF);
+    file_check_open(vm, f);
     FILE *fp = file_stream(vm, f);
     if (f->rbuf_on) {
         // 软件缓冲协同——SEEK_CUR 须从逻辑位置起算（底层流位置在块读之后，未消费量先行扣减）；SEEK_SET/END
@@ -847,15 +853,22 @@ static Value m_file_truncate(VM &vm, uint32_t args_base, int nargs, Handle<Dict>
     file_check_open(vm, f);
     if (!f->writable)
         pyl_error(vm, EXC_IO, "truncate: file not writable");
+    int64_t sz = 0;
+    bool has_sz = false;
+    if (MNARG(1) && !v_is_none(MARG(1))) {
+        if (!v_as_int64(vm, MARG(1), &sz))
+            pyl_error(vm, EXC_TYPE, "truncate size must be int");
+        has_sz = true;
+    }
+    f = as_file(vm, MSELF);
+    file_check_open(vm, f);
     FILE *s = file_stream(vm, f);
     if (!s)
         pyl_error(vm, EXC_IO, "truncate: no underlying stream");
     file_rbuf_sync(f, s); // 缺省大小必须取逻辑位置，而非预读后的底层位置
     fflush(s);
-    int64_t sz = file_tell64(s); // 缺省=当前位置（64 位：见 file_seek64 注）
-    if (MNARG(1) && !v_is_none(MARG(1)))
-        if (!v_as_int64(vm, MARG(1), &sz))
-            pyl_error(vm, EXC_TYPE, "truncate size must be int");
+    if (!has_sz)
+        sz = file_tell64(s); // 缺省=当前位置（64 位：见 file_seek64 注）
     if (sz < 0)
         pyl_error(vm, EXC_VALUE, "negative truncate size");
 #ifdef _WIN32
@@ -1142,6 +1155,9 @@ static Value m_bl_lower(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
 }
 static Value m_bl_replace(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
     MNEED(2, "replace");
+    int64_t count = -1;
+    if (MNARG(3) && !v_as_int64(vm, MARG(3), &count))
+        pyl_error(vm, EXC_TYPE, "replace count must be int");
     Value self = MSELF;
     uint8_t o1, n1;
     const uint8_t *od = nullptr;
@@ -1149,9 +1165,6 @@ static Value m_bl_replace(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
     uint32_t olen, nlen;
     bl_needle(vm, MARG(1), "replace", &od, &olen, &o1);
     bl_needle(vm, MARG(2), "replace", &nd, &nlen, &n1);
-    int64_t count = -1;
-    if (MNARG(3) && !v_as_int64(vm, MARG(3), &count))
-        pyl_error(vm, EXC_TYPE, "replace count must be int");
     bool self_is_ba = v_ptr(self)->tt == T_BYTEARRAY;
     const uint8_t *sd = v_bl_data(self); // self 栈根；下面无用户代码（_replace 参数已取完）
     uint32_t sl = v_bl_len(self);
@@ -1747,10 +1760,10 @@ static Value m_bl_ljust(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw) 
     if (nargs > 3)
         pyl_error(vm, EXC_TYPE, "ljust() takes at most 2 arguments (%d given)", nargs - 1);
     str_no_kw(vm, kw, "ljust");
-    Value self = MSELF;
     int64_t width = 0;
     if (!v_as_int64(vm, MARG(1), &width))
         pyl_error(vm, EXC_TYPE, "'%s' object cannot be interpreted as an integer", pyl_type_name(vm, MARG(1)));
+    Value self = MSELF;
     uint8_t fill = ' ';
     if (MNARG(2)) {
         const uint8_t *fd = nullptr;

@@ -306,7 +306,21 @@ static Value m_str_expandtabs(VM& vm, uint32_t args_base, int nargs, Handle<Dict
   while (i < s->len) {
     if (s->data[i] == '\t') {
       int64_t n = tabsize > 0 ? tabsize - (col % tabsize) : 0;
-      for (int64_t k = 0; k < n; k++) sb.putc1(vm, ' ');
+      if (n > 0) {
+        if ((uint64_t)sb.len + (uint64_t)n > 0x3FFFFFFFull)
+          pyl_error(vm, EXC_OVERFLOW, "string too large");
+        static const char kSpaces64[64] = {
+            ' ',' ',' ',' ',' ',' ',' ',' ',' ',' ',' ',' ',' ',' ',' ',' ',
+            ' ',' ',' ',' ',' ',' ',' ',' ',' ',' ',' ',' ',' ',' ',' ',' ',
+            ' ',' ',' ',' ',' ',' ',' ',' ',' ',' ',' ',' ',' ',' ',' ',' ',
+            ' ',' ',' ',' ',' ',' ',' ',' ',' ',' ',' ',' ',' ',' ',' ',' '};
+        int64_t rem = n;
+        while (rem > 0) {
+          uint32_t chunk = rem > 64 ? 64u : (uint32_t)rem;
+          sb.put(vm, kSpaces64, chunk);
+          rem -= chunk;
+        }
+      }
       col += n;
       i++;
       continue;
@@ -1258,6 +1272,7 @@ static Value m_str_zfill(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw)
   Str* s = methods_as_str(vm, MSELF, "zfill");
   int64_t w;
   if (!v_as_int64(vm, MARG(1), &w)) pyl_error(vm, EXC_TYPE, "zfill width must be int");
+  s = (Str*)v_ptr(MSELF);
   uint32_t cplen = pyl_str_cplen_vm(vm, s);
   if (w <= (int64_t)cplen) return v_ptrv(s);
   if (w > (1 << 24)) pyl_error(vm, EXC_VALUE, "width too large (max %d)", 1 << 24);
@@ -1284,6 +1299,7 @@ static Value just_impl(VM& vm, uint32_t args_base, int nargs, int mode) {
   Str* s = methods_as_str(vm, MSELF, "ljust");
   int64_t w;
   if (!v_as_int64(vm, MARG(1), &w)) pyl_error(vm, EXC_TYPE, "width must be int");
+  s = (Str*)v_ptr(MSELF);
   char fillbuf[4] = {' ', 0, 0, 0};
   uint32_t filln = 1;
   bool fill_ascii = true;

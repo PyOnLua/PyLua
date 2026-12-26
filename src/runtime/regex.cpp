@@ -2834,6 +2834,8 @@ static Value rn_split(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
     Value subj = ARG(1);
     Root<Value> lpsubj(RootLocalTag{}, vm, subj);
     int64_t maxsplit = opt_int(vm, args_base, nargs, KW(), 2, "maxsplit");
+    re = (Regex *)v_ptr(lpre.get());
+    subj = lpsubj.get();
     SubjV sv = subj_view(vm, subj, "subject");
     List *out = pyl_new_list(vm);
     s.pin(v_ptrv(out));
@@ -2933,7 +2935,7 @@ static bool re_bounds(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw, co
 
 // pos/endpos 的对外单位：str=码点，bytes=字节。re_bounds 按对外单位钳位后，
 // 匹配器仍用字节偏移，这里统一换算（str 主串的锚点/后顾也按完整主串字节判定）。
-static bool re_bounds_units(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw, const SubjV &sv, Value subj,
+static bool re_bounds_units(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw, const SubjV &sv,
                             const char *who, uint32_t *pos, uint32_t *endpos) {
     // 默认 pos=0/endpos=len：str 主串免整串码点计数与两次码点→字节换算（长非 ASCII 热路径）
     if (nargs <= 2 && (!kw || kw->elive == 0)) {
@@ -2943,13 +2945,21 @@ static bool re_bounds_units(VM &vm, uint32_t args_base, int nargs, Handle<Dict> 
     }
     SubjV bsv = sv;
     if (!sv.is_b)
-        bsv.n = pyl_str_cplen_vm(vm, (Str *)v_ptr(subj));
+        bsv.n = pyl_str_cplen_vm(vm, (Str *)v_ptr(ARG(1)));
     if (!re_bounds(vm, args_base, nargs, kw, bsv, who, pos, endpos))
         return false;
     if (!sv.is_b) {
-        Str *s = (Str *)v_ptr(subj);
+        Str *s = (Str *)v_ptr(ARG(1));
         *pos = pyl_str_cp_to_byte_vm(vm, s, *pos);
         *endpos = pyl_str_cp_to_byte_vm(vm, s, *endpos);
+    } else {
+        SubjV sv2 = subj_view(vm, ARG(1), "subject");
+        if (*pos > sv2.n)
+            *pos = sv2.n;
+        if (*endpos > sv2.n)
+            *endpos = sv2.n;
+        if (*pos > *endpos)
+            return false;
     }
     return true;
 }
@@ -2960,8 +2970,9 @@ static Value rm_match(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
     subj_check_mix(vm, re, ARG(1));
     SubjV sv = subj_view(vm, ARG(1), "subject");
     uint32_t p, e;
-    if (!re_bounds_units(vm, args_base, nargs, kw, sv, ARG(1), "prefixmatch", &p, &e))
+    if (!re_bounds_units(vm, args_base, nargs, kw, sv, "prefixmatch", &p, &e))
         return VAL_NONE;
+    re = as_regex(vm, MSELF);
     return re_do_match(vm, re, ARG(1), 0, p, e);
 }
 static Value rm_search(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
@@ -2970,8 +2981,9 @@ static Value rm_search(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
     subj_check_mix(vm, re, ARG(1));
     SubjV sv = subj_view(vm, ARG(1), "subject");
     uint32_t p, e;
-    if (!re_bounds_units(vm, args_base, nargs, kw, sv, ARG(1), "search", &p, &e))
+    if (!re_bounds_units(vm, args_base, nargs, kw, sv, "search", &p, &e))
         return VAL_NONE;
+    re = as_regex(vm, MSELF);
     return re_do_match(vm, re, ARG(1), 1, p, e);
 }
 static Value rm_fullmatch(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
@@ -2980,8 +2992,9 @@ static Value rm_fullmatch(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw
     subj_check_mix(vm, re, ARG(1));
     SubjV sv = subj_view(vm, ARG(1), "subject");
     uint32_t p, e;
-    if (!re_bounds_units(vm, args_base, nargs, kw, sv, ARG(1), "fullmatch", &p, &e))
+    if (!re_bounds_units(vm, args_base, nargs, kw, sv, "fullmatch", &p, &e))
         return VAL_NONE;
+    re = as_regex(vm, MSELF);
     return re_do_match(vm, re, ARG(1), 2, p, e);
 }
 static Value rm_findall(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw) {

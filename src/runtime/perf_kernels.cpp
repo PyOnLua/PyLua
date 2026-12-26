@@ -685,11 +685,12 @@ static uint64_t st_read_uint(const uint8_t *src, uint32_t size, bool big) {
 }
 static void st_pack_int(VM &vm, Value v, char code, uint32_t size, bool big, uint8_t *dst) {
     bool is_signed = (code == 'b' || code == 'h' || code == 'i' || code == 'l' || code == 'q' || code == 'n');
+    Root<Value> pv(vm, v);
     bool neg = false;
     unsigned __int128 mag = 0;
     bool is_int = false;
     int64_t iv = 0;
-    if (v_as_int64(vm, v, &iv)) {
+    if (v_as_int64(vm, pv.get(), &iv)) {
         is_int = true;
         if (iv < 0) {
             neg = true;
@@ -697,8 +698,8 @@ static void st_pack_int(VM &vm, Value v, char code, uint32_t size, bool big, uin
         } else {
             mag = (unsigned __int128)(uint64_t)iv;
         }
-    } else if (v_is_bigint(v)) {
-        BigInt *b = (BigInt *)v_ptr(v);
+    } else if (v_is_bigint(pv.get())) {
+        BigInt *b = (BigInt *)v_ptr(pv.get());
         is_int = true;
         neg = b->neg != 0;
         if (b->len > 3)

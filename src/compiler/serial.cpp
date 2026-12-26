@@ -767,6 +767,7 @@ static Proto *deser_proto(VM &vm, Reader &r, int depth) {
             return nullptr;
     // 指令级校验：常量/子 proto/upvalue 下标与跳转目标必须落在分配域内。
     // VM 运行时只校验 LOADK/CLOSURE/属性名；upvalue 与跳转目标缺失校验会让畸形 .plc 越界。
+    uint32_t ext = 0;
     for (uint32_t i = 0; i < ncode; i++) {
         Instruction inst = code_at(i);
         Op iop = (Op)i_op(inst);
@@ -776,16 +777,49 @@ static Proto *deser_proto(VM &vm, Reader &r, int depth) {
             return nullptr; // 禁止 .plc 注入运行时 quickened 特化指令（SLICE_GET/CALL_KW 是编译器发射的正常指令）
         if (iop == OP_CALL_PY_EXACT || iop == OP_CALL_NATIVE_FAST)
             return nullptr; // 运行时调用点特化产物不落盘
+        if (iop == OP_EXTEND) {
+            if (i + 1 >= ncode || ext > 0xFFFFu)
+                return nullptr;
+            Op next_op = (Op)i_op(code_at(i + 1));
+            if (next_op != OP_EXTEND && next_op != OP_GETFIELD && next_op != OP_SETFIELD && next_op != OP_SELF &&
+                !(next_op == OP_TRYGETFIELD && i_k(code_at(i + 1)) == 0))
+                return nullptr;
+            ext = (ext << 8) | i_c(inst);
+            continue;
+        }
+        if (ext != 0 && iop != OP_GETFIELD && iop != OP_SETFIELD && iop != OP_SELF &&
+            !(iop == OP_TRYGETFIELD && i_k(inst) == 0))
+            return nullptr;
         // 寄存器域：任何指令触及的最高寄存器必须落在帧内（畸形 .plc 的 A/B/C 可指向帧外，
         // VM 不做逐指令寄存器校验——越界写会污染相邻帧）。
         if (pyl_inst_reg_hi(inst) > (int)maxstack)
             return nullptr;
         switch ((Op)i_op(inst)) {
         case OP_LOADK:
-        case OP_GETGLOBAL:
-        case OP_SETGLOBAL:
             if (i_bx(inst) >= nk)
                 return nullptr;
+            break;
+        case OP_GETGLOBAL:
+        case OP_SETGLOBAL:
+            if (i_bx(inst) >= nk || ks[i_bx(inst)].tag != 3)
+                return nullptr;
+            break;
+        case OP_GETFIELD:
+        case OP_SETFIELD:
+        case OP_SELF: {
+            uint32_t kx = (ext << 8) | i_c(inst);
+            ext = 0;
+            if (kx >= nk || ks[kx].tag != 3)
+                return nullptr;
+            break;
+        }
+        case OP_TRYGETFIELD:
+            if (i_k(inst) == 0) {
+                uint32_t kx = (ext << 8) | i_c(inst);
+                ext = 0;
+                if (kx >= nk || ks[kx].tag != 3)
+                    return nullptr;
+            }
             break;
         case OP_CLOSURE:
             if (i_bx(inst) >= nprotos)
@@ -826,10 +860,12 @@ static Proto *deser_proto(VM &vm, Reader &r, int depth) {
             if (((uint32_t)i_c(inst) | ((uint32_t)i_k(inst) << 8)) >= nk)
                 return nullptr;
             break;
-        case OP_CALL_GLOBAL:
-            if (i_b(inst) == 0 || ((uint32_t)i_c(inst) | ((uint32_t)i_k(inst) << 8)) >= nk)
+        case OP_CALL_GLOBAL: {
+            uint32_t kx = (uint32_t)i_c(inst) | ((uint32_t)i_k(inst) << 8);
+            if (i_b(inst) == 0 || kx >= nk || ks[kx].tag != 3)
                 return nullptr;
             break;
+        }
         case OP_TAILCALL:
             if (i_b(inst) == 0 || (i_k(inst) && i_b(inst) < 2))
                 return nullptr;

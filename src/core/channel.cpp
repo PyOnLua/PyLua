@@ -873,15 +873,17 @@ static int chan_recv_buf(int cid, int64_t tms, MsgBuf &payload) {
 // send(ch, payload_str, timeout_ms)：True=入队；False=已关闭；超时 → RuntimeError
 static Value n_send(VM &vm, uint32_t ab, int nargs, Handle<Dict>) {
     TNARG(2);
-    Value chv = TARG(0);
-    if (!(v_is_ptr(chv) && v_ptr(chv)->tt == T_CHANNEL))
+    if (!(v_is_ptr(TARG(0)) && v_ptr(TARG(0))->tt == T_CHANNEL))
         pyl_error(vm, EXC_TYPE, "send expects a channel");
-    Str *s = pyl_strvalue(vm, TARG(1));
-    if (!s)
-        pyl_error(vm, EXC_TYPE, "send payload must be str");
     int64_t tms = -1;
     if (nargs >= 3 && !v_as_int64(vm, TARG(2), &tms))
         pyl_error(vm, EXC_TYPE, "timeout must be int");
+    Str *s = pyl_strvalue(vm, TARG(1));
+    if (!s)
+        pyl_error(vm, EXC_TYPE, "send payload must be str");
+    Value chv = TARG(0);
+    if (!(v_is_ptr(chv) && v_ptr(chv)->tt == T_CHANNEL))
+        pyl_error(vm, EXC_TYPE, "send expects a channel");
     uint32_t pn = s->len;
     char *pp = (char *)malloc(pn ? pn : 1);
     if (!pp)
@@ -908,12 +910,14 @@ static Value n_send(VM &vm, uint32_t ab, int nargs, Handle<Dict>) {
 // recv(ch, timeout_ms)：str=消息；None=关闭且空（EOF）；False=超时
 static Value n_recv(VM &vm, uint32_t ab, int nargs, Handle<Dict>) {
     TNARG(1);
-    Value chv = TARG(0);
-    if (!(v_is_ptr(chv) && v_ptr(chv)->tt == T_CHANNEL))
+    if (!(v_is_ptr(TARG(0)) && v_ptr(TARG(0))->tt == T_CHANNEL))
         pyl_error(vm, EXC_TYPE, "recv expects a channel");
     int64_t tms = -1;
     if (nargs >= 2 && !v_as_int64(vm, TARG(1), &tms))
         pyl_error(vm, EXC_TYPE, "timeout must be int");
+    Value chv = TARG(0);
+    if (!(v_is_ptr(chv) && v_ptr(chv)->tt == T_CHANNEL))
+        pyl_error(vm, EXC_TYPE, "recv expects a channel");
     int cid = ((Channel *)v_ptr(chv))->cid;
     MsgBuf payload;
     int rc = chan_recv_buf(cid, tms, payload); // 0 got / 1 eof / 2 timeout
@@ -1069,12 +1073,14 @@ static Value n_spawn(VM &vm, uint32_t ab, int nargs, Handle<Dict>) {
 // join(t, timeout_ms) → 是否已结束（阻塞等待）
 static Value n_join(VM &vm, uint32_t ab, int nargs, Handle<Dict>) {
     TNARG(1);
-    Value tv = TARG(0);
-    if (!(v_is_ptr(tv) && v_ptr(tv)->tt == T_THREAD))
+    if (!(v_is_ptr(TARG(0)) && v_ptr(TARG(0))->tt == T_THREAD))
         pyl_error(vm, EXC_TYPE, "join expects a thread");
     int64_t tms = -1;
     if (nargs >= 2 && !v_as_int64(vm, TARG(1), &tms))
         pyl_error(vm, EXC_TYPE, "timeout must be int");
+    Value tv = TARG(0);
+    if (!(v_is_ptr(tv) && v_ptr(tv)->tt == T_THREAD))
+        pyl_error(vm, EXC_TYPE, "join expects a thread");
     int tid = ((ThreadH *)v_ptr(tv))->tid;
     bool done;
     {
@@ -1198,8 +1204,7 @@ static Value n_watch(VM &vm, uint32_t ab, int nargs, Handle<Dict>) {
 // __th_send_ser(ch, value, timeout_ms)：v4 编码后直接入队（owned 字节缓冲）
 static Value n_send_ser(VM &vm, uint32_t ab, int nargs, Handle<Dict>) {
     TNARG(2);
-    Value chv = TARG(0);
-    if (!(v_is_ptr(chv) && v_ptr(chv)->tt == T_CHANNEL))
+    if (!(v_is_ptr(TARG(0)) && v_ptr(TARG(0))->tt == T_CHANNEL))
         pyl_error(vm, EXC_TYPE, "send expects a channel");
     int64_t tms = -1;
     if (nargs >= 3 && !v_as_int64(vm, TARG(2), &tms))
@@ -1208,6 +1213,9 @@ static Value n_send_ser(VM &vm, uint32_t ab, int nargs, Handle<Dict>) {
     uint32_t bn = 0;
     pyl_ser_dumps_buf(vm, TARG(1), &bp, &bn);
     MsgBuf payload(bp, bn);
+    Value chv = TARG(0);
+    if (!(v_is_ptr(chv) && v_ptr(chv)->tt == T_CHANNEL))
+        pyl_error(vm, EXC_TYPE, "send expects a channel");
     int cid = ((Channel *)v_ptr(chv))->cid;
     std::vector<void *> wakes;
     int rc = chan_send_buf(cid, std::move(payload), tms, wakes); // 0 ok / 1 closed / 2 timeout
@@ -1226,12 +1234,14 @@ static Value n_send_ser(VM &vm, uint32_t ab, int nargs, Handle<Dict>) {
 // __th_recv_ser(ch, timeout_ms)：取消息并直接 v4 解码；None=EOF，False=超时
 static Value n_recv_ser(VM &vm, uint32_t ab, int nargs, Handle<Dict>) {
     TNARG(1);
-    Value chv = TARG(0);
-    if (!(v_is_ptr(chv) && v_ptr(chv)->tt == T_CHANNEL))
+    if (!(v_is_ptr(TARG(0)) && v_ptr(TARG(0))->tt == T_CHANNEL))
         pyl_error(vm, EXC_TYPE, "recv expects a channel");
     int64_t tms = -1;
     if (nargs >= 2 && !v_as_int64(vm, TARG(1), &tms))
         pyl_error(vm, EXC_TYPE, "timeout must be int");
+    Value chv = TARG(0);
+    if (!(v_is_ptr(chv) && v_ptr(chv)->tt == T_CHANNEL))
+        pyl_error(vm, EXC_TYPE, "recv expects a channel");
     int cid = ((Channel *)v_ptr(chv))->cid;
     MsgBuf payload;
     int rc = chan_recv_buf(cid, tms, payload); // 0 got / 1 eof / 2 timeout
@@ -1398,9 +1408,12 @@ static Value n_wrap_list(VM &vm, uint32_t ab, int nargs, Handle<Dict>) {
     Value lv = TARG(0);
     if (!(v_is_ptr(lv) && v_ptr(lv)->tt == T_LIST))
         pyl_error(vm, EXC_TYPE, "__th_wrap_list expects a list");
-    List *src = (List *)v_ptr(lv);
+    Root<List> src_r(vm, lv);
     Root<List> out(vm, pyl_new_list(vm));
-    for (uint32_t i = 0; i < src->size; i++) { // nogc: 每轮建出的句柄随即 list_push 进结果，个数等于列表长度
+    for (uint32_t i = 0;; i++) {
+        List *src = (List *)v_ptr(src_r.value());
+        if (i >= src->size)
+            break;
         int64_t cid;
         if (!v_as_int64(vm, src->items[i], &cid))
             pyl_error(vm, EXC_TYPE, "__th_wrap_list expects ints");

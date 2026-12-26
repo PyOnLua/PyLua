@@ -760,35 +760,39 @@ template <typename T> static T *self_ptr(VM &vm, uint32_t ab, Type *owner) {
 }
 
 template <typename T, typename Ret, typename... Args, size_t... I>
-static Value invoke_member(VM &vm, uint32_t ab, T *self, Ret (T::*f)(Args...), std::index_sequence<I...>) {
+static Value invoke_member(VM &vm, uint32_t ab, Type *owner, Ret (T::*f)(Args...), std::index_sequence<I...>) {
     HostCallArgs<Args...> ha(vm);
     ha.template conv_all<0>(ab + 1, std::index_sequence<I...>{});
     ha.refresh();
+    T *self = self_ptr<T>(vm, ab, owner);
     return host_conv_ret<Ret>(
         vm, [&]() { return std::apply([&](auto &...o) { return (self->*f)(std::move(*o.val)...); }, ha.tup); });
 }
 template <typename T, typename... Args, size_t... I>
-static Value invoke_member_void(VM &vm, uint32_t ab, T *self, void (T::*f)(Args...), std::index_sequence<I...>) {
+static Value invoke_member_void(VM &vm, uint32_t ab, Type *owner, void (T::*f)(Args...), std::index_sequence<I...>) {
     HostCallArgs<Args...> ha(vm);
     ha.template conv_all<0>(ab + 1, std::index_sequence<I...>{});
     ha.refresh();
+    T *self = self_ptr<T>(vm, ab, owner);
     std::apply([&](auto &...o) { (self->*f)(std::move(*o.val)...); }, ha.tup);
     return VAL_NONE;
 }
 template <typename T, typename Ret, typename... Args, size_t... I>
-static Value invoke_member_c(VM &vm, uint32_t ab, T *self, Ret (T::*f)(Args...) const, std::index_sequence<I...>) {
+static Value invoke_member_c(VM &vm, uint32_t ab, Type *owner, Ret (T::*f)(Args...) const, std::index_sequence<I...>) {
     HostCallArgs<Args...> ha(vm);
     ha.template conv_all<0>(ab + 1, std::index_sequence<I...>{});
     ha.refresh();
+    T *self = self_ptr<T>(vm, ab, owner);
     return host_conv_ret<Ret>(
         vm, [&]() { return std::apply([&](auto &...o) { return (self->*f)(std::move(*o.val)...); }, ha.tup); });
 }
 template <typename T, typename... Args, size_t... I>
-static Value invoke_member_c_void(VM &vm, uint32_t ab, T *self, void (T::*f)(Args...) const,
+static Value invoke_member_c_void(VM &vm, uint32_t ab, Type *owner, void (T::*f)(Args...) const,
                                   std::index_sequence<I...>) {
     HostCallArgs<Args...> ha(vm);
     ha.template conv_all<0>(ab + 1, std::index_sequence<I...>{});
     ha.refresh();
+    T *self = self_ptr<T>(vm, ab, owner);
     std::apply([&](auto &...o) { (self->*f)(std::move(*o.val)...); }, ha.tup);
     return VAL_NONE;
 }
@@ -878,9 +882,8 @@ template <typename T, typename Ret, typename... Args> struct MemberThunk {
         Native *self = (Native *)v_ptr(vm.co->vs.slots[ab - 1]);
         check_host_args(vm, self, nargs, sizeof...(Args) + 1, kw); // 鍚?self
         auto *mb = (MemberBox<Ret (T::*)(Args...)> *)self->user;
-        T *ptr = self_ptr<T>(vm, ab, mb->owner);
         return host_try_call(vm, [&]() {
-            return invoke_member<T, Ret, Args...>(vm, ab, ptr, mb->m, std::index_sequence_for<Args...>{});
+            return invoke_member<T, Ret, Args...>(vm, ab, mb->owner, mb->m, std::index_sequence_for<Args...>{});
         });
     }
 };
@@ -889,9 +892,8 @@ template <typename T, typename... Args> struct MemberThunk<T, void, Args...> {
         Native *self = (Native *)v_ptr(vm.co->vs.slots[ab - 1]);
         check_host_args(vm, self, nargs, sizeof...(Args) + 1, kw);
         auto *mb = (MemberBox<void (T::*)(Args...)> *)self->user;
-        T *ptr = self_ptr<T>(vm, ab, mb->owner);
         return host_try_call(vm, [&]() {
-            return invoke_member_void<T, Args...>(vm, ab, ptr, mb->m, std::index_sequence_for<Args...>{});
+            return invoke_member_void<T, Args...>(vm, ab, mb->owner, mb->m, std::index_sequence_for<Args...>{});
         });
     }
 };
@@ -900,9 +902,8 @@ template <typename T, typename Ret, typename... Args> struct MemberThunkC {
         Native *self = (Native *)v_ptr(vm.co->vs.slots[ab - 1]);
         check_host_args(vm, self, nargs, sizeof...(Args) + 1, kw);
         auto *mb = (MemberBox<Ret (T::*)(Args...) const> *)self->user;
-        T *ptr = self_ptr<T>(vm, ab, mb->owner);
         return host_try_call(vm, [&]() {
-            return invoke_member_c<T, Ret, Args...>(vm, ab, ptr, mb->m, std::index_sequence_for<Args...>{});
+            return invoke_member_c<T, Ret, Args...>(vm, ab, mb->owner, mb->m, std::index_sequence_for<Args...>{});
         });
     }
 };
@@ -911,9 +912,8 @@ template <typename T, typename... Args> struct MemberThunkC<T, void, Args...> {
         Native *self = (Native *)v_ptr(vm.co->vs.slots[ab - 1]);
         check_host_args(vm, self, nargs, sizeof...(Args) + 1, kw);
         auto *mb = (MemberBox<void (T::*)(Args...) const> *)self->user;
-        T *ptr = self_ptr<T>(vm, ab, mb->owner);
         return host_try_call(vm, [&]() {
-            return invoke_member_c_void<T, Args...>(vm, ab, ptr, mb->m, std::index_sequence_for<Args...>{});
+            return invoke_member_c_void<T, Args...>(vm, ab, mb->owner, mb->m, std::index_sequence_for<Args...>{});
         });
     }
 };
@@ -1455,6 +1455,7 @@ class Engine {
             n->user_free = nullptr; // box 由 Engine 的 keep_raw_ 统一释放，不归 Native
             n->owner = VAL_NONE;    // gc_alloc 不清零：gc_trav_native 会读取该槽
             n->name = pyl_str_c(*eng_.vm_, fname);
+            gc_barrier(*eng_.vm_, (GCObject *)n, v_ptrv(n->name));
             n->fn = FieldThunk<T, F>::call;
             n->user = box;
             Wrapper *w = (Wrapper *)gc_alloc(*eng_.vm_, T_WRAPPER, sizeof(Wrapper));
@@ -1463,6 +1464,7 @@ class Engine {
             w->b = VAL_NONE;  // 无 setter
             w->c = VAL_NONE;  // 无 fdel（gc_alloc 不清零：四槽逐一写全）
             w->d = VAL_NONE;  // 无 doc
+            gc_barrier(*eng_.vm_, (GCObject *)w, v_ptrv(n));
             dict_set_str(*eng_.vm_, ::pyl::root_arg(*eng_.vm_, type()->dict), pyl_str_c(*eng_.vm_, fname), v_ptrv(w));
             eng_.vm_->type_dict_epoch++; // 类字典变更：使旧属性/描述符 IC 失效（M14）
             return *this;
