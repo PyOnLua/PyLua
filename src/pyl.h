@@ -2024,7 +2024,17 @@ inline void *gc_alloc(VM &vm, TypeTag tt, size_t size) {
 }
 void *gc_alloc_tmp(VM &vm, TypeTag tt, size_t size); // 同 gc_alloc；_tmp 仅表达“立即写回”意图
 void *gc_alloc_old(VM &vm, TypeTag tt, size_t size); // 非移动老年代出生（长期裸指针缓存对象）
-void *gc_alloc_nozero(VM &vm, TypeTag tt, size_t size); // 大对象免清零（调用方立即完整覆写载荷）
+inline void *gc_alloc_nozero(VM &vm, TypeTag tt, size_t size) {
+    if (!vm.gc.heap)
+        return nullptr;
+    if (PYL_MM_LIKELY(tt != T_MEMVIEW)) {
+        GCObject *o = vm.gc.heap->try_allocate_nozero((mm::TypeTag)tt, size);
+        if (PYL_MM_LIKELY(o != nullptr))
+            return o;
+        gc_alloc_oom_slow(vm, size);
+    }
+    return gc_alloc_slow(vm, tt, size);
+}
 // Heap 生命周期（vm_create/vm_destroy 调用）。
 void gc_heap_create(VM &vm, size_t immix_chunk_bytes);
 void gc_heap_destroy(VM &vm);

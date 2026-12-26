@@ -426,7 +426,7 @@ GCObject *Heap::allocate_old(TypeTag tt, size_t size) {
     return obj;
 }
 
-GCObject *Heap::try_allocate_nozero(TypeTag tt, size_t size) noexcept {
+GCObject *Heap::allocate_nozero_impl(TypeTag tt, size_t size) noexcept {
     if (size < sizeof(GCObject))
         size = sizeof(GCObject);
     if (size > 0xFFFFFFFFu)
@@ -439,7 +439,7 @@ GCObject *Heap::try_allocate_nozero(TypeTag tt, size_t size) noexcept {
         cfg_.disable_young || (td.flags & (kTypeNonMoving | kTypeLargeOnly)) != 0 ||
         size > cfg_.large_object_threshold;
     if (!force_old)
-        return try_allocate(tt, size); // 小对象仍走年轻代清零热路径
+        return allocate_impl(tt, size);
     GCObject *obj = old_.allocate(tt, size, false); // 免清零：调用方立即完整覆写
     if (!obj)
         return nullptr;
@@ -973,6 +973,28 @@ void Heap::trace_remembered(bool in_major_sweep) {
         if (!ctx->has_young && *slot && !hb_is_old(*slot))
             ctx->has_young = true;
     };
+    auto visit_rem_vals = [](void *p, Value *slots, uint32_t count) noexcept {
+        if (!slots || count == 0)
+            return;
+        TraceRemCtx *ctx = static_cast<TraceRemCtx *>(p);
+        Heap *h = ctx->heap;
+        constexpr uint32_t kChunk = 256;
+        uint32_t idx[kChunk];
+        for (uint32_t base = 0; base < count; base += kChunk) {
+            const uint32_t n = (count - base < kChunk) ? (count - base) : kChunk;
+            const size_t hits = ::pyl::simd::scan_tagged_ptrs(
+                slots + base, n, ~box::PAYLOAD, box::TAG_PTR << 48, idx, kChunk);
+            for (size_t k = 0; k < hits; ++k) {
+                Value *slot = &slots[base + idx[k]];
+                h->mark_value(slot);
+                if (!ctx->has_young && v_is_ptr(*slot)) {
+                    GCObject *child = v_ptr(*slot);
+                    if (child && !hb_is_old(child))
+                        ctx->has_young = true;
+                }
+            }
+        }
+    };
 
     if (remembered_overflow_) {
         remembered_overflow_ = false;
@@ -989,7 +1011,7 @@ void Heap::trace_remembered(bool in_major_sweep) {
             if (!td.traverse || (td.flags & kTypeRetraceAtomic))
                 return;
             TraceRemCtx ctx{this, false};
-            SlotVisitor visitor{&ctx, visit_rem_val, visit_rem_obj};
+            SlotVisitor visitor{&ctx, visit_rem_val, visit_rem_obj, visit_rem_vals};
             td.traverse(*this, holder, visitor);
             if (ctx.has_young) {
                 holder->marked |= OBJ_REMEMBERED;
@@ -1014,7 +1036,7 @@ void Heap::trace_remembered(bool in_major_sweep) {
             continue;
         }
         TraceRemCtx ctx{this, false};
-        SlotVisitor visitor{&ctx, visit_rem_val, visit_rem_obj};
+        SlotVisitor visitor{&ctx, visit_rem_val, visit_rem_obj, visit_rem_vals};
         auto dit = dirty_chunks_.find(holder);
         if (dit != dirty_chunks_.end() && td.dirty_chunk_count && td.dirty_visit_chunk) {
             const uint32_t chunks = td.dirty_chunk_count(holder);
@@ -1049,7 +1071,7 @@ void Heap::trace_remembered(bool in_major_sweep) {
                         if (chunk >= chunks)
                             continue;
                         TraceRemCtx cctx{this, false};
-                        SlotVisitor cvisitor{&cctx, visit_rem_val, visit_rem_obj};
+                        SlotVisitor cvisitor{&cctx, visit_rem_val, visit_rem_obj, visit_rem_vals};
                         td.dirty_visit_chunk(*this, holder, cvisitor, chunk);
                         dirty_chunk_scans_++;
                         if (cctx.has_young) {

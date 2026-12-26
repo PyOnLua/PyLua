@@ -1111,16 +1111,42 @@ void peephole(FnState *fs) {
             i++;
             continue;
         }
-        if (lop == OP_GETGLOBAL && oop == OP_CALL && !i_k(opi)) {
-            int g = i_a(ld), ca = i_a(opi), cb = i_b(opi);
-            if (g != ca || cb == 0)
-                continue;
+        if (lop == OP_GETGLOBAL && i_bx(ld) < 512) {
+            int g = i_a(ld);
             uint32_t bx = i_bx(ld);
-            if (bx >= 512)
+            if (oop == OP_CALL && !i_k(opi) && i_a(opi) == g && i_b(opi) > 0) {
+                code[(size_t)i] = mk_iABCk(OP_CALL_GLOBAL, g, i_b(opi), (int)(bx & 0xFF), (int)((bx >> 8) & 1));
+                pc.deleted[i + 1] = 1;
+                i++;
                 continue;
-            code[(size_t)i] = mk_iABCk(OP_CALL_GLOBAL, g, cb, (int)(bx & 0xFF), (int)((bx >> 8) & 1));
-            pc.deleted[i + 1] = 1;
-            i++;
+            }
+            for (int j = i + 1; j < n0 && j <= i + 12; j++) {
+                if (pc.deleted[j])
+                    continue;
+                if (pc.leader[j] || pc.prot[j] || line_at(j) != line_at(i))
+                    break;
+                Instruction cj = code[(size_t)j];
+                Op cop = (Op)i_op(cj);
+                if (cop == OP_CALL && !i_k(cj) && i_a(cj) == g && i_b(cj) > 0) {
+                    if (!l3.is_live_out(j, g)) {
+                        code[(size_t)j] =
+                            mk_iABCk(OP_CALL_GLOBAL, g, i_b(cj), (int)(bx & 0xFF), (int)((bx >> 8) & 1));
+                        pc.deleted[i] = 1;
+                    }
+                    break;
+                }
+                if ((cop == OP_LOADK || cop == OP_LOADI || cop == OP_LOADTRUE) &&
+                    i_a(cj) != g)
+                    continue;
+                if (cop == OP_LOADNIL) {
+                    int a0 = i_a(cj), cnt = i_b(cj);
+                    if (cnt == 0 ? (a0 != g) : (g < a0 || g >= a0 + cnt))
+                        continue;
+                }
+                if (cop == OP_MOVE && i_a(cj) != g && i_b(cj) != g)
+                    continue;
+                break;
+            }
             continue;
         }
     }

@@ -202,8 +202,29 @@ class Heap {
     }
     [[nodiscard]] GCObject *try_allocate_old(TypeTag tt, size_t size) noexcept;
     // 大对象（走老年代 original page）免清零分配：调用方保证立即完整覆写对象载荷与头字段。
-    // 小对象/年轻代仍回落清零路径（调用方无需区分尺寸）。
-    [[nodiscard]] GCObject *try_allocate_nozero(TypeTag tt, size_t size) noexcept;
+    // 小对象/年轻代走 allocate_fast_nozero（仅清 16 B 对象头）或回落 allocate_nozero_impl。
+    [[nodiscard]] inline GCObject *try_allocate_nozero(TypeTag tt, size_t size) noexcept {
+        if (PYL_MM_LIKELY(size >= sizeof(GCObject) && size <= cfg_.large_object_threshold &&
+                          size <= kMaxSmallObjectBytes && !cfg_.disable_young)) {
+            const TypeDescriptor &td = types_[tt < kTypeCount ? tt : 0];
+            if (PYL_MM_LIKELY((td.flags & (kTypeNonMoving | kTypeLargeOnly)) == 0)) {
+                const size_t as = (size + (kObjectAlign - 1u)) & ~(kObjectAlign - 1u);
+                if (PYL_MM_LIKELY(as <= cfg_.large_object_threshold && as <= kMaxSmallObjectBytes)) {
+                    GCObject *o = young_.allocate_fast_nozero(tt, as);
+                    if (PYL_MM_LIKELY(o != nullptr)) {
+                        uint16_t flags = static_cast<uint16_t>(current_white_ | OBJ_AGE_NEW);
+                        if (td.flags & kTypeFinalizable)
+                            flags |= OBJ_FINALIZABLE;
+                        o->marked = flags;
+                        step_debt_ += as;
+                        alloc_bytes_total_ += o->size;
+                        return o;
+                    }
+                }
+            }
+        }
+        return allocate_nozero_impl(tt, size);
+    }
 
     // ---- 原始块（引擎 payload；非 GC 对象）----
     // 走 OldSpace 的原始块页；不触发 GC、不清零。超出接管范围（> OldSpace::kRawMaxBytes）或
@@ -385,6 +406,7 @@ class Heap {
     };
 
     [[nodiscard]] GCObject *allocate_impl(TypeTag tt, size_t size) noexcept;
+    [[nodiscard]] GCObject *allocate_nozero_impl(TypeTag tt, size_t size) noexcept;
     [[nodiscard]] GCObject *evacuate(GCObject *obj, ImmixBlock *blk = nullptr);
     [[nodiscard]] GCObject *resurrect_finalizer(GCObject *obj);
     void trace_roots();

@@ -136,7 +136,7 @@ class ImmixSpace {
             return nullptr;
         const uint32_t off = b->cursor;
         const size_t end = static_cast<size_t>(off) + size;
-        if (PYL_MM_UNLIKELY(end > b->limit) || PYL_MM_UNLIKELY(size > kMaxSmallObjectBytes))
+        if (PYL_MM_UNLIKELY(end > b->limit))
             return nullptr;
         auto *obj = reinterpret_cast<GCObject *>(reinterpret_cast<uint8_t *>(b) + off);
         b->cursor = static_cast<uint32_t>(end);
@@ -145,7 +145,31 @@ class ImmixSpace {
         std::memset(obj, 0, size);
         obj->size = static_cast<uint32_t>(size);
         obj->tt = tt;
-        obj->marked = kAgeNew;
+        ++object_count_;
+        const uint32_t first_line = off / static_cast<uint32_t>(kLineBytes);
+        const uint32_t last_line = (off + static_cast<uint32_t>(size) - 1u) / static_cast<uint32_t>(kLineBytes);
+        for (uint32_t l = first_line; l <= last_line; ++l)
+            b->line_mark[l] = kLineLive;
+        used_bytes_ += size;
+        return obj;
+    }
+
+    // 免清零热路径（Str/Bytes/Tuple 等构造器立即完整覆写载荷；只清 16 B 对象头）。
+    [[nodiscard]] inline GCObject *allocate_fast_nozero(TypeTag tt, size_t size) noexcept {
+        ImmixBlock *b = current_;
+        if (!PYL_MM_LIKELY(b != nullptr))
+            return nullptr;
+        const uint32_t off = b->cursor;
+        const size_t end = static_cast<size_t>(off) + size;
+        if (PYL_MM_UNLIKELY(end > b->limit))
+            return nullptr;
+        auto *obj = reinterpret_cast<GCObject *>(reinterpret_cast<uint8_t *>(b) + off);
+        b->cursor = static_cast<uint32_t>(end);
+        const uint32_t idx = off / static_cast<uint32_t>(kObjectAlign);
+        b->alloc_bits[idx >> 6] |= (1ull << (idx & 63u));
+        std::memset(obj, 0, sizeof(GCObject));
+        obj->size = static_cast<uint32_t>(size);
+        obj->tt = tt;
         ++object_count_;
         const uint32_t first_line = off / static_cast<uint32_t>(kLineBytes);
         const uint32_t last_line = (off + static_cast<uint32_t>(size) - 1u) / static_cast<uint32_t>(kLineBytes);
