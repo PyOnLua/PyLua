@@ -326,14 +326,11 @@ def _norm_value(v):
 def _norm_params(params):
     if params is None:
         return None
-    if isinstance(params, dict):
-        out = {}
-        for k in params:
-            out[k] = _norm_value(params[k])
-        return out
-    if isinstance(params, (list, tuple)):
+    tp = type(params)
+    if tp is tuple or tp is list:
         # 常见纯原生参数（无自定义 adapter 时）直接透传，免逐项 Python 重建列表
-        if not (_adapters.get(int) or _adapters.get(str) or _adapters.get(bytes) or _adapters.get(float)):
+        if not _adapters or not (_adapters.get(int) or _adapters.get(str) or
+                                 _adapters.get(bytes) or _adapters.get(float)):
             ok = True
             for v in params:
                 if v is None:
@@ -344,6 +341,21 @@ def _norm_params(params):
                     break
             if ok:
                 return params
+        out = []
+        for v in params:
+            out.append(_norm_value(v))
+        return out
+    if tp is dict:
+        out = {}
+        for k in params:
+            out[k] = _norm_value(params[k])
+        return out
+    if isinstance(params, dict):
+        out = {}
+        for k in params:
+            out[k] = _norm_value(params[k])
+        return out
+    if isinstance(params, (list, tuple)):
         out = []
         for v in params:
             out.append(_norm_value(v))
@@ -440,20 +452,19 @@ class Cursor(dbapi.CursorBase):
 
     # ---- 驱动实现面（dbapi.CursorBase） ----
     def _execute(self, sql, params):
-        if not isinstance(sql, str):
+        if type(sql) is not str and not isinstance(sql, str):
             raise TypeError('execute() argument 1 must be str, not ' + type(sql).__name__)
-        self._reset_state()
-        begin = self.connection._begin_sql()
-        dml_only = 1 if self.connection._autocommit == LEGACY_TRANSACTION_CONTROL else 0
+        self.description = None
+        self.rowcount = -1
+        self._col_converters = None
+        con = self.connection
+        begin = con._begin_sql_str
+        dml_only = 1 if con._autocommit == LEGACY_TRANSACTION_CONTROL else 0
         meta = self._cur.execute(sql, _norm_params(params), begin, dml_only)
         if meta[1]:
             self.description = self._build_description()
-        else:
-            self.description = None
         if meta[0]:
             self.rowcount = self._cur.rowcount()
-        else:
-            self.rowcount = -1
         self.lastrowid = self._cur.lastrowid()
         return self
 
@@ -559,6 +570,7 @@ class Connection(dbapi.ConnectionBase):
         self._isolation_level = _normalize_isolation(isolation_level)
         self._db = _sqlite3.connect(database, float(timeout), 1 if uri else 0)
         self._autocommit = autocommit
+        self._begin_sql_str = self._compute_begin_sql()
         self._closed = False
         self._cursors = []  # 连接持有的游标（close 时统一收，见 Connection.close）
         self.detect_types = detect_types
@@ -568,7 +580,7 @@ class Connection(dbapi.ConnectionBase):
             self._db.exec('BEGIN')
 
     # ---- 事务 ----
-    def _begin_sql(self):
+    def _compute_begin_sql(self):
         if self._autocommit is True:
             return ''
         if self._autocommit is False:
@@ -579,6 +591,8 @@ class Connection(dbapi.ConnectionBase):
         if lvl:
             return 'BEGIN ' + lvl
         return 'BEGIN'
+    def _begin_sql(self):
+        return self._begin_sql_str
 
     def commit(self):
         self._check_open()
@@ -651,6 +665,7 @@ class Connection(dbapi.ConnectionBase):
     def isolation_level(self, value):
         self._check_open()
         self._isolation_level = _normalize_isolation(value)
+        self._begin_sql_str = self._compute_begin_sql()
 
     # CPython 3.12+：autocommit 三态（True / False / LEGACY_TRANSACTION_CONTROL）。
     # 切出 False（PEP 249 模式）前提交当前事务；切入 False 立即开事务。
@@ -673,6 +688,7 @@ class Connection(dbapi.ConnectionBase):
         if value is True and self.in_transaction:
             self._db.exec('COMMIT')
         self._autocommit = value
+        self._begin_sql_str = self._compute_begin_sql()
         if value is False and self._db.autocommit():
             self._db.exec('BEGIN')
 

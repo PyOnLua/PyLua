@@ -1507,6 +1507,10 @@ int precall(VM &vm, uint32_t func_idx, uint32_t nargs, Handle<Dict> kw, uint32_t
         memmove(vm.co->vs.slots + func_idx + 2, vm.co->vs.slots + func_idx + 1, nargs * sizeof(Value));
         vm.co->vs.slots[func_idx + 1] = b->self;
         vm.co->vs.slots[func_idx] = b->func;
+        // 绑定原生方法的快路（list.append / dict.get / deque.append 等）：免二次 precall 递归
+        if (!(kw && kw->elive) && v_is_ptr(b->func) && v_ptr(b->func)->tt == T_NATIVE &&
+            vm_try_native_fast(vm, (Native *)v_ptr(b->func), func_idx, 1, nargs + 1))
+            return PRE_NATIVE_DONE;
         return precall(vm, func_idx, nargs + 1, kw, hops + 1);
     }
     case T_FUNCTION: {

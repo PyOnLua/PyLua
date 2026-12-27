@@ -434,6 +434,9 @@ struct Conn {
     // 预编译语句缓存（2026-12-25 性能轮）：同 SQL 复用 sqlite3_stmt，上限 128 条
     std::unordered_map<std::string, std::vector<sqlite3_stmt *>> stmt_cache;
     size_t stmt_cache_n = 0;
+    // 最近一次归还的语句（单槽热缓存）：连续同 SQL 执行免 std::string 分配/map 查找
+    std::string last_sql;
+    sqlite3_stmt *last_stmt = nullptr;
     ~Conn() { conn_stmt_cache_clear(*this); }
 };
 
@@ -481,6 +484,12 @@ struct Cur {
 };
 
 static void conn_stmt_cache_clear(Conn &c) {
+    if (c.last_stmt) {
+        if (g.finalize)
+            g.finalize(c.last_stmt);
+        c.last_stmt = nullptr;
+    }
+    c.last_sql.clear();
     for (auto &kv : c.stmt_cache)
         for (sqlite3_stmt *st : kv.second)
             g.finalize(st);
@@ -536,20 +545,35 @@ static void cur_finalize_stmt(Cur &cu) {
                 g.reset(st);
             if (g.clear_bindings)
                 g.clear_bindings(st);
-            if (cu.conn->stmt_cache_n < 128) {
-                try {
-                    cu.conn->stmt_cache[cu.cur_sql].push_back(st);
-                    cu.conn->stmt_cache_n++;
-                } catch (const std::bad_alloc &) {
+            Conn *cn = cu.conn.get();
+            if (cn->last_stmt) { // 换出旧热缓存语句到通用 map
+                if (cn->stmt_cache_n < 128) {
+                    try {
+                        cn->stmt_cache[cn->last_sql].push_back(cn->last_stmt);
+                        cn->stmt_cache_n++;
+                        cn->last_stmt = nullptr;
+                        cn->last_sql.clear();
+                    } catch (const std::bad_alloc &) {
+                        if (g.finalize)
+                            g.finalize(cn->last_stmt);
+                        cn->last_stmt = nullptr;
+                        cn->last_sql.clear();
+                    }
+                } else {
                     if (g.finalize)
-                        g.finalize(st);
+                        g.finalize(cn->last_stmt);
+                    cn->last_stmt = nullptr;
+                    cn->last_sql.clear();
                 }
-            } else if (g.finalize) {
-                g.finalize(st);
             }
-        } else if (g.finalize) {
-            g.finalize(st);
+            if (!cn->last_stmt) {
+                cn->last_stmt = st;
+                cn->last_sql.swap(cu.cur_sql);
+                st = nullptr;
+            }
         }
+        if (st && g.finalize)
+            g.finalize(st);
     }
     cu.cur_sql.clear();
     cu.st_gen++;
@@ -1173,15 +1197,27 @@ static pyl_value cur_execute(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int 
     cu.is_dml = 0;
     cu.ncols = 0;
 
-    std::string sqlkey;
-    try {
-        sqlkey.assign(sql, sqllen);
-    } catch (const std::bad_alloc &) {
-        api->raise(vm, "_sqlite3: out of memory");
-        return PYL_UNDEF;
-    }
     SqlStmt st;
-    sqlite3_stmt *stp = conn_stmt_cache_take(*cu.conn, sqlkey);
+    sqlite3_stmt *stp = nullptr;
+    bool took_last = false;
+    Conn *cn = cu.conn.get();
+    if (cn->last_stmt && cn->last_sql.size() == sqllen &&
+        (sqllen == 0 || memcmp(cn->last_sql.data(), sql, sqllen) == 0)) {
+        stp = cn->last_stmt;
+        cn->last_stmt = nullptr;
+        cn->last_sql.swap(cu.cur_sql); // 缓冲区乒乓复用，免分配
+        took_last = true;
+    }
+    std::string sqlkey;
+    if (!took_last) {
+        try {
+            sqlkey.assign(sql, sqllen);
+        } catch (const std::bad_alloc &) {
+            api->raise(vm, "_sqlite3: out of memory");
+            return PYL_UNDEF;
+        }
+        stp = conn_stmt_cache_take(*cu.conn, sqlkey);
+    }
     if (!stp) {
         rc = g.prepare_v2(cu.conn->db.get(), sql, (int)sqllen, &stp, &tail);
         st.reset(stp);
@@ -1205,12 +1241,14 @@ static pyl_value cur_execute(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int 
     }
     cur_set_stmt(cu, stp);
     st.release();
-    try {
-        cu.cur_sql = std::move(sqlkey);
-    } catch (const std::bad_alloc &) {
-        cur_finalize_stmt(cu);
-        api->raise(vm, "_sqlite3: out of memory");
-        return PYL_UNDEF;
+    if (!took_last) {
+        try {
+            cu.cur_sql = std::move(sqlkey);
+        } catch (const std::bad_alloc &) {
+            cur_finalize_stmt(cu);
+            api->raise(vm, "_sqlite3: out of memory");
+            return PYL_UNDEF;
+        }
     }
     sqlite3_stmt *st0 = cu.st.get();
     uint64_t gen0 = cu.st_gen;

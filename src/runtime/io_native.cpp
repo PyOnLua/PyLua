@@ -427,14 +427,17 @@ static Value m_sio_write(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
     if (nargs < 2)
         pyl_error(vm, EXC_TYPE, "write() missing required argument 's' (pos 1)");
     Value sv = ARG(1);
-    if (!(v_is_ptr(sv) && v_ptr(sv)->tt == T_STR)) {
+    Str *s = nullptr;
+    if (v_is_ptr(sv) && v_ptr(sv)->tt == T_STR) {
+        s = (Str *)v_ptr(sv);
+    } else {
         Value p = VAL_UNDEF;
         if (v_is_ptr(sv) && v_ptr(sv)->tt == T_INSTANCE)
             p = pyl_payload(vm, sv, PK_STR);
         if (!(p != VAL_UNDEF && v_is_ptr(p) && v_ptr(p)->tt == T_STR))
             pyl_error(vm, EXC_TYPE, "string argument expected, got '%s'", pyl_type_name(vm, sv));
+        s = (Str *)v_ptr(p);
     }
-    Str *s = io_str_arg(vm, sv, "write");
     uint32_t n = s->len;
     if (!n)
         return pyl_int(vm, 0);

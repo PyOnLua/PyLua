@@ -865,6 +865,85 @@ static const StFmt *st_parse_cached(VM &vm, Value fmtv) {
     e.valid = true;
     return e.val.get();
 }
+// _heapq._nlargest_fast / _nsmallest_fast：精确 list/tuple 的纯 int/double 有界堆快路。
+// 其余输入返回 None 交回 heapq.pyl 的通用实现（保留自定义 key/对象比较/生成器语义）。
+static Value n_heapq_topn(VM &vm, uint32_t ab, int nargs, Handle<Dict>, bool largest) {
+    if (nargs != 2)
+        return VAL_NONE;
+    int64_t n64 = 0;
+    if (!v_as_int64(vm, PARG(0), &n64) || n64 <= 0)
+        return VAL_NONE;
+    Value itv = PARG(1);
+    if (!(v_is_ptr(itv) && (v_ptr(itv)->tt == T_LIST || v_ptr(itv)->tt == T_TUPLE)))
+        return VAL_NONE;
+    GCObject *io = v_ptr(itv);
+    const Value *items = io->tt == T_LIST ? ((List *)io)->items : ((Tuple *)io)->items;
+    uint32_t m = io->tt == T_LIST ? ((List *)io)->size : ((Tuple *)io)->len;
+    bool all_int = true, all_dbl = true;
+    for (uint32_t i = 0; i < m; i++) {
+        Value v = items[i];
+        if (v_is_int(v)) {
+            all_dbl = false;
+        } else if (v_is_double(v)) {
+            if (std::isnan(v_dbl(v)))
+                return VAL_NONE;
+            all_int = false;
+        } else {
+            return VAL_NONE;
+        }
+    }
+    if (m == 0)
+        return v_ptrv(pyl_new_list(vm));
+    if (!all_int && !all_dbl)
+        return VAL_NONE;
+    uint32_t k = (n64 >= (int64_t)m) ? m : (uint32_t)n64;
+    struct Ent {
+        Value v;
+        double k;
+        uint32_t idx;
+    };
+    auto key = [&](Value v) -> double { return all_int ? (double)v_int(v) : v_dbl(v); };
+    auto better = [largest](const Ent &a, const Ent &b) {
+        if (largest)
+            return a.k > b.k || (a.k == b.k && a.idx < b.idx);
+        return a.k < b.k || (a.k == b.k && a.idx < b.idx);
+    };
+    std::vector<Ent> h;
+    try {
+        h.reserve(k);
+        for (uint32_t i = 0; i < k; i++)
+            h.push_back(Ent{items[i], key(items[i]), i});
+        std::make_heap(h.begin(), h.end(), better);
+        for (uint32_t i = k; i < m; i++) {
+            Value v = items[i];
+            double kv = key(v);
+            bool rep = largest ? (kv > h[0].k) : (kv < h[0].k);
+            if (rep) {
+                std::pop_heap(h.begin(), h.end(), better);
+                h.back() = Ent{v, kv, i};
+                std::push_heap(h.begin(), h.end(), better);
+            }
+        }
+        std::sort(h.begin(), h.end(), better);
+    } catch (const std::bad_alloc &) {
+        pyl_throw_oom(vm, (size_t)k * sizeof(Ent));
+    }
+    List *out = pyl_new_list_n(vm, k);
+    for (uint32_t i = 0; i < k; i++)
+        out->items[i] = h[i].v;
+    out->size = k;
+    if (gc_fill_barrier_needed(vm, (GCObject *)out))
+        for (uint32_t i = 0; i < k; i++)
+            gc_barrier(vm, (GCObject *)out, out->items[i]);
+    return v_ptrv(out);
+}
+static Value n_heapq_nlargest_fast(VM &vm, uint32_t ab, int nargs, Handle<Dict> kw) {
+    return n_heapq_topn(vm, ab, nargs, kw, true);
+}
+static Value n_heapq_nsmallest_fast(VM &vm, uint32_t ab, int nargs, Handle<Dict> kw) {
+    return n_heapq_topn(vm, ab, nargs, kw, false);
+}
+
 static Value n_st_calcsize(VM &vm, uint32_t ab, int nargs, Handle<Dict>) {
     if (nargs < 1)
         pyl_error(vm, EXC_TYPE, "calcsize() missing argument");
@@ -1120,6 +1199,8 @@ void rt_register_perf_kernels(VM &vm) {
         stdlib_mod_fn(vm, hm, "heapify_max", n_heapify_max);
         stdlib_mod_fn(vm, hm, "heappop_max", n_heappop_max);
         stdlib_mod_fn(vm, hm, "heapreplace_max", n_heapreplace_max);
+        stdlib_mod_fn(vm, hm, "_nlargest_fast", n_heapq_nlargest_fast);
+        stdlib_mod_fn(vm, hm, "_nsmallest_fast", n_heapq_nsmallest_fast);
     }
     {
         Module *sm = stdlib_new_module(vm, "_struct");

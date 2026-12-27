@@ -514,7 +514,7 @@ static inline void vm_call_native_fast_store(VM &vm, Native *n, uint32_t fi, uin
     vm.co->vs.slots[fi] = r;
 }
 
-static inline bool vm_try_native_fast(VM &vm, Native *n, uint32_t fi, uint32_t arg_off, uint32_t eff_nargs) {
+bool vm_try_native_fast(VM &vm, Native *n, uint32_t fi, uint32_t arg_off, uint32_t eff_nargs) {
     if (__builtin_expect(n->fast_id == NAT_FAST_NONE || vm.co->green_mode || vm.mon_any != 0, 0))
         return false;
     Value *slots = vm.co->vs.slots;
@@ -809,6 +809,48 @@ static inline bool vm_try_native_fast(VM &vm, Native *n, uint32_t fi, uint32_t a
         l->items[idx] = v;
         gc_barrier_chunk(vm, (GCObject *)l, idx >> 6, v);
         slots[fi] = VAL_NONE;
+        return true;
+    }
+    case NAT_FAST_DEQUE_APPEND: {
+        if (eff_nargs != 2)
+            return false;
+        Value dv = slots[fi + arg_off];
+        if (!v_is_ptr(dv) || v_ptr(dv)->tt != T_DEQUE)
+            return false;
+        Deque *dq = (Deque *)v_ptr(dv);
+        if (dq->maxlen == 0) {
+            slots[fi] = VAL_NONE;
+            return true;
+        }
+        if (dq->maxlen > 0 && (int64_t)dq->size >= dq->maxlen)
+            return false;
+        if (dq->size >= dq->cap)
+            return false;
+        Value v = slots[fi + arg_off + 1];
+        dq->items[(dq->head + dq->size) & (dq->cap - 1)] = v;
+        dq->size++;
+        if (v_is_ptr(v))
+            gc_barrier(vm, (GCObject *)dq, v);
+        slots[fi] = VAL_NONE;
+        return true;
+    }
+    case NAT_FAST_DEQUE_POPLEFT: {
+        if (eff_nargs != 1)
+            return false;
+        Value dv = slots[fi + arg_off];
+        if (!v_is_ptr(dv) || v_ptr(dv)->tt != T_DEQUE)
+            return false;
+        Deque *dq = (Deque *)v_ptr(dv);
+        if (!dq->size)
+            return false;
+        uint32_t mask = dq->cap - 1;
+        Value v = dq->items[dq->head];
+        dq->items[dq->head] = VAL_UNDEF;
+        dq->head = (dq->head + 1) & mask;
+        dq->size--;
+        if (!dq->size)
+            dq->head = 0;
+        slots[fi] = v;
         return true;
     }
     case NAT_FAST_SET_ADD: {
@@ -3999,7 +4041,10 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                         DefaultDict *dd = (DefaultDict *)v_ptr(ov);
                         if (dd->d && !dd->d->generic) {
                             Value out;
-                            if (dict_get(vm, ::pyl::root_arg(vm, dd->d), kv, &out)) {
+                            bool hit = dict_try_get_fast(dd->d, kv, &out);
+                            if (!hit)
+                                hit = dict_get(vm, ::pyl::root_arg(vm, dd->d), kv, &out);
+                            if (hit) {
                                 base = vm.co->ci->base;
                                 ov = base[i_b(inst)];
                                 kv = base[i_c(inst)];
@@ -5041,6 +5086,8 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                                                 nargs * sizeof(Value));
                                     vm.co->vs.slots[fi + 1] = b->self;
                                     vm.co->vs.slots[fi] = b->func;
+                                    if (vm_try_native_fast(vm, (Native *)f2, fi, 1, nargs + 1))
+                                        VM_BREAK();
                                     uint32_t roots0 = vm.co->roots_n;
                                     Value r;
                                     bool _vm_landed = false;

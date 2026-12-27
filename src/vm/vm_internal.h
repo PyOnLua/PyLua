@@ -33,6 +33,7 @@ struct ExecOutcome {
 };
 
 // ---- 公共内联小助手 ----
+bool vm_try_native_fast(VM &vm, Native *n, uint32_t fi, uint32_t arg_off, uint32_t eff_nargs);
 inline bool vm_is_special_inst_attr(const Str* n) {
   if (!n) return false;
   if (n->len == 9) return memcmp(n->data, "__class__", 9) == 0;

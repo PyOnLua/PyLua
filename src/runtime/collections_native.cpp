@@ -736,6 +736,26 @@ void pyl_defaultdict_set_factory(VM &vm, Value self, Value factory) {
 }
 
 Value pyl_defaultdict_missing(VM &vm, Value self, Value key) {
+    // 原生 defaultdict + 非 generic 字典 + 精确 list/dict/set 工厂：单次探测插入，免根/分派/慢路径
+    if (v_is_ptr(self) && v_ptr(self)->tt == T_DEFAULTDICT) {
+        DefaultDict *dd0 = (DefaultDict *)v_ptr(self);
+        if (dd0->d && !dd0->d->generic &&
+            (v_is_int(key) || (v_is_ptr(key) && v_ptr(key)->tt == T_STR))) {
+            Value fv = dd0->default_factory;
+            Value nv = VAL_UNDEF;
+            if (v_is_ptr(fv) && v_ptr(fv)->tt == T_TYPE) {
+                Type *ft = (Type *)v_ptr(fv);
+                if (ft == vm.prim_types[PK_LIST])
+                    nv = v_ptrv(pyl_new_list(vm));
+                else if (ft == vm.prim_types[PK_DICT])
+                    nv = v_ptrv(pyl_new_dict(vm));
+                else if (ft == vm.prim_types[PK_SET])
+                    nv = v_ptrv(pyl_new_set(vm, false));
+            }
+            if (nv != VAL_UNDEF && dict_try_set_fast(vm, dd0->d, key, nv) != 0)
+                return nv;
+        }
+    }
     Root<Value> pself(vm, self);
     Root<Value> pkey(vm, key);
     DefaultDict *dd = dd_of(vm, pself.get(), "__missing__");
@@ -996,10 +1016,10 @@ Value n_collections_most_common(VM &vm, uint32_t args_base, int nargs, Handle<Di
 }
 
 void rt_register_collections_native(VM &vm) {
-    reg_method(vm, PK_DEQUE, "append", m_deque_append);
+    reg_method(vm, PK_DEQUE, "append", m_deque_append)->fast_id = NAT_FAST_DEQUE_APPEND;
     reg_method(vm, PK_DEQUE, "appendleft", m_deque_appendleft);
     reg_method(vm, PK_DEQUE, "pop", m_deque_pop);
-    reg_method(vm, PK_DEQUE, "popleft", m_deque_popleft);
+    reg_method(vm, PK_DEQUE, "popleft", m_deque_popleft)->fast_id = NAT_FAST_DEQUE_POPLEFT;
     reg_method(vm, PK_DEQUE, "extend", m_deque_extend);
     reg_method(vm, PK_DEQUE, "extendleft", m_deque_extendleft);
     reg_method(vm, PK_DEQUE, "rotate", m_deque_rotate);

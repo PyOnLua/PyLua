@@ -1,6 +1,7 @@
 # heapq：原生内核 _heapq（list 原地堆，CPython 同型 API）+ 脚本层 nlargest/nsmallest/merge
 from _heapq import (heapify, heappush, heappop, heappushpop, heapreplace,
-                    heapify_max, heappop_max, heapreplace_max)
+                    heapify_max, heappop_max, heapreplace_max,
+                    _nlargest_fast, _nsmallest_fast)
 
 # 批次5B-B5（2026-11-29）：CPython heapq.py 同型移植——有界堆化 nlargest/nsmallest
 #（原全量 sorted O(m log m)；取 n << m 时 O(m log n)）+ 正序 merge 堆化（原每项 O(k)
@@ -11,6 +12,9 @@ def nlargest(n, it, key=None):
     if n <= 0:
         return []
     if key is None:
+        fast = _nlargest_fast(n, it)
+        if fast is not None:
+            return fast
         src = iter(it)
         result = [(v, i) for i, v in zip(range(0, -n, -1), src)]
         if not result:
@@ -48,6 +52,9 @@ def nsmallest(n, it, key=None):
     if n <= 0:
         return []
     if key is None:
+        fast = _nsmallest_fast(n, it)
+        if fast is not None:
+            return fast
         src = iter(it)
         result = [(v, i) for i, v in zip(range(n), src)]
         if not result:

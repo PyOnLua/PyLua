@@ -651,6 +651,8 @@ enum NativeFastId : uint8_t {
     NAT_FAST_DICT_KEYS,
     NAT_FAST_DICT_VALUES,
     NAT_FAST_DICT_ITEMS,
+    NAT_FAST_DEQUE_APPEND,
+    NAT_FAST_DEQUE_POPLEFT,
 };
 struct Native {
     GCObject h;
