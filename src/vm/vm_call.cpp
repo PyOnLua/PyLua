@@ -1504,6 +1504,8 @@ int precall(VM &vm, uint32_t func_idx, uint32_t nargs, Handle<Dict> kw, uint32_t
     }
     case T_BOUND: {
         Bound *b = (Bound *)o;
+        if (b->h.flags & mm::OBJ_FLAG_CMPKEY)
+            pyl_error(vm, EXC_TYPE, "'KeyWrapper' object is not callable");
         memmove(vm.co->vs.slots + func_idx + 2, vm.co->vs.slots + func_idx + 1, nargs * sizeof(Value));
         vm.co->vs.slots[func_idx + 1] = b->self;
         vm.co->vs.slots[func_idx] = b->func;

@@ -1117,6 +1117,7 @@ void rt_register_stdlib(VM &vm) {
         // functools.pyl 前端 `from _functools import reduce, partial`。
         Module *ft = stdlib_new_module(vm, "_functools");
         stdlib_mod_fn(vm, ft, "reduce", n_reduce);
+        stdlib_mod_fn(vm, ft, "cmp_to_key", pyl_cmp_to_key_native);
         dict_set_str(vm, ::pyl::root_arg(vm, ft->globals), pyl_str_c(vm, "partial"),
                      v_ptrv(vm.prim_types[PK_PARTIAL]));
     }

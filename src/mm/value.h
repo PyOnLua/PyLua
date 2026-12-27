@@ -104,6 +104,8 @@ inline constexpr uint8_t OBJ_FLAG_OLD_FINALIZABLE = 0x02u;
 inline constexpr uint8_t OBJ_FLAG_FIXED = 0x04u;
 // 大容器已在 Heap::dirty_chunks_ 中建表（避免小对象老→幼写每次查表 erase）。
 inline constexpr uint8_t OBJ_FLAG_DIRTY_TRACKED = 0x08u;
+// T_BOUND 作为 functools.cmp_to_key 的比较键载体：self=原对象，func=比较函数。
+inline constexpr uint8_t OBJ_FLAG_CMPKEY = 0x40u;
 // List 同质策略（占 flags 位 4..5：0=GENERIC, 1=INT48, 2=DOUBLE, 3=EMPTY）。
 inline constexpr uint8_t OBJ_FLAG_LIST_STRAT_SHIFT = 4u;
 inline constexpr uint8_t OBJ_FLAG_LIST_STRAT_MASK = 0x30u;

@@ -98,6 +98,47 @@ Str *pyl_partial_repr(VM &vm, Value v) {
     return pyl_str_new(vm, s.data(), (uint32_t)s.size(), false);
 }
 
+// cmp_to_key：原生可调用工厂返回 T_BOUND（flags=OBJ_FLAG_CMPKEY，self=obj, func=mycmp）；
+// 比较由 obj_proto.cpp 的 pyl_cmp/pyl_eq/pyl_ne 快路直接调用 mycmp，免每比较多帧 Python 包装。
+static Value n_cmpkey_make(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
+    if (nargs != 1)
+        pyl_error(vm, EXC_TYPE, "KeyWrapper() takes exactly one argument");
+    Value callee = vm.co->vs.slots[args_base - 1];
+    if (!(v_is_ptr(callee) && v_ptr(callee)->tt == T_NATIVE))
+        pyl_error(vm, EXC_TYPE, "cmp_to_key key factory invalid");
+    Native *n = (Native *)v_ptr(callee);
+    Value obj = ARG(0);
+    Bound *b = (Bound *)gc_alloc(vm, T_BOUND, sizeof(Bound));
+    b->self = obj;
+    b->func = n->owner;
+    b->h.flags |= mm::OBJ_FLAG_CMPKEY;
+    gc_barrier(vm, (GCObject *)b, obj);
+    gc_barrier(vm, (GCObject *)b, n->owner);
+    return v_ptrv(b);
+}
+
+Value pyl_cmp_to_key_native(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
+    if (nargs != 1)
+        pyl_error(vm, EXC_TYPE, "cmp_to_key() takes exactly one argument");
+    Value cmp = ARG(0);
+    Native *n = (Native *)gc_alloc(vm, T_NATIVE, sizeof(Native));
+    n->name = nullptr;
+    n->owner = VAL_NONE;
+    n->name = pyl_str_c(vm, "KeyWrapper");
+    if (n->name)
+        gc_barrier(vm, (GCObject *)n, v_ptrv(n->name));
+    n->fn = n_cmpkey_make;
+    n->user = nullptr;
+    n->user_free = nullptr;
+    n->owner = cmp;
+    n->flags = 0;
+    n->mode = NATIVE_SYNC;
+    n->fast_id = NAT_FAST_NONE;
+    n->block_fn = nullptr;
+    gc_barrier(vm, (GCObject *)n, cmp);
+    return v_ptrv(n);
+}
+
 void rt_register_functools_native(VM &vm) {
     (void)vm;
 }

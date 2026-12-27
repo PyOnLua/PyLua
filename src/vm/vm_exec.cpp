@@ -5012,6 +5012,8 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                             VM_BREAK();
                         } else if (co_->tt == T_BOUND) {
                             Bound *b = (Bound *)co_;
+                            if (b->h.flags & mm::OBJ_FLAG_CMPKEY)
+                                pyl_error(vm, EXC_TYPE, "'KeyWrapper' object is not callable");
                             if (v_is_ptr(b->func)) {
                                 GCObject *f2 = v_ptr(b->func);
                                 if (f2->tt == T_FUNCTION && !(((Function *)f2)->p->flags & PF_GENERATOR)) {

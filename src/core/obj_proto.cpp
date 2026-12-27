@@ -206,10 +206,30 @@ Set *pyl_dictview_as_set(VM &vm, Handle<DictView> hv) {
     return (Set *)v_ptr(s.value());
 }
 
+static inline bool is_cmpkey_value(Value v) {
+    return v_is_ptr(v) && v_ptr(v)->tt == T_BOUND && (v_ptr(v)->flags & mm::OBJ_FLAG_CMPKEY) != 0;
+}
+// cmp_to_key 键比较：调用 mycmp(a.obj, b.obj) 并归约到 -1/0/1
+static int cmpkey_order(VM &vm, Value a, Value b) {
+    Root<Value> pa(vm, a), pb(vm, b);
+    Bound *ba = (Bound *)v_ptr(pa.get());
+    Bound *bb = (Bound *)v_ptr(pb.get());
+    Value fn = ba->func, oa = ba->self, ob = bb->self;
+    Value args[2] = {oa, ob};
+    Value r = pyl_call(vm, fn, args, 2);
+    if (v_is_int(r)) {
+        int64_t iv = v_int(r);
+        return iv < 0 ? -1 : iv > 0 ? 1 : 0;
+    }
+    int c = pyl_cmp(vm, r, v_int48(0));
+    return c == 2 ? 0 : c;
+}
 // __ne__ 优先（CPython 语义：!= 先查 __ne__，未定义回落 !__eq__；左实例先、右实例反射）
 bool pyl_ne(VM &vm, Value a, Value b) {
     PYL_APICHECK_VALUE(vm, a, "pyl_ne.a");
     PYL_APICHECK_VALUE(vm, b, "pyl_ne.b");
+    if (is_cmpkey_value(a) && is_cmpkey_value(b))
+        return cmpkey_order(vm, a, b) != 0;
     bool eqf;
     if (exact_eq_fast(vm, a, b, &eqf))
         return !eqf;
@@ -786,6 +806,8 @@ static bool exact_delitem_fast(VM &vm, Value obj, Value key) {
 bool pyl_eq(VM &vm, Value a, Value b) {
     PYL_APICHECK_VALUE(vm, a, "pyl_eq.a");
     PYL_APICHECK_VALUE(vm, b, "pyl_eq.b");
+    if (is_cmpkey_value(a) && is_cmpkey_value(b))
+        return cmpkey_order(vm, a, b) == 0;
     bool eqf;
     if (exact_eq_fast(vm, a, b, &eqf))
         return eqf;
@@ -1301,6 +1323,8 @@ static int instance_cmp_chain(VM &vm, Value a, Value b, uint8_t cmpop, bool *han
 
 int pyl_cmp(VM &vm, Value a, Value b, uint8_t cmpop) {
     // 返回值约定：-1/0/1
+    if (is_cmpkey_value(a) && is_cmpkey_value(b))
+        return cmpkey_order(vm, a, b);
     if ((v_is_ptr(a) && (v_ptr(a)->tt == T_DATETIME || v_ptr(a)->tt == T_TIMEDELTA)) ||
         (v_is_ptr(b) && (v_ptr(b)->tt == T_DATETIME || v_ptr(b)->tt == T_TIMEDELTA)))
         return pyl_datetime_cmp(vm, a, b);

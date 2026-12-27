@@ -3066,6 +3066,7 @@ void pyl_deque_setitem(VM &vm, Value self, Value key, Value val);
 void pyl_deque_delitem(VM &vm, Value self, Value key);
 Str *pyl_deque_repr(VM &vm, Value v);
 Value pyl_partial_new(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw);
+Value pyl_cmp_to_key_native(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw);
 Str *pyl_partial_repr(VM &vm, Value v);
 
 // datetime / timedelta 原生值对象（datetime_core.cpp）
