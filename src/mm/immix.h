@@ -171,9 +171,9 @@ class ImmixSpace {
         b->cursor = static_cast<uint32_t>(end);
         const uint32_t idx = off / static_cast<uint32_t>(kObjectAlign);
         b->alloc_bits[idx >> 6] |= (1ull << (idx & 63u));
-        std::memset(obj, 0, sizeof(GCObject));
-        obj->size = static_cast<uint32_t>(size);
-        obj->tt = tt;
+        // GCObject 头恰 8 B：{tt@0, flags@1, marked@2, size@4}；免清零路径只写这一字（flags/marked 清 0）。
+        const uint64_t hdr = (static_cast<uint64_t>(size) << 32) | static_cast<uint32_t>(tt);
+        std::memcpy(obj, &hdr, sizeof(hdr));
         ++object_count_;
         const uint32_t first_line = off / static_cast<uint32_t>(kLineBytes);
         const uint32_t last_line = (off + static_cast<uint32_t>(size) - 1u) / static_cast<uint32_t>(kLineBytes);

@@ -2804,22 +2804,23 @@ static void test_gc_minor_midprop() {
   mark("[gmin] done\n");
 }
 
-// 只分配大对象（直接进老年代）、几乎不分配小对象时也必须触发 major（2026-12-21）。
-// bug：major 增长基线只在首次 minor 收尾时建档，而年轻代几乎不增长就永远没有 minor——
-// grows 恒假、minor_since_major 恒 0、软上限默认关，老年代垃圾无界增长（313 MB 的 32 KB 串
-// 零回收，进程驻留 365 MB）。修法：基线未建档且总量达 major_min_bytes 时在 gc_check 建档。
+// 只分配大对象、几乎不分配小对象时垃圾不得无界堆积（2026-12-21 回归；2026-12-27 young-large 后由 minor 回收）。
+// 旧 bug：major 增长基线只在首次 minor 收尾时建档，而年轻代几乎不增长就永远没有 minor——
+// grows 恒假、minor_since_major 恒 0，软上限默认关，老年代垃圾无界增长（313 MB 的 32 KB 串
+// 零回收，进程驻留 365 MB）。修法：基线未建档且总量达 major_min_bytes 时在 gc_check 建档；
+// young-large 引入后 >阈值 的可搬大对象由 minor 清扫/晋升，不再必须靠 major 回收。
 static void test_gc_large_only_major() {
   mark("[gc-large-only] enter\n");
   VM* vm = vm_create();
   const mm::HeapStats h0 = vm->gc.heap->stats();
   const char* src =
-      "base = 'x' * 40000\n"     // > kLargeObjectThreshold(31 KiB)：直接进老年代
+      "base = 'x' * 40000\n"     // > kLargeObjectThreshold(31 KiB)：进入 young-large 大页
       "for i in range(1500):\n"  // 约 60 MB 大对象垃圾；期间几乎不分配小对象
       "    t = base + 'y'\n"
       "assert len(t) == 40001\n";
   CHECK(pyl_run_source(*vm, src, (uint32_t)strlen(src), "<gc-large-only>") == 0);
   const mm::HeapStats h1 = vm->gc.heap->stats();
-  CHECK(h1.major_count > h0.major_count); // 不经 minor 也触发了 major
+  CHECK(h1.minor_count > h0.minor_count); // young-large 由 minor 驱动回收
   CHECK(h1.old_bytes < 8u * 1024 * 1024); // 垃圾没有无界堆积（修复前约 30 MB 且零回收）
   CHECK(h1.reclaim_bytes_total > h0.reclaim_bytes_total);
   vm_destroy(vm);

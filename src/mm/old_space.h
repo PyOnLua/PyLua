@@ -81,6 +81,10 @@ class OldSpace {
 
     // 失败返回 nullptr（调用方负责置 MemoryError）。
     [[nodiscard]] GCObject *allocate(TypeTag tt, size_t size, bool zero = true);
+    // young-large 大对象页标记/清除（Heap 在 minor 回收/晋升时维护）。
+    bool mark_large_young(GCObject *obj, bool young) noexcept;
+    // 立即回收一个已判死的大对象页（young-large minor 清扫专用；归还复用池或释放）。
+    bool release_large_object(GCObject *obj) noexcept;
 
     // ---- 原始块（引擎 payload；非 GC 对象）----
     // 与对象共用尺寸分箱页/arena，页标记 is_raw：不参与清扫、遍历与保守扫描
@@ -144,7 +148,7 @@ class OldSpace {
             if (!pg || pg->is_raw)
                 continue;
             if (pg->class_id == kOldLargeClass) {
-                if (pg->live_bits[0] & 1u)
+                if (!pg->young_large && (pg->live_bits[0] & 1u))
                     fn(reinterpret_cast<GCObject *>(pg->base));
                 continue;
             }
@@ -170,7 +174,7 @@ class OldSpace {
                 continue;
             const bool in_sweep = (pg->in_sweep != 0);
             if (pg->class_id == kOldLargeClass) {
-                if (!pg->pending_free && (pg->live_bits[0] & 1u))
+                if (!pg->pending_free && !pg->young_large && (pg->live_bits[0] & 1u))
                     fn(reinterpret_cast<GCObject *>(pg->base), in_sweep);
                 continue;
             }
@@ -213,6 +217,7 @@ class OldSpace {
         uint8_t pending_free; // 大对象页清扫判死，待 finish_sweep 释放
         uint8_t is_raw;       // 原始块页：不参与清扫/遍历/保守扫描
         uint8_t mapped;       // 已入页表（原始块页恒入；对象页随 track_page_map_）
+        uint8_t young_large;  // 大对象页当前承载 young-large 对象（未晋升；minor 负责清扫）
         uint32_t arena_idx;   // 小页所属 Arena 下标
         uint32_t arena_page;  // 小页在 Arena 内的页号
         uint64_t live_bits[kOldBitWords];

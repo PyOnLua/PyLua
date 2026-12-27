@@ -338,8 +338,11 @@ class Heap {
     void set_minor_threshold(size_t bytes) noexcept { minor_threshold_ = bytes ? bytes : (256u * 1024u); }
     [[nodiscard]] size_t minor_threshold() const noexcept { return minor_threshold_; }
     void set_max_blocks(uint32_t n) noexcept { young_.set_max_blocks(n); }
-    [[nodiscard]] size_t young_used() const noexcept { return young_.used_bytes(); }
-    [[nodiscard]] size_t old_bytes() const noexcept { return old_.bytes(); }
+    [[nodiscard]] size_t young_used() const noexcept { return young_.used_bytes() + large_young_bytes_; }
+    [[nodiscard]] size_t old_bytes() const noexcept {
+        const size_t b = old_.bytes();
+        return b >= large_young_bytes_ ? b - large_young_bytes_ : 0;
+    }
     // payload 原始块：在外块数 / 仍挂着块的原始块页数（不计入 old_bytes）
     [[nodiscard]] uint64_t old_raw_count() const noexcept { return old_.raw_count(); }
     [[nodiscard]] uint32_t old_raw_pages() const noexcept { return old_.raw_page_count(); }
@@ -418,6 +421,7 @@ class Heap {
     void propagate(size_t budget_bytes = SIZE_MAX);
     void push_gray(GCObject *obj) noexcept;
     void drain_gray_overflow();
+    void sweep_large_young() noexcept;
     static void drain_gray_cb(void *ud, GCObject *obj);
     void atomic_finish();
     void process_weak_slots();
@@ -458,6 +462,10 @@ class Heap {
     std::vector<GCObject *> gray_;
     std::vector<GCObject *> remembered_;
     std::vector<GCObject *> promoted_this_minor_;
+    // 大对象年轻化：> large_object_threshold 的 Str/Bytes/Tuple/BigInt 仍落 OldSpace 大页，
+    // 但未晋升前按 young 语义由 minor 标记/清扫（不搬移）；晋升后从表移除。
+    std::vector<GCObject *> large_young_;
+    size_t large_young_bytes_ = 0;
     std::vector<Value *> weak_slots_;
     std::vector<GCObject *> old_weak_;        // 老年代 kTypeWeak 对象（minor 弱槽重扫的独立集合）
     std::vector<GCObject *> old_finalizable_; // 老年代终结候选（替代 resurrect 全老年代遍历）

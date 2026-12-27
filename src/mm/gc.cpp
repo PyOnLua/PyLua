@@ -88,6 +88,11 @@ inline uint16_t epoch_bits(uint8_t epoch) noexcept { return static_cast<uint16_t
 
 inline bool is_gray(const GCObject *o) noexcept { return o && hb_color(o) == OBJ_GRAY; }
 inline bool is_black(const GCObject *o) noexcept { return o && hb_color(o) == OBJ_BLACK; }
+// 可进入 young-large 的类型：>阈值时落 OldSpace 大页，但未晋升前按 young 语义由 minor 清扫。
+// 排除非移动/终结器/弱引用/协程原子重扫/外置载荷类型（mm 层不依赖引擎 TypeTag 枚举）。
+inline bool young_large_flags_ok(uint32_t flags) noexcept {
+    return (flags & (kTypeFinalizable | kTypeWeak | kTypeRetraceAtomic | kTypeHasPayload)) == 0;
+}
 
 } // namespace
 
@@ -127,6 +132,8 @@ void Heap::destroy_all() {
     // 先释放所有对象的自有载荷（需要 type_table_），再释放 Immix 区段与根槽。
     young_.for_each_object(&Heap::destroy_young_cb, this);
     old_.destroy(*this);
+    large_young_.clear();
+    large_young_bytes_ = 0;
     old_weak_.clear();
     old_finalizable_.clear();
     dirty_chunks_.clear();
@@ -357,8 +364,10 @@ GCObject *Heap::allocate_impl(TypeTag tt, size_t size) noexcept {
     // pages_，begin_sweep 会把当前 pages_ 快照到 sweep_pages_——它们参与本轮清扫，必须由写屏障
     // 或 atomic 根重扫保活（只有 MajorSweep 窗口内的新 old 才天然豁免）。
     // 强制老年代的只有：非移动/大对象/关闭年轻代（自定义分配器契约）。
-    const bool force_old =
-        cfg_.disable_young || (td.flags & (kTypeNonMoving | kTypeLargeOnly)) != 0 || size > cfg_.large_object_threshold;
+    const bool nonmov = cfg_.disable_young || (td.flags & (kTypeNonMoving | kTypeLargeOnly)) != 0;
+    const bool big = size > cfg_.large_object_threshold;
+    const bool force_old = nonmov || big;
+    const bool young_large = big && !nonmov && phase_ == Phase::Idle && young_large_flags_ok(td.flags);
 
     GCObject *obj = nullptr;
     if (!force_old)
@@ -368,7 +377,22 @@ GCObject *Heap::allocate_impl(TypeTag tt, size_t size) noexcept {
     if (!obj)
         return nullptr;
 
-    const bool old = hb_is_old(obj);
+    bool old = hb_is_old(obj);
+    if (young_large && old_.mark_large_young(obj, true)) {
+        large_young_bytes_ += obj->size;
+        bool tracked = false;
+        try {
+            large_young_.push_back(obj);
+            tracked = true;
+        } catch (...) {
+            large_young_bytes_ -= obj->size;
+            old_.mark_large_young(obj, false);
+        }
+        if (tracked) {
+            obj->marked = static_cast<uint16_t>(current_white_ | OBJ_AGE_NEW);
+            old = false;
+        }
+    }
     uint16_t flags = static_cast<uint16_t>(current_white_ | (old ? (OBJ_OLD | OBJ_AGE_OLD) : OBJ_AGE_NEW));
     if (td.flags & kTypeFinalizable)
         flags |= OBJ_FINALIZABLE;
@@ -435,14 +459,36 @@ GCObject *Heap::allocate_nozero_impl(TypeTag tt, size_t size) noexcept {
     if (size > 0xFFFFFFFFu)
         return nullptr;
     const TypeDescriptor &td = type_of(tt);
-    const bool force_old =
-        cfg_.disable_young || (td.flags & (kTypeNonMoving | kTypeLargeOnly)) != 0 ||
-        size > cfg_.large_object_threshold;
+    const bool nonmov = cfg_.disable_young || (td.flags & (kTypeNonMoving | kTypeLargeOnly)) != 0;
+    const bool big = size > cfg_.large_object_threshold;
+    const bool force_old = nonmov || big;
     if (!force_old)
         return allocate_impl(tt, size);
     GCObject *obj = old_.allocate(tt, size, false); // 免清零：调用方立即完整覆写
     if (!obj)
         return nullptr;
+    const bool young_large = big && !nonmov && phase_ == Phase::Idle && young_large_flags_ok(td.flags);
+    if (young_large && old_.mark_large_young(obj, true)) {
+        obj->flags = 0;
+        obj->marked = static_cast<uint16_t>(current_white_ | OBJ_AGE_NEW);
+        large_young_bytes_ += obj->size;
+        bool tracked = false;
+        try {
+            large_young_.push_back(obj);
+            tracked = true;
+        } catch (...) {
+            large_young_bytes_ -= obj->size;
+            old_.mark_large_young(obj, false);
+        }
+        if (tracked) {
+            step_debt_ += size;
+            alloc_bytes_total_ += obj->size;
+            if (eval_breaker_hint_)
+                *eval_breaker_hint_ = 1;
+            return obj;
+        }
+        obj->marked = static_cast<uint16_t>(current_white_ | OBJ_OLD | OBJ_AGE_OLD);
+    }
     uint16_t flags = static_cast<uint16_t>(current_white_ | OBJ_OLD | OBJ_AGE_OLD);
     if (td.flags & kTypeFinalizable)
         flags |= OBJ_FINALIZABLE;
@@ -972,8 +1018,13 @@ void Heap::drain_gray_overflow() {
         gray_overflow_ = false;
         DrainGrayCtx ctx{this, major, ep, false};
         young_.for_each_object(&Heap::drain_gray_cb, &ctx);
-        if (major)
+        if (major) {
             old_.for_each([&](GCObject *obj) { Heap::drain_gray_cb(&ctx, obj); });
+        } else {
+            for (GCObject *obj : large_young_)
+                if (obj)
+                    Heap::drain_gray_cb(&ctx, obj);
+        }
         if (!ctx.progressed && gray_.empty() && !gray_overflow_)
             break;
     }
@@ -1544,7 +1595,7 @@ void Heap::safepoint() {
         // 增量 major 期间（Propagate/Sweep）若年轻代压力达标，先做一轮 Minor 回收，
         // 再推进 major 预算；Atomic 仅在 major_step 内同步执行，不在此分支。
         if (phase_ == Phase::MajorPropagate || phase_ == Phase::MajorSweep) {
-            const size_t used = young_.used_bytes();
+            const size_t used = young_used();
             const size_t cap = young_.capacity_bytes();
             const bool threshold_hit = used >= minor_threshold_;
             const bool fill_hit = cap != 0 && used * 10u >= cap * 9u;
@@ -1555,7 +1606,7 @@ void Heap::safepoint() {
         return;
     }
 
-    const size_t used = young_.used_bytes();
+    const size_t used = young_used();
     const size_t cap = young_.capacity_bytes();
     const bool threshold_hit = used >= minor_threshold_;
     const bool fill_hit = cap != 0 && used * 10u >= cap * 9u;
@@ -1566,6 +1617,55 @@ void Heap::safepoint() {
 static void remark_young_cb(void *ctx, GCObject *obj) {
     if (obj)
         static_cast<Heap *>(ctx)->mark_object(obj);
+}
+
+// young-large 大对象（OldSpace 大页但按 young 语义）：minor 标记后清扫/晋升。
+void Heap::sweep_large_young() noexcept {
+    if (large_young_.empty())
+        return;
+    const uint32_t need_age = cfg_.promote_after_minors > 1 ? cfg_.promote_after_minors - 1u : 0u;
+    size_t w = 0;
+    for (size_t i = 0; i < large_young_.size(); ++i) {
+        GCObject *obj = large_young_[i];
+        if (!obj)
+            continue;
+        const TypeDescriptor &td = type_of(obj->tt);
+        if (hb_color(obj) != OBJ_BLACK) {
+            if (td.free_payload &&
+                ((td.flags & (kTypeHasPayload | kTypeHasInteriorPointers)) || (obj->flags & OBJ_FLAG_HAS_UID)))
+                td.free_payload(*this, obj);
+            note_old_object_freed(obj);
+            const uint32_t sz = obj->size;
+            if (old_.release_large_object(obj)) {
+                large_young_bytes_ = large_young_bytes_ >= sz ? large_young_bytes_ - sz : 0;
+            } else {
+                old_.mark_large_young(obj, false);
+                obj->marked = static_cast<uint16_t>(current_white_ | OBJ_OLD | OBJ_AGE_OLD);
+                if (td.traverse)
+                    register_remembered(obj);
+                large_young_bytes_ = large_young_bytes_ >= sz ? large_young_bytes_ - sz : 0;
+            }
+            continue;
+        }
+        const uint32_t age_level = (static_cast<uint32_t>(obj->marked & OBJ_AGE_MASK)) >> OBJ_AGE_SHIFT;
+        const bool promote = promote_all_ || age_level >= need_age;
+        obj->marked &= static_cast<uint16_t>(~(OBJ_COLOR_MASK | OBJ_PINNED | OBJ_REMEMBERED | OBJ_EPOCH_MASK));
+        obj->marked |= current_white_;
+        if (promote) {
+            obj->marked = static_cast<uint16_t>((obj->marked & ~OBJ_AGE_MASK) | OBJ_OLD | OBJ_AGE_OLD);
+            old_.mark_large_young(obj, false);
+            if (td.traverse)
+                register_remembered(obj);
+            const uint32_t sz = obj->size;
+            large_young_bytes_ = large_young_bytes_ >= sz ? large_young_bytes_ - sz : 0;
+        } else {
+            const uint16_t age = hb_age(obj);
+            if (age < (3u << OBJ_AGE_SHIFT))
+                hb_set_age(obj, static_cast<uint16_t>(age + (1u << OBJ_AGE_SHIFT)));
+            large_young_[w++] = obj;
+        }
+    }
+    large_young_.resize(w);
 }
 
 bool Heap::collect_minor(bool promote_all, bool no_move) {
@@ -1686,6 +1786,8 @@ bool Heap::collect_minor(bool promote_all, bool no_move) {
     if (hooks_.before_sweep)
         hooks_.before_sweep(hooks_.user, false);
     young_.sweep(*this);
+    if (saved_phase == Phase::Idle)
+        sweep_large_young();
 
     // 5) 晋升到老年代的对象：清掉本轮颜色/运行时位，回白并置 OLD。
     // 保留 OBJ_REMEMBERED：它们刚入记忆集，下一轮 minor 再按“是否有幼年子对象”过滤。
@@ -1944,11 +2046,11 @@ void Heap::collect_full() {
 HeapStats Heap::stats() const {
     const ImmixSpace::Stats ys = young_.stats();
     HeapStats s;
-    s.young_used = ys.used_bytes;
+    s.young_used = ys.used_bytes + large_young_bytes_;
     s.young_live = ys.live_bytes;
     s.young_capacity = ys.capacity_bytes;
     s.young_chunk_bytes = young_.chunk_bytes();
-    s.old_bytes = old_.bytes();
+    s.old_bytes = old_bytes();
     s.roots = roots_.size();
     s.moved_bytes = moved_bytes_;
     s.promoted_bytes = promoted_bytes_;
@@ -1963,7 +2065,7 @@ HeapStats Heap::stats() const {
     s.minor_count = minor_count_;
     s.major_count = major_count_;
     s.objects = ys.objects + old_.object_count();
-    s.young_objects = ys.objects;
+    s.young_objects = ys.objects + large_young_.size();
     s.alloc_bytes_total = alloc_bytes_total_;
     s.reclaim_bytes_total = young_.freed_bytes_total() + old_.freed_bytes_total();
     s.copy_bytes_total = copy_bytes_total_;

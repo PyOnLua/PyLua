@@ -461,6 +461,7 @@ OldSpace::OldPage *OldSpace::alloc_large_page(size_t size) {
         pg->in_free_list = 0;
         pg->pending_free = 0;
         pg->is_raw = 0;
+        pg->young_large = 0;
         std::memset(pg->live_bits, 0, sizeof(pg->live_bits));
         pg->live_bits[0] = 1;
         try {
@@ -535,6 +536,82 @@ OldSpace::OldPage *OldSpace::alloc_large_page(size_t size) {
         return nullptr;
     }
     return pg;
+}
+
+bool OldSpace::mark_large_young(GCObject *obj, bool young) noexcept {
+    if (!obj)
+        return false;
+    OldPage *pg = nullptr;
+    if (track_page_map_)
+        pg = map_find_for_addr(obj);
+    if (!pg) {
+        for (OldPage *p : pages_) {
+            if (p && p->class_id == kOldLargeClass && p->base == reinterpret_cast<uint8_t *>(obj)) {
+                pg = p;
+                break;
+            }
+        }
+    }
+    if (!pg || pg->class_id != kOldLargeClass || pg->base != reinterpret_cast<uint8_t *>(obj))
+        return false;
+    pg->young_large = young ? 1 : 0;
+    return true;
+}
+
+bool OldSpace::release_large_object(GCObject *obj) noexcept {
+    if (!obj)
+        return false;
+    OldPage *pg = nullptr;
+    if (track_page_map_)
+        pg = map_find_for_addr(obj);
+    if (!pg) {
+        for (OldPage *p : pages_) {
+            if (p && p->class_id == kOldLargeClass && p->base == reinterpret_cast<uint8_t *>(obj)) {
+                pg = p;
+                break;
+            }
+        }
+    }
+    if (!pg || pg->class_id != kOldLargeClass || pg->base != reinterpret_cast<uint8_t *>(obj) || pg->in_sweep ||
+        pg->pending_free)
+        return false;
+    const uint32_t sz = pg->obj_size;
+    erase_page_map(pg);
+    for (size_t i = 0; i < pages_.size(); ++i) {
+        if (pages_[i] == pg) {
+            pages_[i] = pages_.back();
+            pages_.pop_back();
+            break;
+        }
+    }
+    if (bytes_ >= sz)
+        bytes_ -= sz;
+    else
+        bytes_ = 0;
+    if (object_count_)
+        --object_count_;
+    freed_bytes_ += sz;
+    pg->live_bits[0] = 0;
+    pg->live_count = 0;
+    pg->in_sweep = 0;
+    pg->in_free_list = 0;
+    pg->pending_free = 0;
+    pg->is_raw = 0;
+    pg->young_large = 0;
+    if (!direct_alloc_ && pg->raw_bytes <= kLargeFreeMaxBytes) {
+        while (!large_free_pages_.empty() &&
+               (large_free_pages_.size() >= kLargeFreeMaxPages ||
+                large_free_bytes_ + pg->raw_bytes > kLargeFreeMaxBytes))
+            evict_large_free_one();
+        try {
+            large_free_pages_.push_back(pg);
+            large_free_bytes_ += pg->raw_bytes;
+            return true;
+        } catch (...) {
+        }
+    }
+    free_large_page(pg);
+    return true;
 }
 
 // ===========================================================================

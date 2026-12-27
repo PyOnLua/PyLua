@@ -11,9 +11,9 @@ err = r.stderr.decode() if isinstance(r.stderr, bytes) else r.stderr
 assert r.returncode == 0, (r.returncode, err[:400])
 majors, minors, old_bytes, keep_len, keep_tail = out.split()
 assert int(majors) >= 1, "no major after 60 MB of large-object garbage"
-# major 启动入口自带一次 full-minor，故 minor 只应随 major 出现；若出现 young 驱动的 minor，
-# 旧逻辑也会经"首次 minor 建档"触发 major，本用例就不再覆盖被修的路径。
-assert int(minors) <= int(majors), (majors, minors)
+# young-large 引入后：>阈值 的可搬大对象按 young 语义由 minor 回收/晋升，故允许（且预期）
+# minor 次数远大于 major；本用例覆盖目标改为“垃圾被及时回收、old_bytes 不无界堆积”。
+assert int(minors) >= 1, (majors, minors)
 assert int(old_bytes) < 16 * 1024 * 1024, old_bytes
 assert int(keep_len) == 40001 and keep_tail == "k"
 print("867 ok")
