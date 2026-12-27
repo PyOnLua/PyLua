@@ -950,7 +950,7 @@ bool dict_try_get_fast(Dict *d, Value k, Value *out, uint32_t *ei_out) {
         uint8_t tag = dict_h2((uint32_t)h);
         uint32_t pos = (uint32_t)h & mask;
         for (uint32_t g = 0; g < d->icap; g += 16, pos = (pos + 16) & mask) {
-            uint16_t matches = ::pyl::simd::swiss_match_tag(ctrl + pos, tag);
+            uint16_t matches = ::pyl::simd::swiss_match_tag_inline(ctrl + pos, tag);
             while (matches) {
                 uint32_t bit = (uint32_t)__builtin_ctz(matches);
                 uint32_t j = (pos + bit) & mask;
@@ -973,7 +973,7 @@ bool dict_try_get_fast(Dict *d, Value k, Value *out, uint32_t *ei_out) {
                 }
                 matches &= matches - 1u;
             }
-            if (::pyl::simd::swiss_match_empty(ctrl + pos))
+            if (::pyl::simd::swiss_match_empty_inline(ctrl + pos))
                 return false;
         }
         return false;
@@ -1018,7 +1018,7 @@ bool dict_try_has_fast(Dict *d, Value k, bool *found) {
         uint8_t tag = dict_h2((uint32_t)h);
         uint32_t pos = (uint32_t)h & mask;
         for (uint32_t g = 0; g < d->icap; g += 16, pos = (pos + 16) & mask) {
-            uint16_t matches = ::pyl::simd::swiss_match_tag(ctrl + pos, tag);
+            uint16_t matches = ::pyl::simd::swiss_match_tag_inline(ctrl + pos, tag);
             while (matches) {
                 uint32_t bit = (uint32_t)__builtin_ctz(matches);
                 uint32_t j = (pos + bit) & mask;
@@ -1039,7 +1039,7 @@ bool dict_try_has_fast(Dict *d, Value k, bool *found) {
                 }
                 matches &= matches - 1u;
             }
-            if (::pyl::simd::swiss_match_empty(ctrl + pos))
+            if (::pyl::simd::swiss_match_empty_inline(ctrl + pos))
                 return true;
         }
         return true;
@@ -1429,7 +1429,7 @@ static int32_t dict_probe_str(VM &vm, Dict *d, Str *k, uint32_t *slot) {
         const uint8_t tag = dict_h2(hv);
         uint32_t pos = hv & mask;
         for (uint32_t g = 0; g < d->icap; g += 16, pos = (pos + 16) & mask) {
-            uint16_t matches = ::pyl::simd::swiss_match_tag(ctrl + pos, tag);
+            uint16_t matches = ::pyl::simd::swiss_match_tag_inline(ctrl + pos, tag);
             while (matches) {
                 uint32_t bit = (uint32_t)__builtin_ctz(matches);
                 uint32_t j = (pos + bit) & mask;
@@ -1447,7 +1447,7 @@ static int32_t dict_probe_str(VM &vm, Dict *d, Str *k, uint32_t *slot) {
                 }
                 matches &= matches - 1u;
             }
-            if (::pyl::simd::swiss_match_empty(ctrl + pos))
+            if (::pyl::simd::swiss_match_empty_inline(ctrl + pos))
                 return -1;
         }
         return -1;

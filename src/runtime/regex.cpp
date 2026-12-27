@@ -2578,6 +2578,7 @@ static Value rn_findall(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw) 
     List *out = pyl_new_list(vm);
     s.pin(v_ptrv(out));
     RootScope::Slot pin_it = s.slot(VAL_NONE);
+    RootScope::Slot pin_scratch = s.slot(VAL_NONE);
     re_iter_all(vm, re, sv, [&](const int32_t *caps, uint32_t ng) {
         Value item;
         if (ng == 0) {
@@ -2586,15 +2587,24 @@ static Value rn_findall(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw) 
             int32_t a = caps[2], b = caps[3];
             item = a < 0 ? subj_empty(vm, sv.is_b) : subj_slice(vm, subj, a, b);
         } else {
-            List *t = pyl_new_list(vm);
-            s.set(pin_it, v_ptrv(t));
+            List *t;
+            Value sv_t = s.get(pin_scratch);
+            if (sv_t == VAL_NONE) {
+                t = pyl_new_list(vm);
+                s.set(pin_scratch, v_ptrv(t));
+            } else {
+                t = (List *)v_ptr(sv_t);
+                t->size = 0;
+            }
             for (uint32_t g = 1; g <= ng; g++) {
                 int32_t a = caps[2 * g];
                 Value gs = a < 0 ? subj_empty(vm, sv.is_b) : subj_slice(vm, subj, a, caps[2 * g + 1]);
+                t = (List *)v_ptr(s.get(pin_scratch));
                 list_push(vm, t, gs);
-                s.set(pin_it, v_ptrv(t));
             }
+            t = (List *)v_ptr(s.get(pin_scratch));
             item = v_ptrv(pyl_new_tuple(vm, t->items, t->size));
+            ((List *)v_ptr(s.get(pin_scratch)))->size = 0;
         }
         s.set(pin_it, item); // push 前临时根
         list_push(vm, out, item);

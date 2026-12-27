@@ -281,11 +281,13 @@ static size_t b64_dec_avx2(const uint8_t *d, size_t n, uint8_t *o, size_t outn) 
 
 // 标准表 + '=' 填充；altchars（2 字节）替换表尾 62/63 位（urlsafe 等）
 static void b64_enc(const uint8_t *d, size_t n, const uint8_t *alt, uint8_t *o) {
-    char tab[64];
-    memcpy(tab, KB64, 64);
+    char alt_tab[64];
+    const char *tab = KB64;
     if (alt) {
-        tab[62] = (char)alt[0];
-        tab[63] = (char)alt[1];
+        memcpy(alt_tab, KB64, 64);
+        alt_tab[62] = (char)alt[0];
+        alt_tab[63] = (char)alt[1];
+        tab = alt_tab;
     }
     size_t i = 0;
 #if defined(__x86_64__) && !defined(_MSC_VER)
@@ -317,12 +319,20 @@ static void b64_enc(const uint8_t *d, size_t n, const uint8_t *alt, uint8_t *o) 
     }
 }
 
+struct B64DecStdTable {
+    uint8_t t[256];
+    B64DecStdTable() {
+        memset(t, 255, 256);
+        for (int i = 0; i < 64; i++)
+            t[(uint8_t)KB64[i]] = (uint8_t)i;
+    }
+};
+static const B64DecStdTable kB64DecStd;
+
 // 解码表：无效字符 = 255。altchars：先把替换字母平移回 +/ 再走标准表（CPython 同型；
 // 输入里原有的 '+'/'/' 照常解码，3.15 起由前端对其告警，不在内核拒绝）
 static void b64_dec_tab(uint8_t *tab, const uint8_t *alt) {
-    memset(tab, 255, 256);
-    for (int i = 0; i < 64; i++)
-        tab[(uint8_t)KB64[i]] = (uint8_t)i;
+    memcpy(tab, kB64DecStd.t, 256);
     if (alt) {
         tab[alt[0]] = 62;
         tab[alt[1]] = 63;
@@ -779,8 +789,12 @@ static pyl_value f_b64_decode(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int
     const uint8_t *d = need_bytes(api, vm, api->arg(vm, 0), &n, "b64_decode");
     uint8_t alt[2];
     const uint8_t *altp = opt_small(api, vm, api->arg(vm, 1), alt, 2, "altchars") ? alt : nullptr;
-    uint8_t tab[256];
-    b64_dec_tab(tab, altp);
+    uint8_t alt_tab[256];
+    const uint8_t *tab = kB64DecStd.t;
+    if (altp) {
+        b64_dec_tab(alt_tab, altp);
+        tab = alt_tab;
+    }
 #if defined(__x86_64__) && !defined(_MSC_VER)
     // 单遍快路径：标准字母表 + 4 对齐 + AVX2。先由 AVX2 解码前缀并校验，
     // 仅对尾部 <32 字符做标量结构校验（合法标准填充/无非法字符）后一次产出；

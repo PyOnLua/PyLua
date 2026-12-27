@@ -535,8 +535,8 @@ static pyl_value ssl_do_handshake(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab,
 static pyl_value ssl_read(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int nargs, pyl_kw *kw, void *user) {
     SslObj &so = *static_cast<SslObj *>(user);
     int64_t n = 0;
-    const int64_t kStack = 4096;
-    alignas(16) char stackbuf[4096];
+    const int64_t kStack = 16384;
+    alignas(16) char stackbuf[16384];
     // 小包走栈缓冲（免堆分配）；大包堆分配，MallocPtr 唯一持有——所有出口自动释放。
     MallocPtr<char> heapbuf;
     char *buf = stackbuf;

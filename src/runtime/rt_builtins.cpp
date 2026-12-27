@@ -1556,28 +1556,85 @@ static Value n_sum(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
     // 通用路径：收尾那次 pyl_iternext 抛 StopIteration 前会跑 GC，acc 局部可能已陈旧
     return scope.get(pin_acc);
 }
+static inline bool fast_truthy(VM &vm, Value v) {
+    if (v == VAL_TRUE)
+        return true;
+    if (v == VAL_FALSE || v == VAL_NONE)
+        return false;
+    if (v_is_int(v))
+        return v_int(v) != 0;
+    if (v_is_double(v))
+        return v_dbl(v) != 0.0;
+    return pyl_truthy(vm, v);
+}
 static Value n_any(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
     NARGC(nargs, 1);
+    Value seq = ARG(0);
+    if (v_is_ptr(seq)) {
+        uint8_t tt = v_ptr(seq)->tt;
+        if (tt == T_LIST) {
+            Root<Value> lp(RootLocalTag{}, vm, seq);
+            for (uint32_t i = 0;; i++) {
+                List *l = (List *)v_ptr(seq);
+                if (i >= l->size)
+                    return VAL_FALSE;
+                if (fast_truthy(vm, l->items[i]))
+                    return VAL_TRUE;
+            }
+        }
+        if (tt == T_TUPLE) {
+            Root<Value> lp(RootLocalTag{}, vm, seq);
+            uint32_t n = ((Tuple *)v_ptr(seq))->len;
+            for (uint32_t i = 0; i < n; i++) {
+                if (fast_truthy(vm, ((Tuple *)v_ptr(seq))->items[i]))
+                    return VAL_TRUE;
+            }
+            return VAL_FALSE;
+        }
+    }
     RootScope scope(vm);
-    Value it = pyl_getiter(vm, ARG(0)), v;
+    Value it = pyl_getiter(vm, seq), v;
     Root<Value> lpit(RootLocalTag{}, vm, it);
     while (true) {
         if (!pyl_iternext(vm, it, &v))
             break;
-        if (pyl_truthy(vm, v))
+        if (fast_truthy(vm, v))
             return VAL_TRUE;
     }
     return VAL_FALSE;
 }
 static Value n_all(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
     NARGC(nargs, 1);
+    Value seq = ARG(0);
+    if (v_is_ptr(seq)) {
+        uint8_t tt = v_ptr(seq)->tt;
+        if (tt == T_LIST) {
+            Root<Value> lp(RootLocalTag{}, vm, seq);
+            for (uint32_t i = 0;; i++) {
+                List *l = (List *)v_ptr(seq);
+                if (i >= l->size)
+                    return VAL_TRUE;
+                if (!fast_truthy(vm, l->items[i]))
+                    return VAL_FALSE;
+            }
+        }
+        if (tt == T_TUPLE) {
+            Root<Value> lp(RootLocalTag{}, vm, seq);
+            uint32_t n = ((Tuple *)v_ptr(seq))->len;
+            for (uint32_t i = 0; i < n; i++) {
+                if (!fast_truthy(vm, ((Tuple *)v_ptr(seq))->items[i]))
+                    return VAL_FALSE;
+            }
+            return VAL_TRUE;
+        }
+    }
     RootScope scope(vm);
-    Value it = pyl_getiter(vm, ARG(0)), v;
+    Value it = pyl_getiter(vm, seq), v;
     Root<Value> lpit(RootLocalTag{}, vm, it);
     while (true) {
         if (!pyl_iternext(vm, it, &v))
             break;
-        if (!pyl_truthy(vm, v))
+        if (!fast_truthy(vm, v))
             return VAL_FALSE;
     }
     return VAL_TRUE;

@@ -11,6 +11,11 @@
 
 #include <cstddef>
 #include <cstdint>
+#if defined(__SSE2__) || defined(_M_X64) || defined(_M_AMD64)
+#include <emmintrin.h>
+#elif defined(__aarch64__) || defined(_M_ARM64)
+#include <arm_neon.h>
+#endif
 
 namespace pyl::simd {
 
@@ -113,6 +118,32 @@ bool count_u64_tagged(const uint64_t *values, size_t count, uint64_t tag_mask, u
 // ---- SwissTable 16 字节控制组匹配 ----
 uint16_t swiss_match_tag(const uint8_t *ctrl16, uint8_t tag) noexcept;
 uint16_t swiss_match_empty(const uint8_t *ctrl16) noexcept;
+
+inline uint16_t swiss_match_tag_inline(const uint8_t *ctrl16, uint8_t tag) noexcept {
+#if defined(__SSE2__) || defined(_M_X64) || defined(_M_AMD64)
+    __m128i v = _mm_loadu_si128(reinterpret_cast<const __m128i *>(ctrl16));
+    __m128i t = _mm_set1_epi8(static_cast<char>(tag));
+    return static_cast<uint16_t>(_mm_movemask_epi8(_mm_cmpeq_epi8(v, t)));
+#elif defined(__aarch64__) || defined(_M_ARM64)
+    uint8x16_t v = vld1q_u8(ctrl16);
+    uint8x16_t eq = vceqq_u8(v, vdupq_n_u8(tag));
+    static const uint8_t kBitMask[16] = {1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128};
+    uint8x16_t masked = vandq_u8(eq, vld1q_u8(kBitMask));
+    uint8x8_t lo = vget_low_u8(masked);
+    uint8x8_t hi = vget_high_u8(masked);
+    return static_cast<uint16_t>(vaddv_u8(lo) | (static_cast<uint16_t>(vaddv_u8(hi)) << 8));
+#else
+    uint16_t mask = 0;
+    for (int i = 0; i < 16; ++i)
+        if (ctrl16[i] == tag)
+            mask |= static_cast<uint16_t>(1u << i);
+    return mask;
+#endif
+}
+
+inline uint16_t swiss_match_empty_inline(const uint8_t *ctrl16) noexcept {
+    return swiss_match_tag_inline(ctrl16, 0x80u);
+}
 
 // ---- 词法分析器 4 字符多分隔符扫描 ----
 size_t find_any_of_4(const char *p, size_t n, uint8_t c0, uint8_t c1, uint8_t c2, uint8_t c3) noexcept;

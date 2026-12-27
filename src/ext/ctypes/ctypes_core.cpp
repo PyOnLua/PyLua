@@ -159,7 +159,7 @@ static ffi_type *ct_spec_ffi(int64_t spec) {
 // ffi_cif 签名缓存（f_call_function 热路径）：只缓存全标量签名（struct/array 的 ffi_type 属于
 // GC 盒，缓存裸指针会悬垂）。ffi_cif 内含指向 at[] 的指针，故 at/kinds 与 cif 同放定长条目，
 // 条目数组固定不搬；直接映射 8 槽，冲突即重建（调用方签名交替的极端场景退化为旧行为）。
-#define CT_CIF_CACHE_N 8
+#define CT_CIF_CACHE_N 64
 typedef struct CtCifEnt {
     uint64_t hash; // 0 = 空
     uint32_t n;
