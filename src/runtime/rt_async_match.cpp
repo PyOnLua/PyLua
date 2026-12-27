@@ -133,6 +133,23 @@ int pyl_yield_from_step(VM &vm, Value it, Value sendv, Value *out) {
     pyl_error(vm, EXC_TYPE, "__co_alive expects a coroutine");
 }
 
+// 正常步进生成器：返回 1=产出（out=值），0=耗尽（out=None）；非 StopIteration 异常原样上抛。
+static int gen_step_resume(VM &vm, Coroutine *co, Value *outv) {
+    if (co->status == CO_DEAD) {
+        *outv = VAL_NONE;
+        return 0;
+    }
+    bool err = false;
+    Value out = pyl_resume(vm, co, VAL_NONE, &err);
+    if (err) {
+        if (!exc_is(vm, out, EXC_STOPITER))
+            pyl_throw(vm, out);
+        *outv = VAL_NONE;
+        return 0;
+    }
+    *outv = out;
+    return co->status == CO_DEAD ? 0 : 1;
+}
 // __gen_step(gen) -> (alive, value)：正常步进生成器，耗尽返回 (0, None) 而非抛 StopIteration。
 // 供 contextlib/@contextmanager 的 __enter__/__exit__ 正常路径使用（免每次 with 的异常收口）。
 static Value n_gen_step(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
@@ -140,24 +157,30 @@ static Value n_gen_step(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
     Value v = ARG(0);
     if (!(v_is_ptr(v) && v_ptr(v)->tt == T_COROUTINE))
         pyl_error(vm, EXC_TYPE, "__gen_step expects a generator");
-    Coroutine *co = (Coroutine *)v_ptr(v);
-    int64_t alive = 0;
     Value r = VAL_NONE;
-    if (co->status != CO_DEAD) {
-        bool err = false;
-        Value out = pyl_resume(vm, co, VAL_NONE, &err);
-        if (err) {
-            if (!exc_is(vm, out, EXC_STOPITER))
-                pyl_throw(vm, out);
-            alive = 0;
-            r = VAL_NONE;
-        } else {
-            alive = (co->status == CO_DEAD) ? 0 : 1;
-            r = out;
-        }
-    }
+    int alive = gen_step_resume(vm, (Coroutine *)v_ptr(v), &r);
     Value kv[2] = {pyl_int(vm, alive), r};
     return v_ptrv(pyl_new_tuple(vm, kv, 2));
+}
+// __gen_enter(gen)：步进一次并返回产出值；未产出即 RuntimeError（contextmanager.__enter__ 热路径）
+static Value n_gen_enter(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
+    NARGC(nargs, 1);
+    Value v = ARG(0);
+    if (!(v_is_ptr(v) && v_ptr(v)->tt == T_COROUTINE))
+        pyl_error(vm, EXC_TYPE, "__gen_enter expects a generator");
+    Value r = VAL_NONE;
+    if (!gen_step_resume(vm, (Coroutine *)v_ptr(v), &r))
+        pyl_error(vm, EXC_RUNTIME, "generator didn't yield");
+    return r;
+}
+// __gen_finish(gen)：正常收尾步进；耗尽返回 False，仍产出（需 close+报错）返回 True
+static Value n_gen_finish(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
+    NARGC(nargs, 1);
+    Value v = ARG(0);
+    if (!(v_is_ptr(v) && v_ptr(v)->tt == T_COROUTINE))
+        pyl_error(vm, EXC_TYPE, "__gen_finish expects a generator");
+    Value r = VAL_NONE;
+    return gen_step_resume(vm, (Coroutine *)v_ptr(v), &r) ? VAL_TRUE : VAL_FALSE;
 }
 
 // __yf_throw(it, exc)：yield from 异常注入。普通迭代器适配器无 throw：异常在 yield from 点向上传播。
@@ -1047,6 +1070,8 @@ void rt_init_object_attrs(VM &vm, Type *obj) {
 
 void rt_reg_async_match(VM &vm) {
     rt_reg_native(vm, "__gen_step", n_gen_step);
+    rt_reg_native(vm, "__gen_enter", n_gen_enter);
+    rt_reg_native(vm, "__gen_finish", n_gen_finish);
     rt_reg_native(vm, "__match_seq", mn_match_seq);
     rt_reg_native(vm, "__match_map", mn_match_map);
     rt_reg_native(vm, "__match_rest", mn_match_rest);

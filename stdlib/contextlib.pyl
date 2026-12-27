@@ -43,27 +43,23 @@ class AbstractAsyncContextManager:
 
 class _GeneratorContextManager(ContextDecorator):
     __slots__ = ('_func', '_args', '_kwds', '_gen')
+    _gen = None
     def __init__(self, func, args, kwds):
         self._func = func
         self._args = args
         self._kwds = kwds
-        self._gen = None
     def _recreate_cm(self):
         return _GeneratorContextManager(self._func, self._args, self._kwds)
     def __enter__(self):
-        # 无参常见形态免 *args/**kw 解包；正常步进走 __gen_step（耗尽用状态位，不抛 StopIteration）
+        # 无参常见形态免 *args/**kw 解包；__gen_enter 直接返回产出值（未产出即 RuntimeError）
         a, kw = self._args, self._kwds
         gen = self._func() if (not a and not kw) else self._func(*a, **kw)
         self._gen = gen
-        ok, val = __gen_step(gen)
-        if not ok:
-            raise RuntimeError("generator didn't yield")
-        return val
+        return __gen_enter(gen)
     def __exit__(self, et, ev, tb):
         gen = self._gen
         if et is None:
-            ok, _ = __gen_step(gen)
-            if not ok:
+            if not __gen_finish(gen):
                 return False
             try:
                 gen.close()

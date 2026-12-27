@@ -145,6 +145,32 @@ void pyl_set_pending_error(VM &vm, Value exc) {
     pyl_throw(vm, vm.mem_err);
 }
 
+void pyl_exc_set_args(VM &vm, Value instv, Value args_tuple) {
+    Instance *in = (Instance *)v_ptr(instv);
+    // 常见路径：与普通实例一致的 shape 快速模式（单属性 args 直接落内联槽 0），
+    // 免去每次异常构造一个 ~176B 的 attrs Dict + 哈希索引分配；超限/失败回落字典模式。
+    Shape *base = shape_root_for(vm, in->type);
+    uint32_t sl = 0;
+    Shape *sh = shape_child(vm, base, pyl_rstr(vm, RID_ARGS), &sl);
+    if (sh && sl < inst_inline_cap(in)) {
+        in->shape = sh;
+        in->slots = in->inline_slots;
+        const uint32_t cap = inst_inline_cap(in);
+        for (uint32_t i = 0; i < cap; i++)
+            in->slots[i] = VAL_UNDEF;
+        inst_set_cap(in, cap);
+        in->attrs_version = 1; // 等价于空实例写入一个属性后的版本
+        in->slots[sl] = args_tuple;
+        gc_barrier(vm, (GCObject *)in, v_ptrv(sh));
+        gc_barrier_chunk(vm, (GCObject *)in, sl >> 6, args_tuple);
+    } else {
+        in->shape = nullptr;
+        in->attrs = pyl_new_dict(vm);
+        // 异常实例可能以 OLD 出生（GCS_SWEEP/禁搬窗）：attrs 为 young 字典时必须入记忆集
+        gc_barrier(vm, (GCObject *)in, v_ptrv(in->attrs));
+        dict_set_str(vm, ::pyl::root_arg(vm, in->attrs), pyl_rstr(vm, RID_ARGS), args_tuple);
+    }
+}
 Value pyl_make_exc(VM &vm, ExcKind kind, const char *msg) {
     Type *t = vm.exc_types[kind];
     if (!t) {
@@ -158,29 +184,7 @@ Value pyl_make_exc(VM &vm, ExcKind kind, const char *msg) {
     in->attrs = nullptr;
     Value m = v_ptrv(pyl_str_new(vm, msg, (uint32_t)strlen(msg), false));
     Value at = v_ptrv(pyl_new_tuple(vm, &m, 1));
-    // 常见路径：与普通实例一致的 shape 快速模式（单属性 args 直接落内联槽 0），
-    // 免去每次异常构造一个 ~176B 的 attrs Dict + 哈希索引分配；超限/失败回落字典模式。
-    Shape *base = shape_root_for(vm, t);
-    uint32_t sl = 0;
-    Shape *sh = shape_child(vm, base, pyl_str_c(vm, "args"), &sl);
-    if (sh && sl < inst_inline_cap(in)) {
-        in->shape = sh;
-        in->slots = in->inline_slots;
-        const uint32_t cap = inst_inline_cap(in);
-        for (uint32_t i = 0; i < cap; i++)
-            in->slots[i] = VAL_UNDEF;
-        inst_set_cap(in, cap);
-        in->attrs_version = 1; // 等价于空实例写入一个属性后的版本
-        in->slots[sl] = at;
-        gc_barrier(vm, (GCObject *)in, v_ptrv(sh));
-        gc_barrier_chunk(vm, (GCObject *)in, sl >> 6, at);
-    } else {
-        in->shape = nullptr;
-        in->attrs = pyl_new_dict(vm);
-        // 异常实例可能以 OLD 出生（GCS_SWEEP/禁搬窗）：attrs 为 young 字典时必须入记忆集
-        gc_barrier(vm, (GCObject *)in, v_ptrv(in->attrs));
-        dict_set_str(vm, ::pyl::root_arg(vm, in->attrs), pyl_str_c(vm, "args"), at);
-    }
+    pyl_exc_set_args(vm, v_ptrv(in), at);
     vm.gc.oom = 0; // P1-1：异常构造成功——恢复正常 OOM 处理（失败分支见 gc_alloc）
     return v_ptrv(in);
 }
@@ -400,22 +404,17 @@ bool tb_attach_frames(VM &vm, const TbFrame *frames, uint32_t n) {
     if (!in)
         return false;
     if (!inst_has_ext(in)) {
-        RootScope scope(vm);
-        auto es = scope.slot(exc);
+        // vm.err 本身是 GC 根；inst_ensure_ext 只做块分配/记账（无 GC 点），失败时恢复原异常即可。
+        Value saved = exc;
         try {
-            Value ev = scope.get(es);
-            in = (Instance *)v_ptr(ev);
-            if (!in)
-                return false;
             // 不物化 shape 异常：tb 帧存 InstanceExt，前缀查询兼容 shape 槽/字典两态；
             // 真正读取 __traceback__ 时才由 pyl_materialize_lazy_traceback 物化。
             inst_ensure_ext(vm, in);
-            ev = scope.get(es);
-            in = (Instance *)v_ptr(ev);
         } catch (const PylThrown &) {
-            vm.err = scope.get(es);
+            vm.err = saved;
             return false;
         }
+        in = (Instance *)v_ptr(saved);
     }
     InstanceExt *ex = inst_has_ext(in) ? in->ext : nullptr;
     if (!ex)

@@ -381,8 +381,7 @@ Coroutine *pyl_new_coroutine_tmp(VM &vm, Value func, Handle<List> hargs) {
     if (vm.fiber_limits.max_fibers && vm.fiber_live_count >= vm.fiber_limits.max_fibers)
         pyl_error(vm, EXC_RUNTIME, "max_fibers limit exceeded (%u)", vm.fiber_limits.max_fibers);
     Coroutine *co = (Coroutine *)gc_alloc_tmp(vm, T_COROUTINE, sizeof(Coroutine));
-    // 半建窗防御：gc_alloc 已清零——下方初栈分配失败即异常抛出，对象已在 GC 链上而 base_ci 链指针/值字段全是垃圾
-    memset((char *)co + sizeof(GCObject), 0, sizeof(Coroutine) - sizeof(GCObject));
+    // gc_alloc 已清零整个对象（半建窗防御由下方初栈分配前字段初始化 + GC 零值保证）；无需二次 memset。
     co->vs.size = 16;
     co->vs.os_reserved = 0;
     co->vs.slots = (Value *)gc_block_alloc(vm, 16 * sizeof(Value));

@@ -911,6 +911,8 @@ static void gc_mark_roots(VM &vm, bool minor) {
     gc_mark_obj(vm, &vm.ext_kw);
     for (int i = 0; i < EXC_KIND_COUNT; i++)
         gc_mark_obj(vm, &vm.exc_types[i]);
+    if (vm.exc_default_init != VAL_UNDEF)
+        gc_mark_value(vm, &vm.exc_default_init);
     // decimal：当前 Context + 脚本注册的信号类（calloc 零值非 VAL_NONE——守卫式判 T_DECCTX/T_TYPE，未初始化即跳过）
     if (v_is_decctx(vm.dec_ctx))
         gc_mark_value(vm, &vm.dec_ctx);

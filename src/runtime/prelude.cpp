@@ -322,6 +322,12 @@ void rt_run_prelude(VM &vm) {
             abort();
         }
     }
+    // 默认异常构造快路判据：BaseException.__init__（脚本层 def __init__(self,*args): self.args = args）
+    if (vm.exc_types[EXC_BASE] && vm.exc_types[EXC_BASE]->dict) {
+        Value di = VAL_UNDEF;
+        if (dict_get_str(vm, ::pyl::root_arg(vm, vm.exc_types[EXC_BASE]->dict), pyl_rstr(vm, RID_INIT), &di))
+            vm.exc_default_init = di;
+    }
     // OSError errno→子类映射表：CPython errnomap 同表（CRT errno 键、prelude 类对象值）。
     {
         static const struct {

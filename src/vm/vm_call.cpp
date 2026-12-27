@@ -1674,6 +1674,24 @@ int precall(VM &vm, uint32_t func_idx, uint32_t nargs, Handle<Dict> kw, uint32_t
         }
         Type *inst_t = ((Instance *)v_ptr(instv))->type;
         Value init = type_find_attr(vm, inst_t, pyl_rstr(vm, RID_INIT));
+        // 内置/默认异常构造快路：继承 BaseException.__init__ 且无自定义 __setattr__/args 属性时，
+        // 直接把 args 元组写入 shape 槽，免压 Python __init__ 帧执行 self.args = args。
+        if (init == vm.exc_default_init && vm.exc_default_init != VAL_UNDEF && !(t->vm_flags & TF_HAS_NEW) &&
+            !(inst_t->vm_flags & TF_CUSTOM_SETATTR) && !(kw && kw->elive) &&
+            type_find_attr(vm, inst_t, pyl_rstr(vm, RID_ARGS)) == VAL_UNDEF) {
+            bool is_exc = false;
+            for (uint32_t mi = 0; mi < inst_t->nmro; mi++)
+                if (inst_t->mro[mi] == vm.exc_types[EXC_BASE]) {
+                    is_exc = true;
+                    break;
+                }
+            if (is_exc) {
+                Value atv = v_ptrv(pyl_new_tuple(vm, nargs ? co->vs.slots + func_idx + 1 : nullptr, nargs));
+                pyl_exc_set_args(vm, instv, atv);
+                gc_safepoint_blocked(vm);
+                return PRE_NATIVE_DONE;
+            }
+        }
         if (init != VAL_UNDEF) {
             // __init__(self, ...)：实例作为首参
             stack_grow(vm, co, func_idx + nargs + 3);
