@@ -150,6 +150,217 @@ static int gen_step_resume(VM &vm, Coroutine *co, Value *outv) {
     *outv = out;
     return co->status == CO_DEAD ? 0 : 1;
 }
+static inline int url_hexv(unsigned char c) {
+    if (c >= '0' && c <= '9')
+        return c - '0';
+    if (c >= 'a' && c <= 'f')
+        return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F')
+        return c - 'A' + 10;
+    return -1;
+}
+// __unquote_ascii(s)：ASCII 源 + 解码结果全 ASCII 的百分号解码快路（urllib.parse.unquote 用）；
+// 含非 ASCII 输入/解码字节或非 str 返回 None，由脚本层走完整 UTF-8/编码错误处理路径。
+static Value n_unquote_ascii(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
+    NARGC(nargs, 1);
+    Value v = ARG(0);
+    if (!(v_is_ptr(v) && v_ptr(v)->tt == T_STR))
+        return VAL_NONE;
+    Str *s = (Str *)v_ptr(v);
+    if (!(s->h.marked & mm::OBJ_ASCII))
+        return VAL_NONE;
+    const char *p = s->data;
+    uint32_t n = s->len;
+    uint32_t outn = 0;
+    for (uint32_t i = 0; i < n;) {
+        if (p[i] != '%') {
+            outn++;
+            i++;
+            continue;
+        }
+        if (i + 2 < n) {
+            int hi = url_hexv((unsigned char)p[i + 1]);
+            int lo = url_hexv((unsigned char)p[i + 2]);
+            if (hi >= 0 && lo >= 0) {
+                int b = (hi << 4) | lo;
+                if (b >= 128)
+                    return VAL_NONE;
+                outn++;
+                i += 3;
+                continue;
+            }
+        }
+        outn++;
+        i++;
+    }
+    Str *out = pyl_str_alloc(vm, outn, false);
+    char *d = out->data;
+    for (uint32_t i = 0; i < n;) {
+        if (p[i] != '%') {
+            *d++ = p[i++];
+            continue;
+        }
+        if (i + 2 < n) {
+            int hi = url_hexv((unsigned char)p[i + 1]);
+            int lo = url_hexv((unsigned char)p[i + 2]);
+            if (hi >= 0 && lo >= 0) {
+                *d++ = (char)((hi << 4) | lo);
+                i += 3;
+                continue;
+            }
+        }
+        *d++ = '%';
+        i++;
+    }
+    return v_ptrv(pyl_str_finalize(vm, out, outn, true));
+}
+
+// __url_quote_ascii(s, safe)：ASCII 源/安全集的 percent-quote 快路（urllib.parse.quote 用）；
+// 非 ASCII/非 str 返回 None 交回脚本层完整 encode/errors 路径。
+static Value n_url_quote_ascii(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
+    NARGC(nargs, 2);
+    Value sv = ARG(0), safev = ARG(1);
+    if (!(v_is_ptr(sv) && v_ptr(sv)->tt == T_STR) || !(v_is_ptr(safev) && v_ptr(safev)->tt == T_STR))
+        return VAL_NONE;
+    Str *s = (Str *)v_ptr(sv), *safe = (Str *)v_ptr(safev);
+    if (!(s->h.marked & mm::OBJ_ASCII) || !(safe->h.marked & mm::OBJ_ASCII))
+        return VAL_NONE;
+    bool tbl[128] = {};
+    for (int c = 'A'; c <= 'Z'; c++) tbl[c] = true;
+    for (int c = 'a'; c <= 'z'; c++) tbl[c] = true;
+    for (int c = '0'; c <= '9'; c++) tbl[c] = true;
+    tbl[(unsigned char)'_'] = tbl[(unsigned char)'.'] = tbl[(unsigned char)'-'] = tbl[(unsigned char)'~'] = true;
+    for (uint32_t i = 0; i < safe->len; i++)
+        tbl[(unsigned char)safe->data[i]] = true;
+    uint64_t outn = 0;
+    bool any = false;
+    for (uint32_t i = 0; i < s->len; i++) {
+        unsigned char c = (unsigned char)s->data[i];
+        if (tbl[c]) {
+            outn++;
+        } else {
+            outn += 3;
+            any = true;
+        }
+    }
+    if (!any)
+        return sv;
+    if (outn > 0x7FFFFFFFu)
+        return VAL_NONE;
+    Str *out = pyl_str_alloc(vm, (uint32_t)outn, false);
+    char *d = out->data;
+    static const char hx[] = "0123456789ABCDEF";
+    for (uint32_t i = 0; i < s->len; i++) {
+        unsigned char c = (unsigned char)s->data[i];
+        if (tbl[c]) {
+            *d++ = (char)c;
+        } else {
+            *d++ = '%';
+            *d++ = hx[c >> 4];
+            *d++ = hx[c & 15];
+        }
+    }
+    return v_ptrv(pyl_str_finalize(vm, out, (uint32_t)outn, true));
+}
+
+// __ipv4_parse_ascii(s) -> int | None：点分十进制 ASCII IPv4 快路（严格 4 段、无前导零）
+static Value n_ipv4_parse_ascii(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
+    NARGC(nargs, 1);
+    Value v = ARG(0);
+    if (!(v_is_ptr(v) && v_ptr(v)->tt == T_STR))
+        return VAL_NONE;
+    Str *s = (Str *)v_ptr(v);
+    if (!(s->h.marked & mm::OBJ_ASCII))
+        return VAL_NONE;
+    const char *p = s->data;
+    uint32_t n = s->len;
+    if (n == 0)
+        return VAL_NONE;
+    uint32_t val = 0;
+    int part = 0;
+    uint32_t i = 0;
+    while (i < n) {
+        uint32_t start = i;
+        uint32_t num = 0;
+        while (i < n && p[i] >= '0' && p[i] <= '9') {
+            num = num * 10 + (uint32_t)(p[i] - '0');
+            if (num > 255)
+                return VAL_NONE;
+            i++;
+        }
+        uint32_t digits = i - start;
+        if (digits == 0 || digits > 3 || (digits > 1 && p[start] == '0'))
+            return VAL_NONE;
+        val = (val << 8) | num;
+        part++;
+        if (i == n)
+            break;
+        if (p[i] != '.')
+            return VAL_NONE;
+        i++;
+        if (i == n)
+            return VAL_NONE;
+    }
+    if (part != 4)
+        return VAL_NONE;
+    return v_int48((int64_t)val);
+}
+static Value n_ipv4_format_int(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
+    NARGC(nargs, 1);
+    Value v = ARG(0);
+    if (!v_is_int(v))
+        return VAL_NONE;
+    int64_t x = v_int(v);
+    if (x < 0 || x > 0xffffffffll)
+        return VAL_NONE;
+    char buf[16];
+    int n = snprintf(buf, sizeof(buf), "%d.%d.%d.%d", (int)((x >> 24) & 255), (int)((x >> 16) & 255),
+                     (int)((x >> 8) & 255), (int)(x & 255));
+    return v_ptrv(pyl_str_new_ascii_raw(vm, buf, (uint32_t)n));
+}
+
+// __html_unescape_ascii(s)：ASCII 源 + 仅常见命名实体（&amp; &lt; &gt; &quot; &#x27;）快路；
+// 其余情况返回 None 交回 html.unescape 的完整 HTML5 字符引用实现。
+static Value n_html_unescape_ascii(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
+    NARGC(nargs, 1);
+    Value v = ARG(0);
+    if (!(v_is_ptr(v) && v_ptr(v)->tt == T_STR))
+        return VAL_NONE;
+    Str *s = (Str *)v_ptr(v);
+    if (!(s->h.marked & mm::OBJ_ASCII))
+        return VAL_NONE;
+    const char *p = s->data;
+    uint32_t n = s->len;
+    uint32_t outn = 0;
+    for (uint32_t i = 0; i < n;) {
+        if (p[i] != '&') {
+            outn++;
+            i++;
+            continue;
+        }
+        if (i + 5 <= n && memcmp(p + i, "&amp;", 5) == 0) { outn++; i += 5; continue; }
+        if (i + 4 <= n && memcmp(p + i, "&lt;", 4) == 0) { outn++; i += 4; continue; }
+        if (i + 4 <= n && memcmp(p + i, "&gt;", 4) == 0) { outn++; i += 4; continue; }
+        if (i + 6 <= n && memcmp(p + i, "&quot;", 6) == 0) { outn++; i += 6; continue; }
+        if (i + 6 <= n && memcmp(p + i, "&#x27;", 6) == 0) { outn++; i += 6; continue; }
+        return VAL_NONE;
+    }
+    Str *out = pyl_str_alloc(vm, outn, false);
+    char *d = out->data;
+    for (uint32_t i = 0; i < n;) {
+        if (p[i] != '&') {
+            *d++ = p[i++];
+            continue;
+        }
+        if (memcmp(p + i, "&amp;", 5) == 0) { *d++ = '&'; i += 5; continue; }
+        if (memcmp(p + i, "&lt;", 4) == 0) { *d++ = '<'; i += 4; continue; }
+        if (memcmp(p + i, "&gt;", 4) == 0) { *d++ = '>'; i += 4; continue; }
+        if (memcmp(p + i, "&quot;", 6) == 0) { *d++ = '"'; i += 6; continue; }
+        *d++ = '\''; i += 6; // &#x27;
+    }
+    return v_ptrv(pyl_str_finalize(vm, out, outn, true));
+}
+
 // __gen_step(gen) -> (alive, value)：正常步进生成器，耗尽返回 (0, None) 而非抛 StopIteration。
 // 供 contextlib/@contextmanager 的 __enter__/__exit__ 正常路径使用（免每次 with 的异常收口）。
 static Value n_gen_step(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
@@ -1070,6 +1281,11 @@ void rt_init_object_attrs(VM &vm, Type *obj) {
 
 void rt_reg_async_match(VM &vm) {
     rt_reg_native(vm, "__gen_step", n_gen_step);
+    rt_reg_native(vm, "__unquote_ascii", n_unquote_ascii);
+    rt_reg_native(vm, "__html_unescape_ascii", n_html_unescape_ascii);
+    rt_reg_native(vm, "__url_quote_ascii", n_url_quote_ascii);
+    rt_reg_native(vm, "__ipv4_parse_ascii", n_ipv4_parse_ascii);
+    rt_reg_native(vm, "__ipv4_format_int", n_ipv4_format_int);
     rt_reg_native(vm, "__gen_enter", n_gen_enter);
     rt_reg_native(vm, "__gen_finish", n_gen_finish);
     rt_reg_native(vm, "__match_seq", mn_match_seq);

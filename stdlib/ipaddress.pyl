@@ -1206,6 +1206,10 @@ class _BaseV4:
         """
         if not ip_str:
             raise AddressValueError('Address cannot be empty')
+        if type(ip_str) is str:
+            fast = __ipv4_parse_ascii(ip_str)
+            if fast is not None:
+                return fast
 
         octets = ip_str.split('.')
         if len(octets) != 4:
@@ -1285,6 +1289,9 @@ class _BaseV4:
             The IP address as a string in dotted decimal notation.
 
         """
+        fast = __ipv4_format_int(ip_int)
+        if fast is not None:
+            return fast
         return '.'.join(map(str, ip_int.to_bytes(4, 'big')))
 
     def _reverse_pointer(self):
@@ -1318,6 +1325,12 @@ class IPv4Address(_BaseV4, _BaseAddress):
             AddressValueError: If ipaddress isn't a valid IPv4 address.
 
         """
+        # 常见 str 输入快路：跳过 int/bytes 判定与 str() 再转换
+        if type(address) is str:
+            if '/' in address:
+                raise AddressValueError(f"Unexpected '/' in {address!r}")
+            self._ip = self._ip_int_from_string(address)
+            return
         # Efficient constructor from integer.
         if isinstance(address, int):
             self._check_int_address(address)

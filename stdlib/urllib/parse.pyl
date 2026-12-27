@@ -93,6 +93,8 @@ scheme_chars = ('abcdefghijklmnopqrstuvwxyz'
                 'ABCDEFGHIJKLMNOPQRSTUVWXYZ'
                 '0123456789'
                 '+-.')
+_scheme_chars_set = frozenset(scheme_chars)
+_uses_params_set = frozenset(uses_params)
 
 # Leading and trailing C0 control and space to be stripped per WHATWG spec.
 # == "".join([chr(i) for i in range(0, 0x20 + 1)])
@@ -262,6 +264,8 @@ class _NetlocResultMixinStr(_NetlocResultMixinBase, _ResultMixinStr):
 
 def _partition(s, sep):
     """bytes/str 统一 partition（本仓 bytes 无 partition/rpartition）。"""
+    if type(s) is str:
+        return s.partition(sep)
     if isinstance(s, bytes):
         a, b, c = s.decode('latin-1').partition(sep.decode('latin-1'))
         return a.encode('latin-1'), b.encode('latin-1'), c.encode('latin-1')
@@ -465,7 +469,10 @@ def urlparse(url, scheme=None, allow_fragments=True, *, missing_as_none=_MISSING
 
     urlsplit() should generally be used instead of urlparse().
     """
-    url, scheme, _coerce_result = _coerce_args(url, scheme)
+    if type(url) is str and (scheme is None or type(scheme) is str):
+        _coerce_result = _noop
+    else:
+        url, scheme, _coerce_result = _coerce_args(url, scheme)
     if url is None:
         url = ''
     scheme, netloc, url, params, query, fragment = _urlparse(url, scheme, allow_fragments)
@@ -482,7 +489,7 @@ def urlparse(url, scheme=None, allow_fragments=True, *, missing_as_none=_MISSING
 
 def _urlparse(url, scheme=None, allow_fragments=True):
     scheme, netloc, url, query, fragment = _urlsplit(url, scheme, allow_fragments)
-    if (scheme or '') in uses_params and ';' in url:
+    if (scheme or '') in _uses_params_set and ';' in url:
         url, params = _splitparams(url, missing_as_none=True)
     else:
         params = None
@@ -524,7 +531,9 @@ def _nfkc_delim_fallback(n):
     return ''.join(out)
 
 def _checknetloc(netloc):
-    if not netloc or _is_ascii(netloc):
+    if not netloc or (isinstance(netloc, str) and netloc.isascii()):
+        return
+    if not isinstance(netloc, str) and _is_ascii(netloc):
         return
     # looking for characters like \u2100 that expand to 'a/c'
     # IDNA uses NFKC equivalence, so normalize for this check
@@ -596,7 +605,10 @@ def urlsplit(url, scheme=None, allow_fragments=True, *, missing_as_none=_MISSING
     Note that % escapes are not expanded.
     """
 
-    url, scheme, _coerce_result = _coerce_args(url, scheme)
+    if type(url) is str and (scheme is None or type(scheme) is str):
+        _coerce_result = _noop
+    else:
+        url, scheme, _coerce_result = _coerce_args(url, scheme)
     if url is None:
         url = ''
     scheme, netloc, url, query, fragment = _urlsplit(url, scheme, allow_fragments)
@@ -613,9 +625,11 @@ def urlsplit(url, scheme=None, allow_fragments=True, *, missing_as_none=_MISSING
 def _urlsplit(url, scheme=None, allow_fragments=True):
     # Only lstrip url as some applications rely on preserving trailing space.
     # (https://url.spec.whatwg.org/#concept-basic-url-parser would strip both)
-    url = url.lstrip(_WHATWG_C0_CONTROL_OR_SPACE)
+    if url and url[0] <= ' ':
+        url = url.lstrip(_WHATWG_C0_CONTROL_OR_SPACE)
     for b in _UNSAFE_URL_BYTES_TO_REMOVE:
-        url = url.replace(b, "")
+        if b in url:
+            url = url.replace(b, "")
     if scheme is not None:
         scheme = scheme.strip(_WHATWG_C0_CONTROL_OR_SPACE)
         for b in _UNSAFE_URL_BYTES_TO_REMOVE:
@@ -624,9 +638,9 @@ def _urlsplit(url, scheme=None, allow_fragments=True):
     allow_fragments = bool(allow_fragments)
     netloc = query = fragment = None
     i = url.find(':')
-    if i > 0 and _is_ascii(url[0]) and url[0].isalpha():
+    if i > 0 and url[0] < '\x80' and url[0].isalpha():
         for c in url[:i]:
-            if c not in scheme_chars:
+            if c not in _scheme_chars_set:
                 break
         else:
             scheme, url = url[:i].lower(), url[i+1:]
@@ -641,7 +655,8 @@ def _urlsplit(url, scheme=None, allow_fragments=True):
         url, fragment = url.split('#', 1)
     if '?' in url:
         url, query = url.split('?', 1)
-    _checknetloc(netloc)
+    if netloc and not netloc.isascii():
+        _checknetloc(netloc)
     return (scheme, netloc, url, query, fragment)
 
 def urlunparse(components, *, keep_empty=_UNSPECIFIED):
@@ -873,6 +888,10 @@ def unquote(string, encoding='utf-8', errors='replace'):
         encoding = 'utf-8'
     if errors is None:
         errors = 'replace'
+    if encoding == 'utf-8' or encoding == 'ascii' or encoding == 'latin-1':
+        fast = __unquote_ascii(string)
+        if fast is not None:
+            return fast
     return ''.join(_generate_unquoted_parts(string, encoding, errors))
 
 
@@ -1006,7 +1025,8 @@ def unquote_plus(string, encoding='utf-8', errors='replace'):
 
     unquote_plus('%7e/abc+def') -> '~/abc def'
     """
-    string = string.replace('+', ' ')
+    if '+' in string:
+        string = string.replace('+', ' ')
     return unquote(string, encoding, errors)
 
 _ALWAYS_SAFE = frozenset(b'ABCDEFGHIJKLMNOPQRSTUVWXYZ'
@@ -1014,6 +1034,8 @@ _ALWAYS_SAFE = frozenset(b'ABCDEFGHIJKLMNOPQRSTUVWXYZ'
                          b'0123456789'
                          b'_.-~')
 _ALWAYS_SAFE_BYTES = bytes(_ALWAYS_SAFE)
+_ALWAYS_SAFE_STR = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_.-~'
+
 
 
 class _Quoter(dict):
@@ -1083,6 +1105,14 @@ def quote(string, safe='/', encoding=None, errors=None):
             encoding = 'utf-8'
         if errors is None:
             errors = 'strict'
+        if (encoding == 'utf-8' or encoding == 'utf8') and errors == 'strict' and \
+                isinstance(safe, str) and string.isascii():
+            q = __url_quote_ascii(string, safe)
+            if q is not None:
+                return q
+            if not string.rstrip(_ALWAYS_SAFE_STR + safe):
+                return string
+            return string.translate(_quote_table(safe.encode('ascii', 'ignore')))
         string = string.encode(encoding, errors)
     else:
         if encoding is not None:
@@ -1201,13 +1231,18 @@ def urlencode(query, doseq=False, safe='', encoding=None, errors=None,
     l = []
     if not doseq:
         for k, v in query:
-            if isinstance(k, bytes):
+            tk = type(k)
+            if tk is bytes:
                 k = quote_via(k, safe)
+            elif tk is str:
+                k = quote_via(k, safe, encoding, errors)
             else:
                 k = quote_via(str(k), safe, encoding, errors)
-
-            if isinstance(v, bytes):
+            tv = type(v)
+            if tv is bytes:
                 v = quote_via(v, safe)
+            elif tv is str:
+                v = quote_via(v, safe, encoding, errors)
             else:
                 v = quote_via(str(v), safe, encoding, errors)
             l.append(k + '=' + v)

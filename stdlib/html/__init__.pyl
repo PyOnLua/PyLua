@@ -138,4 +138,7 @@ def unescape(s):
     """
     if '&' not in s:
         return s
+    fast = __html_unescape_ascii(s)
+    if fast is not None:
+        return fast
     return _charref.sub(_replace_charref, s)
