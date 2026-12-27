@@ -650,10 +650,20 @@ static int cert_dict_cb(pyl_vm *vm, void *ud) {
     char *s = g.X509_NAME_oneline(g.X509_get_subject_name(x), sbuf, (int)sizeof sbuf);
     char *i = g.X509_NAME_oneline(g.X509_get_issuer_name(x), ibuf, (int)sizeof ibuf);
     api->dict_set(vm, d, api->new_str(vm, "subject", 7), api->new_str(vm, s ? s : "", s ? strlen(s) : 0));
+    if (api->pending(vm))
+        return -1;
     api->dict_set(vm, d, api->new_str(vm, "issuer", 6), api->new_str(vm, i ? i : "", i ? strlen(i) : 0));
+    if (api->pending(vm))
+        return -1;
     api->dict_set(vm, d, api->new_str(vm, "version", 7), api->new_int(vm, g.X509_get_version(x) + 1));
+    if (api->pending(vm))
+        return -1;
     api->dict_set(vm, d, api->new_str(vm, "notBefore", 9), time_str(api, vm, g.X509_get0_notBefore(x)));
+    if (api->pending(vm))
+        return -1;
     api->dict_set(vm, d, api->new_str(vm, "notAfter", 8), time_str(api, vm, g.X509_get0_notAfter(x)));
+    if (api->pending(vm))
+        return -1;
     r->out = d;
     return 0;
 }
@@ -1308,6 +1318,11 @@ static pyl_value f_rand_bytes(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int
     }
     // 先造 bytes（宿主拷贝）；成功后再建列表（句柄本身是根），不泄漏也不悬垂
     pyl_value b = api->new_bytes(vm, buf.get(), (size_t)n);
+    if (buf && n > 0) {
+        volatile unsigned char *vp = buf.get();
+        for (int64_t zi = 0; zi < n; zi++)
+            vp[zi] = 0;
+    }
     if (api->pending(vm))
         return PYL_UNDEF;
     l = api->new_list(vm);

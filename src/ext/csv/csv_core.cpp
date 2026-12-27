@@ -840,14 +840,14 @@ static const pyl_obj_hooks READER_HOOKS = {
 
 struct CsvJoin {
     std::string &out;
-    uint32_t len = 0;
+    size_t len = 0;
     int num_fields = 0;
 };
 
 static void j_put(CsvJoin *j, bool copy, const char *p, size_t n) {
     if (copy)
         j->out.append(p, n);
-    j->len += (uint32_t)n;
+    j->len += n;
 }
 
 static void j_putcp(CsvJoin *j, bool copy, uint32_t cp) {

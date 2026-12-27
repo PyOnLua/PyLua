@@ -163,8 +163,11 @@ static pyl_value content_value(ParseCtx &c, const XML_Content *m, int depth) {
     api->list_push(vm, l, api->new_int(vm, (int)m->quant));
     api->list_push(vm, l, m->name ? api->new_str(vm, m->name, strlen(m->name)) : PYL_NONE);
     kids = api->new_list(vm);
-    for (i = 0; i < m->numchildren; i++)
+    for (i = 0; i < m->numchildren; i++) {
+        if (c.failed || api->pending(vm))
+            break;
         api->list_push(vm, kids, content_value(c, &m->children[i], depth + 1));
+    }
     api->list_push(vm, l, kids);
     return l;
 }
@@ -193,15 +196,33 @@ static void XMLCALL cb_start(void *ud, const XML_Char *name, const XML_Char **at
     }
     if (c.ordered) {
         attrs = api->new_list(vm);
-        for (i = 0; i < n; i += 2) {
-            api->list_push(vm, attrs, api->new_str(vm, atts[i], strlen(atts[i])));
-            api->list_push(vm, attrs, api->new_str(vm, atts[i + 1], strlen(atts[i + 1])));
+        for (i = 0; i < n && !api->pending(vm); i += 2) {
+            pyl_value ak = api->new_str(vm, atts[i], strlen(atts[i]));
+            if (api->pending(vm))
+                break;
+            api->list_push(vm, attrs, ak);
+            if (api->pending(vm))
+                break;
+            pyl_value av = api->new_str(vm, atts[i + 1], strlen(atts[i + 1]));
+            if (api->pending(vm))
+                break;
+            api->list_push(vm, attrs, av);
         }
     } else {
         attrs = api->new_dict(vm);
-        for (i = 0; i < n; i += 2)
-            api->dict_set(vm, attrs, api->new_str(vm, atts[i], strlen(atts[i])),
-                          api->new_str(vm, atts[i + 1], strlen(atts[i + 1])));
+        for (i = 0; i < n && !api->pending(vm); i += 2) {
+            pyl_value ak = api->new_str(vm, atts[i], strlen(atts[i]));
+            if (api->pending(vm))
+                break;
+            pyl_value av = api->new_str(vm, atts[i + 1], strlen(atts[i + 1]));
+            if (api->pending(vm))
+                break;
+            api->dict_set(vm, attrs, ak, av);
+        }
+    }
+    if (api->pending(vm)) {
+        CB_END(c);
+        return;
     }
     args[0] = namev;
     args[1] = attrs;
@@ -619,10 +640,13 @@ static pyl_value f_parse(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int narg
     c.ordered = ordered;
     c.specified = specified;
     c.failed = 0;
+    c.handlers = PYL_NONE;
     // 先注册本次事件集合（可分配/OOM），再置 in_parse/UserData：注册期异常不得把
     // 解析器留在"递归解析中"状态或留下指向已返回栈帧的 userData。
+    c.handlers = api->arg(vm, 2);
     apply_handlers(po.p.get(), c);
     if (api->pending(vm)) { // 注册期 OOM：不得继续解析（M23）
+        c.handlers = PYL_NONE;
         return PYL_UNDEF;
     }
     po.in_parse = 1;

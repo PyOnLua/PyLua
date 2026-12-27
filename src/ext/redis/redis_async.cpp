@@ -369,6 +369,7 @@ void async_on_disconnect(const redisAsyncContext *cac, int status) {
     if (!a)
         return;
     a->connected = 0;
+    async_detach_ev(*a);
     (void)a->ac.release(); // hiredis 在本回调返回后释放上下文：交还所有权
     if (a->destroying || a->silent)
         return;
@@ -658,6 +659,8 @@ pyl_value f_async_close(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int nargs
         a.connected = 0;
         async_detach_ev(a);
         a.ac.reset();
+    } else {
+        ev_cleanup(&a);
     }
     a.connected = 0;
     a.api = nullptr;

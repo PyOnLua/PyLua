@@ -470,8 +470,23 @@ static int tls_handshake_step(redisContext &c, TlsConn &t) {
         return 1;
     }
     int e = g.SSL_get_error(t.ssl.get(), r);
-    if (e == TLS_SSL_ERROR_WANT_READ || e == TLS_SSL_ERROR_WANT_WRITE)
+    if (e == TLS_SSL_ERROR_WANT_READ || e == TLS_SSL_ERROR_WANT_WRITE) {
+        if (!(c.flags & REDIS_BLOCK)) {
+            redisAsyncContext *ac = (redisAsyncContext *)&c;
+            if (e == TLS_SSL_ERROR_WANT_READ) {
+                if (ac->ev.addRead)
+                    ac->ev.addRead(ac->ev.data);
+                if (ac->ev.delWrite)
+                    ac->ev.delWrite(ac->ev.data);
+            } else {
+                if (ac->ev.addWrite)
+                    ac->ev.addWrite(ac->ev.data);
+                if (ac->ev.delRead)
+                    ac->ev.delRead(ac->ev.data);
+            }
+        }
         return 0;
+    }
     if (e == TLS_SSL_ERROR_ZERO_RETURN) {
         tls_set_err(c, REDIS_ERR_EOF, "Server closed the connection");
         return -1;
@@ -501,8 +516,16 @@ static ssize_t tls_read(redisContext *c, char *buf, size_t cap) {
     if (n > 0)
         return (ssize_t)n;
     int e = g.SSL_get_error(t->ssl.get(), n);
-    if (e == TLS_SSL_ERROR_WANT_READ || e == TLS_SSL_ERROR_WANT_WRITE)
+    if (e == TLS_SSL_ERROR_WANT_READ || e == TLS_SSL_ERROR_WANT_WRITE) {
+        if (!(c->flags & REDIS_BLOCK)) {
+            redisAsyncContext *ac = (redisAsyncContext *)c;
+            if (e == TLS_SSL_ERROR_WANT_WRITE && ac->ev.addWrite)
+                ac->ev.addWrite(ac->ev.data);
+            else if (e == TLS_SSL_ERROR_WANT_READ && ac->ev.addRead)
+                ac->ev.addRead(ac->ev.data);
+        }
         return 0;
+    }
     if (e == TLS_SSL_ERROR_ZERO_RETURN) {
         tls_set_err(*c, REDIS_ERR_EOF, "Server closed the connection");
         return -1;
@@ -578,8 +601,16 @@ static ssize_t tls_write(redisContext *c) {
     if (n > 0)
         return (ssize_t)n;
     int e = g.SSL_get_error(t->ssl.get(), n);
-    if (e == TLS_SSL_ERROR_WANT_READ || e == TLS_SSL_ERROR_WANT_WRITE)
+    if (e == TLS_SSL_ERROR_WANT_READ || e == TLS_SSL_ERROR_WANT_WRITE) {
+        if (!(c->flags & REDIS_BLOCK)) {
+            redisAsyncContext *ac = (redisAsyncContext *)c;
+            if (e == TLS_SSL_ERROR_WANT_WRITE && ac->ev.addWrite)
+                ac->ev.addWrite(ac->ev.data);
+            else if (e == TLS_SSL_ERROR_WANT_READ && ac->ev.addRead)
+                ac->ev.addRead(ac->ev.data);
+        }
         return 0;
+    }
     if (e == TLS_SSL_ERROR_ZERO_RETURN) {
         tls_set_err(*c, REDIS_ERR_EOF, "Server closed the connection");
         return -1;

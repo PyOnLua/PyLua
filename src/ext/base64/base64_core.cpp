@@ -48,7 +48,7 @@ static const char KB85[] = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnop
 static const char KHEX[] = "0123456789ABCDEF";
 
 // 输出缓冲：构造时按算准的容量一次到位，之后只按下标写。
-static constexpr size_t kInlineBytes = 64u * 1024u;
+static constexpr size_t kInlineBytes = 4u * 1024u;
 struct OutBuf {
     uint8_t inline_[kInlineBytes];
     uint8_t *heap = nullptr;
@@ -141,7 +141,11 @@ static void need_args(const pyl_ApiV1 *api, pyl_vm *vm, int least, const char *s
 
 // ---------------- b64 ----------------
 
-static size_t b64_enc_len(size_t n) { return (n + 2) / 3 * 4; }
+static size_t b64_enc_len(size_t n) {
+    if (n > (SIZE_MAX / 4u) * 3u - 4u)
+        throw std::bad_alloc();
+    return (n + 2) / 3 * 4;
+}
 
 #if defined(__x86_64__) && !defined(_MSC_VER)
 static bool b64_has_avx2() noexcept {
@@ -405,6 +409,8 @@ static void b64_write(const uint8_t *d, size_t n, const uint8_t *tab, const uint
 static const int B32_PADCHARS[5] = {0, 6, 4, 3, 1}; // leftover 字节 → '=' 数
 
 static size_t b32_enc_len(size_t n) {
+    if (n > (SIZE_MAX / 8u) * 5u - 8u)
+        throw std::bad_alloc();
     size_t rem = n % 5;
     return n / 5 * 8 + (rem ? rem * 8 / 5 + (rem * 8 % 5 ? 1 : 0) + (size_t)B32_PADCHARS[rem] : 0);
 }
@@ -537,7 +543,11 @@ static size_t b16_dec(const pyl_ApiV1 *api, pyl_vm *vm, const uint8_t *d, size_t
 
 // ---------------- b85（RFC 1924） ----------------
 
-static size_t b85_enc_len(size_t n) { return (n + 3) / 4 * 5; }
+static size_t b85_enc_len(size_t n) {
+    if (n > (SIZE_MAX / 5u) * 4u - 5u)
+        throw std::bad_alloc();
+    return (n + 3) / 4 * 5;
+}
 
 static void b85_emit(uint8_t *&o, uint32_t w) {
     for (int k = 4; k >= 0; k--) {
@@ -605,7 +615,11 @@ static size_t b85_dec(const pyl_ApiV1 *api, pyl_vm *vm, const uint8_t *d, size_t
 // ---------------- a85（Ascii85） ----------------
 
 // 输出长度上界：满组 5 字符（'z'/'y' 折叠只会更短）
-static size_t a85_enc_upper(size_t n) { return (n + 3) / 4 * 5; }
+static size_t a85_enc_upper(size_t n) {
+    if (n > (SIZE_MAX / 5u) * 4u - 5u)
+        throw std::bad_alloc();
+    return (n + 3) / 4 * 5;
+}
 
 static void a85_emit(uint8_t *&o, uint32_t w) {
     for (int k = 4; k >= 0; k--) {

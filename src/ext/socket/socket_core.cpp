@@ -754,6 +754,10 @@ static pyl_value f_setsockopt(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int
         }
         if (!p)
             p = "";
+        if (n > (size_t)INT_MAX) {
+            api->raise_exception(vm, "builtins", "OverflowError", "setsockopt buffer too large");
+            return PYL_UNDEF;
+        }
         if (setsockopt(as_sock(fd), (int)level, (int)opt, p, (socklen_t)n) != 0)
             return pair2(api, vm, PYL_NONE, last_err());
     } else {
@@ -1117,8 +1121,11 @@ static pyl_value f_inet_ntop(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int 
 static int sel_fill(const pyl_ApiV1 *api, pyl_vm *vm, pyl_value seq, int64_t n, fd_set &set, int64_t &maxfd) {
     int64_t i;
     for (i = 0; i < n; i++) {
-        int ok = 0;
-        int64_t fd = api->as_int(vm, api->getitem(vm, seq, api->new_int(vm, i), NULL), &ok);
+        int ok = 0, err = 0;
+        pyl_value item = api->getitem(vm, seq, api->new_int(vm, i), &err);
+        if (err || api->pending(vm))
+            return -1;
+        int64_t fd = api->as_int(vm, item, &ok);
         if (!ok) {
             api->raise_exception(vm, "builtins", "TypeError", "select() file descriptor must be an integer");
             return -1;
@@ -1145,8 +1152,11 @@ static void sel_collect(const pyl_ApiV1 *api, pyl_vm *vm, pyl_value seq, int64_t
                         pyl_value out) {
     int64_t i;
     for (i = 0; i < n; i++) {
-        int ok = 0;
-        int64_t fd = api->as_int(vm, api->getitem(vm, seq, api->new_int(vm, i), NULL), &ok);
+        int ok = 0, err = 0;
+        pyl_value item = api->getitem(vm, seq, api->new_int(vm, i), &err);
+        if (err || api->pending(vm))
+            return;
+        int64_t fd = api->as_int(vm, item, &ok);
         if (ok && SEL_ISSET(fd, &set))
             api->list_push(vm, out, api->new_int(vm, fd));
     }

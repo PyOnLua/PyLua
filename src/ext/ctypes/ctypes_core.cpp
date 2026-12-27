@@ -328,6 +328,8 @@ static void ct_raise_arg(const pyl_ApiV1 *api, pyl_vm *vm, const char *fmt, ...)
     vsnprintf(msg, sizeof msg, fmt, ap);
     va_end(ap);
     CtState *st = ct_state(api, vm);
+    if (st && st->dead_clos && st->c_call_depth == 0)
+        ct_clo_drain_dead(st);
     (void)st;
     if (st) { // 模块值不缓存（sys.modules 可能被移除）：按限定名现查回挂的 ArgumentError
         int err = 0;
@@ -491,6 +493,8 @@ static pyl_value f_load_library(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, i
         return PYL_UNDEF;
     }
     CtState *st = ct_state(api, vm);
+    if (st && st->dead_clos && st->c_call_depth == 0)
+        ct_clo_drain_dead(st);
     if (!st) {
         api->raise(vm, "load_library: _ctypes state missing");
         return PYL_UNDEF;
@@ -1047,6 +1051,10 @@ static pyl_value f_write_bytes(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, in
         return PYL_UNDEF;
     }
     const void *p = api->bytes_data(vm, bv, &n);
+    if (n > (1u << 30)) {
+        api->raise_exception(vm, "builtins", "OverflowError", "make_bytes_box: buffer too large");
+        return PYL_UNDEF;
+    }
     if (!p && n > 0) { // 空 bytes/bytearray 的指针可为 NULL（M23）
         api->raise(vm, "write_bytes: expected bytes");
         return PYL_UNDEF;
@@ -1468,6 +1476,10 @@ static pyl_value f_make_bytes_box(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab,
         return PYL_UNDEF;
     }
     const void *p = api->bytes_data(vm, bv, &n);
+    if (n > (1u << 30)) {
+        api->raise_exception(vm, "builtins", "OverflowError", "make_bytes_box: buffer too large");
+        return PYL_UNDEF;
+    }
     if (!p && n > 0) {
         api->raise(vm, "make_bytes_box: expected bytes");
         return PYL_UNDEF;
@@ -1558,10 +1570,21 @@ typedef struct CtClo {
 // C 侧资源释放（禁止任何 VM/api 调用——GC free 钩子与回调出口共用）：~CtClo 归还根槽并释放闭包
 static void ct_clo_dispose(CtClo *c) { delete c; }
 
+static void ct_clo_defer_dispose(CtClo *c) {
+    if (!c || !c->dead || c->active || c->deferred)
+        return;
+    if (c->st) {
+        c->next_dead = c->st->dead_clos;
+        c->st->dead_clos = c;
+        c->deferred = 1;
+        return;
+    }
+    ct_clo_dispose(c);
+}
+
 static void ct_clo_maybe_dispose(CtClo *c) {
     if (!c || !c->dead || c->active || c->deferred)
         return;
-    // ffi_call 窗内：C 代码仍持有代码指针，可能再次回调——延迟到 f_call_function 返回。
     if (c->st && c->st->c_call_depth > 0) {
         c->next_dead = c->st->dead_clos;
         c->st->dead_clos = c;
@@ -1690,8 +1713,8 @@ static void ct_clo_bind(ffi_cif *cif, void *ret, void **args, void *ud) {
     int rc = c->api->pcall_native(vm, ct_clo_run_protected, &cx, &exc);
     c->active--;
     c->api->temp_release(vm, tmk);
-    if (c->dead) { // 回调期间盒已被回收：ffi_call 窗内延迟，窗口结束统一释放
-        ct_clo_maybe_dispose(c);
+    if (c->dead) { // 回调期间盒已被回收：禁止在 libffi 蹦床内同步释放（返回后仍读 closure->cif）
+        ct_clo_defer_dispose(c);
         return;
     }
     if (rc) {
@@ -1720,7 +1743,11 @@ static void ct_clo_run(CtClo *c, pyl_value callable, pyl_value wrapper, void *re
                 b->data.reset((unsigned char *)malloc(sz + 8));
                 data = b->data.get();
             }
-            if (data) {
+            if (!data) {
+                ct_clo_zero(c, ret);
+                return;
+            }
+            {
                 memcpy(data, p, sz);
                 memset(data + sz, 0, 8);
                 b->size = (uint32_t)sz;
@@ -2008,6 +2035,8 @@ static pyl_value f_make_closure(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, i
         return PYL_UNDEF;
     }
     CtState *st = ct_state(api, vm);
+    if (st && st->dead_clos && st->c_call_depth == 0)
+        ct_clo_drain_dead(st);
     int64_t rspec = ct_arg_int(api, vm, 0, "make_closure");
     if (api->pending(vm))
         return PYL_UNDEF;
@@ -2253,9 +2282,13 @@ static pyl_value f_make_wstr_box(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, 
         api->raise(vm, "make_wstr_box: expected str");
         return PYL_UNDEF;
     }
+    if (n > (1u << 30)) {
+        api->raise(vm, "make_wstr_box: string too large");
+        return PYL_UNDEF;
+    }
     int64_t need = ct_utf8_to_wchar(s, n, NULL, 0);
-    if (need < 0) {
-        api->raise(vm, "make_wstr_box: invalid UTF-8");
+    if (need < 0 || (uint64_t)need > ((1u << 30) / sizeof(wchar_t)) - 1u) {
+        api->raise(vm, "make_wstr_box: invalid or oversized UTF-8");
         return PYL_UNDEF;
     }    // 缓冲先由 w 持有，再移交缓冲盒 b；建盒成功前两者都在本作用域的属主手里
     pylua::MallocPtr<wchar_t[]> w((wchar_t *)malloc(((size_t)need + 1) * sizeof(wchar_t)));
@@ -2313,6 +2346,8 @@ extern "C" pyl_value pyl_module__ctypes(const pyl_ApiV1 *api, pyl_vm *vm, uint32
     // per-VM 状态：首次导入创建并登记析构；重复导入必须沿用同一根表——旧闭包的 root_slot
     // 是旧表下标，换表会让它们指向新表的无关槽（或越界），free 链也会串槽。
     CtState *st = ct_state(api, vm);
+    if (st && st->dead_clos && st->c_call_depth == 0)
+        ct_clo_drain_dead(st);
     pyl_value clo_roots;
     if (st && st->clo_roots != PYL_NONE && st->clo_roots != 0) {
         clo_roots = st->clo_roots;
@@ -2334,7 +2369,10 @@ extern "C" pyl_value pyl_module__ctypes(const pyl_ApiV1 *api, pyl_vm *vm, uint32
             st = st_owner.release(); // clo_roots 初值即 PYL_NONE（成员初始化），不会被当成句柄
         }
         st->clo_roots = clo_roots;
-        api->handle_retain_slot(vm, &st->clo_roots);
+        if (api->handle_retain_slot(vm, &st->clo_roots) < 0 || api->pending(vm)) {
+            st->clo_roots = PYL_NONE;
+            return PYL_UNDEF;
+        }
     }
     // 不重置 st->clo_free_n：闭包 root_slot 是同一张 clo_roots 的下标，free 链与表同寿命；
     // 重导入清空计数会把已回收槽位全部变成不可复用的 NONE 项（单调泄漏）。
