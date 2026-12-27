@@ -594,115 +594,228 @@ static yyjson_mut_val *json_to_yy_iter(VM &vm, yyjson_mut_doc *doc, Value root, 
 
 // ---------------- 纯内建树直写（免 yyjson 中间树 + 分隔符二遍重写） ----------------
 static void jf_put(VM &vm, StrBuf &sb, const char *p, uint32_t n) { sb.put(vm, p, n); }
+
+// 扫描是否存在需要 JSON 转义/编码的字节。escape_unicode=true 时 >=0x80 也算需要转义；
+// 否则非 ASCII 字节原样输出（只影响 has_nonascii）。
+static inline bool jf_scan_escape(const char *p, uint32_t n, bool escape_unicode, bool *has_nonascii) {
+    bool high = false;
+#if defined(__SSE2__) || defined(_M_X64) || defined(_M_AMD64)
+    const __m128i zero = _mm_setzero_si128();
+    const __m128i quote = _mm_set1_epi8('"');
+    const __m128i bslash = _mm_set1_epi8('\\');
+    const __m128i ctrl_lim = _mm_set1_epi8(0x1f);
+    uint32_t i = 0;
+    for (; i + 16 <= n; i += 16) {
+        __m128i v = _mm_loadu_si128(reinterpret_cast<const __m128i *>(p + i));
+        unsigned hm = static_cast<unsigned>(_mm_movemask_epi8(v));
+        if (hm) {
+            if (escape_unicode) {
+                if (has_nonascii)
+                    *has_nonascii = true;
+                return true;
+            }
+            high = true;
+        }
+        __m128i bad = _mm_or_si128(_mm_or_si128(_mm_cmpeq_epi8(v, quote), _mm_cmpeq_epi8(v, bslash)),
+                                   _mm_cmpeq_epi8(_mm_subs_epu8(v, ctrl_lim), zero));
+        if (_mm_movemask_epi8(bad))
+            return true;
+    }
+    for (; i < n; i++) {
+        unsigned char c = static_cast<unsigned char>(p[i]);
+        if (c >= 0x80) {
+            if (escape_unicode) {
+                if (has_nonascii)
+                    *has_nonascii = true;
+                return true;
+            }
+            high = true;
+        } else if (c == '"' || c == '\\' || c < 0x20) {
+            return true;
+        }
+    }
+#else
+    for (uint32_t i = 0; i < n; i++) {
+        unsigned char c = static_cast<unsigned char>(p[i]);
+        if (c >= 0x80) {
+            if (escape_unicode) {
+                if (has_nonascii)
+                    *has_nonascii = true;
+                return true;
+            }
+            high = true;
+        } else if (c == '"' || c == '\\' || c < 0x20) {
+            return true;
+        }
+    }
+#endif
+    if (has_nonascii)
+        *has_nonascii = high;
+    return false;
+}
+
+static inline char *jf_emit_ascii_esc(char *o, unsigned char c) {
+    static const char HEX[] = "0123456789abcdef";
+    o[0] = '\\';
+    switch (c) {
+    case '"': o[1] = '"'; return o + 2;
+    case '\\': o[1] = '\\'; return o + 2;
+    case '\b': o[1] = 'b'; return o + 2;
+    case '\f': o[1] = 'f'; return o + 2;
+    case '\n': o[1] = 'n'; return o + 2;
+    case '\r': o[1] = 'r'; return o + 2;
+    case '\t': o[1] = 't'; return o + 2;
+    default:
+        o[1] = 'u';
+        o[2] = '0';
+        o[3] = '0';
+        o[4] = HEX[(c >> 4) & 15];
+        o[5] = HEX[c & 15];
+        return o + 6;
+    }
+}
+
+// escape_unicode=true 且含非 ASCII：连续 UTF-8 解码标量路径（避免每个高字节都命中块扫描 mask）。
+static char *jf_write_escaped_unicode_nonascii(const char *p, uint32_t n, char *o) {
+    const char *end = p + n;
+    static const char HEX[] = "0123456789abcdef";
+    while (p < end) {
+        unsigned char c = static_cast<unsigned char>(*p);
+        if (c < 0x80) {
+            p++;
+            if (c == '"' || c == '\\' || c < 0x20)
+                o = jf_emit_ascii_esc(o, c);
+            else
+                *o++ = static_cast<char>(c);
+        } else {
+            uint32_t adv = 1;
+            uint32_t cp = pyl_utf8_decode_tolerant(p, end, &adv);
+            p += adv ? adv : 1;
+            if (cp <= 0xFFFF) {
+                o[0] = '\\';
+                o[1] = 'u';
+                o[2] = HEX[(cp >> 12) & 15];
+                o[3] = HEX[(cp >> 8) & 15];
+                o[4] = HEX[(cp >> 4) & 15];
+                o[5] = HEX[cp & 15];
+                o += 6;
+            } else {
+                uint32_t u = cp - 0x10000;
+                uint32_t hi = 0xD800 + (u >> 10);
+                uint32_t lo = 0xDC00 + (u & 0x3FF);
+                o[0] = '\\'; o[1] = 'u';
+                o[2] = HEX[(hi >> 12) & 15]; o[3] = HEX[(hi >> 8) & 15];
+                o[4] = HEX[(hi >> 4) & 15]; o[5] = HEX[hi & 15];
+                o[6] = '\\'; o[7] = 'u';
+                o[8] = HEX[(lo >> 12) & 15]; o[9] = HEX[(lo >> 8) & 15];
+                o[10] = HEX[(lo >> 4) & 15]; o[11] = HEX[lo & 15];
+                o += 12;
+            }
+        }
+    }
+    return o;
+}
+
+// 块扫描 + 整段拷贝写入（不含首尾引号）。调用方保证目标容量足够（最坏 6*n）。
+// 仅处理：escape_unicode=false（非 ASCII 原样）或 escape_unicode=true 且纯 ASCII。
+static char *jf_write_escaped(const char *p, uint32_t n, char *o, bool escape_unicode, bool has_nonascii) {
+    if (escape_unicode && has_nonascii)
+        return jf_write_escaped_unicode_nonascii(p, n, o);
+    const char *end = p + n;
+    while (p < end) {
+#if defined(__SSE2__) || defined(_M_X64) || defined(_M_AMD64)
+        if (end - p >= 16) {
+            __m128i v = _mm_loadu_si128(reinterpret_cast<const __m128i *>(p));
+            unsigned mask = static_cast<unsigned>(_mm_movemask_epi8(
+                _mm_or_si128(_mm_or_si128(_mm_cmpeq_epi8(v, _mm_set1_epi8('"')),
+                                          _mm_cmpeq_epi8(v, _mm_set1_epi8('\\'))),
+                             _mm_cmpeq_epi8(_mm_subs_epu8(v, _mm_set1_epi8(0x1f)), _mm_setzero_si128()))));
+            if (mask == 0) {
+                memcpy(o, p, 16);
+                o += 16;
+                p += 16;
+                continue;
+            }
+            uint32_t k = 0;
+            while ((mask & 1u) == 0) {
+                mask >>= 1;
+                k++;
+            }
+            if (k) {
+                memcpy(o, p, k);
+                o += k;
+                p += k;
+            }
+            // p 指向首个需要转义的 ASCII 字节，落到下方标量分支处理
+        }
+#endif
+        unsigned char c = static_cast<unsigned char>(*p++);
+        if (c == '"' || c == '\\' || c < 0x20)
+            o = jf_emit_ascii_esc(o, c);
+        else
+            *o++ = static_cast<char>(c);
+    }
+    return o;
+}
+
 static void jf_esc_str(VM &vm, StrBuf &sb, Str *s, bool escape_unicode) {
+    bool has_nonascii = false;
+    if (!jf_scan_escape(s->data, s->len, escape_unicode, &has_nonascii)) {
+        // 无转义：输出长度恰为 n+2，免 6 倍最坏预留与逐字节循环
+        uint64_t total = static_cast<uint64_t>(s->len) + 2u;
+        if (total > 0x7FFFFFFFu)
+            pyl_error(vm, EXC_MEMORY, "json: output too large");
+        sb.need(vm, static_cast<uint32_t>(total));
+        if (sb.failed)
+            return;
+        char *o = sb.p + sb.len;
+        o[0] = '"';
+        if (s->len)
+            memcpy(o + 1, s->data, s->len);
+        o[s->len + 1] = '"';
+        sb.len += static_cast<uint32_t>(total);
+        return;
+    }
     // 最坏输出：ensure_ascii 每字节最多 6 字符（\uXXXX），否则 1 字节原样
-    uint64_t worst = (uint64_t)s->len * 6u + 2u;
+    uint64_t worst = static_cast<uint64_t>(s->len) * 6u + 2u;
     if (worst > 0x7FFFFFFFu)
         pyl_error(vm, EXC_MEMORY, "json: output too large");
-    sb.need(vm, (uint32_t)worst);
+    sb.need(vm, static_cast<uint32_t>(worst));
     if (sb.failed)
         return;
     char *o = sb.p + sb.len;
     char *obase = o;
     o[0] = '"';
     o++;
-    static const char HEX[] = "0123456789abcdef";
-    const char *p = s->data, *end = p + s->len;
-    if (!escape_unicode) {
-        // 只转义 ASCII 引号/反斜杠/控制字符；其余字节（含 UTF-8 多字节）原样拷贝
-        while (p < end) {
-            unsigned char c = (unsigned char)*p++;
-            if (c == '"') {
-                o[0] = '\\';
-                o[1] = '"';
-                o += 2;
-            } else if (c == '\\') {
-                o[0] = '\\';
-                o[1] = '\\';
-                o += 2;
-            } else if (c < 0x20) {
-                o[0] = '\\';
-                switch (c) {
-                case '\b': o[1] = 'b'; o += 2; break;
-                case '\f': o[1] = 'f'; o += 2; break;
-                case '\n': o[1] = 'n'; o += 2; break;
-                case '\r': o[1] = 'r'; o += 2; break;
-                case '\t': o[1] = 't'; o += 2; break;
-                default:
-                    o[1] = 'u';
-                    o[2] = '0';
-                    o[3] = '0';
-                    o[4] = HEX[(c >> 4) & 15];
-                    o[5] = HEX[c & 15];
-                    o += 6;
-                    break;
-                }
-            } else {
-                *o++ = (char)c;
-            }
-        }
-    } else {
-        while (p < end) {
-            unsigned char c = (unsigned char)*p;
-            if (c < 0x80) {
-                p++;
-                if (c == '"') {
-                    o[0] = '\\';
-                    o[1] = '"';
-                    o += 2;
-                } else if (c == '\\') {
-                    o[0] = '\\';
-                    o[1] = '\\';
-                    o += 2;
-                } else if (c < 0x20) {
-                    o[0] = '\\';
-                    switch (c) {
-                    case '\b': o[1] = 'b'; o += 2; break;
-                    case '\f': o[1] = 'f'; o += 2; break;
-                    case '\n': o[1] = 'n'; o += 2; break;
-                    case '\r': o[1] = 'r'; o += 2; break;
-                    case '\t': o[1] = 't'; o += 2; break;
-                    default:
-                        o[1] = 'u';
-                        o[2] = '0';
-                        o[3] = '0';
-                        o[4] = HEX[(c >> 4) & 15];
-                        o[5] = HEX[c & 15];
-                        o += 6;
-                        break;
-                    }
-                } else {
-                    *o++ = (char)c;
-                }
-            } else {
-                uint32_t adv = 1;
-                uint32_t cp = pyl_utf8_decode_tolerant(p, end, &adv);
-                p += adv ? adv : 1;
-                if (cp <= 0xFFFF) {
-                    o[0] = '\\';
-                    o[1] = 'u';
-                    o[2] = HEX[(cp >> 12) & 15];
-                    o[3] = HEX[(cp >> 8) & 15];
-                    o[4] = HEX[(cp >> 4) & 15];
-                    o[5] = HEX[cp & 15];
-                    o += 6;
-                } else {
-                    uint32_t u = cp - 0x10000;
-                    uint32_t hi = 0xD800 + (u >> 10);
-                    uint32_t lo = 0xDC00 + (u & 0x3FF);
-                    o[0] = '\\'; o[1] = 'u';
-                    o[2] = HEX[(hi >> 12) & 15]; o[3] = HEX[(hi >> 8) & 15];
-                    o[4] = HEX[(hi >> 4) & 15]; o[5] = HEX[hi & 15];
-                    o[6] = '\\'; o[7] = 'u';
-                    o[8] = HEX[(lo >> 12) & 15]; o[9] = HEX[(lo >> 8) & 15];
-                    o[10] = HEX[(lo >> 4) & 15]; o[11] = HEX[lo & 15];
-                    o += 12;
-                }
-            }
-        }
-    }
+    o = jf_write_escaped(s->data, s->len, o, escape_unicode, has_nonascii);
     *o++ = '"';
-    sb.len += (uint32_t)(o - obase);
+    sb.len += static_cast<uint32_t>(o - obase);
+}
+
+// 顶层单个 str 的直建快路径：无转义时直接分配定长 Str（引号+原文+引号），
+// 跳过 StrBuf 临时块与 finish 二次拷贝。有转义/非 ASCII 编码时返回 false 交回通用路径。
+static bool jf_try_dump_str_direct(VM &vm, Value v, bool escape_unicode, Value *out) {
+    if (!v_is_ptr(v) || v_ptr(v)->tt != T_STR)
+        return false;
+    Root<Value> rv(vm, v);
+    Str *s = (Str *)v_ptr(rv.get());
+    bool has_nonascii = false;
+    if (jf_scan_escape(s->data, s->len, escape_unicode, &has_nonascii))
+        return false;
+    bool ascii_out = escape_unicode || !has_nonascii;
+    uint64_t total = static_cast<uint64_t>(s->len) + 2u;
+    if (total > 0x7FFFFFFFu)
+        pyl_error(vm, EXC_MEMORY, "json: output too large");
+    Str *r = pyl_str_alloc(vm, static_cast<uint32_t>(total), !ascii_out);
+    s = (Str *)v_ptr(rv.get());
+    char *d = r->data;
+    d[0] = '"';
+    if (s->len)
+        memcpy(d + 1, s->data, s->len);
+    d[s->len + 1] = '"';
+    Str *res = pyl_str_finalize(vm, r, static_cast<uint32_t>(total), ascii_out, 0);
+    *out = v_ptrv(res);
+    return true;
 }
 // 纯内建对象树直写：不支持对象/非 str 键/NaN（allow_nan=false）时返回 false 由调用方回退
 // （异常仍按原口径抛）。不跑用户代码，无 GC 点；容器成员按下标即时读取。
@@ -950,6 +1063,9 @@ static Value js_dumps(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
     // 遇不支持对象/非 str 键交回原 yyjson 路径（保持全部语义）。
     if (!ctx.sort_keys && !indented && has_sep) {
         bool esc_unicode = (wflg & YYJSON_WRITE_ESCAPE_UNICODE) != 0;
+        Value direct;
+        if (jf_try_dump_str_direct(vm, ARG(0), esc_unicode, &direct))
+            return direct;
         StrBuf fsb;
         fsb.init();
         SbGuard fsbg(vm, fsb);

@@ -2328,16 +2328,18 @@ inline uint32_t bytes_hash_lazy(Bytes *b) {
     }
     return b->hash;
 }
-// 等长字节比较：<32 B 先比首字节再 memcmp；>=32 B 走 SIMD 块比较（SSE2/AVX2/AVX-512/NEON）。
+// 等长字节比较：短中串（<128 B）先比首尾再 memcmp，避开 SIMD 分派开销；长串走 SIMD 块比较
+// （SSE2/AVX2/AVX-512/NEON）。阈值实测：100 B 左右 memcmp 快于 SIMD 分派，30 KB CJK 串相反。
 inline bool pyl_bytes_equal(const char *a, const char *b, size_t n) {
-    if (n == 0)
-        return true;
-    if (n == 1)
-        return a[0] == b[0];
-    if (n < 32) {
-        if (a[0] != b[0] || a[n - 1] != b[n - 1])
-            return false;
-        return memcmp(a + 1, b + 1, n - 2) == 0;
+    if (n <= 1)
+        return n == 0 || a[0] == b[0];
+    if (n < 128) {
+        if (n < 32) {
+            if (a[0] != b[0] || a[n - 1] != b[n - 1])
+                return false;
+            return memcmp(a + 1, b + 1, n - 2) == 0;
+        }
+        return memcmp(a, b, n) == 0;
     }
     return ::pyl::simd::bytes_equal(a, b, n);
 }

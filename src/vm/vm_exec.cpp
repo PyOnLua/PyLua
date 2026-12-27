@@ -6487,12 +6487,10 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                         Str *sa = (Str *)v_ptr(bv), *sb = (Str *)v_ptr(cv);
                         bool eq = sa == sb;
                         if (!eq && sa->len == sb->len) {
-                            if (sa->len == 0)
-                                eq = true;
-                            else if (sa->len == 1)
-                                eq = sa->data[0] == sb->data[0];
+                            if (sa->len < 128)
+                                eq = sa->len == 0 || memcmp(sa->data, sb->data, sa->len) == 0;
                             else
-                                eq = memcmp(sa->data, sb->data, sa->len) == 0;
+                                eq = ::pyl::simd::bytes_equal(sa->data, sb->data, sa->len);
                         }
                         R(i_a(inst)) = eq ? VAL_TRUE : VAL_FALSE;
                         DISPATCH_NEXT();
@@ -6517,12 +6515,10 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                         Str *sa = (Str *)v_ptr(bv), *sb = (Str *)v_ptr(cv);
                         bool eq = sa == sb;
                         if (!eq && sa->len == sb->len) {
-                            if (sa->len == 0)
-                                eq = true;
-                            else if (sa->len == 1)
-                                eq = sa->data[0] == sb->data[0];
+                            if (sa->len < 128)
+                                eq = sa->len == 0 || memcmp(sa->data, sb->data, sa->len) == 0;
                             else
-                                eq = memcmp(sa->data, sb->data, sa->len) == 0;
+                                eq = ::pyl::simd::bytes_equal(sa->data, sb->data, sa->len);
                         }
                         R(i_a(inst)) = eq ? VAL_FALSE : VAL_TRUE;
                         DISPATCH_NEXT();
