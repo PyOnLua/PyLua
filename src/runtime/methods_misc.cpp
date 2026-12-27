@@ -1070,8 +1070,9 @@ Value m_str_translate(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
     // generic dict 查找，实测 14 ns/字符。任何不能表达的项都整体回落通用路径（含其报错时机）。
     if (s->h.marked & GC_ASCII) {
         Dict *td = (Dict *)v_ptr(pt.get());
-        uint8_t tbl[128];
-        memset(tbl, 0xFF, sizeof(tbl)); // 0xFF = 不在表中原样拷贝；0xFE = 删除；其余 = 目标字节
+        struct TrEnt { uint8_t kind; uint8_t len; uint8_t out[8]; }; // kind: 0 原样, 1 删除, 2 替换
+        TrEnt tbl[128];
+        memset(tbl, 0, sizeof(tbl));
         bool simple = true;
         for (uint32_t i = 0; i < td->esize && simple; i++) {
             Entry &e = td->entries[i];
@@ -1085,18 +1086,34 @@ Value m_str_translate(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
             if (k < 0 || k >= 128)
                 continue;
             if (v_is_none(e.v)) {
-                tbl[k] = 0xFE;
+                tbl[k].kind = 1;
             } else if (v_is_int_kind(vm, e.v)) {
                 int64_t v = 0;
                 if (!v_as_int64(vm, e.v, &v) || v < 0 || v >= 128) {
                     simple = false;
                     break;
                 }
-                tbl[k] = (uint8_t)v;
+                tbl[k].kind = 2;
+                tbl[k].len = 1;
+                tbl[k].out[0] = (uint8_t)v;
             } else if (v_is_ptr(e.v) && v_ptr(e.v)->tt == T_STR) {
                 Str *r = (Str *)v_ptr(e.v);
-                if (r->len == 1 && (uint8_t)r->data[0] < 128) {
-                    tbl[k] = (uint8_t)r->data[0];
+                if (r->len == 0) {
+                    tbl[k].kind = 1;
+                } else if (r->len <= 8) {
+                    bool ascii = true;
+                    for (uint32_t j = 0; j < r->len; j++)
+                        if ((uint8_t)r->data[j] >= 128) {
+                            ascii = false;
+                            break;
+                        }
+                    if (!ascii) {
+                        simple = false;
+                        break;
+                    }
+                    tbl[k].kind = 2;
+                    tbl[k].len = (uint8_t)r->len;
+                    memcpy(tbl[k].out, r->data, r->len);
                 } else {
                     simple = false;
                     break;
@@ -1108,17 +1125,25 @@ Value m_str_translate(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
         }
         if (simple) {
             const uint8_t *q = (const uint8_t *)s->data;
-            uint32_t outn = 0;
-            for (uint32_t i = 0; i < s->len; i++)
-                outn += tbl[q[i]] != 0xFE;
-            Str *out = pyl_str_alloc(vm, outn, false); // 源与映射都是单 ASCII 字节：结果必是 ASCII
-            uint8_t *d = (uint8_t *)out->data;
+            uint64_t outn = 0;
             for (uint32_t i = 0; i < s->len; i++) {
-                uint8_t t = tbl[q[i]];
-                if (t != 0xFE)
-                    *d++ = t == 0xFF ? q[i] : t;
+                const TrEnt &te = tbl[q[i]];
+                outn += te.kind == 2 ? te.len : (te.kind == 0);
             }
-            return v_ptrv(pyl_str_finalize(vm, out, outn, true));
+            if (outn <= 0x7FFFFFFFu) {
+                Str *out = pyl_str_alloc(vm, (uint32_t)outn, false); // 源与映射都是 ASCII 字节：结果必是 ASCII
+                uint8_t *d = (uint8_t *)out->data;
+                for (uint32_t i = 0; i < s->len; i++) {
+                    const TrEnt &te = tbl[q[i]];
+                    if (te.kind == 0) {
+                        *d++ = q[i];
+                    } else if (te.kind == 2) {
+                        memcpy(d, te.out, te.len);
+                        d += te.len;
+                    }
+                }
+                return v_ptrv(pyl_str_finalize(vm, out, (uint32_t)outn, true));
+            }
         }
     }
     StrBuf sb;

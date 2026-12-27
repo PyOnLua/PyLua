@@ -86,7 +86,7 @@ static Value json_from_yy(VM &vm, yyjson_val *node) {
             }
         }
         case YYJSON_TYPE_STR:
-            return v_ptrv(pyl_str_new(vm, yyjson_get_str(n), yyjson_get_len(n), false));
+            return v_ptrv(pyl_str_raw(vm, yyjson_get_str(n), yyjson_get_len(n)));
         default:
             pyl_error(vm, EXC_VALUE, "json: invalid value");
         }
@@ -170,7 +170,7 @@ static Value json_from_yy(VM &vm, yyjson_val *node) {
             ret_ready = true;
             continue;
         }
-        fr.pending_key = pyl_str_new(vm, yyjson_get_str(key), yyjson_get_len(key), false);
+        fr.pending_key = pyl_str_raw(vm, yyjson_get_str(key), yyjson_get_len(key));
         yyjson_val *val = yyjson_obj_iter_get_val(key);
         FromYYFrame cf;
         cf.node = val;
@@ -1151,7 +1151,7 @@ static Value js_dumps(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
                 pyl_error(vm, EXC_MEMORY, "json: output too large");
             std::string out(olen, '\0');
             rewrite(&out[0]);
-            Str *so = pyl_str_new(vm, out.data(), (uint32_t)out.size(), false);
+            Str *so = pyl_str_raw(vm, out.data(), (uint32_t)out.size());
             dp_txt = nullptr;
             (alc.free)(alc.ctx, txt);
             return v_ptrv(so);

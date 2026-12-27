@@ -84,11 +84,21 @@ def _copy_instance(x):
 
 
 def copy(x):
-    if _is_atomic(x):
+    if x is None:
         return x
-    if _is_builtin_container(x):
-        return _shallow_builtin(x)
-    cls = type(x)
+    t = type(x)
+    if t is list:
+        return list(x)
+    if t is dict:
+        return dict(x)
+    if t is set:
+        return set(x)
+    if t is bytearray:
+        return bytearray(x)
+    if (t is bool or t is int or t is float or t is str or t is bytes or
+            t is type or t is range or t is frozenset or t is tuple):
+        return x
+    cls = t
     copier = getattr(cls, '__copy__', None)
     if copier is not None:
         return copier(x)

@@ -901,7 +901,7 @@ struct SerDec {
                 fail("unexpected end");
             i += ln;
             if (str_bytes_are_ascii(p, ln)) { // 纯 ASCII：无需 UTF-8 校验/二次扫描
-                r = v_ptrv(pyl_str_new_ascii(vm, p, ln));
+                r = v_ptrv(pyl_str_new_ascii_raw(vm, p, ln));
                 break;
             }
             if (!utf8_valid_payload((const uint8_t *)p, ln))

@@ -5644,6 +5644,24 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                         R(_a) = v_dblv(v_dbl(bv) + v_dbl(cv));
                         DISPATCH_NEXT();
                     }
+                    if (v_is_ptr(bv) && v_is_ptr(cv) && v_ptr(bv)->tt == T_STR && v_ptr(cv)->tt == T_STR) {
+                        Str *sx = (Str *)v_ptr(bv), *sy = (Str *)v_ptr(cv);
+                        uint64_t total64 = (uint64_t)sx->len + sy->len;
+                        if (total64 <= 0x7FFFFFFFu) {
+                            bool ascii = (sx->h.marked & GC_ASCII) && (sy->h.marked & GC_ASCII);
+                            const uint64_t cps =
+                                ascii ? 0 : (uint64_t)pyl_str_cplen_vm(vm, sx) + pyl_str_cplen_vm(vm, sy);
+                            SAVE_PC();
+                            Str *out = pyl_str_alloc(vm, (uint32_t)total64, !ascii);
+                            if (sx->len)
+                                memcpy(out->data, sx->data, sx->len);
+                            if (sy->len)
+                                memcpy(out->data + sx->len, sy->data, sy->len);
+                            ascii = ascii || str_bytes_are_ascii(out->data, (uint32_t)total64);
+                            R(_a) = v_ptrv(pyl_str_finalize(vm, out, (uint32_t)total64, ascii, (uint32_t)cps));
+                            DISPATCH_NEXT();
+                        }
+                    }
                     SAVE_PC();
                     if (!i_k(inst) && __builtin_expect(vm.mon_any == 0, 1)) {
                         bool bnum = v_is_int(bv) || v_is_double(bv);
@@ -5954,6 +5972,24 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                     if (v_is_double(bv) && v_is_double(cv)) {
                         R(_a) = v_dblv(v_dbl(bv) + v_dbl(cv));
                         DISPATCH_NEXT();
+                    }
+                    if (v_is_ptr(bv) && v_is_ptr(cv) && v_ptr(bv)->tt == T_STR && v_ptr(cv)->tt == T_STR) {
+                        Str *sx = (Str *)v_ptr(bv), *sy = (Str *)v_ptr(cv);
+                        uint64_t total64 = (uint64_t)sx->len + sy->len;
+                        if (total64 <= 0x7FFFFFFFu) {
+                            bool ascii = (sx->h.marked & GC_ASCII) && (sy->h.marked & GC_ASCII);
+                            const uint64_t cps =
+                                ascii ? 0 : (uint64_t)pyl_str_cplen_vm(vm, sx) + pyl_str_cplen_vm(vm, sy);
+                            SAVE_PC();
+                            Str *out = pyl_str_alloc(vm, (uint32_t)total64, !ascii);
+                            if (sx->len)
+                                memcpy(out->data, sx->data, sx->len);
+                            if (sy->len)
+                                memcpy(out->data + sx->len, sy->data, sy->len);
+                            ascii = ascii || str_bytes_are_ascii(out->data, (uint32_t)total64);
+                            R(_a) = v_ptrv(pyl_str_finalize(vm, out, (uint32_t)total64, ascii, (uint32_t)cps));
+                            DISPATCH_NEXT();
+                        }
                     }
                     SAVE_PC();
                     if (__builtin_expect(vm.mon_any == 0, 1))

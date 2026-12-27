@@ -137,6 +137,19 @@ static inline bool dict_index_inline(const Dict *d) { return d->index == d->inli
 static inline uint32_t dict_grow_cap(const Dict *d) {
     return (d->elive * 2 >= d->ecap) ? (d->ecap * 2) : d->ecap;
 }
+// 空 dict 首次写入：直接挂对象内联缓冲（无堆分配、无 GC 记账），与 dict_rehash(INLINE_ECAP) 等价
+static inline void dict_init_inline(Dict *d) {
+    d->entries = d->inline_entries;
+    d->ecap = DICT_INLINE_ECAP;
+    d->esize = 0;
+    d->elive = 0;
+    d->dead = 0;
+    d->head = 0;
+    d->index = d->inline_index;
+    d->icap = DICT_INLINE_ICAP;
+    memset(d->inline_index, 0, sizeof(d->inline_index));
+    d->gen++;
+}
 static void dict_rehash(VM &vm, Dict *d, uint32_t new_ecap) {
     if (new_ecap > DICT_MAX_ECAP)
         pyl_error(vm, EXC_MEMORY, "dict too large");
@@ -737,8 +750,12 @@ static bool dict_upsert_plain(VM &vm, Handle<Dict> hd, Value k, Value v, bool ov
                               Value *out_val = nullptr) {
     NoGCGuard ng(vm);
     Dict *d = hd.raw(ng);
-    if (d->ecap == 0)
-        dict_rehash(vm, d, DICT_INLINE_ECAP);
+    if (d->ecap == 0) {
+        if (!d->generic)
+            dict_init_inline(d);
+        else
+            dict_rehash(vm, d, DICT_INLINE_ECAP);
+    }
     dict_guard_tombs(vm, d);
     uint64_t h = dict_hash_plain_fast(vm, k);
     uint32_t mask = d->icap - 1, j = (uint32_t)h & mask;
@@ -1101,8 +1118,13 @@ bool dict_try_del_fast(VM &vm, Dict *d, Value k, bool *found) {
 // 不做任何 GC/重入/异常；供 VM 指令与批量复制在确认无 GC 点后调用。
 static int dict_try_put_fast(VM &vm, Dict *d, Value k, Value v, bool overwrite, Value *out_val,
                              uint32_t *ei_out = nullptr) {
-    if (!d || d->generic || !d->index || !d->entries || d->icap == 0 || d->ecap == 0)
+    if (!d || d->generic)
         return 0;
+    if (!d->index || !d->entries || d->icap == 0 || d->ecap == 0) {
+        if (d->esize != 0 || d->elive != 0 || d->dead != 0)
+            return 0;
+        dict_init_inline(d);
+    }
     int kind = dict_fast_key_kind(k);
     if (!kind)
         return 0;

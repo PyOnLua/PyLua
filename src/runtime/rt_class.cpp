@@ -1414,9 +1414,6 @@ static Value n_import_star(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) 
 Value n_reduce(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
     NARGC(nargs, 2);
     RootScope scope(vm);
-    // 先建迭代器（可跑 __iter__/搬迁 GC），再从实参槽取 f/initializer——提前缓存的裸 Value
-    // 会指向 from-space 旧地址。
-    RootScope::Slot sit = scope.slot(pyl_getiter(vm, ARG(1)));
     Value f = ARG(0);
     Value acc = VAL_NONE;
     bool has_acc = false;
@@ -1424,8 +1421,38 @@ Value n_reduce(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
         acc = ARG(2);
         has_acc = true;
     }
-    RootScope::Slot sf = scope.slot(f);                             // f 也可搬（函数/可调用对象）；iternext 后从槽重取
+    RootScope::Slot sf = scope.slot(f);                             // f 也可搬（函数/可调用对象）；迭代后从槽重取
     RootScope::Slot pin_acc = scope.slot(has_acc ? acc : VAL_NONE); // 累加器槽：换值不换槽
+    Value iter_v = ARG(1);
+    if (v_is_ptr(iter_v) && (v_ptr(iter_v)->tt == T_LIST || v_ptr(iter_v)->tt == T_TUPLE)) {
+        // 精确 list/tuple 直接按下标遍历：免通用迭代器对象与每次 iternext 分派
+        RootScope::Slot sit = scope.slot(iter_v);
+        uint32_t idx = 0;
+        while (true) {
+            Value itv = scope.get(sit);
+            GCObject *o = v_ptr(itv);
+            uint32_t n = o->tt == T_LIST ? ((List *)o)->size : ((Tuple *)o)->len;
+            if (idx >= n)
+                break;
+            Value v = o->tt == T_LIST ? ((List *)o)->items[idx] : ((Tuple *)o)->items[idx];
+            idx++;
+            if (!has_acc) {
+                has_acc = true;
+                scope.set(pin_acc, v);
+                continue;
+            }
+            Value cur = scope.get(pin_acc);
+            Value args2[2] = {cur, v};
+            acc = pyl_call(vm, scope.get(sf), args2, 2);
+            scope.set(pin_acc, acc);
+        }
+        if (!has_acc)
+            pyl_error(vm, EXC_TYPE, "reduce() of empty iterable with no initial value");
+        return scope.get(pin_acc);
+    }
+    // 先建迭代器（可跑 __iter__/搬迁 GC），再从实参槽取 f/initializer——提前缓存的裸 Value
+    // 会指向 from-space 旧地址。
+    RootScope::Slot sit = scope.slot(pyl_getiter(vm, ARG(1)));
     while (true) {
         Value v;
         if (!pyl_iternext(vm, scope.get(sit), &v))

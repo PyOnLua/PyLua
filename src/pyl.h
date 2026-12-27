@@ -2250,6 +2250,7 @@ void gc_registry_init();
 Str *pyl_str_new(VM &vm, const char *p, uint32_t n, bool intern = false);
 Str *pyl_str_raw(VM &vm, const char *p, uint32_t n); // 运行期临时串：不驻留
 Str *pyl_str_new_ascii(VM &vm, const char *p, uint32_t n); // 已知纯 ASCII 快建（跳过 ASCII 扫描）
+Str *pyl_str_new_ascii_raw(VM &vm, const char *p, uint32_t n); // 已知纯 ASCII 且不驻留（解码产物）
 // 已知含非 ASCII 字节的分段快建（split 等扫描产物）：跳过标识符形/ASCII 判定；str_intern_all 时回落通用驻留路径
 Str *pyl_str_new_nonascii_seg(VM &vm, const char *p, uint32_t n);
 // 单码点快建：ASCII 单字节命中常驻单例；非 ASCII 已知是 1 个合法 UTF-8 码点时跳过通用建串检查/扫描。

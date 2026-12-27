@@ -294,6 +294,21 @@ Str *pyl_str_new_ascii(VM &vm, const char *p, uint32_t n) {
     return s;
 }
 
+// 已知纯 ASCII 且无需自动驻留（serialize/json 等解码产物）：跳过 ASCII 扫描与标识符驻留探测，直接建年轻串。
+Str *pyl_str_new_ascii_raw(VM &vm, const char *p, uint32_t n) {
+    if (Str *c = str_char_cached(vm, p, n))
+        return c;
+    Str *s = (Str *)gc_alloc_nozero(vm, T_STR, pyl_str_alloc_size(n, false));
+    s->hash = 0;
+    s->h.marked |= GC_ASCII;
+    s->len = n;
+    if (n)
+        memcpy(s->data, p, n);
+    s->data[n] = 0;
+    str_char_store(vm, s);
+    return s;
+}
+
 // 已知含非 ASCII 字节的分段建串：p[0] 高字节即证非标识符形、非 ASCII，跳过 pyl_str_new 的两次扫描与驻留探测。
 Str *pyl_str_new_nonascii_seg(VM &vm, const char *p, uint32_t n) {
     if (n == 0 || (vm.str_intern_all && n <= 40))
