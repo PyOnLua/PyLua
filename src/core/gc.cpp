@@ -2012,7 +2012,7 @@ static bool gc_backedge_state(VM &vm, size_t *limit_out) {
         return false;
     }
     mm::Heap &h = *g.heap;
-    const size_t yu = h.young_used();
+    const size_t yu = h.minor_used();
     const size_t old_real = h.old_bytes();
     const size_t pay = g.payload_bytes;
     size_t lim = SIZE_MAX;
@@ -2074,12 +2074,12 @@ bool gc_due_slow(VM &vm) {
         g.eval_breaker = 1;
         if (h.step_debt() >= 65536u || (++g.major_poll_tick & 63u) == 0)
             return true;
-        const size_t yu_m = h.young_used();
+        const size_t yu_m = h.minor_used();
         if (yu_m > g.minor_threshold || (g.young_trigger && yu_m >= g.young_trigger))
             return true;
         return false;
     }
-    const size_t yu = h.young_used();
+    const size_t yu = h.minor_used();
     bool due = yu > g.minor_threshold || (g.young_trigger && yu >= g.young_trigger);
     if (!due && g.payload_trigger && g.payload_bytes > g.payload_trigger)
         due = true;
@@ -2090,7 +2090,8 @@ bool gc_due_slow(VM &vm) {
         due = true;
     if (!due && gc_baseline_due(g, yu + old_real))
         due = true;
-    if (!due && g.major_min_minors && g.minor_since_major >= g.major_min_minors && (yu + old_real) >= g.major_min_bytes)
+    if (!due && g.major_min_minors && g.minor_since_major >= g.major_min_minors &&
+        (yu + old_real) >= g.major_min_bytes)
         due = true;
     if (!due && g.major_trigger_bytes) {
         const size_t cur = yu + old_real + g.payload_bytes;
@@ -2106,7 +2107,7 @@ bool gc_due_slow(VM &vm) {
     return false;
 }
 
-static inline size_t gc_real_young(const GC &g) { return g.heap ? g.heap->young_used() : 0; }
+static inline size_t gc_real_young(const GC &g) { return g.heap ? g.heap->minor_used() : 0; }
 static inline size_t gc_real_old(const GC &g) { return g.heap ? g.heap->old_bytes() : 0; }
 static inline size_t gc_real_total(const GC &g) { return gc_real_young(g) + gc_real_old(g); }
 
@@ -2130,7 +2131,7 @@ void gc_update_thresholds(VM &vm) {
     // 会让每个安全点都重跑 minor（boom 类长活集用例退化为死循环）。
     {
         uint32_t pct = g.minor_frac_pct ? g.minor_frac_pct : 25;
-        size_t live_floor = hs.young_used * 2;
+        size_t live_floor = (g.heap ? g.heap->minor_used() : 0) * 2;
         size_t th = gc_real_total(g) / 100u * pct;
         if (th < live_floor)
             th = live_floor;
@@ -2172,7 +2173,7 @@ static void gc_note_major_end(VM &vm) {
     // 139 MB）。其中仍存活的会被低估，只会让下一轮更早触发，方向安全。
     mm::Heap &h = *g.heap;
     const size_t floating = h.old_bytes() < h.sweep_window_alloc() ? h.old_bytes() : h.sweep_window_alloc();
-    g.live_bytes_last_major = h.young_used() + (h.old_bytes() - floating);
+    g.live_bytes_last_major = h.minor_used() + (h.old_bytes() - floating);
     g.live_payload_last_major = g.payload_bytes;
     gc_update_major_trigger(g);
     gc_update_thresholds(vm);
@@ -2293,7 +2294,7 @@ void gc_check(VM &vm) {
     if (h.major_active()) {
         const mm::Heap::Phase pa = h.phase();
         if ((pa == mm::Heap::Phase::MajorPropagate || pa == mm::Heap::Phase::MajorSweep) &&
-            (h.young_used() > g.minor_threshold || (g.young_trigger && h.young_used() >= g.young_trigger))) {
+            (h.minor_used() > g.minor_threshold || (g.young_trigger && h.minor_used() >= g.young_trigger))) {
             gc_minor(vm); // 增量 major 期间回收年轻代（含 minor 侧收尾/阈值更新）
         }
         if (h.major_active()) {
@@ -2311,7 +2312,7 @@ void gc_check(VM &vm) {
     }
 
     const size_t old_real = h.old_bytes();
-    const size_t total_real = h.young_used() + old_real;
+    const size_t total_real = h.minor_used() + old_real;
     // 老年代软上限：命中后 disarm，回落到 7/8 以下再 arm——避免"刚收完仍超限"
     // 在每个安全点反复触发全量回收。
     if (g.old_limit_bytes) {
@@ -2359,8 +2360,8 @@ void gc_check(VM &vm) {
     }
     // 只有确实到期才做 minor（gc_check 也会被 finalizer/弱回调/payload 等条件唤醒；
     // 无条件 minor 会让长活集程序在每个安全点全量标一遍，退化为二次方）。
-    const bool minor_due = h.young_used() > g.minor_threshold ||
-                           (g.young_trigger && h.young_used() >= g.young_trigger) ||
+    const bool minor_due = h.minor_used() > g.minor_threshold ||
+                           (g.young_trigger && h.minor_used() >= g.young_trigger) ||
                            g.payload_bytes > g.payload_trigger;
     if (minor_due) {
         gc_minor(vm);

@@ -51,7 +51,7 @@ static inline bool gc_backedge_due(VM &vm) {
     if (__builtin_expect(g.freeze || g.user_pause || !g.heap, 0))
         return false;
     mm::Heap &h = *g.heap;
-    if (__builtin_expect(h.young_used() >= g.backedge_young_limit, 0))
+    if (__builtin_expect(h.minor_used() >= g.backedge_young_limit, 0))
         return gc_backedge_due_slow(vm);
     if (__builtin_expect(g.eval_breaker != 0, 0))
         return gc_backedge_due_slow(vm);

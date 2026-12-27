@@ -401,6 +401,29 @@ void OldSpace::free_large_page(OldPage *pg) noexcept {
     alloc_->free(pg, sizeof(OldPage));
 }
 
+void OldSpace::note_gc_cycle() noexcept {
+    if (++gc_epoch_ == 0) { // 回绕：重置所有空闲页 epoch，避免误判为很旧
+        gc_epoch_ = 1;
+        for (OldPage *pg : large_free_pages_)
+            pg->free_epoch = 0;
+    }
+    if (large_free_pages_.empty())
+        return;
+    size_t w = 0;
+    for (size_t i = 0; i < large_free_pages_.size(); ++i) {
+        OldPage *pg = large_free_pages_[i];
+        if (!pg)
+            continue;
+        if ((uint32_t)(gc_epoch_ - pg->free_epoch) > 2u) { // 超过两轮 GC 未复用：真正释放
+            large_free_bytes_ -= pg->raw_bytes;
+            free_large_page(pg);
+        } else {
+            large_free_pages_[w++] = pg;
+        }
+    }
+    large_free_pages_.resize(w);
+}
+
 void OldSpace::evict_large_free_one() noexcept {
     if (large_free_pages_.empty())
         return;
@@ -604,6 +627,7 @@ bool OldSpace::release_large_object(GCObject *obj) noexcept {
                 large_free_bytes_ + pg->raw_bytes > kLargeFreeMaxBytes))
             evict_large_free_one();
         try {
+            pg->free_epoch = gc_epoch_;
             large_free_pages_.push_back(pg);
             large_free_bytes_ += pg->raw_bytes;
             return true;
@@ -1124,6 +1148,7 @@ void OldSpace::finish_sweep() {
                         pg->pending_free = 3; // 复用池页（从 pages_ 摘除，不再释放）
                         pg->live_bits[0] = 0;
                         pg->live_count = 0;
+                        pg->free_epoch = gc_epoch_;
                         large_free_pages_.push_back(pg);
                         large_free_bytes_ += pg->raw_bytes;
                         pooled = true;

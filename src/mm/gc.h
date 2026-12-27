@@ -339,6 +339,10 @@ class Heap {
     [[nodiscard]] size_t minor_threshold() const noexcept { return minor_threshold_; }
     void set_max_blocks(uint32_t n) noexcept { young_.set_max_blocks(n); }
     [[nodiscard]] size_t young_used() const noexcept { return young_.used_bytes() + large_young_bytes_; }
+    // minor 触发压力：大对象年轻代按 1/4 权重计入（大内存晚一点收，减少大对象临时分配的 GC 频率）
+    [[nodiscard]] size_t minor_used() const noexcept { return young_.used_bytes() + large_young_bytes_ / 4u; }
+    [[nodiscard]] size_t young_small_used() const noexcept { return young_.used_bytes(); }
+    [[nodiscard]] size_t large_young_bytes() const noexcept { return large_young_bytes_; }
     [[nodiscard]] size_t old_bytes() const noexcept {
         const size_t b = old_.bytes();
         return b >= large_young_bytes_ ? b - large_young_bytes_ : 0;

@@ -1309,6 +1309,28 @@ Value pyl_ser_loads(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
     Value sv = SR_ARG(0);
     if (!v_is_ptr(sv) || !(v_ptr(sv)->tt == T_BYTES || v_ptr(sv)->tt == T_BYTEARRAY))
         pyl_error(vm, EXC_TYPE, "loads expects bytes");
+    // 顶层 bytes 快路：免 SerDec/freeze/classes 查表/异常窗口，直接一次分配+拷贝载荷
+    if (v_ptr(sv)->tt == T_BYTES) {
+        const char *data = (const char *)v_bl_data(sv);
+        uint32_t len = v_bl_len(sv);
+        if (len >= 2 && (uint8_t)data[0] == 0x04 && (uint8_t)data[1] == ST_BYTES) {
+            uint32_t pos = 2;
+            uint64_t ln = 0;
+            bool ok = false;
+            for (uint32_t k = 0; k < 10 && pos < len; k++) {
+                uint8_t b = (uint8_t)data[pos++];
+                if (k == 9 && b > 1)
+                    break;
+                ln |= (uint64_t)(b & 0x7F) << (7 * k);
+                if (!(b & 0x80)) {
+                    ok = true;
+                    break;
+                }
+            }
+            if (ok && ln <= 0xFFFFFFFFu && (uint64_t)(len - pos) == ln)
+                return v_ptrv(pyl_new_bytes(vm, data + pos, (uint32_t)ln));
+        }
+    }
     // classes 语义：显式提供即优先（白名单/覆盖——含显式 {} 空白名单）
     Dict *classes = nullptr;
     if (nargs == 2 && !v_is_none(SR_ARG(1))) {

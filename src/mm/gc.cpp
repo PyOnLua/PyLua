@@ -391,6 +391,8 @@ GCObject *Heap::allocate_impl(TypeTag tt, size_t size) noexcept {
         if (tracked) {
             obj->marked = static_cast<uint16_t>(current_white_ | OBJ_AGE_NEW);
             old = false;
+            if (eval_breaker_hint_)
+                *eval_breaker_hint_ = 1; // 大对象年轻代分配：让引擎检查 major 触发线
         }
     }
     uint16_t flags = static_cast<uint16_t>(current_white_ | (old ? (OBJ_OLD | OBJ_AGE_OLD) : OBJ_AGE_NEW));
@@ -1595,10 +1597,11 @@ void Heap::safepoint() {
         // 增量 major 期间（Propagate/Sweep）若年轻代压力达标，先做一轮 Minor 回收，
         // 再推进 major 预算；Atomic 仅在 major_step 内同步执行，不在此分支。
         if (phase_ == Phase::MajorPropagate || phase_ == Phase::MajorSweep) {
-            const size_t used = young_used();
+            const size_t used = minor_used();
+            const size_t small = young_.used_bytes();
             const size_t cap = young_.capacity_bytes();
             const bool threshold_hit = used >= minor_threshold_;
-            const bool fill_hit = cap != 0 && used * 10u >= cap * 9u;
+            const bool fill_hit = cap != 0 && small * 10u >= cap * 9u;
             if (threshold_hit || fill_hit)
                 collect_minor(false);
         }
@@ -1606,10 +1609,11 @@ void Heap::safepoint() {
         return;
     }
 
-    const size_t used = young_used();
+    const size_t used = minor_used();
+    const size_t small = young_.used_bytes();
     const size_t cap = young_.capacity_bytes();
     const bool threshold_hit = used >= minor_threshold_;
-    const bool fill_hit = cap != 0 && used * 10u >= cap * 9u;
+    const bool fill_hit = cap != 0 && small * 10u >= cap * 9u;
     if (threshold_hit || fill_hit)
         collect_minor(false);
 }
@@ -1824,6 +1828,7 @@ bool Heap::collect_minor(bool promote_all, bool no_move) {
     }
     promoted_this_minor_.clear();
 
+    old_.note_gc_cycle();
     ++minor_count_;
     minor_state_done = true; // 本次 minor 状态已复位；此后 drain 可合法重入 GC
     if (cfg_.verify_barriers)
@@ -2011,6 +2016,7 @@ bool Heap::major_step(size_t budget_bytes) {
     // 终结回调在状态复位之后、try 之外：它是用户代码，允许合法抛 PylThrown。
     // 地址键代际必须在回调前推进（清扫已释放/复用老对象地址；审计-16 C3）。
     if (finished) {
+        old_.note_gc_cycle();
 #if defined(PYLUA_APICHECK)
         verify_forwarding(true);
 #endif

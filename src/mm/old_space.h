@@ -85,6 +85,8 @@ class OldSpace {
     bool mark_large_young(GCObject *obj, bool young) noexcept;
     // 立即回收一个已判死的大对象页（young-large minor 清扫专用；归还复用池或释放）。
     bool release_large_object(GCObject *obj) noexcept;
+    // 每轮 GC 结束推进老化 epoch：大对象空闲页超过两轮 GC 未被复用才真正释放。
+    void note_gc_cycle() noexcept;
 
     // ---- 原始块（引擎 payload；非 GC 对象）----
     // 与对象共用尺寸分箱页/arena，页标记 is_raw：不参与清扫、遍历与保守扫描
@@ -218,6 +220,7 @@ class OldSpace {
         uint8_t is_raw;       // 原始块页：不参与清扫/遍历/保守扫描
         uint8_t mapped;       // 已入页表（原始块页恒入；对象页随 track_page_map_）
         uint8_t young_large;  // 大对象页当前承载 young-large 对象（未晋升；minor 负责清扫）
+        uint32_t free_epoch;  // 进入大对象空闲池时的 GC epoch（老化回收用）
         uint32_t arena_idx;   // 小页所属 Arena 下标
         uint32_t arena_page;  // 小页在 Arena 内的页号
         uint64_t live_bits[kOldBitWords];
@@ -278,6 +281,7 @@ class OldSpace {
     static constexpr size_t kLargeFreeMaxBytes = size_t(16) << 20;
     std::vector<OldPage *> large_free_pages_;
     size_t large_free_bytes_ = 0;
+    uint32_t gc_epoch_ = 0; // note_gc_cycle 递增（大对象空闲页老化）
     void evict_large_free_one() noexcept;
     void free_large_page(OldPage *pg) noexcept;
     uint32_t cur_arena_ = 0;

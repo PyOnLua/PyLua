@@ -2181,7 +2181,7 @@ inline bool gc_due(VM &vm) {
         return false;
     if (__builtin_expect(g.eval_breaker != 0, 0))
         return gc_due_slow(vm);
-    if (__builtin_expect(g.heap->young_used() >= g.backedge_young_limit, 0))
+    if (__builtin_expect(g.heap->minor_used() >= g.backedge_young_limit, 0))
         return gc_due_slow(vm);
     return false;
 }
