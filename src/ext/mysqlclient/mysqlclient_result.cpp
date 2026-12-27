@@ -122,8 +122,11 @@ MCL_METHOD(res_fetch_raw) {
         unsigned long *lens = g_mcl.fetch_lengths(r->res.get());
         if (!lens)
             mcl_raise_db(api, vm, "OperationalError", "mysql_fetch_lengths failed");
-        for (unsigned int i = 0; i < r->nfields; i++)
+        for (unsigned int i = 0; i < r->nfields; i++) {
             items[i] = row[i] ? api->new_bytes(vm, row[i], (size_t)lens[i]) : PYL_NONE;
+            if (api->pending(vm))
+                return PYL_UNDEF;
+        }
         pyl_value t = api->new_tuple(vm, items.data(), r->nfields);
         if (api->pending(vm))
             return PYL_UNDEF;
@@ -197,6 +200,10 @@ MCL_METHOD(res_data_seek) {
     int64_t n;
     (void)ab;
     (void)kw;
+    if (r->conn->in_fetch || r->conn->active)
+        mcl_raise_db(api, vm, "ProgrammingError", "data_seek() is not allowed during an active connection operation");
+    if (r->unbuffered)
+        mcl_raise_db(api, vm, "ProgrammingError", "data_seek() is not supported on unbuffered results");
     n = mcl_arg_int(api, vm, nargs >= 1 ? api->arg(vm, 0) : PYL_UNDEF, "data_seek() argument 1", 0);
     if (r->res && n >= 0)
         g_mcl.data_seek(r->res.get(), (madb_u64)n);
@@ -208,7 +215,14 @@ MCL_METHOD(res_discard) {
     MCL_TRY
     MclResult *r = (MclResult *)user;
     MCL_UNUSED(ab, nargs, kw);
+    if (r->conn->in_fetch || r->conn->active)
+        mcl_raise_db(api, vm, "ProgrammingError", "discard() is not allowed during an active connection operation");
     if (r->res) {
+        r->conn->in_fetch++;
+        struct FetchGuard {
+            MclConn *c = nullptr;
+            ~FetchGuard() { c->in_fetch--; }
+        } guard{r->conn};
         while (g_mcl.fetch_row(r->res.get())) {
         }
         unsigned int e = 0;

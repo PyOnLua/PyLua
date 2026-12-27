@@ -511,6 +511,8 @@ static pyl_value stmt_col(const pyl_ApiV1 *api, pyl_vm *vm, const MadbField *f, 
         }
         {
             pyl_value v = madb_value_time(api, vm, f, &tm);
+            if (api->pending(vm))
+                return PYL_UNDEF;
             if (v != PYL_UNDEF)
                 return v; // UNDEF = 构造类缺失：回落文本路径（同文本协议）
         }
@@ -741,16 +743,16 @@ STMT_GETTER(stmt_warning_count, return api->new_int(vm, s->warnings))
 STMT_GETTER(stmt_server_status, return api->new_int(vm, s->server_status))
 STMT_GETTER(stmt_description, return madb_description(api, vm, s->fields.get(), s->nfields, madb_mbmaxlen(s->conn)))
 STMT_GETTER(stmt_metadata, return madb_metadata(api, vm, s->fields.get(), s->nfields))
-STMT_GETTER(stmt_errno, return api->new_int(vm, s->stmt ? g_ma.stmt_errno(s->stmt.get()) : 0))
+STMT_GETTER(stmt_errno, return api->new_int(vm, (s->stmt && !s->dead) ? g_ma.stmt_errno(s->stmt.get()) : 0))
 STMT_GETTER(stmt_sqlstate, {
-    const char *x = s->stmt ? g_ma.stmt_sqlstate(s->stmt.get()) : "HY000";
+    const char *x = (s->stmt && !s->dead) ? g_ma.stmt_sqlstate(s->stmt.get()) : "HY000";
     return api->new_str(vm, x, strlen(x));
 })
 STMT_GETTER(stmt_error, {
-    const char *x = s->stmt ? g_ma.stmt_error(s->stmt.get()) : "";
+    const char *x = (s->stmt && !s->dead) ? g_ma.stmt_error(s->stmt.get()) : "";
     return api->new_str(vm, x, strlen(x));
 })
-STMT_GETTER(stmt_more_results, return (s->stmt && g_ma.stmt_more_results(s->stmt.get())) ? PYL_TRUE : PYL_FALSE)
+STMT_GETTER(stmt_more_results, return (s->stmt && !s->dead && g_ma.stmt_more_results(s->stmt.get())) ? PYL_TRUE : PYL_FALSE)
 STMT_GETTER(stmt_cursor, return s->cursor ? PYL_TRUE : PYL_FALSE)
 
 // close()：释放底层语句；之后本对象不可再用（脚本层换新语句）

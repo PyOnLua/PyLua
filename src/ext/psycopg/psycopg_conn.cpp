@@ -305,6 +305,8 @@ static pyl_value run_simple(const pyl_ApiV1 *api, pyl_vm *vm, PgConn &c, int sen
     pylua::MallocPtr<unsigned char[]> cmd = arg_cstr(api, vm, 0, "command");
     if (api->pending(vm))
         return PYL_UNDEF;
+    if (!conn_live(api, vm, &c))
+        return PYL_UNDEF;
     int ok = 1;
     PgResPtr r = call_simple(c, (const char *)cmd.get(), send, ok);
     return finish_query(api, vm, c, std::move(r), ok, send, send ? "sending query" : "executing query");
@@ -372,12 +374,16 @@ static pyl_value run_named_result(const pyl_ApiV1 *api, pyl_vm *vm, PgConn &c, n
     pylua::MallocPtr<unsigned char[]> name = arg_cstr(api, vm, 0, "name");
     if (api->pending(vm))
         return PYL_UNDEF;
+    if (!conn_live(api, vm, &c))
+        return PYL_UNDEF;
     return finish_query(api, vm, c, PgResPtr(fn(c.conn.get(), (const char *)name.get())), 1, 0, what);
 }
 
 static pyl_value run_named_send(const pyl_ApiV1 *api, pyl_vm *vm, PgConn &c, named_int_fn fn, const char *what) {
     pylua::MallocPtr<unsigned char[]> name = arg_cstr(api, vm, 0, "name");
     if (api->pending(vm))
+        return PYL_UNDEF;
+    if (!conn_live(api, vm, &c))
         return PYL_UNDEF;
     int ok = fn(c.conn.get(), (const char *)name.get());
     return finish_query(api, vm, c, nullptr, ok, 1, what);
@@ -474,6 +480,8 @@ static pyl_value conn_parameter_status(const pyl_ApiV1 *api, pyl_vm *vm, uint32_
         return PYL_UNDEF;
     pylua::MallocPtr<unsigned char[]> name = arg_cstr(api, vm, 0, "name");
     if (api->pending(vm))
+        return PYL_UNDEF;
+    if (!conn_live(api, vm, c))
         return PYL_UNDEF;
     PG_UNUSED(ab, nargs, kw);
     return pg_cstr_bytes(api, vm, g_pg.parameter_status(c->conn.get(), (const char *)name.get()));
@@ -667,6 +675,8 @@ static pyl_value conn_set_chunked_rows_mode(const pyl_ApiV1 *api, pyl_vm *vm, ui
     int64_t size = pg_req_int(api, vm, 0, "size");
     if (api->pending(vm))
         return PYL_UNDEF;
+    if (!conn_live(api, vm, c))
+        return PYL_UNDEF;
     PG_UNUSED(ab, nargs, kw);
     PG_REQUIRE(set_chunked_rows_mode, 170000, "PQsetChunkedRowsMode");
     if (!g_pg.set_chunked_rows_mode(c->conn.get(), (int)size)) {
@@ -745,6 +755,8 @@ static pyl_value conn_put_copy_data(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t a
         pg_raise_builtin(api, vm, "ValueError", "buffer too large");
         return PYL_UNDEF;
     }
+    if (!conn_live(api, vm, c))
+        return PYL_UNDEF;
     rv = g_pg.put_copy_data(c->conn.get(), p ? (const char *)p : empty, (int)n);
     if (rv < 0) {
         char emsg[384];
@@ -774,6 +786,8 @@ static pyl_value conn_put_copy_end(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab
         if (api->pending(vm))
             return PYL_UNDEF;
     }
+    if (!conn_live(api, vm, c))
+        return PYL_UNDEF;
     rv = g_pg.put_copy_end(c->conn.get(), (const char *)err.get());
     if (rv < 0) {
         char emsg[384];
@@ -908,6 +922,8 @@ static pyl_value conn_encrypt_password(const pyl_ApiV1 *api, pyl_vm *vm, uint32_
     pg_guard(api, vm, fill_encrypt_cb, &q);
     if (api->pending(vm))
         return PYL_UNDEF;
+    if (!conn_live(api, vm, c))
+        return PYL_UNDEF;
     PgMemPtr<char> out(g_pg.encrypt_password_conn(c->conn.get(), (const char *)q.s[0].get(),
                                                   (const char *)q.s[1].get(), (const char *)q.s[2].get()));
     if (!out) {
@@ -939,6 +955,8 @@ static pyl_value conn_change_password(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t
     pg_guard(api, vm, fill_change_pw_cb, &q);
     if (api->pending(vm))
         return PYL_UNDEF;
+    if (!conn_live(api, vm, c))
+        return PYL_UNDEF;
     PgResPtr r(g_pg.change_password(c->conn.get(), (const char *)q.s[0].get(), (const char *)q.s[1].get()));
     int ok = r && g_pg.result_status(r.get()) == LPQ_PGRES_COMMAND_OK;
     r.reset(); // 用完即清
@@ -964,6 +982,8 @@ static pyl_value conn_make_empty_result(const pyl_ApiV1 *api, pyl_vm *vm, uint32
         return PYL_UNDEF;
     int64_t status = pg_req_int(api, vm, 0, "exec_status");
     if (api->pending(vm))
+        return PYL_UNDEF;
+    if (!conn_live(api, vm, c))
         return PYL_UNDEF;
     PG_UNUSED(ab, nargs, kw);
     PgResPtr r(g_pg.make_empty_result(c->conn.get(), (lpq_exec_status)status));

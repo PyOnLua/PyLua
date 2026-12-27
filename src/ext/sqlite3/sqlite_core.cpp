@@ -494,6 +494,8 @@ static sqlite3_stmt *conn_stmt_cache_take(Conn &c, const std::string &sql) {
         return nullptr;
     sqlite3_stmt *st = it->second.back();
     it->second.pop_back();
+    if (it->second.empty())
+        c.stmt_cache.erase(it);
     if (c.stmt_cache_n)
         c.stmt_cache_n--;
     return st;
@@ -535,8 +537,13 @@ static void cur_finalize_stmt(Cur &cu) {
             if (g.clear_bindings)
                 g.clear_bindings(st);
             if (cu.conn->stmt_cache_n < 128) {
-                cu.conn->stmt_cache[cu.cur_sql].push_back(st);
-                cu.conn->stmt_cache_n++;
+                try {
+                    cu.conn->stmt_cache[cu.cur_sql].push_back(st);
+                    cu.conn->stmt_cache_n++;
+                } catch (const std::bad_alloc &) {
+                    if (g.finalize)
+                        g.finalize(st);
+                }
             } else if (g.finalize) {
                 g.finalize(st);
             }
@@ -1128,7 +1135,7 @@ static pyl_value cur_execute(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int 
     (void)ab;
     (void)kw;
     if (!cur_check_open(api, vm, cu))
-        return PYL_NONE;
+        return PYL_UNDEF;
     if (!cur_check_idle(api, vm, cu, "execute"))
         return PYL_UNDEF;
     CurBusyGuard busy(cu);
@@ -1166,7 +1173,13 @@ static pyl_value cur_execute(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int 
     cu.is_dml = 0;
     cu.ncols = 0;
 
-    std::string sqlkey(sql, sqllen);
+    std::string sqlkey;
+    try {
+        sqlkey.assign(sql, sqllen);
+    } catch (const std::bad_alloc &) {
+        api->raise(vm, "_sqlite3: out of memory");
+        return PYL_UNDEF;
+    }
     SqlStmt st;
     sqlite3_stmt *stp = conn_stmt_cache_take(*cu.conn, sqlkey);
     if (!stp) {
@@ -1192,7 +1205,13 @@ static pyl_value cur_execute(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int 
     }
     cur_set_stmt(cu, stp);
     st.release();
-    cu.cur_sql = sqlkey;
+    try {
+        cu.cur_sql = std::move(sqlkey);
+    } catch (const std::bad_alloc &) {
+        cur_finalize_stmt(cu);
+        api->raise(vm, "_sqlite3: out of memory");
+        return PYL_UNDEF;
+    }
     sqlite3_stmt *st0 = cu.st.get();
     uint64_t gen0 = cu.st_gen;
     cu.is_dml = sql_is_dml(sql, sqllen);
@@ -1235,6 +1254,8 @@ static pyl_value cur_execute(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int 
         rc = g.step(cu.st.get());
         cu.done = 1;
         if (rc != SQL_DONE && rc != SQL_ROW) {
+            if (api->pending(vm))
+                return PYL_UNDEF;
             raise_sqlite(api, vm, cu.conn.get(), rc);
             return PYL_UNDEF;
         }
@@ -1264,7 +1285,7 @@ static pyl_value cur_executemany(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, 
     (void)ab;
     (void)kw;
     if (!cur_check_open(api, vm, cu))
-        return PYL_NONE;
+        return PYL_UNDEF;
     if (!cur_check_idle(api, vm, cu, "executemany"))
         return PYL_UNDEF;
     CurBusyGuard busy(cu);
@@ -1323,7 +1344,13 @@ static pyl_value cur_executemany(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, 
     if (!st)
         return api->new_int(vm, 0);
     cur_set_stmt(cu, st.release());
-    cu.cur_sql.assign(sql, sqllen);
+    try {
+        cu.cur_sql.assign(sql, sqllen);
+    } catch (const std::bad_alloc &) {
+        cur_finalize_stmt(cu);
+        api->raise(vm, "_sqlite3: out of memory");
+        return PYL_UNDEF;
+    }
     cu.is_dml = sql_is_dml(sql, sqllen);
     cu.ncols = g.column_count(cu.st.get());
     if (!cu.is_dml || cu.ncols > 0) {
@@ -1397,6 +1424,8 @@ static pyl_value cur_executemany(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, 
                 raise_prog(api, vm, "executemany() can only execute DML statements.");
                 return PYL_UNDEF;
             } else {
+                if (api->pending(vm))
+                    return PYL_UNDEF;
                 raise_sqlite(api, vm, cu.conn.get(), rc);
                 return PYL_UNDEF;
             }
@@ -1427,7 +1456,7 @@ static pyl_value cur_fetchone(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int
     (void)nargs;
     (void)kw;
     if (!cur_check_open(api, vm, cu))
-        return PYL_NONE;
+        return PYL_UNDEF;
     if (!cur_check_idle(api, vm, cu, "fetchone"))
         return PYL_UNDEF;
     CurBusyGuard busy(cu);
@@ -1455,7 +1484,7 @@ static pyl_value cur_fetchmany(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, in
     (void)ab;
     (void)kw;
     if (!cur_check_open(api, vm, cu))
-        return PYL_NONE;
+        return PYL_UNDEF;
     if (!cur_check_idle(api, vm, cu, "fetchmany"))
         return PYL_UNDEF;
     CurBusyGuard busy(cu);
@@ -1511,7 +1540,7 @@ static pyl_value cur_fetchall(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int
     (void)nargs;
     (void)kw;
     if (!cur_check_open(api, vm, cu))
-        return PYL_NONE;
+        return PYL_UNDEF;
     if (!cur_check_idle(api, vm, cu, "fetchall"))
         return PYL_UNDEF;
     CurBusyGuard busy(cu);
@@ -1620,7 +1649,7 @@ static pyl_value cur_reset(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int na
     (void)nargs;
     (void)kw;
     if (!cur_check_open(api, vm, cu))
-        return PYL_NONE;
+        return PYL_UNDEF;
     if (!cur_check_idle(api, vm, cu, "reset"))
         return PYL_UNDEF;
     CurBusyGuard busy(cu);
@@ -1749,6 +1778,8 @@ static pyl_value conn_exec(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int na
         return PYL_UNDEF;
     }
     if (rc != SQL_OK) {
+        if (api->pending(vm))
+            return PYL_UNDEF;
         raise_sqlite(api, vm, &c, rc);
         return PYL_UNDEF;
     }

@@ -54,6 +54,11 @@ struct MclActiveGuard {
     ~MclActiveGuard() { c->active--; }
 };
 
+static void mcl_require_idle(const pyl_ApiV1 *api, pyl_vm *vm, MclConn *c) {
+    if (c->active || c->in_fetch)
+        mcl_raise_db(api, vm, "ProgrammingError", "Cannot execute operation while another operation is in progress");
+}
+
 MCL_METHOD(conn_close) {
     MCL_TRY
     MclConn *c = (MclConn *)user;
@@ -74,6 +79,8 @@ MCL_METHOD(conn_query) {
     (void)ab;
     (void)kw;
     mcl_require_open(api, vm, c);
+    mcl_require_idle(api, vm, c);
+    MclActiveGuard guard(c);
     mcl_arg_bytes(api, vm, nargs >= 1 ? api->arg(vm, 0) : PYL_UNDEF, sql, "query() argument 1", false);
     if (g_mcl.real_query(c->db.get(), sql.data(), (unsigned long)sql.size())) {
         mcl_raise_err(api, vm, c->db.get());
@@ -89,6 +96,8 @@ MCL_METHOD(conn_send_query) {
     (void)ab;
     (void)kw;
     mcl_require_open(api, vm, c);
+    mcl_require_idle(api, vm, c);
+    MclActiveGuard guard(c);
     mcl_arg_bytes(api, vm, nargs >= 1 ? api->arg(vm, 0) : PYL_UNDEF, sql, "send_query() argument 1", false);
     if (g_mcl.send_query(c->db.get(), sql.data(), (unsigned long)sql.size())) {
         mcl_raise_err(api, vm, c->db.get());
@@ -103,6 +112,8 @@ MCL_METHOD(conn_read_query_result) {
     (void)ab;
     MCL_UNUSED(ab, nargs, kw);
     mcl_require_open(api, vm, c);
+    mcl_require_idle(api, vm, c);
+    MclActiveGuard guard(c);
     if (g_mcl.read_query_result(c->db.get())) {
         mcl_raise_err(api, vm, c->db.get());
     }
@@ -112,6 +123,8 @@ MCL_METHOD(conn_read_query_result) {
 
 static pyl_value conn_take_result(const pyl_ApiV1 *api, pyl_vm *vm, MclConn *c, int unbuffered) {
     mcl_require_open(api, vm, c);
+    mcl_require_idle(api, vm, c);
+    MclActiveGuard guard(c);
     MclResPtr r(unbuffered ? g_mcl.use_result(c->db.get()) : g_mcl.store_result(c->db.get()));
     if (!r) {
         if (g_mcl.errcode(c->db.get()))
@@ -140,6 +153,8 @@ MCL_METHOD(conn_discard_result) {
     MclConn *c = (MclConn *)user;
     MCL_UNUSED(ab, nargs, kw);
     mcl_require_open(api, vm, c);
+    mcl_require_idle(api, vm, c);
+    MclActiveGuard guard(c);
     {
         MclResPtr r(g_mcl.use_result(c->db.get()));
         if (r) {
@@ -162,6 +177,8 @@ MCL_METHOD(conn_next_result) {
     int r;
     MCL_UNUSED(ab, nargs, kw);
     mcl_require_open(api, vm, c);
+    mcl_require_idle(api, vm, c);
+    MclActiveGuard guard(c);
     r = g_mcl.next_result(c->db.get());
     if (r > 0)
         mcl_raise_err(api, vm, c->db.get());
