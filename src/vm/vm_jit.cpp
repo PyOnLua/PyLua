@@ -568,14 +568,29 @@ bool jit_debug() {
     return v;
 }
 
+static constexpr size_t kMaxJitExecBytes = 64u * 1024u * 1024u;
+static std::atomic<size_t> g_jit_exec_bytes{0};
+
 uint8_t *alloc_exec_rw(size_t sz) {
+    size_t cur = g_jit_exec_bytes.load(std::memory_order_relaxed);
+    while (true) {
+        if (sz > kMaxJitExecBytes || cur > kMaxJitExecBytes - sz)
+            return nullptr;
+        if (g_jit_exec_bytes.compare_exchange_weak(cur, cur + sz, std::memory_order_relaxed))
+            break;
+    }
 #ifdef _WIN32
     void *p = VirtualAlloc(nullptr, sz, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
-    return (uint8_t *)p;
 #else
     void *p = mmap(nullptr, sz, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    return (p == MAP_FAILED) ? nullptr : (uint8_t *)p;
+    if (p == MAP_FAILED)
+        p = nullptr;
 #endif
+    if (!p) {
+        g_jit_exec_bytes.fetch_sub(sz, std::memory_order_relaxed);
+        return nullptr;
+    }
+    return (uint8_t *)p;
 }
 bool finalize_exec_rx(uint8_t *p, size_t sz) {
     if (!p)
@@ -598,6 +613,7 @@ bool finalize_exec_rx(uint8_t *p, size_t sz) {
 void free_exec(uint8_t *p, size_t sz) {
     if (!p)
         return;
+    g_jit_exec_bytes.fetch_sub(sz, std::memory_order_relaxed);
 #ifdef _WIN32
     (void)sz;
     VirtualFree(p, 0, MEM_RELEASE);
@@ -662,6 +678,8 @@ static size_t os_page_size() {
 }
 
 uint8_t *arena_publish(const uint8_t *src, size_t sz, JitSlab **out_slab) {
+    if (sz == 0 || sz > kMaxJitExecBytes)
+        return nullptr;
     const size_t pg = os_page_size();
     const size_t pg_mask = pg - 1;
     const size_t kSlabSize = (size_t(64 * 1024) + pg_mask) & ~pg_mask;

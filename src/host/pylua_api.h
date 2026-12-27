@@ -1063,6 +1063,25 @@ class Engine {
         return out;
     }
 
+    struct HostLandGuard {
+        VM &vm;
+        Coroutine *volatile entry_co;
+        Frame *volatile entry_ci;
+        uint32_t volatile entry_top;
+        uint32_t volatile entry_roots_n;
+        uint32_t volatile pause_d0;
+        uint32_t volatile addr_root_n0;
+        explicit HostLandGuard(VM &v) noexcept
+            : vm(v), entry_co(v.co), entry_ci(v.co->ci), entry_top(v.co->vs.top), entry_roots_n(v.co->roots_n),
+              pause_d0(v.pause_n), addr_root_n0(v.addr_root_n) {}
+        void recover() noexcept {
+            pyl_land_recover(vm, entry_co, entry_ci, entry_top, entry_roots_n, pause_d0, addr_root_n0);
+        }
+        void recover_foreign(Engine &eng, const char *msg) noexcept {
+            eng.land_foreign(vm, entry_co, entry_ci, entry_top, entry_roots_n, pause_d0, addr_root_n0, msg);
+        }
+    };
+
     template <typename Ret, typename... Args> Ret call(const char *fn, const Args &...args) {
         return call_of<Ret>("__main__", fn, args...);
     }
@@ -1070,12 +1089,7 @@ class Engine {
         // 与 try_call 同款受保护窗口：脚本 raise / 返回值转换失败后必须落点并清 pending，
         // 否则同一 Engine 的下一次调用会把旧 vm.err 当“生成器 throw 注入”重放。
         VM &vm = *vm_;
-        Coroutine *volatile entry_co = vm.co;
-        Frame *volatile entry_ci = vm.co->ci;
-        uint32_t volatile entry_top = vm.co->vs.top;
-        uint32_t volatile entry_roots_n = vm.co->roots_n;
-        uint32_t volatile pause_d0 = vm.pause_n;
-        uint32_t volatile addr_root_n0 = vm.addr_root_n;
+        HostLandGuard lg(vm);
         try {
             if (!module || !fn)
                 pyl_error(*vm_, EXC_TYPE, "call: null module or function name");
@@ -1091,7 +1105,7 @@ class Engine {
             vm.err_pending = 0;
             return out;
         } catch (...) {
-            pyl_land_recover(vm, entry_co, entry_ci, entry_top, entry_roots_n, pause_d0, addr_root_n0);
+            lg.recover();
             vm.err_pending = 0;
             throw;
         }
@@ -1126,12 +1140,7 @@ class Engine {
         }
         // 查找与参数封送同样会分配；整段纳入本层 C++ 异常窗口。
         VM &vm = *vm_;
-        Coroutine *volatile entry_co = vm.co;
-        Frame *volatile entry_ci = vm.co->ci;
-        uint32_t volatile entry_top = vm.co->vs.top;
-        uint32_t volatile entry_roots_n = vm.co->roots_n;
-        uint32_t pause_d0 = vm.pause_n;
-        uint32_t volatile addr_root_n0 = vm.addr_root_n;
+        HostLandGuard lg(vm);
         bool ok = false;
         try {
             do {
@@ -1152,24 +1161,22 @@ class Engine {
                 ok = guarded_from(*vm_, r, out);
             } while (0);
         } catch (const PylThrown &) {
-            pyl_land_recover(vm, entry_co, entry_ci, entry_top, entry_roots_n, pause_d0, addr_root_n0);
+            lg.recover();
             Value errv = vm.err;
             Root<Value> perr(RootLocalTag{}, vm, errv); // 不分配根槽，catch 内不得再抛 OOM（M13）
             vm.err_pending = 0;
             set_error_from_exc(vm, perr.get());
             return false;
         } catch (const std::bad_alloc &) {
-            land_foreign(vm, entry_co, entry_ci, entry_top, entry_roots_n, pause_d0, addr_root_n0,
-                         "MemoryError: out of memory");
+            lg.recover_foreign(*this, "MemoryError: out of memory");
             return false;
         } catch (const std::exception &e) {
             char eb[288];
             std::snprintf(eb, sizeof(eb), "C++ exception in try_call: %s", e.what());
-            land_foreign(vm, entry_co, entry_ci, entry_top, entry_roots_n, pause_d0, addr_root_n0, eb);
+            lg.recover_foreign(*this, eb);
             return false;
         } catch (...) {
-            land_foreign(vm, entry_co, entry_ci, entry_top, entry_roots_n, pause_d0, addr_root_n0,
-                         "unknown C++ exception in try_call");
+            lg.recover_foreign(*this, "unknown C++ exception in try_call");
             return false;
         }
         vm.err_pending = 0;
@@ -1186,12 +1193,7 @@ class Engine {
         // H-09：与同步 call_of 共用落点/恢复逻辑——脚本异常或返回值转换失败必须收口并清
         // err_pending，否则同一 Engine 的下一次调用会把旧 vm.err 当注入异常重放。
         VM &vm = *vm_;
-        Coroutine *volatile entry_co = vm.co;
-        Frame *volatile entry_ci = vm.co->ci;
-        uint32_t volatile entry_top = vm.co->vs.top;
-        uint32_t volatile entry_roots_n = vm.co->roots_n;
-        uint32_t volatile pause_d0 = vm.pause_n;
-        uint32_t volatile addr_root_n0 = vm.addr_root_n;
+        HostLandGuard lg(vm);
         try {
             if (!module || !fn)
                 pyl_error(*vm_, EXC_TYPE, "call_async: null module or function name");
@@ -1213,7 +1215,7 @@ class Engine {
             vm.err_pending = 0;
             return out;
         } catch (...) {
-            pyl_land_recover(vm, entry_co, entry_ci, entry_top, entry_roots_n, pause_d0, addr_root_n0);
+            lg.recover();
             vm.err_pending = 0;
             throw;
         }
@@ -1235,12 +1237,7 @@ class Engine {
         }
         // 同 try_call_of：asyncio_run_fn / global_of / PinnedCallArgs 都在 pyl_pcall 之外分配。
         VM &vm = *vm_;
-        Coroutine *volatile entry_co = vm.co;
-        Frame *volatile entry_ci = vm.co->ci;
-        uint32_t volatile entry_top = vm.co->vs.top;
-        uint32_t volatile entry_roots_n = vm.co->roots_n;
-        uint32_t pause_d0 = vm.pause_n;
-        uint32_t volatile addr_root_n0 = vm.addr_root_n;
+        HostLandGuard lg(vm);
         bool ok = false;
         try {
             do {
@@ -1280,24 +1277,22 @@ class Engine {
                 ok = guarded_from(*vm_, r, out);
             } while (0);
         } catch (const PylThrown &) {
-            pyl_land_recover(vm, entry_co, entry_ci, entry_top, entry_roots_n, pause_d0, addr_root_n0);
+            lg.recover();
             Value errv = vm.err;
             Root<Value> perr(RootLocalTag{}, vm, errv); // 同 try_call：catch 内零分配根（M13）
             vm.err_pending = 0;
             set_error_from_exc(vm, perr.get());
             return false;
         } catch (const std::bad_alloc &) {
-            land_foreign(vm, entry_co, entry_ci, entry_top, entry_roots_n, pause_d0, addr_root_n0,
-                         "MemoryError: out of memory");
+            lg.recover_foreign(*this, "MemoryError: out of memory");
             return false;
         } catch (const std::exception &e) {
             char eb[288];
             std::snprintf(eb, sizeof(eb), "C++ exception in try_call_async: %s", e.what());
-            land_foreign(vm, entry_co, entry_ci, entry_top, entry_roots_n, pause_d0, addr_root_n0, eb);
+            lg.recover_foreign(*this, eb);
             return false;
         } catch (...) {
-            land_foreign(vm, entry_co, entry_ci, entry_top, entry_roots_n, pause_d0, addr_root_n0,
-                         "unknown C++ exception in try_call_async");
+            lg.recover_foreign(*this, "unknown C++ exception in try_call_async");
             return false;
         }
         vm.err_pending = 0;
@@ -1574,17 +1569,12 @@ class Engine {
 
     // try_* 尾部 Ret 转换保护帧
     template <typename Ret> bool guarded_from(VM &vm, Value r, Ret *out, bool format_err = true) {
-        uint32_t volatile pause_d0 = vm.pause_n;
-        Coroutine *volatile entry_co = vm.co;
-        Frame *volatile entry_ci = vm.co->ci;
-        uint32_t volatile entry_top = vm.co->vs.top;
-        uint32_t volatile entry_roots_n = vm.co->roots_n; // 先取水位：不含下方 rpin
-        uint32_t volatile addr_root_n0 = vm.addr_root_n;
+        HostLandGuard lg(vm);
         Root<Value> rpin(RootLocalTag{}, vm, r); // 地址锚钉住返回值 / 异常对象（不分配，免 OOM 泄漏 pending）
         try {
             *out = Conv<Ret>::from(vm, r);
         } catch (const PylThrown &) {
-            pyl_land_recover(vm, entry_co, entry_ci, entry_top, entry_roots_n, pause_d0, addr_root_n0);
+            lg.recover();
             rpin.dismiss(); // 落点已把 rpin 槽随水位作废：析构不得再 unpin 陈旧槽
             vm.err_pending = 0;
             if (format_err) {
@@ -1594,23 +1584,21 @@ class Engine {
                     set_error_from_exc(vm, vm.err);
                 }
             }
-            pyl_gc_pause_exit_check(vm, pause_d0, "Engine::guarded_from");
+            pyl_gc_pause_exit_check(vm, lg.pause_d0, "Engine::guarded_from");
             return false;
         } catch (const std::bad_alloc &) {
-            land_foreign(vm, entry_co, entry_ci, entry_top, entry_roots_n, pause_d0, addr_root_n0,
-                         "MemoryError: out of memory");
+            lg.recover_foreign(*this, "MemoryError: out of memory");
             rpin.dismiss();
-            pyl_gc_pause_exit_check(vm, pause_d0, "Engine::guarded_from");
+            pyl_gc_pause_exit_check(vm, lg.pause_d0, "Engine::guarded_from");
             return false;
         } catch (...) {
-            land_foreign(vm, entry_co, entry_ci, entry_top, entry_roots_n, pause_d0, addr_root_n0,
-                         "C++ exception while converting result");
+            lg.recover_foreign(*this, "C++ exception while converting result");
             rpin.dismiss();
-            pyl_gc_pause_exit_check(vm, pause_d0, "Engine::guarded_from");
+            pyl_gc_pause_exit_check(vm, lg.pause_d0, "Engine::guarded_from");
             return false;
         }
         vm.err_pending = 0; // 防残留污染后续调用（同 pcall）
-        pyl_gc_pause_exit_check(vm, pause_d0, "Engine::guarded_from");
+        pyl_gc_pause_exit_check(vm, lg.pause_d0, "Engine::guarded_from");
         return true;
     }
 

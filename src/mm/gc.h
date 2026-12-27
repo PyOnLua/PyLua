@@ -416,6 +416,9 @@ class Heap {
     void resurrect_old_finalizers();
     void trace_object(GCObject *obj);
     void propagate(size_t budget_bytes = SIZE_MAX);
+    void push_gray(GCObject *obj) noexcept;
+    void drain_gray_overflow();
+    static void drain_gray_cb(void *ud, GCObject *obj);
     void atomic_finish();
     void process_weak_slots();
     void drain_finalizers();
@@ -475,6 +478,7 @@ class Heap {
     bool no_move_ = false;
     bool destroyed_ = false;
     bool remembered_overflow_ = false;
+    bool gray_overflow_ = false;
 #ifdef PYLUA_APICHECK
     bool fw_post_ = false; // verify_forwarding：当前是清扫后复查
 #endif

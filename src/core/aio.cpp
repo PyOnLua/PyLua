@@ -6,7 +6,9 @@
 #include "../pyl.h"
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <climits>
+#include <condition_variable>
 #include <cstddef>
 #include <cstring>
 #include <deque>
@@ -165,12 +167,14 @@ struct AioState {
     // 就绪轮询线程：独立线程 WSAPoll 就绪表并转成 PQCS 包，事件循环线程只需阻塞在
     // GQCS 上等待（IOCP 完成 / 跨线程唤醒 / 就绪包三者统一），不再固定 2ms 分片轮询。
     std::mutex ready_m;
+    std::condition_variable ready_cv;
     std::thread ready_thread;
     bool ready_thread_started = false;
     bool ready_thread_ok = false;
     bool ready_stop = false;              // 销毁请求（ready_m 保护）
     bool ready_pending = false;           // 已投递 ready_ov、等待 owner 处理并 ack
     uint64_t ready_gen = 0;               // ready 表每次变更递增，陈旧命中据此丢弃
+    uint64_t ready_applied_gen = 0;       // helper 线程最近一次快照/消费的 gen
     std::deque<ReadyHit> ready_hits;      // helper 产出、owner 消费（ready_m 保护）
     SOCKET ready_wake_r = INVALID_SOCKET; // helper 侧：WSAPoll 监听唤醒读端
     SOCKET ready_wake_w = INVALID_SOCKET; // owner 侧：登记变化/停止时写 1 字节
@@ -720,8 +724,11 @@ static void win_ready_thread_main(AioState *st) {
         bool pending = false;
         {
             std::lock_guard<std::mutex> g(st->ready_m);
-            if (st->ready_stop)
+            if (st->ready_stop) {
+                st->ready_applied_gen = st->ready_gen;
+                st->ready_cv.notify_all();
                 break;
+            }
             pending = st->ready_pending;
             if (!pending) {
                 gen = st->ready_gen;
@@ -743,6 +750,8 @@ static void win_ready_thread_main(AioState *st) {
                     keys.push_back(kv.first);
                 }
             }
+            st->ready_applied_gen = st->ready_gen;
+            st->ready_cv.notify_all();
         }
         WSAPOLLFD wp;
         memset(&wp, 0, sizeof(wp));
@@ -810,6 +819,11 @@ static void win_ready_thread_main(AioState *st) {
         }
         if (stop)
             break;
+    }
+    {
+        std::lock_guard<std::mutex> g(st->ready_m);
+        st->ready_applied_gen = st->ready_gen;
+        st->ready_cv.notify_all();
     }
 }
 
@@ -1139,15 +1153,23 @@ void aio_close_fd(AioState &st, int fd) {
     }
     // 就绪登记与已排队的就绪回调一并摘除：否则 WSAPoll 仍轮询旧句柄（可能已被复用的
     // 同值 socket 会串号），排队回调还会在已关闭的 fd 上执行
+    bool need_wait = false;
+    uint64_t target_gen = 0;
     {
         std::lock_guard<std::mutex> g(st.ready_m);
         auto it = st.ready.find(fd);
         if (it != st.ready.end()) {
             st.ready.erase(it);
-            st.ready_gen++;
+            target_gen = ++st.ready_gen;
+            need_wait = st.ready_thread_ok && !st.ready_stop;
         }
     }
     win_ready_kick(st);
+    if (need_wait) {
+        std::unique_lock<std::mutex> lk(st.ready_m);
+        st.ready_cv.wait_for(lk, std::chrono::milliseconds(50),
+                             [&] { return st.ready_applied_gen >= target_gen || st.ready_stop; });
+    }
     st.fires.erase(std::remove_if(st.fires.begin(), st.fires.end(), [&](const WatchFire &f) { return f.fd == fd; }),
                    st.fires.end());
     closesocket(fd_to_sock(fd)); // 挂起 op 以 ABORTED 完成 → dispatch 静默丢弃

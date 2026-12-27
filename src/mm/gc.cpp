@@ -600,7 +600,7 @@ void Heap::mark_object(GCObject *obj) {
     }
     const uint16_t epoch = major ? epoch_bits(mark_epoch_) : static_cast<uint16_t>(obj->marked & OBJ_EPOCH_MASK);
     obj->marked = static_cast<uint16_t>((obj->marked & ~(OBJ_COLOR_MASK | OBJ_EPOCH_MASK)) | OBJ_GRAY | epoch);
-    push_or_abort(gray_, obj);
+    push_gray(obj);
 }
 
 void Heap::mark_value(Value *slot) {
@@ -805,7 +805,7 @@ GCObject *Heap::evacuate(GCObject *obj, ImmixBlock *blk) {
     young_.note_forwarded(obj->size);
     hb_set_forward(obj, dst);
 
-    push_or_abort(gray_, dst);
+    push_gray(dst);
     return dst;
 }
 
@@ -849,7 +849,7 @@ GCObject *Heap::resurrect_finalizer(GCObject *obj) {
     }
     register_old_weak(dst);
     push_or_abort(promoted_this_minor_, dst);
-    push_or_abort(gray_, dst);
+    push_gray(dst);
     push_or_abort(final_queue_, v_ptrv(dst));
     return dst;
 }
@@ -925,6 +925,60 @@ void Heap::trace_object(GCObject *obj) {
     td.traverse(*this, obj, visitor);
 }
 
+void Heap::push_gray(GCObject *obj) noexcept {
+    try {
+        gray_.push_back(obj);
+    } catch (...) {
+        gray_overflow_ = true;
+        if (obj)
+            obj->marked = static_cast<uint16_t>((obj->marked & ~OBJ_COLOR_MASK) | OBJ_GRAY);
+    }
+}
+
+namespace {
+struct DrainGrayCtx {
+    Heap *heap;
+    bool major;
+    uint16_t epoch_mask;
+    bool progressed;
+};
+} // namespace
+
+void Heap::drain_gray_cb(void *ud, GCObject *obj) {
+    DrainGrayCtx *c = static_cast<DrainGrayCtx *>(ud);
+    if (!obj || hb_is_forwarded(obj) || !is_gray(obj))
+        return;
+    if (c->major && (obj->marked & OBJ_EPOCH_MASK) != c->epoch_mask)
+        return;
+    obj->marked = static_cast<uint16_t>((obj->marked & ~OBJ_COLOR_MASK) | OBJ_BLACK);
+    c->heap->trace_object(obj);
+    c->progressed = true;
+}
+
+void Heap::drain_gray_overflow() {
+    const bool major = phase_ == Phase::MajorPropagate || phase_ == Phase::MajorAtomic;
+    const uint16_t ep = epoch_bits(mark_epoch_);
+    while (gray_overflow_ || !gray_.empty()) {
+        while (!gray_.empty()) {
+            GCObject *obj = gray_.back();
+            gray_.pop_back();
+            if (hb_is_forwarded(obj))
+                continue;
+            obj->marked = static_cast<uint16_t>((obj->marked & ~OBJ_COLOR_MASK) | OBJ_BLACK);
+            trace_object(obj);
+        }
+        if (!gray_overflow_)
+            break;
+        gray_overflow_ = false;
+        DrainGrayCtx ctx{this, major, ep, false};
+        young_.for_each_object(&Heap::drain_gray_cb, &ctx);
+        if (major)
+            old_.for_each([&](GCObject *obj) { Heap::drain_gray_cb(&ctx, obj); });
+        if (!ctx.progressed && gray_.empty() && !gray_overflow_)
+            break;
+    }
+}
+
 void Heap::propagate(size_t budget_bytes) {
     size_t scanned = 0;
     while (!gray_.empty()) {
@@ -939,6 +993,8 @@ void Heap::propagate(size_t budget_bytes) {
         trace_object(obj);
         scanned += obj->size + traced_slot_bytes_;
     }
+    if (gray_.empty() && gray_overflow_ && (scanned < budget_bytes || budget_bytes == SIZE_MAX))
+        drain_gray_overflow();
 }
 
 void Heap::trace_remembered(bool in_major_sweep) {
@@ -1258,7 +1314,7 @@ void Heap::resurrect_old_finalizers() {
         // 先清旧颜色/纪元位再置黑（否则旧纪元位与新纪元按位或会留下错误代际；L4）。
         obj->marked = static_cast<uint16_t>((obj->marked & static_cast<uint16_t>(~(OBJ_COLOR_MASK | OBJ_EPOCH_MASK))) |
                                             OBJ_BLACK | epoch_bits(mark_epoch_) | OBJ_FINALIZABLE | OBJ_FINALIZED);
-        push_or_abort(gray_, obj);
+        push_gray(obj);
         push_or_abort(final_queue_, v_ptrv(obj));
         // 复活对象可能持有幼年子对象；精确记忆集下必须显式入集（它可能此前已被过滤）。
         register_remembered(obj);
@@ -1433,7 +1489,7 @@ void Heap::write_barrier_holder(GCObject *holder) {
     // 仅写 holder 场景（旧路径慢屏障）此前漏掉本分支，违反三色不变式（审计-16 H5）。
     if ((phase_ == Phase::MajorPropagate || phase_ == Phase::MajorAtomic) && is_marked_major(holder)) {
         holder->marked = static_cast<uint16_t>((holder->marked & ~OBJ_COLOR_MASK) | OBJ_GRAY);
-        push_or_abort(gray_, holder);
+        push_gray(holder);
     }
     if (!hb_is_old(holder))
         return;
@@ -1525,6 +1581,7 @@ bool Heap::collect_minor(bool promote_all, bool no_move) {
 
     ScopedPauseTimer minor_timer(minor_pause_ns_total_, minor_pause_ns_last_, minor_pause_ns_max_);
     const bool saved_in_gc = in_gc_;
+    const bool saved_gray_overflow = gray_overflow_;
     std::vector<Value *> saved_weak;
     if (saved_phase != Phase::Idle)
         saved_weak.swap(weak_slots_);
@@ -1566,6 +1623,7 @@ bool Heap::collect_minor(bool promote_all, bool no_move) {
     promoted_bytes_ = 0;
 
     gray_.clear();
+    gray_overflow_ = false;
     promoted_this_minor_.clear();
     weak_slots_.clear();
 
@@ -1650,8 +1708,9 @@ bool Heap::collect_minor(bool promote_all, bool no_move) {
     // 颜色与 epoch 已被清除；重新置灰并压入 major 灰栈，由 major_step 继续传播其子图
     // （旧子对象保活 + 晋升对象进入随后的 old begin_sweep 快照前获得本轮 major 标记）。
     if (saved_phase == Phase::MajorPropagate) {
+        gray_overflow_ = saved_gray_overflow;
         for (GCObject *obj : saved_gray) {
-            push_or_abort(gray_, obj);
+            push_gray(obj);
         }
         for (GCObject *obj : promoted_this_minor_) {
             if (obj)
@@ -1702,6 +1761,7 @@ void Heap::start_major(bool no_move) {
     // 新 major 周期：epoch 递增，旧周期的黑/灰一律视为未标记；不需要 O(heap) 颜色复位。
     mark_epoch_ = static_cast<uint8_t>(mark_epoch_ % 3u + 1u);
     gray_.clear();
+    gray_overflow_ = false;
     reset_step_debt();
     phase_ = Phase::MajorPropagate;
     major_cycle_start_ns_ = gc_pause_now_ns();
@@ -1804,7 +1864,7 @@ bool Heap::major_step(size_t budget_bytes) {
     try {
         if (phase_ == Phase::MajorPropagate) {
             propagate(budget_bytes);
-            if (!gray_.empty())
+            if (!gray_.empty() || gray_overflow_)
                 return true;
             phase_ = Phase::MajorAtomic;
             return true;

@@ -335,6 +335,29 @@ static inline void dict_after_delete(VM &vm, Dict *d, uint32_t ei) {
     }
 }
 
+static void dict_maybe_shrink(VM &vm, Handle<Dict> hd) {
+    uint32_t target = 0;
+    Dict *d = nullptr;
+    {
+        NoGCGuard ng(vm);
+        d = hd.raw(ng);
+        if (!d || d->ecap < 64)
+            return;
+        if (d->elive == 0) {
+            target = DICT_INLINE_ECAP;
+        } else if (d->elive <= d->ecap / 8) {
+            uint32_t want = d->elive * 2;
+            uint32_t p = DICT_INLINE_ECAP;
+            while (p < want && p < d->ecap)
+                p <<= 1;
+            if (p < d->ecap)
+                target = p;
+        }
+    }
+    if (target)
+        dict_rehash(vm, d, target);
+}
+
 // 插入前的墓碑守护（dict_set / dict_set_str）：同一不变式 elive+dead ≤ icap/2 的另一半。
 static inline void dict_guard_tombs(VM &vm, Dict *d) {
     if (d->dead && d->elive + d->dead >= d->icap / 2)
@@ -344,17 +367,23 @@ static inline void dict_guard_tombs(VM &vm, Dict *d) {
 // 按条目下标删除。dict.pop / set.pop 原先"先 dict_get 定位、再 dict_del 重新查找"
 void dict_del_at(VM &vm, Handle<Dict> hd, uint32_t ei) {
     Root<Dict> d(vm, hd.value());
-    NoGCGuard ng(vm);
-    Dict *dp = d.raw(ng);
-    if (ei >= dp->esize || dp->entries[ei].k == VAL_UNDEF)
-        return;
-    dict_tomb_slot(vm, dp, ei);
-    dp->entries[ei].k = VAL_UNDEF; // 死槽（迭代时跳过；rehash 时压缩）
-    dp->elive--;
-    dp->dead++;
-    dp->gen++;
-    dp->version++;
-    dict_after_delete(vm, dp, ei);
+    bool deleted = false;
+    {
+        NoGCGuard ng(vm);
+        Dict *dp = d.raw(ng);
+        if (ei >= dp->esize || dp->entries[ei].k == VAL_UNDEF)
+            return;
+        dict_tomb_slot(vm, dp, ei);
+        dp->entries[ei].k = VAL_UNDEF; // 死槽（迭代时跳过；rehash 时压缩）
+        dp->elive--;
+        dp->dead++;
+        dp->gen++;
+        dp->version++;
+        dict_after_delete(vm, dp, ei);
+        deleted = true;
+    }
+    if (deleted)
+        dict_maybe_shrink(vm, hd);
 }
 
 // 条目块转成带备注区的布局（既有序量都不是备注键——它们的备注位留 0 不读）。只在分配成功后才改动 d：失败抛错时字典原样
@@ -673,6 +702,7 @@ restart:
                     d->gen++;
                     d->version++;
                     dict_after_delete(vm, d, ei);
+                    dict_maybe_shrink(vm, hd);
                     return true;
                 }
             }
@@ -839,42 +869,50 @@ static int32_t dict_find_index_plain(VM &vm, Handle<Dict> hd, Value k, bool *app
 }
 
 static bool dict_del_plain(VM &vm, Handle<Dict> hd, Value k, bool *applied) {
-    NoGCGuard ng(vm);
-    Dict *d = hd.raw(ng);
-    if (d->elive == 0 || d->icap == 0) {
-        *applied = true;
-        return false;
+    bool deleted = false;
+    {
+        NoGCGuard ng(vm);
+        Dict *d = hd.raw(ng);
+        if (d->elive == 0 || d->icap == 0) {
+            *applied = true;
+            return false;
+        }
+        uint64_t h = pyl_hash(vm, k);
+        uint32_t mask = d->icap - 1, j = (uint32_t)h & mask;
+        for (uint32_t n = 0; n < d->icap; n++, j = (j + 1) & mask) {
+            uint32_t s = d->index[j];
+            if (!s) {
+                *applied = true;
+                return false;
+            }
+            if (s == DICT_TOMB)
+                continue;
+            uint32_t ei = s - 1;
+            Value ek = d->entries[ei].k;
+            if (ek == VAL_UNDEF)
+                continue;
+            if (!dict_key_plain(ek)) {
+                *applied = false;
+                return false;
+            }
+            if (ek == k || pyl_eq(vm, ek, k)) {
+                d->entries[ei].k = VAL_UNDEF;
+                d->index[j] = DICT_TOMB;
+                dict_ctrl_set(dict_ctrl(d), d->icap, j, DICT_CTRL_DELETED);
+                d->elive--;
+                d->dead++;
+                d->gen++;
+                d->version++;
+                dict_after_delete(vm, d, ei);
+                *applied = true;
+                deleted = true;
+                break;
+            }
+        }
     }
-    uint64_t h = pyl_hash(vm, k);
-    uint32_t mask = d->icap - 1, j = (uint32_t)h & mask;
-    for (uint32_t n = 0; n < d->icap; n++, j = (j + 1) & mask) {
-        uint32_t s = d->index[j];
-        if (!s) {
-            *applied = true;
-            return false;
-        }
-        if (s == DICT_TOMB)
-            continue;
-        uint32_t ei = s - 1;
-        Value ek = d->entries[ei].k;
-        if (ek == VAL_UNDEF)
-            continue;
-        if (!dict_key_plain(ek)) {
-            *applied = false;
-            return false;
-        }
-        if (ek == k || pyl_eq(vm, ek, k)) {
-            d->entries[ei].k = VAL_UNDEF;
-            d->index[j] = DICT_TOMB;
-            dict_ctrl_set(dict_ctrl(d), d->icap, j, DICT_CTRL_DELETED);
-            d->elive--;
-            d->dead++;
-            d->gen++;
-            d->version++;
-            dict_after_delete(vm, d, ei);
-            *applied = true;
-            return true;
-        }
+    if (deleted) {
+        dict_maybe_shrink(vm, hd);
+        return true;
     }
     *applied = true;
     return false;
@@ -1064,6 +1102,8 @@ bool dict_try_del_fast(VM &vm, Dict *d, Value k, bool *found) {
         return true;
     if (d->elive == 1 && d->dead >= 8)
         return false; // 删完会触发 dict_rehash（分配点）——交回带 Root 的慢路径
+    if (d->ecap >= 64 && d->elive <= d->ecap / 8)
+        return false;
     uint64_t h = dict_fast_hash(kind, k);
     uint32_t mask = d->icap - 1;
     uint32_t j = (uint32_t)h & mask;
@@ -1594,21 +1634,27 @@ void dict_set_str_internal(VM &vm, Handle<Dict> hd, Str *k, Value v) { dict_set_
 bool dict_del_str(VM &vm, Handle<Dict> hd, Str *k) {
     if (hd->generic)
         return dict_del(vm, hd, v_ptrv(k));
-    NoGCGuard ng(vm);
-    Dict *d = hd.raw(ng);
-    uint32_t slot = 0;
-    int32_t ei = dict_probe_str(vm, d, k, &slot);
-    if (ei < 0)
-        return false;
-    d->entries[ei].k = VAL_UNDEF; // 死槽（迭代时跳过；rehash 时压缩）
-    d->index[slot] = DICT_TOMB;
-    dict_ctrl_set(dict_ctrl(d), d->icap, slot, DICT_CTRL_DELETED);
-    d->elive--;
-    d->dead++;
-    d->gen++;
-    d->version++;
-    dict_after_delete(vm, d, (uint32_t)ei);
-    return true;
+    bool deleted = false;
+    {
+        NoGCGuard ng(vm);
+        Dict *d = hd.raw(ng);
+        uint32_t slot = 0;
+        int32_t ei = dict_probe_str(vm, d, k, &slot);
+        if (ei < 0)
+            return false;
+        d->entries[ei].k = VAL_UNDEF; // 死槽（迭代时跳过；rehash 时压缩）
+        d->index[slot] = DICT_TOMB;
+        dict_ctrl_set(dict_ctrl(d), d->icap, slot, DICT_CTRL_DELETED);
+        d->elive--;
+        d->dead++;
+        d->gen++;
+        d->version++;
+        dict_after_delete(vm, d, (uint32_t)ei);
+        deleted = true;
+    }
+    if (deleted)
+        dict_maybe_shrink(vm, hd);
+    return deleted;
 }
 // 清扫窗口/析构路径专用：删 int 键但【不做删除后整理】——dict_after_delete 的 rehash 会
 // 分配，OOM 异常会打断 sweep。墓碑按正常语义保留，后续插入/删除的守护会整理。
