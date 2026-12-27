@@ -1,6 +1,9 @@
 // methods_str.cpp — str 内建方法与 Unicode 大小写/查找支撑
 
 #include "methods_internal.h"
+#if defined(__SSE2__) || defined(_M_X64) || defined(_M_AMD64)
+#include <emmintrin.h>
+#endif
 
 namespace pyl {
 
@@ -853,6 +856,32 @@ static Value m_str_join(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw) 
   bool ascii = all_ascii || str_bytes_are_ascii(res->data, (uint32_t)total);
   return v_ptrv(pyl_str_finalize(vm, res, (uint32_t)total, ascii, (uint32_t)cps));
 }
+// 行边界候选扫描：所有 splitlines 边界字节都 <= 0x1e（其余控制字节在下面标量复核）。
+// SSE2 用无符号饱和减法一次筛 16B：max(v - 0x1e, 0) == 0 ⇔ v <= 0x1e。
+static inline uint32_t splitlines_next_candidate(const char* d, uint32_t i, uint32_t n) {
+#if defined(__SSE2__) || defined(_M_X64) || defined(_M_AMD64)
+  const __m128i lim = _mm_set1_epi8(0x1e);
+  const __m128i zero = _mm_setzero_si128();
+  while (i + 16 <= n) {
+    __m128i v = _mm_loadu_si128(reinterpret_cast<const __m128i*>(d + i));
+    __m128i z = _mm_subs_epu8(v, lim);
+    uint32_t mask = (uint32_t)_mm_movemask_epi8(_mm_cmpeq_epi8(z, zero));
+    if (mask)
+      return i + (uint32_t)__builtin_ctz(mask);
+    i += 16;
+  }
+#endif
+  while (i < n) {
+    if ((unsigned char)d[i] <= 0x1e)
+      return i;
+    i++;
+  }
+  return n;
+}
+static inline bool splitline_is_boundary(char c) {
+  return c == '\n' || c == '\r' || c == '\v' || c == '\f' ||
+         c == 0x1c || c == 0x1d || c == 0x1e;
+}
 static Value m_str_splitlines(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
   if (nargs > 2)
     pyl_error(vm, EXC_TYPE, "splitlines() takes at most 1 argument (%d given)", nargs - 1);
@@ -864,10 +893,10 @@ static Value m_str_splitlines(VM& vm, uint32_t args_base, int nargs, Handle<Dict
       const char* d = ps->data;
       uint32_t n = ps->len, start = 0, i = 0;
       while (i < n) {
+        i = splitlines_next_candidate(d, i, n);
+        if (i >= n) break;
         char c = d[i];
-        if ((unsigned char)c > 0x1e) { i++; continue; }
-        bool boundary = c == '\n' || c == '\r' || c == '\v' || c == '\f' ||
-                        c == 0x1c || c == 0x1d || c == 0x1e;
+        bool boundary = splitline_is_boundary(c);
         if (!boundary) { i++; continue; }
         uint32_t end = i, next = i + 1;
         if (c == '\r' && next < n && d[next] == '\n') next++;
@@ -920,9 +949,10 @@ static Value m_str_splitlines(VM& vm, uint32_t args_base, int nargs, Handle<Dict
     const char* d = ps->data;
     uint32_t n = ps->len, start = 0, i = 0;
     while (i < n) {
+      i = splitlines_next_candidate(d, i, n);
+      if (i >= n) break;
       char c = d[i];
-      bool boundary = c == '\n' || c == '\r' || c == '\v' || c == '\f' ||
-                      c == 0x1c || c == 0x1d || c == 0x1e;
+      bool boundary = splitline_is_boundary(c);
       if (!boundary) { i++; continue; }
       uint32_t end = i, next = i + 1;
       if (c == '\r' && next < n && d[next] == '\n') next++;
@@ -1169,7 +1199,7 @@ static Value m_str_startswith(VM& vm, uint32_t args_base, int nargs, Handle<Dict
   Value a = MARG(1);
   if (nargs == 2 && v_is_ptr(a) && v_ptr(a)->tt == T_STR) {
     Str* p = (Str*)v_ptr(a);
-    return (p->len <= s->len && memcmp(s->data, p->data, p->len) == 0) ? VAL_TRUE : VAL_FALSE;
+    return (p->len <= s->len && pyl_bytes_prefix_equal(s->data, p->data, p->len)) ? VAL_TRUE : VAL_FALSE;
   }
   int64_t st, en; uint32_t bs, be;
   find_window(s, vm, args_base, nargs, "startswith", true, &st, &en, &bs, &be);
@@ -1191,7 +1221,7 @@ static Value m_str_endswith(VM& vm, uint32_t args_base, int nargs, Handle<Dict> 
   Value a = MARG(1);
   if (nargs == 2 && v_is_ptr(a) && v_ptr(a)->tt == T_STR) {
     Str* p = (Str*)v_ptr(a);
-    return (p->len <= s->len && memcmp(s->data + s->len - p->len, p->data, p->len) == 0) ? VAL_TRUE : VAL_FALSE;
+    return (p->len <= s->len && pyl_bytes_prefix_equal(s->data + s->len - p->len, p->data, p->len)) ? VAL_TRUE : VAL_FALSE;
   }
   int64_t st, en; uint32_t bs, be;
   find_window(s, vm, args_base, nargs, "endswith", true, &st, &en, &bs, &be);
@@ -1213,7 +1243,7 @@ static Value m_str_removeprefix(VM& vm, uint32_t args_base, int nargs, Handle<Di
   str_no_kw(vm, kw, "removeprefix");
   Str* s = methods_as_str(vm, MSELF, "removeprefix");
   Str* p = methods_as_str(vm, MARG(1), "removeprefix");
-  if (p->len <= s->len && memcmp(s->data, p->data, p->len) == 0)
+  if (p->len <= s->len && pyl_bytes_prefix_equal(s->data, p->data, p->len))
     return v_ptrv(pyl_str_new(vm, s->data + p->len, s->len - p->len, false));
   return v_ptrv(s);
 }
@@ -1224,7 +1254,7 @@ static Value m_str_removesuffix(VM& vm, uint32_t args_base, int nargs, Handle<Di
   str_no_kw(vm, kw, "removesuffix");
   Str* s = methods_as_str(vm, MSELF, "removesuffix");
   Str* p = methods_as_str(vm, MARG(1), "removesuffix");
-  if (p->len <= s->len && memcmp(s->data + s->len - p->len, p->data, p->len) == 0)
+  if (p->len <= s->len && pyl_bytes_prefix_equal(s->data + s->len - p->len, p->data, p->len))
     return v_ptrv(pyl_str_new(vm, s->data, s->len - p->len, false));
   return v_ptrv(s);
 }
@@ -1789,10 +1819,10 @@ void methods_reg_str(VM& vm) {
   reg_method(vm, PK_STR, "partition", m_str_partition);
   reg_method(vm, PK_STR, "rpartition", m_str_rpartition);
   reg_method(vm, PK_STR, "count", m_str_count);
-  reg_method(vm, PK_STR, "zfill", m_str_zfill);
+  reg_method(vm, PK_STR, "zfill", m_str_zfill)->fast_id = NAT_FAST_STR_ZFILL;
   reg_method(vm, PK_STR, "ljust", m_str_ljust);
   reg_method(vm, PK_STR, "rjust", m_str_rjust);
-  reg_method(vm, PK_STR, "center", m_str_center);
+  reg_method(vm, PK_STR, "center", m_str_center)->fast_id = NAT_FAST_STR_CENTER;
   reg_method(vm, PK_STR, "title", m_str_title);
   reg_method(vm, PK_STR, "capitalize", m_str_capitalize);
   reg_method(vm, PK_STR, "swapcase", m_str_swapcase);

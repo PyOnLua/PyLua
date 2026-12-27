@@ -644,6 +644,13 @@ enum NativeFastId : uint8_t {
     NAT_FAST_LIST_APPEND,
     NAT_FAST_SET_ADD,
     NAT_FAST_SET_DISCARD,
+    NAT_FAST_STR_ZFILL,
+    NAT_FAST_STR_CENTER,
+    NAT_FAST_FORMAT,
+    NAT_FAST_DELITEM,
+    NAT_FAST_DICT_KEYS,
+    NAT_FAST_DICT_VALUES,
+    NAT_FAST_DICT_ITEMS,
 };
 struct Native {
     GCObject h;
@@ -2325,12 +2332,29 @@ inline uint32_t bytes_hash_lazy(Bytes *b) {
 inline bool pyl_bytes_equal(const char *a, const char *b, size_t n) {
     if (n == 0)
         return true;
+    if (n == 1)
+        return a[0] == b[0];
     if (n < 32) {
-        if (a[0] != b[0])
+        if (a[0] != b[0] || a[n - 1] != b[n - 1])
             return false;
-        return memcmp(a, b, n) == 0;
+        return memcmp(a + 1, b + 1, n - 2) == 0;
     }
     return ::pyl::simd::bytes_equal(a, b, n);
+}
+inline bool pyl_bytes_prefix_equal(const char *a, const char *b, size_t n) {
+    if (n == 0)
+        return true;
+    if (a[0] != b[0])
+        return false;
+    if (n == 1)
+        return true;
+    if (n <= 16) {
+        for (size_t i = 1; i < n; i++)
+            if (a[i] != b[i])
+                return false;
+        return true;
+    }
+    return pyl_bytes_equal(a, b, n);
 }
 inline bool str_eq(Str *a, Str *b) {
     if (a == b)

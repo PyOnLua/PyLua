@@ -664,7 +664,7 @@ static inline bool vm_try_native_fast(VM &vm, Native *n, uint32_t fi, uint32_t a
             return false;
         Str *s = (Str *)v_ptr(sv);
         Str *p = (Str *)v_ptr(pv);
-        slots[fi] = (p->len <= s->len && memcmp(s->data, p->data, p->len) == 0) ? VAL_TRUE : VAL_FALSE;
+        slots[fi] = (p->len <= s->len && pyl_bytes_prefix_equal(s->data, p->data, p->len)) ? VAL_TRUE : VAL_FALSE;
         return true;
     }
     case NAT_FAST_STR_STRIP: {
@@ -704,7 +704,11 @@ static inline bool vm_try_native_fast(VM &vm, Native *n, uint32_t fi, uint32_t a
         if (!v_is_ptr(sv) || v_ptr(sv)->tt != T_STR)
             return false;
         Str *s = (Str *)v_ptr(sv);
-        slots[fi] = v_ptrv(pyl_new_bytes(vm, s->data, s->len));
+        const bool ascii = (s->h.marked & mm::OBJ_ASCII) != 0;
+        Bytes *b = pyl_new_bytes(vm, s->data, s->len);
+        if (ascii)
+            b->h.marked |= mm::OBJ_ASCII;
+        slots[fi] = v_ptrv(b);
         gc_safepoint_blocked(vm);
         return true;
     }
@@ -720,7 +724,7 @@ static inline bool vm_try_native_fast(VM &vm, Native *n, uint32_t fi, uint32_t a
         if (!v_is_ptr(bv) || v_ptr(bv)->tt != T_BYTES)
             return false;
         Bytes *b = (Bytes *)v_ptr(bv);
-        if (!::pyl::simd::is_ascii(b->data, b->len))
+        if (!(b->h.marked & mm::OBJ_ASCII) && !::pyl::simd::is_ascii(b->data, b->len))
             return false;
         if (b->len > 64) {
             Str *s = pyl_str_alloc(vm, b->len, false);
@@ -839,6 +843,142 @@ static inline bool vm_try_native_fast(VM &vm, Native *n, uint32_t fi, uint32_t a
             }
         }
         return false;
+    }
+    case NAT_FAST_STR_ZFILL: {
+        if (eff_nargs != 2)
+            return false;
+        Value sv = slots[fi + arg_off], wv = slots[fi + arg_off + 1];
+        if (!v_is_ptr(sv) || v_ptr(sv)->tt != T_STR || !v_is_int(wv))
+            return false;
+        Str *s = (Str *)v_ptr(sv);
+        if (!(s->h.marked & mm::OBJ_ASCII))
+            return false;
+        int64_t w = v_int(wv);
+        if (w <= (int64_t)s->len) {
+            slots[fi] = sv;
+            return true;
+        }
+        if (w > (1 << 24))
+            return false; // 慢路径按原语义报 ValueError
+        uint32_t pad = (uint32_t)(w - (int64_t)s->len);
+        uint32_t out_len = s->len + pad;
+        bool neg = s->len > 0 && (s->data[0] == '-' || s->data[0] == '+');
+        Str *out = pyl_str_alloc(vm, out_len, false);
+        s = (Str *)v_ptr(sv);
+        char *dst = out->data;
+        if (neg)
+            *dst++ = s->data[0];
+        memset(dst, '0', pad);
+        dst += pad;
+        uint32_t tail = s->len - (neg ? 1u : 0u);
+        if (tail)
+            memcpy(dst, s->data + (neg ? 1u : 0u), tail);
+        slots[fi] = v_ptrv(pyl_str_finalize(vm, out, out_len, true, 0u));
+        gc_safepoint_blocked(vm);
+        return true;
+    }
+    case NAT_FAST_STR_CENTER: {
+        if (eff_nargs != 2)
+            return false;
+        Value sv = slots[fi + arg_off], wv = slots[fi + arg_off + 1];
+        if (!v_is_ptr(sv) || v_ptr(sv)->tt != T_STR || !v_is_int(wv))
+            return false;
+        Str *s = (Str *)v_ptr(sv);
+        if (!(s->h.marked & mm::OBJ_ASCII))
+            return false;
+        int64_t w = v_int(wv);
+        if (w <= (int64_t)s->len) {
+            slots[fi] = sv;
+            return true;
+        }
+        if (w > (1 << 24))
+            return false;
+        uint32_t pad = (uint32_t)(w - (int64_t)s->len);
+        uint32_t out_len = s->len + pad;
+        uint32_t left = pad / 2 + (pad & (uint32_t)w & 1u);
+        uint32_t right = pad - left;
+        Str *out = pyl_str_alloc(vm, out_len, false);
+        s = (Str *)v_ptr(sv);
+        char *dst = out->data;
+        if (left)
+            memset(dst, ' ', left);
+        if (s->len)
+            memcpy(dst + left, s->data, s->len);
+        if (right)
+            memset(dst + left + s->len, ' ', right);
+        slots[fi] = v_ptrv(pyl_str_finalize(vm, out, out_len, true, 0u));
+        gc_safepoint_blocked(vm);
+        return true;
+    }
+    case NAT_FAST_FORMAT: {
+        if (eff_nargs != 1 && eff_nargs != 2)
+            return false;
+        Value v = slots[fi + arg_off];
+        Str *spec = nullptr;
+        if (eff_nargs == 2) {
+            Value sp = slots[fi + arg_off + 1];
+            if (!v_is_ptr(sp) || v_ptr(sp)->tt != T_STR)
+                return false;
+            spec = (Str *)v_ptr(sp);
+        }
+        if (v_is_ptr(v) && v_ptr(v)->tt == T_STR) {
+            if (!spec || spec->len == 0) {
+                slots[fi] = v;
+                return true;
+            }
+            slots[fi] = v_ptrv(format_value(vm, v, spec));
+            gc_safepoint_blocked(vm);
+            return true;
+        }
+        if (v_is_int(v)) {
+            if (!spec || spec->len == 0) {
+                slots[fi] = v_ptrv(int_to_str(vm, v_int(v)));
+                gc_safepoint_blocked(vm);
+                return true;
+            }
+            slots[fi] = v_ptrv(format_value(vm, v, spec));
+            gc_safepoint_blocked(vm);
+            return true;
+        }
+        if (v_is_double(v)) {
+            if (!spec || spec->len == 0) {
+                slots[fi] = v_ptrv(dbl_repr(vm, v_dbl(v)));
+                gc_safepoint_blocked(vm);
+                return true;
+            }
+            slots[fi] = v_ptrv(format_value(vm, v, spec));
+            gc_safepoint_blocked(vm);
+            return true;
+        }
+        return false;
+    }
+    case NAT_FAST_DELITEM: {
+        if (eff_nargs != 2)
+            return false;
+        Value ov = slots[fi + arg_off], kv = slots[fi + arg_off + 1];
+        if (!v_is_ptr(ov) || v_ptr(ov)->tt != T_DICT)
+            return false;
+        bool found = false;
+        if (dict_try_del_fast(vm, (Dict *)v_ptr(ov), kv, &found)) {
+            if (!found)
+                return false; // 交给慢路径抛 KeyError
+            slots[fi] = VAL_NONE;
+            return true;
+        }
+        return false;
+    }
+    case NAT_FAST_DICT_KEYS:
+    case NAT_FAST_DICT_VALUES:
+    case NAT_FAST_DICT_ITEMS: {
+        if (eff_nargs != 1)
+            return false;
+        Value dv = slots[fi + arg_off];
+        if (!v_is_ptr(dv) || v_ptr(dv)->tt != T_DICT)
+            return false;
+        uint8_t kind = n->fast_id == NAT_FAST_DICT_KEYS ? 0 : (n->fast_id == NAT_FAST_DICT_VALUES ? 1 : 2);
+        slots[fi] = v_ptrv(pyl_new_dictview(vm, (Dict *)v_ptr(dv), kind));
+        gc_safepoint_blocked(vm);
+        return true;
     }
     default:
         return false;
@@ -6345,7 +6485,15 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                     }
                     if (v_is_ptr(bv) && v_is_ptr(cv) && v_ptr(bv)->tt == T_STR && v_ptr(cv)->tt == T_STR) {
                         Str *sa = (Str *)v_ptr(bv), *sb = (Str *)v_ptr(cv);
-                        bool eq = (sa == sb) || (sa->len == sb->len && (sa->len == 0 || memcmp(sa->data, sb->data, sa->len) == 0));
+                        bool eq = sa == sb;
+                        if (!eq && sa->len == sb->len) {
+                            if (sa->len == 0)
+                                eq = true;
+                            else if (sa->len == 1)
+                                eq = sa->data[0] == sb->data[0];
+                            else
+                                eq = memcmp(sa->data, sb->data, sa->len) == 0;
+                        }
                         R(i_a(inst)) = eq ? VAL_TRUE : VAL_FALSE;
                         DISPATCH_NEXT();
                     }
@@ -6367,7 +6515,15 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                     }
                     if (v_is_ptr(bv) && v_is_ptr(cv) && v_ptr(bv)->tt == T_STR && v_ptr(cv)->tt == T_STR) {
                         Str *sa = (Str *)v_ptr(bv), *sb = (Str *)v_ptr(cv);
-                        bool eq = (sa == sb) || (sa->len == sb->len && (sa->len == 0 || memcmp(sa->data, sb->data, sa->len) == 0));
+                        bool eq = sa == sb;
+                        if (!eq && sa->len == sb->len) {
+                            if (sa->len == 0)
+                                eq = true;
+                            else if (sa->len == 1)
+                                eq = sa->data[0] == sb->data[0];
+                            else
+                                eq = memcmp(sa->data, sb->data, sa->len) == 0;
+                        }
                         R(i_a(inst)) = eq ? VAL_FALSE : VAL_TRUE;
                         DISPATCH_NEXT();
                     }

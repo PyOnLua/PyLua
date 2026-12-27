@@ -1588,7 +1588,7 @@ void rt_reg_class(VM &vm) {
     rt_reg_native(vm, "__unpack", n_unpack);
     rt_reg_native(vm, "__unpack_ex", n_unpack_ex);
     rt_reg_native(vm, "__import_star__", n_import_star);
-    rt_reg_native(vm, "__delitem__", n_delitem);
+    rt_reg_native(vm, "__delitem__", n_delitem)->fast_id = NAT_FAST_DELITEM;
     rt_reg_native(vm, "__delglobal__", n_delglobal);
     rt_reg_native(vm, "input", n_input);
     rt_reg_native(vm, "quit", n_quit);

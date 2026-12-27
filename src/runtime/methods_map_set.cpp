@@ -531,9 +531,9 @@ static Value m_set_isdisjoint(VM &vm, uint32_t args_base, int nargs, Handle<Dict
 
 void methods_reg_map_set(VM &vm) {
     reg_method(vm, PK_DICT, "get", m_dict_get)->fast_id = NAT_FAST_DICT_GET;
-    reg_method(vm, PK_DICT, "keys", m_dict_keys);
-    reg_method(vm, PK_DICT, "values", m_dict_values);
-    reg_method(vm, PK_DICT, "items", m_dict_items);
+    reg_method(vm, PK_DICT, "keys", m_dict_keys)->fast_id = NAT_FAST_DICT_KEYS;
+    reg_method(vm, PK_DICT, "values", m_dict_values)->fast_id = NAT_FAST_DICT_VALUES;
+    reg_method(vm, PK_DICT, "items", m_dict_items)->fast_id = NAT_FAST_DICT_ITEMS;
     reg_method(vm, PK_DICT, "setdefault", m_dict_setdefault)->fast_id = NAT_FAST_DICT_SETDEFAULT;
     reg_method(vm, PK_DICT, "update", m_dict_update);
     reg_method(vm, PK_DICT, "pop", m_dict_pop)->fast_id = NAT_FAST_DICT_POP;

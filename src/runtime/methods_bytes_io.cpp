@@ -922,9 +922,13 @@ void codec_args(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw, Str *sel
 Value m_str_encode(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
     if ((!kw || !kw->elive) && (nargs == 1 || (nargs == 2 && v_is_ptr(MARG(1)) && v_ptr(MARG(1))->tt == T_STR &&
                                                  pyl_enc_is_utf8((Str *)v_ptr(MARG(1)))))) {
-        // s.encode() / s.encode('utf-8')：str 内部即 UTF-8，零拷贝直出（encode 错误策略不影响合法 str）
+        // s.encode() / s.encode('utf-8')：str 内部即 UTF-8，零转码直出；ASCII 源把标志带给 Bytes
         Str *s = methods_as_str(vm, MSELF, "encode");
-        return v_ptrv(pyl_new_bytes(vm, s->data, s->len));
+        const bool ascii = (s->h.marked & GC_ASCII) != 0;
+        Bytes *b = pyl_new_bytes(vm, s->data, s->len);
+        if (ascii)
+            b->h.marked |= GC_ASCII;
+        return v_ptrv(b);
     }
     Value encv, errsv;
     codec_args(vm, args_base, nargs, kw, pyl_str_c(vm, "encode"), &encv, &errsv);
@@ -940,7 +944,8 @@ static Value m_bl_decode(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw)
         Value self = MSELF;
         const uint8_t *p = v_bl_data(self);
         uint32_t n = v_bl_len(self);
-        if (str_bytes_are_ascii((const char *)p, n)) {
+        const bool known_ascii = (v_ptr(self)->marked & GC_ASCII) != 0;
+        if (known_ascii || str_bytes_are_ascii((const char *)p, n)) {
             if (n > 64) {
                 Str *s = pyl_str_alloc(vm, n, false);
                 const uint8_t *p2 = v_bl_data(self);

@@ -1127,35 +1127,39 @@ static Value prim_type_call(VM &vm, Type *t, uint32_t args_base, int nargs, Hand
                         gc_barrier_chunk(vm, (GCObject *)nl, i >> 6, dst[i]);
                 return v_ptrv(nl);
             }
-            Root<List> out(vm, nl);
-            uint32_t wrote = 0;
-            for (uint32_t i = 0; i < d0->esize; i++) {
+            // items：预分配 list + 直接构造 2 元组（避免 pyl_new_tuple_n 与逐项重取 view/屏障探测）。
+            {
                 DictView *dv = (DictView *)v_ptr(ps.get());
                 Dict *d = dv->d;
-                if (i >= d->esize)
-                    break;
-                Value k = d->entries[i].k;
-                if (k == VAL_UNDEF)
-                    continue;
-                Value kv = k, vv = d->entries[i].v;
-                Tuple *t = pyl_new_tuple_n(vm, 2);
-                t->items[0] = kv;
-                t->items[1] = vv;
-                t->len = 2;
-                if (gc_fill_barrier_needed(vm, (GCObject *)t)) {
-                    gc_barrier_chunk(vm, (GCObject *)t, 0, kv);
-                    gc_barrier_chunk(vm, (GCObject *)t, 0, vv);
+                uint32_t esz = d->esize;
+                Entry *ents = d->entries;
+                Value *dst = nl->items;
+                const bool dead = d->dead != 0;
+                const bool list_bar = gc_fill_barrier_needed(vm, (GCObject *)nl);
+                const bool marking = vm.gc.heap && vm.gc.heap->major_marking();
+                uint32_t wrote = 0;
+                for (uint32_t i = 0; i < esz; i++) {
+                    Entry e = ents[i];
+                    if (dead && e.k == VAL_UNDEF)
+                        continue;
+                    Tuple *t = (Tuple *)gc_alloc_nozero(vm, T_TUPLE, sizeof(Tuple) + 2 * sizeof(Value));
+                    t->len = 2;
+                    t->hash = 0;
+                    t->hash_ok = 0;
+                    t->items[0] = e.k;
+                    t->items[1] = e.v;
+                    if (__builtin_expect(marking || gc_is_old((GCObject *)t), 0)) {
+                        gc_barrier_chunk(vm, (GCObject *)t, 0, e.k);
+                        gc_barrier_chunk(vm, (GCObject *)t, 0, e.v);
+                    }
+                    dst[wrote++] = v_ptrv(t);
                 }
-                Value val = v_ptrv(t);
-                List *l = (List *)v_ptr(out.value());
-                l->items[wrote] = val;
-                if (gc_fill_barrier_needed(vm, (GCObject *)l))
-                    gc_barrier_chunk(vm, (GCObject *)l, wrote >> 6, val);
-                wrote++;
+                nl->size = wrote;
+                if (wrote && list_bar)
+                    for (uint32_t i = 0; i < wrote; i++)
+                        gc_barrier_chunk(vm, (GCObject *)nl, i >> 6, dst[i]);
+                return v_ptrv(nl);
             }
-            List *l = (List *)v_ptr(out.value());
-            l->size = wrote;
-            return out.value();
         }
         Root<List> l(vm, pyl_new_list(vm)); // 迭代源可为生成器/实例：跨 resume 必须挂根
         IterGuard ig(vm, a0);               // L3：迭代器挂根（循环体现无重入，纵深防御+范式统一）

@@ -58,7 +58,8 @@ List *pyl_new_list_n(VM &vm, uint32_t n) {
         list_grow(vm, l, n);
         return l;
     }
-    return list_init((List *)gc_alloc_tmp(vm, T_LIST, want));
+    List *l = (List *)gc_alloc_nozero(vm, T_LIST, want);
+    return list_init(l); // 载荷由调用方按 size 填充前不扫描；省掉整块清零
 }
 List *pyl_new_list(VM &vm) {
     // 精确根：返回未根对象；调用方写入扫描区/RootScope 后才能跨 safepoint。

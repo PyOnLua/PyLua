@@ -2369,7 +2369,7 @@ void rt_reg_builtins(VM &vm) {
     rt_reg_native(vm, "callable", n_callable);
     rt_reg_native(vm, "hash", n_hash);
     rt_reg_native(vm, "id", n_id)->fast_id = NAT_FAST_ID;
-    rt_reg_native(vm, "format", n_format);
+    rt_reg_native(vm, "format", n_format)->fast_id = NAT_FAST_FORMAT;
     rt_reg_native(vm, "super", n_super);
     rt_reg_native(vm, "open", n_open);
     rt_reg_native(vm, "sorted", n_sorted);
