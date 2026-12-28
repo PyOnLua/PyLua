@@ -125,6 +125,66 @@ static bool cs_node_in_store(List *st, List *node) {
     return false;
 }
 
+// 节点是否以自洽的相邻指针挂在链上（O(1) 反向校验；防伪造/失链节点在命中 touch 时清空整链）。
+// prev/next 类型非法时不在此判定，交 cs_unlink 抛 corrupt link，保持既有校验行为。
+static bool cs_node_linked(List *st, List *node) {
+    if (!st || !node || st->size != CS_NFIELDS || node->size != ND_NFIELDS)
+        return false;
+    Value nodev = v_ptrv(node);
+    Value prevv = node->items[ND_PREV];
+    Value nextv = node->items[ND_NEXT];
+    if (v_is_none(prevv)) {
+        if (st->items[CS_HEAD] != nodev)
+            return false;
+    } else if (cs_is_node_val(prevv)) {
+        if (((List *)v_ptr(prevv))->items[ND_NEXT] != nodev)
+            return false;
+    }
+    if (v_is_none(nextv)) {
+        if (st->items[CS_TAIL] != nodev)
+            return false;
+    } else if (cs_is_node_val(nextv)) {
+        if (((List *)v_ptr(nextv))->items[ND_PREV] != nodev)
+            return false;
+    }
+    return true;
+}
+
+// 删除 map 中指向 node 的条目（L-01）。返回：
+//   1 = 已删除条目；0 = map 中没有指向该 node 的条目；-1 = 结构无效无法判断。
+// 正常路径只做一次 dict_del（会跑 key 的 __hash__/__eq__）；异常键使 dict_del 未命中时，
+// 回退为按条目值 == node 身份扫描并 dict_del_at（不回调），避免 map/链分叉。
+static int cs_map_del_node(VM &vm, RootScope &rs, RootScope::Slot s_store, RootScope::Slot s_node,
+                           Value key) {
+    List *st = cs_as_store(vm, rs.get(s_store), "cachestore");
+    List *node = cs_as_node(vm, rs.get(s_node));
+    if (!node)
+        return -1;
+    Value mapv = st->items[CS_MAP];
+    if (!v_is_ptr(mapv) || v_ptr(mapv)->tt != T_DICT)
+        return -1;
+    if (dict_del(vm, ::pyl::root_arg(vm, (Dict *)v_ptr(mapv)), key))
+        return 1;
+    // dict_del 的 __hash__/__eq__ 可重入：从根槽重取并校验后再回退扫描。
+    st = cs_as_store(vm, rs.get(s_store), "cachestore");
+    node = cs_as_node(vm, rs.get(s_node));
+    if (!node)
+        return -1;
+    mapv = st->items[CS_MAP];
+    if (!v_is_ptr(mapv) || v_ptr(mapv)->tt != T_DICT)
+        return -1;
+    Dict *map = (Dict *)v_ptr(mapv);
+    Value nodev = v_ptrv(node);
+    for (uint32_t i = 0; i < map->esize; i++) {
+        Entry &e = map->entries[i];
+        if (e.k != VAL_UNDEF && e.v == nodev) {
+            dict_del_at(vm, ::pyl::root_arg(vm, map), i);
+            return 1;
+        }
+    }
+    return 0;
+}
+
 static int64_t cs_int_field(VM &vm, Handle<List> hl, int idx) {
     Root<List> l(vm, hl.value());
     int64_t iv = 0;
@@ -201,6 +261,8 @@ static void cs_link_tail(VM &vm, List *st, List *node) {
 }
 
 static void cs_touch(VM &vm, List *st, List *node) {
+    if (!cs_node_linked(st, node))
+        return;
     if (st->items[CS_TAIL] == v_ptrv(node))
         return;
     cs_unlink(vm, st, node);
@@ -217,13 +279,11 @@ static void cs_drop_node(VM &vm, RootScope &rs, RootScope::Slot s_store, RootSco
     rs.set(s_tmpkey, node->items[ND_KEY]);
     // 先完成只可能重入/抛错的 map 删除；成功后再摘链（摘链只做立即数写，不回调）。
     // 反过来先摘链再 dict_del，会让 key 的 __hash__/__eq__ 观察到 map 有、链表无的状态。
-    Value mapv = st->items[CS_MAP];
-    if (v_is_ptr(mapv) && v_ptr(mapv)->tt == T_DICT)
-        dict_del(vm, ::pyl::root_arg(vm, (Dict *)v_ptr(mapv)), rs.get(s_tmpkey));
+    int deleted = cs_map_del_node(vm, rs, s_store, s_node, rs.get(s_tmpkey));
     // dict_del 的 __hash__/__eq__ 可重入清空/篡改 store 列表：重取并重新校验（H27）。
     st = cs_as_store(vm, rs.get(s_store), "get");
     node = cs_as_node(vm, rs.get(s_node));
-    if (node && cs_node_in_store(st, node))
+    if (deleted >= 0 && node && cs_node_in_store(st, node))
         cs_unlink(vm, st, node);
     st = cs_as_store(vm, rs.get(s_store), "get");
     cs_set(vm, st, CS_SCAN, pyl_int(vm, 0));
@@ -416,15 +476,17 @@ static Value cs_put(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
         Value vkey = victim->items[ND_KEY];
         Root<Value> lpkey(RootLocalTag{}, vm, vkey);
         // map 删除可能跑 key 的 __hash__/__eq__；先删 map，成功后再摘链。
-        mapv = st->items[CS_MAP];
-        if (v_is_ptr(mapv) && v_ptr(mapv)->tt == T_DICT)
-            dict_del(vm, ::pyl::root_arg(vm, (Dict *)v_ptr(mapv)), lpkey.get());
+        int deleted = cs_map_del_node(vm, rs, s_store, s_tmp, lpkey.get());
+        if (deleted < 0)
+            break;
         st = cs_as_store(vm, rs.get(s_store), "put");
         victim = cs_as_node(vm, rs.get(s_tmp));
         if (victim && cs_node_in_store(st, victim))
             cs_unlink(vm, st, victim);
         st = cs_as_store(vm, rs.get(s_store), "put");
         cs_set(vm, st, CS_SCAN, pyl_int(vm, 0));
+        if (st->items[CS_HEAD] == rs.get(s_tmp)) // 头部未推进（篡改链/删除未生效）：退出防死转
+            break;
         if (++guard > 0x3FFFFFFFu)
             break;
     }
@@ -486,16 +548,14 @@ static Value cs_evict(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
     if (!node)
         return VAL_FALSE;
     // 先删 map，再摘链（同 cs_drop_node）。
-    mapv = st->items[CS_MAP];
-    if (v_is_ptr(mapv) && v_ptr(mapv)->tt == T_DICT)
-        dict_del(vm, ::pyl::root_arg(vm, (Dict *)v_ptr(mapv)), rs.get(s_key));
+    int deleted = cs_map_del_node(vm, rs, s_store, s_node, rs.get(s_key));
     st = cs_as_store(vm, rs.get(s_store), "evict");
     node = cs_as_node(vm, rs.get(s_node));
-    if (node && cs_node_in_store(st, node))
+    if (deleted >= 0 && node && cs_node_in_store(st, node))
         cs_unlink(vm, st, node);
     st = cs_as_store(vm, rs.get(s_store), "evict");
     cs_set(vm, st, CS_SCAN, pyl_int(vm, 0));
-    return VAL_TRUE;
+    return deleted == 1 ? VAL_TRUE : VAL_FALSE;
 }
 
 static Value cs_evict_all(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
@@ -539,12 +599,12 @@ static Value cs_purge_expired(VM &vm, uint32_t args_base, int nargs, Handle<Dict
         if (!v_as_int64(vm, ARG(1), &limit))
             pyl_error(vm, EXC_TYPE, "cachestore: purge_expired limit must be an int");
     }
-    if (limit <= 0)
-        return pyl_int(vm, 0);
     RootScope rs(vm);
     auto s_store = rs.slot(ARG(0));
     List *st = cs_as_store(vm, rs.get(s_store), "purge_expired");
     cs_check_idle(vm, st, "purge_expired");
+    if (limit <= 0)
+        return pyl_int(vm, 0);
     CsBusyGuard busy(vm, rs, s_store);
     st = cs_as_store(vm, rs.get(s_store), "purge_expired");
     Value mapv = st->items[CS_MAP];
@@ -576,7 +636,8 @@ static Value cs_purge_expired(VM &vm, uint32_t args_base, int nargs, Handle<Dict
                 if (exp >= 0.0 && now >= exp) {
                     // 先按条目下标删 map（不回调），再摘链；dict_del_at 只改 map，st/node 仍有效。
                     dict_del_at(vm, ::pyl::root_arg(vm, map), (uint32_t)pos);
-                    cs_unlink(vm, st, node);
+                    if (cs_node_in_store(st, node))
+                        cs_unlink(vm, st, node);
                     removed++;
                     st = cs_as_store(vm, rs.get(s_store), "purge_expired");
                     mapv = st->items[CS_MAP];

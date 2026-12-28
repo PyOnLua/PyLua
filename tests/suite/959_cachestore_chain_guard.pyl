@@ -1,0 +1,113 @@
+# 959 — _cachestore 摘链成员校验 / dict_del 回退 / purge_expired 参数校验
+import _cachestore
+
+ok = []
+
+# 1) 合法 5 元失链节点：get 命中不应清空 LRU 链（M-01）
+st = _cachestore.new(10, None)
+_cachestore.put(st, 'a', 1)
+_cachestore.put(st, 'b', 2)
+st[0]['y'] = ['y', 'v', -1.0, None, None]
+ok.append(_cachestore.get(st, 'y') == 'v')
+ok.append(st[1] is not None and st[1][0] == 'a')
+ok.append(st[2] is not None and st[2][0] == 'b')
+
+# put 命中伪造节点也不清链
+st2 = _cachestore.new(10, None)
+_cachestore.put(st2, 'a', 1)
+_cachestore.put(st2, 'b', 2)
+st2[0]['z'] = ['z', 'old', -1.0, None, None]
+_cachestore.put(st2, 'z', 'new')
+ok.append(_cachestore.get(st2, 'z') == 'new')
+ok.append(st2[1] is not None and st2[1][0] == 'a')
+ok.append(st2[2] is not None and st2[2][0] == 'b')
+
+# 2) purge_expired 遇到失链过期节点：删 map 条目但不清链（M-01）
+st3 = _cachestore.new(10, None)
+_cachestore.put(st3, 'a', 1)
+_cachestore.put(st3, 'b', 2)
+st3[0]['x'] = ['x', 9, 0.0, None, None]
+removed = _cachestore.purge_expired(st3, 10)
+ok.append(removed == 1)
+ok.append(st3[1] is not None and st3[1][0] == 'a')
+ok.append(st3[2] is not None and st3[2][0] == 'b')
+ok.append(_cachestore.info(st3)[3] == 2)
+
+# 正常 maxsize 淘汰仍有效
+st4 = _cachestore.new(2, None)
+_cachestore.put(st4, 'a', 1)
+_cachestore.put(st4, 'b', 2)
+_cachestore.put(st4, 'c', 3)
+ok.append(_cachestore.info(st4)[3] == 2)
+ok.append(_cachestore.get(st4, 'a') is _cachestore.MISS)
+ok.append(_cachestore.get(st4, 'b') == 2)
+ok.append(_cachestore.get(st4, 'c') == 3)
+
+# 3) 有状态哈希键：evict/get 过期 drop/put 淘汰均能真正删 map 条目（L-01）
+class K:
+    def __init__(self, stable_calls):
+        self.stable_calls = stable_calls
+        self.calls = 0
+    def __hash__(self):
+        self.calls += 1
+        return 7 if self.calls <= self.stable_calls else 8
+    def __eq__(self, other):
+        return self is other
+
+k1 = K(3)
+st5 = _cachestore.new(10, None)
+_cachestore.put(st5, k1, 'kv')
+ok.append(_cachestore.info(st5)[3] == 1)
+ok.append(_cachestore.evict(st5, k1) is True)
+ok.append(_cachestore.info(st5)[3] == 0)
+ok.append(st5[1] is None and st5[2] is None)
+
+k2 = K(3)
+st6 = _cachestore.new(10, 0.0)
+_cachestore.put(st6, k2, 'kv')
+ok.append(_cachestore.get(st6, k2) is _cachestore.MISS)
+ok.append(_cachestore.info(st6)[3] == 0)
+ok.append(st6[1] is None and st6[2] is None)
+
+k3 = K(2)
+st7 = _cachestore.new(1, None)
+_cachestore.put(st7, k3, 'kv')
+_cachestore.put(st7, 'x', 9)
+ok.append(_cachestore.info(st7)[3] == 1)
+ok.append(_cachestore.get(st7, k3) is _cachestore.MISS)
+ok.append(_cachestore.get(st7, 'x') == 9)
+
+# 4) purge_expired(limit<=0)：非法 store 仍报 TypeError，合法 store 返回 0（L-02）
+bad_store = []
+for lim in (0, -1, -5):
+    try:
+        _cachestore.purge_expired(123, lim)
+        bad_store.append(False)
+    except TypeError:
+        bad_store.append(True)
+ok.append(all(bad_store))
+st8 = _cachestore.new(10, None)
+ok.append(_cachestore.purge_expired(st8, 0) == 0)
+
+# 忙窗口内 purge_expired(limit=0) 也必须被重入守卫拒绝
+st9 = _cachestore.new(10, None)
+
+class R:
+    def __hash__(self):
+        try:
+            _cachestore.purge_expired(st9, 0)
+            return 1
+        except RuntimeError:
+            raise RuntimeError('reentrant-ok')
+    def __eq__(self, other):
+        return self is other
+
+try:
+    _cachestore.put(st9, R(), 'v')
+    ok.append(False)
+except RuntimeError as e:
+    ok.append(str(e) == 'reentrant-ok')
+
+print('cachestore-chain-guard', ok)
+assert all(ok)
+print('959 done')
