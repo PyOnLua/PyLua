@@ -5,17 +5,31 @@
 from . import errors as e
 
 
+class _LazyTyping:
+    """按需加载 typing 模块的代理，避免导入本模块时立即加载 typing。"""
+    def __getattr__(self, name: str) -> object:
+        """首次访问属性时导入 typing 并转交属性读取。"""
+        import typing as _t
+        return getattr(_t, name)
+
+typing = _LazyTyping()
+
+
 class Lock:
+    """单线程协作环境下的空实现锁，保留 with 语句形状。"""
+
     def __enter__(self):
         return self
 
     def __exit__(self, exc_type, exc_val, exc_tb):
         return False
 
-    def acquire(self, *args, **kwargs):
+    def acquire(self, *args: typing.Any, **kwargs: typing.Any) -> bool:
+        """获取锁，始终成功并返回 True。"""
         return True
 
-    def release(self):
+    def release(self) -> None:
+        """释放锁，空操作。"""
         pass
 
 
@@ -26,10 +40,12 @@ class ALock:
         self._locked = False
         self._waiters = []
 
-    def locked(self):
+    def locked(self) -> bool:
+        """返回锁当前是否已被获取。"""
         return self._locked
 
-    async def acquire(self):
+    async def acquire(self) -> bool:
+        """异步获取锁，必要时等待，成功返回 True。"""
         import asyncio
 
         if not self._locked:
@@ -47,7 +63,8 @@ class ALock:
             raise
         return True
 
-    def release(self):
+    def release(self) -> None:
+        """释放锁并将所有权直接交接给等待者。"""
         if not self._locked:
             raise RuntimeError("Lock is not acquired.")
         while self._waiters:
@@ -67,7 +84,8 @@ class ALock:
         return False
 
 
-def spawn(f, args=(), name=None):
+def spawn(f: typing.Callable[..., typing.Any], args: typing.Tuple[typing.Any, ...] = (),
+          name: typing.Optional[str] = None) -> typing.Any:
     """Run f(*args) in a daemon thread."""
     try:
         from threading import Thread
@@ -82,21 +100,23 @@ def spawn(f, args=(), name=None):
     return t
 
 
-def aspawn(f, args=(), name=None):
+def aspawn(f: typing.Callable[..., typing.Any], args: typing.Tuple[typing.Any, ...] = (),
+           name: typing.Optional[str] = None) -> typing.Any:
     """Equivalent to asyncio.create_task(f(*args), name=name)."""
     import asyncio
 
     return asyncio.create_task(f(*args), name=name)
 
 
-def gather(*tasks, timeout=None):
+def gather(*tasks: typing.Any, timeout: typing.Optional[float] = None) -> None:
+    """逐个等待线程任务结束，可指定总超时时间。"""
     for t in tasks:
         if not t.is_alive():
             continue
         t.join(timeout)
 
 
-async def agather(*tasks, timeout=None):
+async def agather(*tasks: typing.Any, timeout: typing.Optional[float] = None) -> None:
     """Await several tasks; swallow TimeoutError like upstream."""
     import asyncio
 

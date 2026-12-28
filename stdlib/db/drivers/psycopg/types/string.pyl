@@ -6,6 +6,16 @@ from ..errors import DataError
 from .._encodings import conn_encoding
 
 
+class _LazyTyping:
+    """按需加载 typing 模块的代理，避免导入本模块时立即加载 typing。"""
+    def __getattr__(self, name: str) -> object:
+        """首次访问属性时导入 typing 并转交属性读取。"""
+        import typing as _t
+        return getattr(_t, name)
+
+typing = _LazyTyping()
+
+
 class _BaseStrDumper(Dumper):
     def __init__(self, cls, context=None):
         super().__init__(cls, context)
@@ -35,26 +45,32 @@ class _StrDumper(_BaseStrDumper):
 # Concrete dumpers, each one specifying the oid they dump to.
 
 class StrBinaryDumper(_StrBinaryDumper):
+    """以二进制格式转储 text 类型字符串。"""
     oid = _oids.TEXT_OID
 
 
 class StrBinaryDumperVarchar(_StrBinaryDumper):
+    """以二进制格式转储 varchar 类型字符串。"""
     oid = _oids.VARCHAR_OID
 
 
 class StrBinaryDumperName(_StrBinaryDumper):
+    """以二进制格式转储 name 类型字符串。"""
     oid = _oids.NAME_OID
 
 
 class StrDumper(_StrDumper):
+    """以文本格式转储 text 类型字符串。"""
     oid = _oids.TEXT_OID
 
 
 class StrDumperVarchar(_StrDumper):
+    """以文本格式转储 varchar 类型字符串。"""
     oid = _oids.VARCHAR_OID
 
 
 class StrDumperName(_StrDumper):
+    """以文本格式转储 name 类型字符串。"""
     oid = _oids.NAME_OID
 
 
@@ -64,12 +80,15 @@ class StrDumperUnknown(_StrDumper):
 
 
 class TextLoader(Loader):
+    """将 Postgres 文本类型加载为 Python 字符串的加载器。"""
+
     def __init__(self, oid, context=None):
         super().__init__(oid, context)
         enc = conn_encoding(self.connection)
         self._encoding = enc if enc != "ascii" else ""
 
-    def load(self, data):
+    def load(self, data: typing.Any) -> typing.Any:
+        """按连接编码将文本数据解码为字符串（SQL_ASCII 返回字节串）。"""
         if self._encoding:
             return bytes(data).decode(self._encoding)
         # return bytes for SQL_ASCII db
@@ -79,10 +98,12 @@ class TextLoader(Loader):
 
 
 class TextBinaryLoader(TextLoader):
+    """以二进制格式加载 Postgres 文本类型的加载器。"""
     format = Format.BINARY
 
 
 class BytesDumper(Dumper):
+    """以文本格式转储 bytea 字节数据的转储器。"""
     oid = _oids.BYTEA_OID
     _qprefix = b""
 
@@ -90,10 +111,12 @@ class BytesDumper(Dumper):
         super().__init__(cls, context)
         self._esc = Escaping(self.connection.pgconn if self.connection else None)
 
-    def dump(self, obj):
+    def dump(self, obj: typing.Any) -> typing.Any:
+        """将字节数据转义为 bytea 文本表示。"""
         return self._esc.escape_bytea(obj)
 
-    def quote(self, obj):
+    def quote(self, obj: typing.Any) -> bytes:
+        """将字节数据转义并添加 SQL 字符串引号。"""
         escaped = self.dump(obj)
         if escaped is None:
             return b"NULL"
@@ -116,31 +139,39 @@ class BytesDumper(Dumper):
 
 
 class BytesBinaryDumper(Dumper):
+    """以二进制格式转储 bytea 字节数据的转储器。"""
     format = Format.BINARY
     oid = _oids.BYTEA_OID
 
-    def dump(self, obj):
+    def dump(self, obj: typing.Any) -> typing.Any:
+        """原样返回字节数据。"""
         return obj
 
 
 class ByteaLoader(Loader):
+    """以文本格式加载 bytea 数据的加载器。"""
+
     def __init__(self, oid, context=None):
         super().__init__(oid, context)
         if not hasattr(self.__class__, "_escaping"):
             self.__class__._escaping = Escaping()
 
-    def load(self, data):
+    def load(self, data: typing.Any) -> typing.Any:
+        """反转义 bytea 文本数据并返回字节串。"""
         return self._escaping.unescape_bytea(data)
 
 
 class ByteaBinaryLoader(Loader):
+    """以二进制格式加载 bytea 数据的加载器。"""
     format = Format.BINARY
 
-    def load(self, data):
+    def load(self, data: typing.Any) -> typing.Any:
+        """原样返回二进制 bytea 数据。"""
         return data
 
 
-def register_default_adapters(context):
+def register_default_adapters(context: typing.Any) -> None:
+    """注册文本与字节相关的默认适配器。"""
     adapters = context.adapters
 
     # NOTE: registration order matters: the last one registered becomes the

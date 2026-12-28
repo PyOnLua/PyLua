@@ -5,6 +5,17 @@ import weakref
 from functools import wraps
 import _cachestore
 
+
+class _LazyTyping:
+    """按需加载 typing 模块的代理，避免导入本模块时立即加载 typing。"""
+    def __getattr__(self, name: str) -> object:
+        """首次访问属性时导入 typing 并转交属性读取。"""
+        import typing as _t
+        return getattr(_t, name)
+
+typing = _LazyTyping()
+
+
 _KW_MARK = object()
 _I_MARK = object()
 _UNSET = object()
@@ -16,7 +27,7 @@ _REG_EPOCH = 0
 _inflight = {}
 
 
-def set_store_limit(n=1024):
+def set_store_limit(n: typing.Optional[int] = 1024) -> None:
     """全局兜底表软上限：默认 1024；None/0/负数表示不限。"""
     global _STORE_LIMIT
     if n is None:
@@ -613,18 +624,36 @@ def _make(kind, cache, scope, key, maxsize, ttl, all_entries, refresh,
     return deco
 
 
-def Cacheable(cache, scope='c', key=None, maxsize=128, ttl=None, refresh=False,
-              condition=None, unless=None):
+def Cacheable(cache: str, scope: str = 'c',
+              key: typing.Optional[typing.Callable[..., typing.Any]] = None,
+              maxsize: typing.Optional[int] = 128,
+              ttl: typing.Optional[float] = None,
+              refresh: bool = False,
+              condition: typing.Optional[typing.Callable[..., bool]] = None,
+              unless: typing.Optional[typing.Callable[..., bool]] = None
+              ) -> typing.Callable[[typing.Any], typing.Any]:
+    """构造一个 @Cacheable 缓存注解装饰器（读取缓存，未命中时回填）。"""
     return _make('get', cache, scope, key, maxsize, ttl, False, refresh,
                  condition, unless)
 
 
-def CachePut(cache, scope='c', key=None, maxsize=128, ttl=None,
-             condition=None, unless=None):
+def CachePut(cache: str, scope: str = 'c',
+             key: typing.Optional[typing.Callable[..., typing.Any]] = None,
+             maxsize: typing.Optional[int] = 128,
+             ttl: typing.Optional[float] = None,
+             condition: typing.Optional[typing.Callable[..., bool]] = None,
+             unless: typing.Optional[typing.Callable[..., bool]] = None
+             ) -> typing.Callable[[typing.Any], typing.Any]:
+    """构造一个 @CachePut 缓存注解装饰器（总是执行方法并更新缓存）。"""
     return _make('put', cache, scope, key, maxsize, ttl, False, False,
                  condition, unless)
 
 
-def CacheEvict(cache, scope='c', key=None, all_entries=False, condition=None):
+def CacheEvict(cache: str, scope: str = 'c',
+               key: typing.Optional[typing.Callable[..., typing.Any]] = None,
+               all_entries: bool = False,
+               condition: typing.Optional[typing.Callable[..., bool]] = None
+               ) -> typing.Callable[[typing.Any], typing.Any]:
+    """构造一个 @CacheEvict 缓存注解装饰器（执行方法后清除缓存）。"""
     return _make('evict', cache, scope, key, None, None, all_entries, False,
                  condition, None)

@@ -5,6 +5,16 @@ from ._typemod import TypeModifier
 from ._encodings import conn_encoding
 
 
+class _LazyTyping:
+    """按需加载 typing 模块的代理，避免导入本模块时立即加载 typing。"""
+    def __getattr__(self, name: str) -> object:
+        """首次访问属性时导入 typing 并转交属性读取。"""
+        import typing as _t
+        return getattr(_t, name)
+
+typing = _LazyTyping()
+
+
 class TypeInfo:
     """Hold information about a PostgreSQL base type."""
 
@@ -21,7 +31,7 @@ class TypeInfo:
                 f" {self.name} (oid: {self.oid}, array oid: {self.array_oid})>")
 
     @classmethod
-    def fetch(cls, conn, name):
+    def fetch(cls, conn: typing.Any, name: typing.Any) -> typing.Any:
         """Query a system catalog to read information about a type.
 
         Sync Connection returns the info; AsyncConnection returns an awaitable.
@@ -80,7 +90,7 @@ class TypeInfo:
             return None
         raise e.ProgrammingError(f"found {len(recs)} different types named {name}")
 
-    def register(self, context=None):
+    def register(self, context: typing.Optional[typing.Any] = None) -> None:
         """Register the type information, globally or in the specified context."""
         if context:
             types = context.adapters.types
@@ -124,7 +134,9 @@ ORDER BY t.oid
     def _added(self, registry):
         pass
 
-    def get_type_display(self, oid=None, fmod=None):
+    def get_type_display(self, oid: typing.Optional[int] = None,
+                         fmod: typing.Optional[int] = None) -> str:
+        """返回类型在 SQL 中的显示名称（含修饰符及数组标记）。"""
         parts = [self.name]
         mod = self.typemod.get_modifier(fmod) if fmod is not None else None
         if mod:
@@ -133,13 +145,16 @@ ORDER BY t.oid
             parts.append("[]")
         return "".join(parts)
 
-    def get_display_size(self, fmod):
+    def get_display_size(self, fmod: int) -> typing.Optional[int]:
+        """返回类型修饰符中的显示宽度。"""
         return self.typemod.get_display_size(fmod)
 
-    def get_precision(self, fmod):
+    def get_precision(self, fmod: int) -> typing.Optional[int]:
+        """返回类型修饰符中的精度。"""
         return self.typemod.get_precision(fmod)
 
-    def get_scale(self, fmod):
+    def get_scale(self, fmod: int) -> typing.Optional[int]:
+        """返回类型修饰符中的小数位数。"""
         return self.typemod.get_scale(fmod)
 
 
@@ -155,11 +170,13 @@ class TypesRegistry:
         else:
             self.clear()
 
-    def clear(self):
+    def clear(self) -> None:
+        """清空注册表中的所有类型信息。"""
         self._registry = {}
         self._own_state = True
 
-    def add(self, info):
+    def add(self, info: TypeInfo) -> None:
+        """向注册表添加一个类型信息条目。"""
         self._ensure_own_state()
         if info.oid:
             self._registry[info.oid] = info
@@ -189,21 +206,23 @@ class TypesRegistry:
         except KeyError:
             raise KeyError(f"couldn't find the type {key!r} in the types registry")
 
-    def get(self, key):
+    def get(self, key: typing.Any) -> typing.Optional[TypeInfo]:
         """Like __getitem__, but return None if not found."""
         try:
             return self[key]
         except KeyError:
             return None
 
-    def get_oid(self, name):
+    def get_oid(self, name: str) -> int:
         """Return the oid of a PostgreSQL type by name (array oid if ends with [])."""
         t = self[name]
         if name.endswith("[]"):
             return t.array_oid
         return t.oid
 
-    def get_by_subtype(self, cls, subtype):
+    def get_by_subtype(self, cls: typing.Any,
+                       subtype: typing.Any) -> typing.Optional[TypeInfo]:
+        """返回与指定子类型和类型类别匹配的类型信息。"""
         try:
             info = self[subtype]
         except KeyError:

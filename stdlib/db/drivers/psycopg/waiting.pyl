@@ -14,6 +14,17 @@ from . import errors as e
 from ._enums import Ready as Ready
 from ._enums import Wait as Wait  # re-exported
 
+
+class _LazyTyping:
+    """按需加载 typing 模块的代理，避免导入本模块时立即加载 typing。"""
+    def __getattr__(self, name: str) -> object:
+        """首次访问属性时导入 typing 并转交属性读取。"""
+        import typing as _t
+        return getattr(_t, name)
+
+typing = _LazyTyping()
+
+
 WAIT_R = Wait.R
 WAIT_W = Wait.W
 WAIT_RW = Wait.RW
@@ -50,7 +61,8 @@ def _ready_select(fileno, s):
     return (int(READY_R) if r else 0) | (int(READY_W) if w else 0)
 
 
-def wait(gen, fileno, interval=0.0, timeout=None):
+def wait(gen: typing.Any, fileno: int, interval: float = 0.0,
+         timeout: typing.Optional[float] = None) -> typing.Any:
     """Wait for a PQGen generator on fileno (select-based) and return its value."""
     import select
 
@@ -81,7 +93,8 @@ def wait(gen, fileno, interval=0.0, timeout=None):
         raise e.OperationalError("connection socket closed") from ex
 
 
-def wait_conn(gen, interval=0.0, timeout=None):
+def wait_conn(gen: typing.Any, interval: float = 0.0,
+              timeout: typing.Optional[float] = None) -> typing.Any:
     """Wait for a PQGenConn generator yielding (fileno, Wait) pairs."""
     import select
 
@@ -110,7 +123,8 @@ def wait_conn(gen, interval=0.0, timeout=None):
         raise e.OperationalError("connection socket closed") from ex
 
 
-def wait_select(gen, fileno, interval=0.0, timeout=None):
+def wait_select(gen: typing.Any, fileno: int, interval: float = 0.0,
+                timeout: typing.Optional[float] = None) -> typing.Any:
     """Same as wait() (this port's only sync strategy is select-based)."""
     return wait(gen, fileno, interval=interval, timeout=timeout)
 
@@ -137,7 +151,8 @@ async def _yield_loop(loop):
     await fut
 
 
-async def wait_async(gen, fileno, interval=0.0, timeout=None):
+async def wait_async(gen: typing.Any, fileno: int, interval: float = 0.0,
+                     timeout: typing.Optional[float] = None) -> typing.Any:
     """Same as wait(), but using the asyncio event loop for fd readiness."""
     if interval is None:
         raise ValueError("indefinite wait not supported anymore")
@@ -161,13 +176,15 @@ async def wait_async(gen, fileno, interval=0.0, timeout=None):
     ready_box = [0]
     fut_box = [None]
 
-    def wakeup(state):
+    def wakeup(state: int) -> None:
+        """记录 fd 就绪状态并唤醒等待中的 Future。"""
         ready_box[0] = ready_box[0] | int(state)
         f = fut_box[0]
         if f is not None and not f.done():
             f.set_result(None)
 
-    def timedout():
+    def timedout() -> None:
+        """定时器到期时唤醒等待中的 Future。"""
         f = fut_box[0]
         if f is not None and not f.done():
             f.set_result(None)
@@ -224,7 +241,8 @@ async def wait_async(gen, fileno, interval=0.0, timeout=None):
         raise e.OperationalError("connection socket closed") from ex
 
 
-async def wait_conn_async(gen, interval=0.0, timeout=None):
+async def wait_conn_async(gen: typing.Any, interval: float = 0.0,
+                          timeout: typing.Optional[float] = None) -> typing.Any:
     """Same as wait_conn(), but using the asyncio event loop."""
     if interval is None:
         raise ValueError("indefinite wait not supported anymore")
@@ -241,13 +259,15 @@ async def wait_conn_async(gen, interval=0.0, timeout=None):
     ready_box = [0]
     fut_box = [None]
 
-    def wakeup(state):
+    def wakeup(state: int) -> None:
+        """记录 fd 就绪状态并唤醒等待中的 Future。"""
         ready_box[0] = ready_box[0] | int(state)
         f = fut_box[0]
         if f is not None and not f.done():
             f.set_result(None)
 
-    def timedout():
+    def timedout() -> None:
+        """定时器到期时唤醒等待中的 Future。"""
         f = fut_box[0]
         if f is not None and not f.done():
             f.set_result(None)

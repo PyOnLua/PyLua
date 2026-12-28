@@ -3,39 +3,58 @@ from . import pq
 from .errors import NotSupportedError
 
 
+class _LazyTyping:
+    """按需加载 typing 模块的代理，避免导入本模块时立即加载 typing。"""
+    def __getattr__(self, name: str) -> object:
+        """首次访问属性时导入 typing 并转交属性读取。"""
+        import typing as _t
+        return getattr(_t, name)
+
+typing = _LazyTyping()
+
+
 class Capabilities:
     """An object to check if a feature is supported by the libpq available on the client."""
 
     def __init__(self):
         self._cache = {}
 
-    def has_full_protocol_version(self, check=False):
+    def has_full_protocol_version(self, check: bool = False) -> bool:
+        """检查 libpq 是否支持完整协议版本。"""
         return self._has_feature("pq.PGconn.full_protocol_version()", 180000, check=check)
 
-    def has_encrypt_password(self, check=False):
+    def has_encrypt_password(self, check: bool = False) -> bool:
+        """检查 libpq 是否支持密码加密函数。"""
         return self._has_feature("pq.PGconn.encrypt_password()", 100000, check=check)
 
-    def has_hostaddr(self, check=False):
+    def has_hostaddr(self, check: bool = False) -> bool:
+        """检查 libpq 是否提供 hostaddr 连接信息。"""
         return self._has_feature("Connection.info.hostaddr", 120000, check=check)
 
-    def has_pipeline(self, check=False):
+    def has_pipeline(self, check: bool = False) -> bool:
+        """检查 libpq 是否支持管道模式。"""
         return self._has_feature("Connection.pipeline()", 140000, check=check)
 
-    def has_set_trace_flags(self, check=False):
+    def has_set_trace_flags(self, check: bool = False) -> bool:
+        """检查 libpq 是否支持设置跟踪标志。"""
         return self._has_feature("PGconn.set_trace_flags()", 140000, check=check)
 
-    def has_used_gssapi(self, check=False):
+    def has_used_gssapi(self, check: bool = False) -> bool:
+        """检查 libpq 是否支持 GSSAPI 认证状态查询。"""
         return self._has_feature("PGconn.used_gssapi", 160000, check=check)
 
-    def has_cancel_safe(self, check=False):
+    def has_cancel_safe(self, check: bool = False) -> bool:
+        """检查 libpq 是否支持安全取消操作。"""
         return self._has_feature("Connection.cancel_safe()", 170000, check=check)
 
-    def has_stream_chunked(self, check=False):
+    def has_stream_chunked(self, check: bool = False) -> bool:
+        """检查 libpq 是否支持分块流式获取结果。"""
         return self._has_feature(
             "Cursor.stream() with 'size' parameter greater than 1", 170000, check=check
         )
 
-    def has_send_close_prepared(self, check=False):
+    def has_send_close_prepared(self, check: bool = False) -> bool:
+        """检查 libpq 是否支持关闭预备语句的消息。"""
         return self._has_feature("PGconn.send_close_prepared()", 170000, check=check)
 
     def _has_feature(self, feature, want_version, check):

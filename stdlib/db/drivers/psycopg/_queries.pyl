@@ -10,6 +10,17 @@ from . import errors as e
 from . import pq, sql
 from ._enums import PyFormat
 
+
+class _LazyTyping:
+    """按需加载 typing 模块的代理，避免导入本模块时立即加载 typing。"""
+    def __getattr__(self, name: str) -> object:
+        """首次访问属性时导入 typing 并转交属性读取。"""
+        import typing as _t
+        return getattr(_t, name)
+
+typing = _LazyTyping()
+
+
 MAX_CACHED_STATEMENT_LENGTH = 4096
 MAX_CACHED_STATEMENT_PARAMS = 50
 
@@ -35,7 +46,7 @@ class PostgresQuery:
         self.query = b""
         self._order = None
 
-    def convert(self, query, vars):
+    def convert(self, query: typing.Any, vars: typing.Any) -> None:
         """Set up the query and parameters to convert."""
         query = self._ensure_bytes(query)
 
@@ -57,7 +68,7 @@ class PostgresQuery:
 
         self.dump(vars)
 
-    def dump(self, vars):
+    def dump(self, vars: typing.Any) -> None:
         """Process a new set of variables on the query processed by convert()."""
         if vars is not None:
             params = self.validate_and_reorder_params(self._parts, vars, self._order)
@@ -70,7 +81,8 @@ class PostgresQuery:
             self.formats = None
 
     @staticmethod
-    def is_params_sequence(vars):
+    def is_params_sequence(vars: typing.Any) -> bool:
+        """判断参数是否为序列（而非映射）。"""
         # Try concrete types, then abstract types
         t = type(vars)
         if t is list or t is tuple:
@@ -92,7 +104,8 @@ class PostgresQuery:
         )
 
     @staticmethod
-    def validate_and_reorder_params(parts, vars, order):
+    def validate_and_reorder_params(parts: typing.Any, vars: typing.Any,
+                                    order: typing.Optional[typing.Any]) -> typing.Any:
         """Verify the compatibility between a query and a set of params."""
         if PostgresQuery.is_params_sequence(vars):
             if len(vars) != len(parts) - 1:
@@ -180,7 +193,8 @@ def _join_client(template, params):
 class PostgresClientQuery(PostgresQuery):
     """PostgresQuery subclass merging query and arguments client-side."""
 
-    def convert(self, query, vars):
+    def convert(self, query: typing.Any, vars: typing.Any) -> None:
+        """设置客户端合并查询模板并转储参数。"""
         query = self._ensure_bytes(query)
         if vars is not None:
             if (
@@ -196,7 +210,8 @@ class PostgresClientQuery(PostgresQuery):
             self._order = None
         self.dump(vars)
 
-    def dump(self, vars):
+    def dump(self, vars: typing.Any) -> None:
+        """将参数转储并在客户端合并到查询中。"""
         if vars is not None:
             params = self.validate_and_reorder_params(self._parts, vars, self._order)
             self.params = tuple(
@@ -323,12 +338,16 @@ _ph_to_fmt = {
 
 
 class PostgresRawQuery(PostgresQuery):
-    def convert(self, query, vars):
+    """不解析占位符、原样传递查询与参数的查询转换器。"""
+
+    def convert(self, query: typing.Any, vars: typing.Any) -> None:
+        """设置原始查询并转储参数。"""
         self.query = self._ensure_bytes(query)
         self._want_formats = self._order = None
         self.dump(vars)
 
-    def dump(self, vars):
+    def dump(self, vars: typing.Any) -> None:
+        """以自动格式转储原始查询的参数。"""
         if vars is not None:
             if not PostgresQuery.is_params_sequence(vars):
                 raise TypeError("raw queries require a sequence of parameters")
