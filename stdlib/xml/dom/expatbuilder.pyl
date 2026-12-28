@@ -34,6 +34,18 @@ from xml.dom.minidom import (_append_child, _set_attribute_node,
                             _XML_WHITESPACE)
 from xml.dom.NodeFilter import NodeFilter
 
+
+class _LazyTyping:
+    """按需加载 typing 模块的代理，避免导入本模块时立即加载 typing。"""
+    def __getattr__(self, name: str) -> object:
+        """首次访问属性时导入 typing 并转交属性读取。"""
+        import typing as _t
+        return getattr(_t, name)
+
+
+typing = _LazyTyping()
+
+
 TEXT_NODE = Node.TEXT_NODE
 CDATA_SECTION_NODE = Node.CDATA_SECTION_NODE
 DOCUMENT_NODE = Node.DOCUMENT_NODE
@@ -59,6 +71,7 @@ _typeinfo_map = {
     }
 
 class ElementInfo(object):
+    """保存元素声明与属性列表类型信息的辅助类。"""
     __slots__ = '_attr_info', '_model', 'tagName'
 
     def __init__(self, tagName, model=None):
@@ -72,7 +85,8 @@ class ElementInfo(object):
     def __setstate__(self, state):
         self._attr_info, self._model, self.tagName = state
 
-    def getAttributeType(self, aname):
+    def getAttributeType(self, aname: str) -> typing.Any:
+        """按属性名返回其类型信息，未找到时返回无类型标记。"""
         for info in self._attr_info:
             if info[1] == aname:
                 t = info[-2]
@@ -82,10 +96,13 @@ class ElementInfo(object):
                     return _typeinfo_map[info[-2]]
         return minidom._no_type
 
-    def getAttributeTypeNS(self, namespaceURI, localName):
+    def getAttributeTypeNS(self, namespaceURI: str,
+                           localName: str) -> typing.Any:
+        """返回命名空间属性的类型信息（始终为无类型）。"""
         return minidom._no_type
 
-    def isElementContent(self):
+    def isElementContent(self) -> bool:
+        """判断该元素的声明内容模型是否只含元素内容。"""
         if self._model:
             type = self._model[0]
             return type not in (expat.model.XML_CTYPE_ANY,
@@ -93,19 +110,23 @@ class ElementInfo(object):
         else:
             return False
 
-    def isEmpty(self):
+    def isEmpty(self) -> bool:
+        """判断该元素的声明内容模型是否为空元素。"""
         if self._model:
             return self._model[0] == expat.model.XML_CTYPE_EMPTY
         else:
             return False
 
-    def isId(self, aname):
+    def isId(self, aname: str) -> bool:
+        """判断指定属性名是否被声明为 ID 类型。"""
         for info in self._attr_info:
             if info[1] == aname:
                 return info[-2] == "ID"
         return False
 
-    def isIdNS(self, euri, ename, auri, aname):
+    def isIdNS(self, euri: typing.Any, ename: str,
+               auri: typing.Any, aname: str) -> bool:
+        """判断命名空间限定属性是否为 ID 类型。"""
         # not sure this is meaningful
         return self.isId((auri, aname))
 
@@ -149,11 +170,11 @@ class ExpatBuilder:
         self._parser = None
         self.reset()
 
-    def createParser(self):
+    def createParser(self) -> typing.Any:
         """Create a new parser object."""
         return expat.ParserCreate()
 
-    def getParser(self):
+    def getParser(self) -> typing.Any:
         """Return the parser object, creating a new one if needed."""
         if not self._parser:
             self._parser = self.createParser()
@@ -164,7 +185,7 @@ class ExpatBuilder:
             self.install(self._parser)
         return self._parser
 
-    def reset(self):
+    def reset(self) -> None:
         """Free all data structures used during DOM construction."""
         self.document = theDOMImplementation.createDocument(
             EMPTY_NAMESPACE, None, None)
@@ -172,7 +193,7 @@ class ExpatBuilder:
         self._elem_info = self.document._elem_info
         self._cdata = False
 
-    def install(self, parser):
+    def install(self, parser: typing.Any) -> None:
         """Install the callbacks needed to build the DOM into the parser."""
         # This creates circular references!
         parser.StartDoctypeDeclHandler = self.start_doctype_decl_handler
@@ -195,7 +216,7 @@ class ExpatBuilder:
         parser.ElementDeclHandler = self.element_decl_handler
         parser.AttlistDeclHandler = self.attlist_decl_handler
 
-    def parseFile(self, file):
+    def parseFile(self, file: typing.Any) -> typing.Any:
         """Parse a document from a file object, returning the document
         node."""
         parser = self.getParser()
@@ -214,7 +235,7 @@ class ExpatBuilder:
         self._parser = None
         return doc
 
-    def parseString(self, string):
+    def parseString(self, string: typing.Any) -> typing.Any:
         """Parse a document from a string, returning the document node."""
         parser = self.getParser()
         try:
@@ -235,8 +256,11 @@ class ExpatBuilder:
             subset = extractor.getSubset()
             self.document.doctype.internalSubset = subset
 
-    def start_doctype_decl_handler(self, doctypeName, systemId, publicId,
-                                   has_internal_subset):
+    def start_doctype_decl_handler(self, doctypeName: str,
+                                   systemId: typing.Optional[str],
+                                   publicId: typing.Optional[str],
+                                   has_internal_subset: bool) -> None:
+        """处理 DOCTYPE 声明并在文档中创建对应文档类型节点。"""
         doctype = self.document.implementation.createDocumentType(
             doctypeName, publicId, systemId)
         doctype.ownerDocument = self.document
@@ -256,20 +280,23 @@ class ExpatBuilder:
             self._parser.ProcessingInstructionHandler = None
             self._parser.EndDoctypeDeclHandler = self.end_doctype_decl_handler
 
-    def end_doctype_decl_handler(self):
+    def end_doctype_decl_handler(self) -> None:
+        """处理 DOCTYPE 声明结束，恢复注释与处理指令处理器。"""
         if self._options.comments:
             self._parser.CommentHandler = self.comment_handler
         self._parser.ProcessingInstructionHandler = self.pi_handler
         if not (self._elem_info or self._filter):
             self._finish_end_element = id
 
-    def pi_handler(self, target, data):
+    def pi_handler(self, target: str, data: str) -> None:
+        """处理处理指令事件并向当前节点追加处理指令节点。"""
         node = self.document.createProcessingInstruction(target, data)
         _append_child(self.curNode, node)
         if self._filter and self._filter.acceptNode(node) == FILTER_REJECT:
             self.curNode.removeChild(node)
 
-    def character_data_handler_cdata(self, data):
+    def character_data_handler_cdata(self, data: str) -> None:
+        """在启用 CDATA 段时处理字符数据，按需合并文本或创建 CDATA 节点。"""
         childNodes = self.curNode.childNodes
         if self._cdata:
             if (  self._cdata_continue
@@ -289,7 +316,8 @@ class ExpatBuilder:
             node.ownerDocument = self.document
         _append_child(self.curNode, node)
 
-    def character_data_handler(self, data):
+    def character_data_handler(self, data: str) -> None:
+        """处理字符数据事件，合并或创建文本节点。"""
         childNodes = self.curNode.childNodes
         if childNodes and childNodes[-1].nodeType == TEXT_NODE:
             node = childNodes[-1]
@@ -300,8 +328,12 @@ class ExpatBuilder:
         node.ownerDocument = self.document
         _append_child(self.curNode, node)
 
-    def entity_decl_handler(self, entityName, is_parameter_entity, value,
-                            base, systemId, publicId, notationName):
+    def entity_decl_handler(self, entityName: str, is_parameter_entity: bool,
+                            value: typing.Optional[str], base: typing.Any,
+                            systemId: typing.Optional[str],
+                            publicId: typing.Optional[str],
+                            notationName: typing.Optional[str]) -> None:
+        """处理实体声明事件，按配置向文档类型节点添加实体。"""
         if is_parameter_entity:
             # we don't care about parameter entities for the DOM
             return
@@ -318,36 +350,48 @@ class ExpatBuilder:
         if self._filter and self._filter.acceptNode(node) == FILTER_REJECT:
             del self.document.doctype.entities._seq[-1]
 
-    def notation_decl_handler(self, notationName, base, systemId, publicId):
+    def notation_decl_handler(self, notationName: str, base: typing.Any,
+                              systemId: typing.Optional[str],
+                              publicId: typing.Optional[str]) -> None:
+        """处理记号声明事件并向文档类型节点添加记号。"""
         node = self.document._create_notation(notationName, publicId, systemId)
         self.document.doctype.notations._seq.append(node)
         if self._filter and self._filter.acceptNode(node) == FILTER_ACCEPT:
             del self.document.doctype.notations._seq[-1]
 
-    def comment_handler(self, data):
+    def comment_handler(self, data: str) -> None:
+        """处理注释事件并向当前节点追加注释节点。"""
         node = self.document.createComment(data)
         _append_child(self.curNode, node)
         if self._filter and self._filter.acceptNode(node) == FILTER_REJECT:
             self.curNode.removeChild(node)
 
-    def start_cdata_section_handler(self):
+    def start_cdata_section_handler(self) -> None:
+        """标记进入 CDATA 段，准备接收 CDATA 字符数据。"""
         self._cdata = True
         self._cdata_continue = False
 
-    def end_cdata_section_handler(self):
+    def end_cdata_section_handler(self) -> None:
+        """标记退出 CDATA 段。"""
         self._cdata = False
         self._cdata_continue = False
 
-    def external_entity_ref_handler(self, context, base, systemId, publicId):
+    def external_entity_ref_handler(self, context: typing.Any, base: typing.Any,
+                                    systemId: str, publicId: typing.Any) -> int:
+        """忽略外部实体引用并返回成功状态。"""
         return 1
 
-    def first_element_handler(self, name, attributes):
+    def first_element_handler(self, name: str,
+                              attributes: typing.Any) -> None:
+        """处理首个元素的开始事件并切换到常规开始处理器。"""
         if self._filter is None and not self._elem_info:
             self._finish_end_element = id
         self.getParser().StartElementHandler = self.start_element_handler
         self.start_element_handler(name, attributes)
 
-    def start_element_handler(self, name, attributes):
+    def start_element_handler(self, name: str,
+                              attributes: typing.Any) -> None:
+        """处理元素开始事件，创建元素节点并设置其属性。"""
         node = self.document.createElement(name)
         _append_child(self.curNode, node)
         self.curNode = node
@@ -387,7 +431,8 @@ class ExpatBuilder:
     # If this ever changes, Namespaces.end_element_handler() needs to
     # be changed to match.
     #
-    def end_element_handler(self, name):
+    def end_element_handler(self, name: str) -> None:
+        """处理元素结束事件，弹回父节点并完成该节点的收尾处理。"""
         curNode = self.curNode
         self.curNode = curNode.parentNode
         self._finish_end_element(curNode)
@@ -421,7 +466,8 @@ class ExpatBuilder:
         for child in L:
             node.removeChild(child)
 
-    def element_decl_handler(self, name, model):
+    def element_decl_handler(self, name: str, model: typing.Any) -> None:
+        """记录元素声明及其内容模型信息。"""
         info = self._elem_info.get(name)
         if info is None:
             self._elem_info[name] = ElementInfo(name, model)
@@ -429,7 +475,9 @@ class ExpatBuilder:
             assert info._model is None
             info._model = model
 
-    def attlist_decl_handler(self, elem, name, type, default, required):
+    def attlist_decl_handler(self, elem: str, name: str, type: str,
+                             default: typing.Any, required: bool) -> None:
+        """记录元素属性列表声明中的属性信息。"""
         info = self._elem_info.get(elem)
         if info is None:
             info = ElementInfo(elem)
@@ -437,7 +485,10 @@ class ExpatBuilder:
         info._attr_info.append(
             [None, name, None, None, default, 0, type, required])
 
-    def xml_decl_handler(self, version, encoding, standalone):
+    def xml_decl_handler(self, version: str,
+                         encoding: typing.Optional[str],
+                         standalone: typing.Any) -> None:
+        """处理 XML 声明事件，记录版本、编码与独立文档标志。"""
         self.document.version = version
         self.document.encoding = encoding
         # This is still a little ugly, thanks to the pyexpat API. ;-(
@@ -461,7 +512,8 @@ class FilterVisibilityController(object):
     def __init__(self, filter):
         self.filter = filter
 
-    def startContainer(self, node):
+    def startContainer(self, node: typing.Any) -> int:
+        """按 whatToShow 掩码判断是否继续处理容器节点，返回过滤动作。"""
         mask = self._nodetype_mask[node.nodeType]
         if self.filter.whatToShow & mask:
             val = self.filter.startContainer(node)
@@ -474,7 +526,8 @@ class FilterVisibilityController(object):
         else:
             return FILTER_ACCEPT
 
-    def acceptNode(self, node):
+    def acceptNode(self, node: typing.Any) -> int:
+        """按 whatToShow 掩码判断是否接受节点，返回过滤动作。"""
         mask = self._nodetype_mask[node.nodeType]
         if self.filter.whatToShow & mask:
             val = self.filter.acceptNode(node)
@@ -511,6 +564,7 @@ class FilterVisibilityController(object):
 
 
 class FilterCrutch(object):
+    """过滤器临时接管解析器回调的基类。"""
     __slots__ = '_builder', '_level', '_old_start', '_old_end'
 
     def __init__(self, builder):
@@ -523,6 +577,7 @@ class FilterCrutch(object):
         parser.EndElementHandler = self.end_element_handler
 
 class Rejecter(FilterCrutch):
+    """过滤器拒绝节点时用于跳过整个子树及其事件的辅助类。"""
     __slots__ = ()
 
     def __init__(self, builder):
@@ -537,10 +592,12 @@ class Rejecter(FilterCrutch):
                      ):
             setattr(parser, name, None)
 
-    def start_element_handler(self, *args):
+    def start_element_handler(self, *args: typing.Any) -> None:
+        """跳过被拒绝子树的嵌套开始事件，记录嵌套层级。"""
         self._level = self._level + 1
 
-    def end_element_handler(self, *args):
+    def end_element_handler(self, *args: typing.Any) -> None:
+        """退出被拒绝的子树时恢复原有解析器处理器。"""
         if self._level == 0:
             # restore the old handlers
             parser = self._builder._parser
@@ -551,15 +608,18 @@ class Rejecter(FilterCrutch):
             self._level = self._level - 1
 
 class Skipper(FilterCrutch):
+    """过滤器跳过节点时用于提升其子节点并忽略该节点的辅助类。"""
     __slots__ = ()
 
-    def start_element_handler(self, *args):
+    def start_element_handler(self, *args: typing.Any) -> None:
+        """转发开始事件并记录被跳过子树中新增的元素层级。"""
         node = self._builder.curNode
         self._old_start(*args)
         if self._builder.curNode is not node:
             self._level = self._level + 1
 
-    def end_element_handler(self, *args):
+    def end_element_handler(self, *args: typing.Any) -> None:
+        """退出被跳过的子树时恢复原有解析器处理器。"""
         if self._level == 0:
             # We're popping back out of the node we're skipping, so we
             # shouldn't need to do anything but reset the handlers.
@@ -608,16 +668,17 @@ class FragmentBuilder(ExpatBuilder):
             self.context = context
         ExpatBuilder.__init__(self, options)
 
-    def reset(self):
+    def reset(self) -> None:
+        """重置构建器状态并清除片段结果。"""
         ExpatBuilder.reset(self)
         self.fragment = None
 
-    def parseFile(self, file):
+    def parseFile(self, file: typing.Any) -> typing.Any:
         """Parse a document fragment from a file object, returning the
         fragment node."""
         return self.parseString(file.read())
 
-    def parseString(self, string):
+    def parseString(self, string: typing.Any) -> typing.Any:
         """Parse a document fragment from a string, returning the
         fragment node."""
         self._source = string
@@ -684,7 +745,9 @@ class FragmentBuilder(ExpatBuilder):
     def _getNSattrs(self):
         return ""
 
-    def external_entity_ref_handler(self, context, base, systemId, publicId):
+    def external_entity_ref_handler(self, context: typing.Any, base: typing.Any,
+                                    systemId: str, publicId: typing.Any) -> int:
+        """处理内部实体引用，将片段源解析到文档片段节点中。"""
         if systemId == _FRAGMENT_BUILDER_INTERNAL_SYSTEM_ID:
             # this entref is the one that we made to put the subtree
             # in; all of our given input is parsed in here.
@@ -715,24 +778,26 @@ class Namespaces:
         # constructed from this and added to the element's attrs.
         self._ns_ordered_prefixes = []
 
-    def createParser(self):
+    def createParser(self) -> typing.Any:
         """Create a new namespace-handling parser."""
         parser = expat.ParserCreate(namespace_separator=" ")
         parser.set_namespace_prefixes(True)
         return parser
 
-    def install(self, parser):
+    def install(self, parser: typing.Any) -> None:
         """Insert the namespace-handlers onto the parser."""
         ExpatBuilder.install(self, parser)
         if self._options.namespace_declarations:
             parser.StartNamespaceDeclHandler = (
                 self.start_namespace_decl_handler)
 
-    def start_namespace_decl_handler(self, prefix, uri):
+    def start_namespace_decl_handler(self, prefix: str, uri: str) -> None:
         """Push this namespace declaration on our storage."""
         self._ns_ordered_prefixes.append((prefix, uri))
 
-    def start_element_handler(self, name, attributes):
+    def start_element_handler(self, name: str,
+                              attributes: typing.Any) -> None:
+        """处理带命名空间的元素开始事件并创建对应元素及属性节点。"""
         if ' ' in name:
             uri, localname, prefix, qname = _parse_ns_name(self, name)
         else:
@@ -785,7 +850,8 @@ class Namespaces:
         # used.  If changing one, be sure to check the other to see if
         # it needs to be changed as well.
         #
-        def end_element_handler(self, name):
+        def end_element_handler(self, name: str) -> None:
+            """校验命名空间匹配后弹回父节点并完成节点收尾处理。"""
             curNode = self.curNode
             if ' ' in name:
                 uri, localname, prefix, qname = _parse_ns_name(self, name)
@@ -805,7 +871,8 @@ class Namespaces:
 class ExpatBuilderNS(Namespaces, ExpatBuilder):
     """Document builder that supports namespaces."""
 
-    def reset(self):
+    def reset(self) -> None:
+        """重置构建器并初始化命名空间声明存储。"""
         ExpatBuilder.reset(self)
         self._initNamespaces()
 
@@ -813,7 +880,8 @@ class ExpatBuilderNS(Namespaces, ExpatBuilder):
 class FragmentBuilderNS(Namespaces, FragmentBuilder):
     """Fragment builder that supports namespaces."""
 
-    def reset(self):
+    def reset(self) -> None:
+        """重置片段构建器并初始化命名空间声明存储。"""
         FragmentBuilder.reset(self)
         self._initNamespaces()
 
@@ -856,28 +924,34 @@ class InternalSubsetExtractor(ExpatBuilder):
 
     subset = None
 
-    def getSubset(self):
+    def getSubset(self) -> typing.Optional[str]:
         """Return the internal subset as a string."""
         return self.subset
 
-    def parseFile(self, file):
+    def parseFile(self, file: typing.Any) -> None:
+        """从文件对象提取内部子集，解析提前结束时静默返回。"""
         try:
             ExpatBuilder.parseFile(self, file)
         except ParseEscape:
             pass
 
-    def parseString(self, string):
+    def parseString(self, string: typing.Any) -> None:
+        """从字符串提取内部子集，解析提前结束时静默返回。"""
         try:
             ExpatBuilder.parseString(self, string)
         except ParseEscape:
             pass
 
-    def install(self, parser):
+    def install(self, parser: typing.Any) -> None:
+        """在解析器上仅安装提取内部子集所需的回调。"""
         parser.StartDoctypeDeclHandler = self.start_doctype_decl_handler
         parser.StartElementHandler = self.start_element_handler
 
-    def start_doctype_decl_handler(self, name, publicId, systemId,
-                                   has_internal_subset):
+    def start_doctype_decl_handler(self, name: str,
+                                   publicId: typing.Optional[str],
+                                   systemId: typing.Optional[str],
+                                   has_internal_subset: bool) -> None:
+        """启动内部子集收集；没有内部子集时提前结束解析。"""
         if has_internal_subset:
             parser = self.getParser()
             self.subset = []
@@ -886,16 +960,18 @@ class InternalSubsetExtractor(ExpatBuilder):
         else:
             raise ParseEscape()
 
-    def end_doctype_decl_handler(self):
+    def end_doctype_decl_handler(self) -> None:
+        """汇总内部子集文本并提前结束解析。"""
         s = ''.join(self.subset).replace('\r\n', '\n').replace('\r', '\n')
         self.subset = s
         raise ParseEscape()
 
-    def start_element_handler(self, name, attrs):
+    def start_element_handler(self, name: str, attrs: typing.Any) -> None:
+        """遇到根元素即提前结束内部子集提取。"""
         raise ParseEscape()
 
 
-def parse(file, namespaces=True):
+def parse(file: typing.Any, namespaces: bool = True) -> typing.Any:
     """Parse a document, returning the resulting Document node.
 
     'file' may be either a file name or an open file object.
@@ -913,7 +989,7 @@ def parse(file, namespaces=True):
     return result
 
 
-def parseString(string, namespaces=True):
+def parseString(string: str, namespaces: bool = True) -> typing.Any:
     """Parse a document from a string, returning the resulting
     Document node.
     """
@@ -924,7 +1000,8 @@ def parseString(string, namespaces=True):
     return builder.parseString(string)
 
 
-def parseFragment(file, context, namespaces=True):
+def parseFragment(file: typing.Any, context: typing.Any,
+                  namespaces: bool = True) -> typing.Any:
     """Parse a fragment of a document, given the context from which it
     was originally extracted.  context should be the parent of the
     node(s) which are in the fragment.
@@ -944,7 +1021,8 @@ def parseFragment(file, context, namespaces=True):
     return result
 
 
-def parseFragmentString(string, context, namespaces=True):
+def parseFragmentString(string: str, context: typing.Any,
+                        namespaces: bool = True) -> typing.Any:
     """Parse a fragment of a document from a string, given the context
     from which it was originally extracted.  context should be the
     parent of the node(s) which are in the fragment.
@@ -956,7 +1034,7 @@ def parseFragmentString(string, context, namespaces=True):
     return builder.parseString(string)
 
 
-def makeBuilder(options):
+def makeBuilder(options: typing.Any) -> typing.Any:
     """Create a builder based on an Options object."""
     if options.namespaces:
         return ExpatBuilderNS(options)

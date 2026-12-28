@@ -101,6 +101,17 @@ import weakref
 from . import ElementPath
 
 
+class _LazyTyping:
+    """按需加载 typing 模块的代理，避免导入本模块时立即加载 typing。"""
+    def __getattr__(self, name: str) -> object:
+        """首次访问属性时导入 typing 并转交属性读取。"""
+        import typing as _t
+        return getattr(_t, name)
+
+
+typing = _LazyTyping()
+
+
 # The white space characters of the XML specification (see XML 1.0, 2.3).
 _XML_WHITESPACE = " \t\r\n"
 
@@ -118,7 +129,7 @@ class ParseError(SyntaxError):
 # --------------------------------------------------------------------
 
 
-def iselement(element):
+def iselement(element: typing.Any) -> bool:
     """Return True if *element* appears to be an Element."""
     return hasattr(element, 'tag')
 
@@ -175,7 +186,8 @@ class Element:
     def __repr__(self):
         return "<%s %r at 0x%x>" % (self.__class__.__name__, self.tag, id(self))
 
-    def makeelement(self, tag, attrib):
+    def makeelement(self, tag: typing.Any,
+                    attrib: typing.Dict[str, typing.Any]) -> "Element":
         """Create a new element with the same type.
 
         *tag* is a string containing the element name.
@@ -223,7 +235,7 @@ class Element:
     def __delitem__(self, index):
         del self._children[index]
 
-    def append(self, subelement):
+    def append(self, subelement: "Element") -> None:
         """Add *subelement* to the end of this element.
 
         The new element will appear in document order after the last existing
@@ -234,7 +246,7 @@ class Element:
         self._assert_is_element(subelement)
         self._children.append(subelement)
 
-    def extend(self, elements):
+    def extend(self, elements: typing.Iterable["Element"]) -> None:
         """Append subelements from a sequence.
 
         *elements* is a sequence with zero or more elements.
@@ -244,7 +256,7 @@ class Element:
             self._assert_is_element(element)
             self._children.append(element)
 
-    def insert(self, index, subelement):
+    def insert(self, index: int, subelement: "Element") -> None:
         """Insert *subelement* at position *index*."""
         self._assert_is_element(subelement)
         self._children.insert(index, subelement)
@@ -255,7 +267,7 @@ class Element:
         if not isinstance(e, _Element_Py):
             raise TypeError('expected an Element, not %s' % type(e).__name__)
 
-    def remove(self, subelement):
+    def remove(self, subelement: "Element") -> None:
         """Remove matching subelement.
 
         Unlike the find methods, this method compares elements based on
@@ -277,7 +289,9 @@ class Element:
             # to align the error message with the C implementation
             raise ValueError(f"{subelement!r} not in {self!r}") from None
 
-    def find(self, path, namespaces=None):
+    def find(self, path: str,
+             namespaces: typing.Optional[typing.Mapping[str, str]] = None
+             ) -> typing.Optional["Element"]:
         """Find first matching element by tag name or path.
 
         *path* is a string having either an element tag or an XPath,
@@ -289,7 +303,9 @@ class Element:
         """
         return ElementPath.find(self, path, namespaces)
 
-    def findtext(self, path, default=None, namespaces=None):
+    def findtext(self, path: str, default: typing.Optional[str] = None,
+                 namespaces: typing.Optional[typing.Mapping[str, str]] = None
+                 ) -> typing.Optional[str]:
         """Find text for first matching element by tag name or path.
 
         *path* is a string having either an element tag or an XPath,
@@ -304,7 +320,9 @@ class Element:
         """
         return ElementPath.findtext(self, path, default, namespaces)
 
-    def findall(self, path, namespaces=None):
+    def findall(self, path: str,
+                namespaces: typing.Optional[typing.Mapping[str, str]] = None
+                ) -> typing.List["Element"]:
         """Find all matching subelements by tag name or path.
 
         *path* is a string having either an element tag or an XPath,
@@ -316,7 +334,9 @@ class Element:
         """
         return ElementPath.findall(self, path, namespaces)
 
-    def iterfind(self, path, namespaces=None):
+    def iterfind(self, path: str,
+                 namespaces: typing.Optional[typing.Mapping[str, str]] = None
+                 ) -> typing.Iterator["Element"]:
         """Find all matching subelements by tag name or path.
 
         *path* is a string having either an element tag or an XPath,
@@ -328,7 +348,7 @@ class Element:
         """
         return ElementPath.iterfind(self, path, namespaces)
 
-    def clear(self):
+    def clear(self) -> None:
         """Reset element.
 
         This function removes all subelements, clears all attributes, and sets
@@ -339,7 +359,8 @@ class Element:
         self._children = []
         self.text = self.tail = None
 
-    def get(self, key, default=None):
+    def get(self, key: str, default: typing.Optional[str] = None
+            ) -> typing.Optional[str]:
         """Get element attribute.
 
         Equivalent to attrib.get, but some implementations may handle this a
@@ -352,7 +373,7 @@ class Element:
         """
         return self.attrib.get(key, default)
 
-    def set(self, key, value):
+    def set(self, key: str, value: str) -> None:
         """Set element attribute.
 
         Equivalent to attrib[key] = value, but some implementations may handle
@@ -362,7 +383,7 @@ class Element:
         """
         self.attrib[key] = value
 
-    def keys(self):
+    def keys(self) -> typing.KeysView[str]:
         """Get attribute names.
 
         Equivalent to attrib.keys()
@@ -370,7 +391,7 @@ class Element:
         """
         return self.attrib.keys()
 
-    def items(self):
+    def items(self) -> typing.ItemsView[str, str]:
         """Get element attributes as (name, value) pairs.
 
         Equivalent to attrib.items().
@@ -378,7 +399,7 @@ class Element:
         """
         return self.attrib.items()
 
-    def iter(self, tag=None):
+    def iter(self, tag: typing.Optional[str] = None) -> typing.Iterator["Element"]:
         """Create tree iterator.
 
         The iterator loops over the element and all subelements in document
@@ -405,7 +426,7 @@ class Element:
             for i in range(len(children) - 1, -1, -1):
                 stack.append(children[i])
 
-    def itertext(self):
+    def itertext(self) -> typing.Iterator[str]:
         """Create text iterator.
 
         The iterator loops over the element and all subelements in document
@@ -434,7 +455,9 @@ class Element:
                 stack.append(('text', e.text))
 
 
-def SubElement(parent, tag, /, attrib={}, **extra):
+def SubElement(parent: "Element", tag: typing.Any, /,
+               attrib: typing.Dict[str, typing.Any] = {},
+               **extra: typing.Any) -> "Element":
     """Subelement factory which creates an element instance, and appends it
     to an existing parent.
 
@@ -452,7 +475,7 @@ def SubElement(parent, tag, /, attrib={}, **extra):
     return element
 
 
-def Comment(text=None):
+def Comment(text: typing.Optional[str] = None) -> "Element":
     """Comment element factory.
 
     This function creates a special element which the standard serializer
@@ -466,7 +489,8 @@ def Comment(text=None):
     return element
 
 
-def ProcessingInstruction(target, text=None):
+def ProcessingInstruction(target: str,
+                          text: typing.Optional[str] = None) -> "Element":
     """Processing Instruction element factory.
 
     This function creates a special element which the standard serializer
@@ -552,7 +576,7 @@ class ElementTree:
         if file:
             self.parse(file)
 
-    def getroot(self):
+    def getroot(self) -> typing.Optional["Element"]:
         """Return root element of this tree."""
         return self._root
 
@@ -568,7 +592,8 @@ class ElementTree:
                             % type(element).__name__)
         self._root = element
 
-    def parse(self, source, parser=None):
+    def parse(self, source: typing.Any,
+              parser: typing.Any = None) -> "Element":
         """Load external XML document into element tree.
 
         *source* is a file name or file object, *parser* is an optional
@@ -602,7 +627,7 @@ class ElementTree:
             if close_source:
                 source.close()
 
-    def iter(self, tag=None):
+    def iter(self, tag: typing.Optional[str] = None) -> typing.Iterator["Element"]:
         """Create and return tree iterator for the root element.
 
         The iterator loops over all elements in this tree, in document
@@ -615,7 +640,9 @@ class ElementTree:
         # assert self._root is not None
         return self._root.iter(tag)
 
-    def find(self, path, namespaces=None):
+    def find(self, path: str,
+             namespaces: typing.Optional[typing.Mapping[str, str]] = None
+             ) -> typing.Optional["Element"]:
         """Find first matching element by tag name or path.
 
         Same as getroot().find(path), which is Element.find()
@@ -638,7 +665,9 @@ class ElementTree:
                 )
         return self._root.find(path, namespaces)
 
-    def findtext(self, path, default=None, namespaces=None):
+    def findtext(self, path: str, default: typing.Optional[str] = None,
+                 namespaces: typing.Optional[typing.Mapping[str, str]] = None
+                 ) -> typing.Optional[str]:
         """Find first matching element by tag name or path.
 
         Same as getroot().findtext(path),  which is Element.findtext()
@@ -661,7 +690,9 @@ class ElementTree:
                 )
         return self._root.findtext(path, default, namespaces)
 
-    def findall(self, path, namespaces=None):
+    def findall(self, path: str,
+                namespaces: typing.Optional[typing.Mapping[str, str]] = None
+                ) -> typing.List["Element"]:
         """Find all matching subelements by tag name or path.
 
         Same as getroot().findall(path), which is Element.findall().
@@ -684,7 +715,9 @@ class ElementTree:
                 )
         return self._root.findall(path, namespaces)
 
-    def iterfind(self, path, namespaces=None):
+    def iterfind(self, path: str,
+                 namespaces: typing.Optional[typing.Mapping[str, str]] = None
+                 ) -> typing.Iterator["Element"]:
         """Find all matching subelements by tag name or path.
 
         Same as getroot().iterfind(path), which is element.iterfind()
@@ -706,12 +739,12 @@ class ElementTree:
                 )
         return self._root.iterfind(path, namespaces)
 
-    def write(self, file_or_filename,
-              encoding=None,
-              xml_declaration=None,
-              default_namespace=None,
-              method=None, *,
-              short_empty_elements=True):
+    def write(self, file_or_filename: typing.Any,
+              encoding: typing.Optional[str] = None,
+              xml_declaration: typing.Optional[bool] = None,
+              default_namespace: typing.Optional[str] = None,
+              method: typing.Optional[str] = None, *,
+              short_empty_elements: bool = True) -> None:
         """Write element tree to a file as XML.
 
         Arguments:
@@ -764,7 +797,8 @@ class ElementTree:
                 serialize(write, self._root, qnames, namespaces,
                           short_empty_elements=short_empty_elements)
 
-    def write_c14n(self, file):
+    def write_c14n(self, file: typing.Any) -> typing.Any:
+        """以 C14N 规范化方式将元素树写出到目标文件（兼容 lxml.etree）。"""
         # lxml.etree compatibility.  use output method instead
         return self.write(file, method="c14n")
 
@@ -1023,7 +1057,7 @@ _serialize = {
 }
 
 
-def register_namespace(prefix, uri):
+def register_namespace(prefix: str, uri: str) -> None:
     """Register a namespace prefix.
 
     The registry is global, and any existing mapping for either the
@@ -1121,9 +1155,11 @@ def _escape_attrib_html(text):
 
 # --------------------------------------------------------------------
 
-def tostring(element, encoding=None, method=None, *,
-             xml_declaration=None, default_namespace=None,
-             short_empty_elements=True):
+def tostring(element: "Element", encoding: typing.Optional[str] = None,
+             method: typing.Optional[str] = None, *,
+             xml_declaration: typing.Optional[bool] = None,
+             default_namespace: typing.Optional[str] = None,
+             short_empty_elements: bool = True) -> typing.Union[str, bytes]:
     """Generate string representation of XML element.
 
     All subelements are included.  If encoding is "unicode", a string
@@ -1162,9 +1198,12 @@ class _ListDataStream(io.BufferedIOBase):
     def tell(self):
         return len(self.lst)
 
-def tostringlist(element, encoding=None, method=None, *,
-                 xml_declaration=None, default_namespace=None,
-                 short_empty_elements=True):
+def tostringlist(element: "Element", encoding: typing.Optional[str] = None,
+                 method: typing.Optional[str] = None, *,
+                 xml_declaration: typing.Optional[bool] = None,
+                 default_namespace: typing.Optional[str] = None,
+                 short_empty_elements: bool = True) -> typing.List[bytes]:
+    """生成元素序列化结果的字节片段列表。"""
     lst = []
     stream = _ListDataStream(lst)
     ElementTree(element).write(stream, encoding,
@@ -1175,7 +1214,7 @@ def tostringlist(element, encoding=None, method=None, *,
     return lst
 
 
-def dump(elem):
+def dump(elem: typing.Any) -> None:
     """Write element tree or element structure to sys.stdout.
 
     This function should be used for debugging only.
@@ -1194,7 +1233,7 @@ def dump(elem):
         sys.stdout.write("\n")
 
 
-def indent(tree, space="  ", level=0):
+def indent(tree: typing.Any, space: str = "  ", level: int = 0) -> None:
     """Indent an XML document by inserting newlines and indentation space
     after elements.
 
@@ -1248,7 +1287,7 @@ def indent(tree, space="  ", level=0):
 # parsing
 
 
-def parse(source, parser=None):
+def parse(source: typing.Any, parser: typing.Any = None) -> "ElementTree":
     """Parse XML document into element tree.
 
     *source* is a filename or file object containing XML data,
@@ -1262,7 +1301,9 @@ def parse(source, parser=None):
     return tree
 
 
-def iterparse(source, events=None, parser=None):
+def iterparse(source: typing.Any,
+              events: typing.Optional[typing.Iterable[str]] = None,
+              parser: typing.Any = None) -> typing.Any:
     """Incrementally parse XML document into ElementTree.
 
     This class also reports what's going on to the user based on the
@@ -1288,7 +1329,8 @@ def iterparse(source, events=None, parser=None):
     else:
         close_source = False
 
-    def iterator(source):
+    def iterator(source: typing.Any) -> typing.Iterator[typing.Any]:
+        """逐块读取源并产生解析事件，结束时设置根元素。"""
         try:
             while True:
                 yield from pullparser.read_events()
@@ -1308,10 +1350,12 @@ def iterparse(source, events=None, parser=None):
 
     gen = iterator(source)
     class IterParseIterator(collections.abc.Iterator):
+        """iterparse 返回的事件迭代器，附带文档根元素属性。"""
         def __next__(self):
             return next(gen)
 
-        def close(self):
+        def close(self) -> None:
+            """关闭事件迭代器并释放底层文件资源。"""
             nonlocal close_source
             if close_source:
                 source.close()
@@ -1332,6 +1376,7 @@ def iterparse(source, events=None, parser=None):
 
 
 class XMLPullParser:
+    """增量拉取式 XML 解析器，按事件队列读取解析结果。"""
 
     def __init__(self, events=None, *, _parser=None):
         # The _parser argument is for internal use only and must not be relied
@@ -1345,7 +1390,7 @@ class XMLPullParser:
             events = ("end",)
         self._parser._setevents(self._events_queue, events)
 
-    def feed(self, data):
+    def feed(self, data: typing.Any) -> None:
         """Feed encoded data to parser."""
         if self._parser is None:
             raise ValueError("feed() called after end of stream")
@@ -1361,7 +1406,7 @@ class XMLPullParser:
         self._parser = None
         return root
 
-    def close(self):
+    def close(self) -> None:
         """Finish feeding data to parser.
 
         Unlike XMLParser, does not return the root element. Use
@@ -1369,7 +1414,7 @@ class XMLPullParser:
         """
         self._close_and_return_root()
 
-    def read_events(self):
+    def read_events(self) -> typing.Iterator[typing.Any]:
         """Return an iterator over currently available (event, elem) pairs.
 
         Events are consumed from the internal event queue as they are
@@ -1383,13 +1428,14 @@ class XMLPullParser:
             else:
                 yield event
 
-    def flush(self):
+    def flush(self) -> None:
+        """刷新解析器缓冲，处理已输入但尚未解析的数据。"""
         if self._parser is None:
             raise ValueError("flush() called after end of stream")
         self._parser.flush()
 
 
-def XML(text, parser=None):
+def XML(text: typing.Any, parser: typing.Any = None) -> "Element":
     """Parse XML document from string constant.
 
     This function can be used to embed "XML Literals" in Python code.
@@ -1406,7 +1452,8 @@ def XML(text, parser=None):
     return parser.close()
 
 
-def XMLID(text, parser=None):
+def XMLID(text: typing.Any, parser: typing.Any = None
+          ) -> typing.Tuple["Element", typing.Dict[str, "Element"]]:
     """Parse XML document from string constant for its IDs.
 
     *text* is a string containing XML data, *parser* is an
@@ -1430,7 +1477,8 @@ def XMLID(text, parser=None):
 # Parse XML document from string constant.  Alias for XML().
 fromstring = XML
 
-def fromstringlist(sequence, parser=None):
+def fromstringlist(sequence: typing.Iterable[typing.Any],
+                   parser: typing.Any = None) -> "Element":
     """Parse XML document from sequence of string fragments.
 
     *sequence* is a list of other sequence, *parser* is an optional parser
@@ -1488,7 +1536,7 @@ class TreeBuilder:
             element_factory = Element
         self._factory = element_factory
 
-    def close(self):
+    def close(self) -> "Element":
         """Flush builder buffers and return toplevel document Element."""
         assert len(self._elem) == 0, "missing end tags"
         assert self._root is not None, "missing toplevel element"
@@ -1506,11 +1554,11 @@ class TreeBuilder:
                     self._last.text = text
             self._data = []
 
-    def data(self, data):
+    def data(self, data: str) -> None:
         """Add text to current element."""
         self._data.append(data)
 
-    def start(self, tag, attrs):
+    def start(self, tag: str, attrs: typing.Dict[str, str]) -> "Element":
         """Open new element and return it.
 
         *tag* is the element name, *attrs* is a dict containing element
@@ -1527,7 +1575,7 @@ class TreeBuilder:
         self._tail = 0
         return elem
 
-    def end(self, tag):
+    def end(self, tag: str) -> "Element":
         """Close and return current Element.
 
         *tag* is the element name.
@@ -1541,7 +1589,7 @@ class TreeBuilder:
         self._tail = 1
         return self._last
 
-    def comment(self, text):
+    def comment(self, text: str) -> "Element":
         """Create a comment using the comment_factory.
 
         *text* is the text of the comment.
@@ -1549,7 +1597,7 @@ class TreeBuilder:
         return self._handle_single(
             self._comment_factory, self.insert_comments, text)
 
-    def pi(self, target, text=None):
+    def pi(self, target: str, text: typing.Optional[str] = None) -> "Element":
         """Create a processing instruction using the pi_factory.
 
         *target* is the target name of the processing instruction.
@@ -1756,14 +1804,14 @@ class XMLParser:
                 "Define doctype() method on the TreeBuilder target.",
                 RuntimeWarning)
 
-    def feed(self, data):
+    def feed(self, data: typing.Any) -> None:
         """Feed encoded data to parser."""
         try:
             self.parser.Parse(data, False)
         except self._error as v:
             self._raiseerror(v)
 
-    def close(self):
+    def close(self) -> typing.Any:
         """Finish feeding data to parser and return element structure."""
         try:
             self.parser.Parse(b"", True) # end of data
@@ -1780,7 +1828,8 @@ class XMLParser:
             del self.parser, self._parser
             del self.target, self._target
 
-    def flush(self):
+    def flush(self) -> None:
+        """刷新解析器缓冲，处理已输入但尚未解析的数据。"""
         was_enabled = self.parser.GetReparseDeferralEnabled()
         try:
             self.parser.SetReparseDeferralEnabled(False)
@@ -1793,7 +1842,9 @@ class XMLParser:
 # --------------------------------------------------------------------
 # C14N 2.0
 
-def canonicalize(xml_data=None, *, out=None, from_file=None, **options):
+def canonicalize(xml_data: typing.Optional[str] = None, *,
+                 out: typing.Any = None, from_file: typing.Any = None,
+                 **options: typing.Any) -> typing.Optional[str]:
     """Convert XML to its C14N 2.0 serialised form.
 
     If *out* is provided, it must be a file or file-like object that
@@ -1938,7 +1989,8 @@ class C14NWriterTarget:
 
         raise ValueError(f'Namespace "{uri}" is not declared in scope')
 
-    def data(self, data):
+    def data(self, data: str) -> None:
+        """记录字符数据，供后续刷新时输出。"""
         if not self._ignored_depth:
             self._data.append(data)
 
@@ -1956,7 +2008,8 @@ class C14NWriterTarget:
         if data and self._root_seen:
             self._write(_escape_cdata_c14n(data))
 
-    def start_ns(self, prefix, uri):
+    def start_ns(self, prefix: str, uri: str) -> None:
+        """处理命名空间声明事件，记录到当前命名空间栈。"""
         if self._ignored_depth:
             return
         # we may have to resolve qnames in text content
@@ -1964,7 +2017,8 @@ class C14NWriterTarget:
             self._flush()
         self._ns_stack[-1].append((uri, prefix))
 
-    def start(self, tag, attrs):
+    def start(self, tag: str, attrs: typing.Dict[str, str]) -> None:
+        """处理元素开始事件并输出对应的规范化起始标签。"""
         if self._exclude_tags is not None and (
                 self._ignored_depth or tag in self._exclude_tags):
             self._ignored_depth += 1
@@ -2050,7 +2104,8 @@ class C14NWriterTarget:
         self._root_seen = True
         self._ns_stack.append([])
 
-    def end(self, tag):
+    def end(self, tag: str) -> None:
+        """处理元素结束事件并输出对应的规范化结束标签。"""
         if self._ignored_depth:
             self._ignored_depth -= 1
             return
@@ -2062,7 +2117,8 @@ class C14NWriterTarget:
         self._declared_ns_stack.pop()
         self._ns_stack.pop()
 
-    def comment(self, text):
+    def comment(self, text: str) -> None:
+        """处理注释事件，在启用注释时输出规范化注释。"""
         if not self._with_comments:
             return
         if self._ignored_depth:
@@ -2075,7 +2131,8 @@ class C14NWriterTarget:
         if not self._root_seen:
             self._write('\n')
 
-    def pi(self, target, data):
+    def pi(self, target: str, data: str) -> None:
+        """处理处理指令事件并输出规范化处理指令。"""
         if self._ignored_depth:
             return
         if self._root_done:
