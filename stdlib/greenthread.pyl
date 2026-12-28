@@ -3,6 +3,15 @@ import fiber
 import contextvars
 import time
 
+class _LazyTyping:
+    """按需加载 typing 模块的代理，避免导入本模块时立即加载 typing。"""
+    def __getattr__(self, name: str) -> object:
+        """首次访问属性时导入 typing 并转交属性读取。"""
+        import typing as _t
+        return getattr(_t, name)
+
+typing = _LazyTyping()
+
 _RUNNING = False
 # 线程注册表：只登记尚未完成的线程，完成后即摘除——GreenThread 及其 Fiber（含原生栈）的生命期
 # 交还给调用方，不再被模块级表永久钉住。
@@ -26,6 +35,7 @@ _LIMITS = {
 
 
 class CapacityError(RuntimeError):
+    """调度器或线程组达到容量上限时抛出的异常。"""
     pass
 
 
@@ -48,12 +58,14 @@ def _report_future_cb_error(e):
         pass
 
 
-def register_future_source(key, drain, waiting=None):
+def register_future_source(key: typing.Any, drain: typing.Callable[[], typing.Any],
+                           waiting: typing.Optional[typing.Callable[[], bool]] = None) -> None:
     """注册异步完成源（供 asyncio 桥接在事件循环 drain/空转判定时调用）。"""
     _FUTURE_SOURCES[key] = (drain, waiting)
 
 
-def unregister_future_source(key):
+def unregister_future_source(key: typing.Any) -> None:
+    """注销由 key 标识的异步完成源。"""
     _FUTURE_SOURCES.pop(key, None)
 
 
@@ -103,10 +115,12 @@ class Future:
             self._wq = fiber._wq_new()
         return self._wq
 
-    def done(self):
+    def done(self) -> bool:
+        """返回 Future 是否已完成（成功、失败或取消）。"""
         return self._done
 
-    def cancelled(self):
+    def cancelled(self) -> bool:
+        """返回 Future 是否已被取消。"""
         return self._cancelled
 
     def _wake_waiters(self):
@@ -126,7 +140,8 @@ class Future:
             except BaseException as e:
                 _report_future_cb_error(e)
 
-    def set_result(self, value):
+    def set_result(self, value: typing.Any) -> None:
+        """以 value 作为结果完成 Future，并唤醒等待者与回调。"""
         if self._done:
             raise RuntimeError('Future is already done')
         self._result = value
@@ -134,7 +149,8 @@ class Future:
         self._wake_waiters()
         self._dispatch_callbacks()
 
-    def set_exception(self, exc):
+    def set_exception(self, exc: BaseException) -> None:
+        """以异常 exc 作为失败原因完成 Future，并唤醒等待者与回调。"""
         if self._done:
             raise RuntimeError('Future is already done')
         self._exc = exc
@@ -142,7 +158,8 @@ class Future:
         self._wake_waiters()
         self._dispatch_callbacks()
 
-    def cancel(self):
+    def cancel(self) -> bool:
+        """取消尚未完成的 Future；成功取消返回 True，否则返回 False。"""
         if self._done:
             return False
         self._cancelled = True
@@ -152,7 +169,8 @@ class Future:
         self._dispatch_callbacks()
         return True
 
-    def add_done_callback(self, cb):
+    def add_done_callback(self, cb: typing.Callable[[typing.Any], typing.Any]) -> None:
+        """注册完成回调；若 Future 已完成则立即调用回调。"""
         if self._done:
             try:
                 cb(self)
@@ -161,7 +179,8 @@ class Future:
             return
         self._callbacks.append(cb)
 
-    def remove_done_callback(self, cb):
+    def remove_done_callback(self, cb: typing.Callable[[typing.Any], typing.Any]) -> bool:
+        """移除已注册的完成回调，成功移除返回 True，否则返回 False。"""
         try:
             self._callbacks.remove(cb)
             return True
@@ -174,7 +193,8 @@ class Future:
             raise RuntimeError('Future.wait() outside a GreenThread is not supported')
         return bool(fn(timeout))
 
-    def wait(self, timeout=None):
+    def wait(self, timeout: typing.Optional[float] = None) -> bool:
+        """等待 Future 完成，timeout 为 None 时无限等待；超时返回 False。"""
         if self._done:
             return True
         if timeout is not None and timeout < 0:
@@ -197,7 +217,8 @@ class Future:
                 return False
         return True
 
-    def result(self, timeout=None):
+    def result(self, timeout: typing.Optional[float] = None) -> typing.Any:
+        """等待并返回 Future 的结果；失败时抛出异常，超时抛出 TimeoutError。"""
         if timeout is not None and timeout < 0:
             raise ValueError('timeout must be >= 0')
         if not self._done:
@@ -207,7 +228,8 @@ class Future:
             raise self._exc
         return self._result
 
-    def exception(self, timeout=None):
+    def exception(self, timeout: typing.Optional[float] = None) -> typing.Optional[BaseException]:
+        """等待并返回 Future 的异常；未失败返回 None，超时抛出 TimeoutError。"""
         if timeout is not None and timeout < 0:
             raise ValueError('timeout must be >= 0')
         if not self._done:
@@ -258,7 +280,8 @@ class WaitSet:
         except BaseException:
             pass
 
-    def add(self, source, tag=None):
+    def add(self, source: typing.Any, tag: typing.Any = None) -> typing.Any:
+        """添加等待源与可选标签 tag，返回自身以便链式调用。"""
         fut = _as_wait_future(source)
         cb = self._on_done
         entry = [source, fut, tag, cb]
@@ -266,10 +289,12 @@ class WaitSet:
         fut.add_done_callback(cb)
         return self
 
-    def add_future(self, fut, tag=None):
+    def add_future(self, fut: Future, tag: typing.Any = None) -> typing.Any:
+        """添加 Future 等待源与可选标签 tag，返回自身。"""
         return self.add(fut, tag)
 
-    def discard(self, source):
+    def discard(self, source: typing.Any) -> int:
+        """移除指定等待源并返回实际移除的条目数。"""
         kept = []
         removed = 0
         for e in self._entries:
@@ -282,7 +307,8 @@ class WaitSet:
         self._entries = kept
         return removed
 
-    def clear(self):
+    def clear(self) -> None:
+        """移除全部等待源并注销其完成回调。"""
         for e in self._entries:
             if not e[1].done():
                 e[1].remove_done_callback(e[3])
@@ -295,7 +321,8 @@ class WaitSet:
                 out.append((e[2], e[1]))
         return out
 
-    def wait(self, timeout=None):
+    def wait(self, timeout: typing.Optional[float] = None) -> typing.List[typing.Tuple[typing.Any, Future]]:
+        """等待任一等待源完成，返回 [(tag, Future), ...]；超时返回空列表。"""
         if timeout is not None and timeout < 0:
             raise ValueError('timeout must be >= 0')
         done = self._collect()
@@ -321,14 +348,15 @@ class WaitSet:
                 except TimeoutError:
                     return self._collect()
 
-    def wait_one(self, timeout=None):
+    def wait_one(self, timeout: typing.Optional[float] = None) -> typing.Optional[typing.Tuple[typing.Any, Future]]:
+        """等待任一等待源完成并返回单个 (tag, Future)；超时返回 None。"""
         got = self.wait(timeout)
         if not got:
             return None
         return got[0]
 
 
-def wait_any_future(*futures, timeout=None):
+def wait_any_future(*futures: typing.Any, timeout: typing.Optional[float] = None) -> typing.Optional[Future]:
     """等待任一 Future 完成，返回已完成 Future；超时返回 None。"""
     if len(futures) == 1 and isinstance(futures[0], (list, tuple)):
         futures = tuple(futures[0])
@@ -346,7 +374,8 @@ def wait_any_future(*futures, timeout=None):
     return got[1]
 
 
-def configure(**kwargs):
+def configure(**kwargs: typing.Any) -> typing.Dict[str, typing.Any]:
+    """配置调度器随机种子、确定性、追踪与资源上限，返回更新后的上限字典。"""
     seed = kwargs.pop('seed', None)
     deterministic = kwargs.pop('deterministic', None)
     trace = kwargs.pop('trace', None)
@@ -368,18 +397,21 @@ def configure(**kwargs):
     return dict(_LIMITS)
 
 
-def set_aging(interval):
+def set_aging(interval: typing.Any) -> int:
+    """设置调度器防饥饿老化间隔（不小于 0），返回生效后的间隔。"""
     iv = max(0, int(interval))
     _AGING_INTERVAL[0] = iv
     fiber._sched_set_aging(iv)
     return iv
 
 
-def get_aging():
+def get_aging() -> int:
+    """返回当前调度器防饥饿老化间隔。"""
     return _AGING_INTERVAL[0]
 
 
-def limits():
+def limits() -> typing.Dict[str, typing.Any]:
+    """返回当前调度器资源上限的副本。"""
     return dict(_LIMITS)
 
 
@@ -394,6 +426,7 @@ def _thread_future_entry(thread, fut):
 
 
 class GreenThread:
+    """协作式绿色线程句柄：封装底层 Fiber、上下文与调度状态。"""
     def __init__(self, fn, *args, **kwargs):
         self._ft = fiber.Fiber(fn, *args)
         self._context = contextvars.copy_context()
@@ -410,20 +443,24 @@ class GreenThread:
         _BY_ID[self._id] = self
         _ALL[self._seq] = self
 
-    def set_priority(self, priority):
+    def set_priority(self, priority: typing.Any) -> typing.Any:
+        """设置线程调度优先级，返回自身以便链式调用。"""
         self._priority = int(priority)
         fiber._sched_set_priority(self._ft, self._priority)
         return self
 
-    def set_deadline(self, seconds):
+    def set_deadline(self, seconds: typing.Any) -> typing.Any:
+        """设置线程相对截止时间（秒），返回自身以便链式调用。"""
         fiber._sched_set_deadline(self._ft, float(seconds))
         return self
 
-    def set_budget(self, ticks):
+    def set_budget(self, ticks: typing.Any) -> typing.Any:
+        """设置线程时间片预算（tick 数），返回自身以便链式调用。"""
         fiber._sched_set_budget(self._ft, int(ticks))
         return self
 
-    def cancel(self, reason=None):
+    def cancel(self, reason: typing.Optional[str] = None) -> bool:
+        """取消该线程并记录可选原因 reason，返回 True。"""
         self._cancelled = True
         fiber._sched_cancel(self._ft, '' if reason is None else str(reason))
         return True
@@ -445,7 +482,8 @@ class GreenThread:
             self._finish(st, val, False)
         return self._done
 
-    def resume(self, value=None):
+    def resume(self, value: typing.Any = None) -> typing.Any:
+        """向已结束/挂起的线程恢复执行并传入 value，返回底层 resume 结果。"""
         if self._sync():
             raise RuntimeError('green thread already finished')
         r = self._ft.resume(value)
@@ -455,17 +493,20 @@ class GreenThread:
             raise val
         return r
 
-    def alive(self):
+    def alive(self) -> bool:
+        """返回线程是否仍在运行或尚未结束。"""
         if self._sync():
             return False
         return fiber.alive(self._ft)
 
     @property
-    def done(self):
+    def done(self) -> bool:
+        """返回线程是否已经完成。"""
         return self._sync()
 
     @property
-    def result(self):
+    def result(self) -> typing.Any:
+        """返回线程结果；未完成或失败时抛出异常。"""
         if not self._sync():
             raise RuntimeError('green thread not finished')
         if self._error is not None:
@@ -473,11 +514,12 @@ class GreenThread:
         return self._result
 
     @property
-    def error(self):
+    def error(self) -> typing.Optional[BaseException]:
+        """返回线程的异常（若有），否则返回 None。"""
         self._sync()
         return self._error
 
-    def future(self):
+    def future(self) -> Future:
         """返回在完成时解析的 Future（可用于 WaitSet/统一等待）。"""
         f = Future()
         if self._sync():
@@ -505,7 +547,8 @@ def _prune_done():
         t._sync()
 
 
-def spawn(fn, *args, **kwargs):
+def spawn(fn: typing.Callable[..., typing.Any], *args: typing.Any, **kwargs: typing.Any) -> GreenThread:
+    """创建并登记新的绿色线程，支持 priority 关键字参数。"""
     priority = int(kwargs.pop('priority', 0))
     if kwargs:
         raise TypeError('spawn() got unexpected keyword argument: ' + str(list(kwargs.keys())[0]))
@@ -527,18 +570,21 @@ def spawn(fn, *args, **kwargs):
     return t
 
 
-def yield_(value=None):
+def yield_(value: typing.Any = None) -> typing.Any:
+    """主动让出当前 Fiber 的执行权，并可传递 value。"""
     return fiber.yield_(value)
 
 
-def current():
+def current() -> typing.Optional[GreenThread]:
+    """返回当前正在运行的 GreenThread，非绿色线程环境返回 None。"""
     c = fiber.current()
     if c is None:
         return None
     return _BY_ID.get(id(c))
 
 
-def run():
+def run() -> None:
+    """运行调度器直到没有可运行线程，并重新抛出首个未受监督异常。"""
     global _RUNNING
     if _RUNNING:
         raise RuntimeError('greenthread scheduler already running')
@@ -554,13 +600,15 @@ def run():
         raise first_err
 
 
-def run_until_complete(fn, *args):
+def run_until_complete(fn: typing.Callable[..., typing.Any], *args: typing.Any) -> typing.Any:
+    """启动线程运行 fn(*args) 并驱动调度器直至其完成，返回线程结果。"""
     t = spawn(fn, *args)
     run()
     return t.result
 
 
-def join(t, timeout=None):
+def join(t: GreenThread, timeout: typing.Optional[float] = None) -> typing.Any:
+    """等待单个 GreenThread 完成，返回底层调度等待结果。"""
     return fiber._sched_wait(0, t._ft, 0.0 if timeout is None else float(timeout))
 
 
@@ -581,7 +629,8 @@ def _thread_of(ft, threads):
     return _BY_ID.get(id(ft))
 
 
-def wait_any(*threads, **kwargs):
+def wait_any(*threads: typing.Any, **kwargs: typing.Any) -> typing.Optional[GreenThread]:
+    """等待任一给定线程完成，返回该 GreenThread；超时返回 None。"""
     threads, timeout = _flatten_threads(threads, kwargs)
     if not threads:
         return None
@@ -590,19 +639,20 @@ def wait_any(*threads, **kwargs):
     return _thread_of(ft, threads)
 
 
-def wait_all(*threads, **kwargs):
+def wait_all(*threads: typing.Any, **kwargs: typing.Any) -> typing.Any:
+    """等待所有给定线程完成，返回底层调度等待结果。"""
     threads, timeout = _flatten_threads(threads, kwargs)
     if not threads:
         return []
     return fiber._sched_wait(2, [t._ft for t in threads], 0.0 if timeout is None else float(timeout))
 
 
-def wait_state(t):
+def wait_state(t: GreenThread) -> typing.Any:
     """当前等待节点协议可观测字段：(type, token, pending, completed, result_kind, a, b)。"""
     return fiber._sched_wait_info(t._ft)
 
 
-def select(threads, timeout=None):
+def select(threads: typing.Any, timeout: typing.Optional[float] = None) -> typing.List[GreenThread]:
     """最小 WaitSet.select：等待任一完成，返回当前已完成 GreenThread 列表；超时返回 []。"""
     if isinstance(threads, GreenThread):
         threads = [threads]
@@ -619,7 +669,7 @@ def select(threads, timeout=None):
     return out
 
 
-def sleep(seconds):
+def sleep(seconds: typing.Any) -> typing.Any:
     """协作式等待（原生 WaitState 定时唤醒，不阻塞 OS Thread / 无脚本轮询）。"""
     return fiber._sched_sleep(float(seconds))
 
@@ -635,19 +685,21 @@ class Timer:
         self._id = 0
         self._thread = None  # 兼容旧属性（已不使用）
 
-    def start(self):
+    def start(self) -> typing.Any:
+        """启动定时器（若尚未取消且未启动），返回自身。"""
         if not self._cancelled and self._id == 0:
             self._id = fiber._sched_timer_add(self.callback, self.delay, self.interval, self.args)
         return self
 
-    def cancel(self):
+    def cancel(self) -> None:
+        """取消定时器并注销已调度的定时任务。"""
         self._cancelled = True
         if self._id:
             fiber._sched_timer_cancel(self._id)
             self._id = 0
 
 
-def delay(seconds):
+def delay(seconds: typing.Any) -> Future:
     """返回在 delay 秒后完成的 Future（TimerService 驱动；可取消）。"""
     seconds = float(seconds)
     if seconds < 0:
@@ -677,22 +729,25 @@ def delay(seconds):
 sleep_future = delay
 
 
-def wait_fd(fd, mask=1, timeout=None):
+def wait_fd(fd: int, mask: int = 1, timeout: typing.Optional[float] = None) -> int:
     """Fiber 协作式等待 fd 就绪（mask: 1=可读 2=可写 3=任一）；返回就绪方向位（1/2），超时抛 TimeoutError。"""
     return fiber._io_wait(int(fd), int(mask), timeout)
 
 
-def wait_readable(fd, timeout=None):
+def wait_readable(fd: int, timeout: typing.Optional[float] = None) -> bool:
+    """等待文件描述符 fd 可读，返回 True；超时抛出 TimeoutError。"""
     wait_fd(fd, 1, timeout)
     return True
 
 
-def wait_writable(fd, timeout=None):
+def wait_writable(fd: int, timeout: typing.Optional[float] = None) -> bool:
+    """等待文件描述符 fd 可写，返回 True；超时抛出 TimeoutError。"""
     wait_fd(fd, 2, timeout)
     return True
 
 
-def wait_capacity():
+def wait_capacity() -> bool:
+    """等待直到线程容量允许新建线程（必要时主动让出），返回 True。"""
     while True:
         mf = _LIMITS['max_fibers']
         _prune_done()
@@ -701,12 +756,13 @@ def wait_capacity():
         yield_(None)
 
 
-def all():
+def all() -> typing.List[GreenThread]:
     """当前登记在册（尚未完成）的线程。"""
     return list(_ALL.values())
 
 
-def stats():
+def stats() -> typing.Dict[str, typing.Any]:
+    """返回调度器统计信息字典（含线程数、调度计数、定时器与死锁统计等）。"""
     st = fiber._sched_stats()
     mt = fiber._sched_metrics()
     return {
@@ -728,15 +784,18 @@ def stats():
     }
 
 
-def trace(limit=0):
+def trace(limit: int = 0) -> typing.Any:
+    """返回调度器追踪事件记录（limit 为最大条数，0 表示不限制）。"""
     return fiber._sched_trace(limit)
 
 
-def clear_trace():
+def clear_trace() -> None:
+    """清空调度器追踪事件记录。"""
     fiber._sched_trace_clear()
 
 
-def diagnose_deadlock():
+def diagnose_deadlock() -> typing.Dict[str, typing.Any]:
+    """返回调度器死锁诊断结果（计数、详情与等待图环路信息）。"""
     info = fiber._sched_deadlock_info()
     g = fiber._sched_wait_graph()
     return {
@@ -748,12 +807,14 @@ def diagnose_deadlock():
     }
 
 
-def wait_graph():
+def wait_graph() -> typing.Dict[str, typing.Any]:
+    """返回当前调度器等待图及检测到的环路信息。"""
     g = fiber._sched_wait_graph()
     return {'cycle': g[0], 'cycle_path': g[1], 'graph': g[2]}
 
 
-def dump_stacks():
+def dump_stacks() -> typing.List[typing.Dict[str, typing.Any]]:
+    """导出所有存活线程的运行时栈与调度状态快照列表。"""
     out = []
     for t in list(_ALL.values()):
         if t.alive():
@@ -779,7 +840,8 @@ def dump_stacks():
     return out
 
 
-def format_stacks():
+def format_stacks() -> str:
+    """将所有存活线程的栈快照格式化为多行文本。"""
     lines = []
     for row in dump_stacks():
         wt = ''
@@ -793,22 +855,26 @@ def format_stacks():
     return '\n'.join(lines)
 
 
-def set_switch_interval(n):
+def set_switch_interval(n: typing.Any) -> None:
+    """设置新线程的切换间隔（tick 数，至少为 1）。"""
     _SWITCH_INTERVAL[0] = max(1, int(n))
 
 
-def get_switch_interval():
+def get_switch_interval() -> int:
+    """返回新线程的切换间隔（tick 数）。"""
     return _SWITCH_INTERVAL[0]
 
 
 # ---- 协程级同步原语（等待通过原生调度器让出，不阻塞 OS Thread）----
 class FiberMutex:
+    """协作式互斥锁：acquire 在锁被占用时让出执行权而非阻塞 OS 线程。"""
     def __init__(self):
         self._locked = False
         self._owner = None
         self._wq = fiber._wq_new()
 
-    def acquire(self, blocking=True, timeout=None):
+    def acquire(self, blocking: bool = True, timeout: typing.Optional[float] = None) -> bool:
+        """获取互斥锁；blocking 为 False 时立即返回，支持超时，成功返回 True。"""
         if timeout is not None and float(timeout) < 0:
             raise ValueError('timeout must be >= 0')
         deadline = None if timeout is None else time.monotonic() + float(timeout)
@@ -834,14 +900,16 @@ class FiberMutex:
                 fiber._wq_wake(self._wq, 1)
             raise
 
-    def release(self):
+    def release(self) -> None:
+        """释放互斥锁并唤醒一个等待者；未持锁时抛出 RuntimeError。"""
         if not self._locked:
             raise RuntimeError('release unlocked FiberMutex')
         self._locked = False
         self._owner = None
         fiber._wq_wake(self._wq, 1)
 
-    def locked(self):
+    def locked(self) -> bool:
+        """返回互斥锁当前是否被占用。"""
         return self._locked
 
     def __enter__(self):
@@ -854,11 +922,13 @@ class FiberMutex:
 
 
 class FiberRecursiveMutex(FiberMutex):
+    """协作式递归互斥锁：同一线程可重复获取，释放次数匹配后真正解锁。"""
     def __init__(self):
         FiberMutex.__init__(self)
         self._count = 0
 
-    def acquire(self, blocking=True, timeout=None):
+    def acquire(self, blocking: bool = True, timeout: typing.Optional[float] = None) -> bool:
+        """获取递归锁；已持有时递增重入计数，成功返回 True。"""
         me = current()
         if self._locked and self._owner is me:
             self._count += 1
@@ -868,7 +938,8 @@ class FiberRecursiveMutex(FiberMutex):
             self._count = 1
         return ok
 
-    def release(self):
+    def release(self) -> None:
+        """递减重入计数，计数归零时真正释放底层互斥锁。"""
         if not self._locked:
             raise RuntimeError('release unlocked FiberRecursiveMutex')
         self._count -= 1
@@ -877,11 +948,13 @@ class FiberRecursiveMutex(FiberMutex):
 
 
 class FiberSemaphore:
+    """协作式计数信号量：维持可用许可数，等待时让出执行权。"""
     def __init__(self, value=1):
         self._value = int(value)
         self._wq = fiber._wq_new()
 
-    def acquire(self, blocking=True, timeout=None):
+    def acquire(self, blocking: bool = True, timeout: typing.Optional[float] = None) -> bool:
+        """获取一个许可；blocking 为 False 或超时时返回 False，成功返回 True。"""
         if timeout is not None and float(timeout) < 0:
             raise ValueError('timeout must be >= 0')
         deadline = None if timeout is None else time.monotonic() + float(timeout)
@@ -906,7 +979,8 @@ class FiberSemaphore:
                 fiber._wq_wake(self._wq, self._value)
             raise
 
-    def release(self, n=1):
+    def release(self, n: int = 1) -> None:
+        """释放 n 个许可并唤醒相应数量的等待者。"""
         self._value += int(n)
         if self._value > 0:
             fiber._wq_wake(self._wq, self._value)
@@ -926,17 +1000,21 @@ class FiberEvent:
         self._flag = False
         self._wq = fiber._wq_new()
 
-    def set(self):
+    def set(self) -> None:
+        """将事件置为已触发状态并唤醒所有等待者。"""
         self._flag = True
         fiber._wq_wake_all(self._wq)
 
-    def clear(self):
+    def clear(self) -> None:
+        """将事件重置为未触发状态。"""
         self._flag = False
 
-    def is_set(self):
+    def is_set(self) -> bool:
+        """返回事件当前是否已触发。"""
         return self._flag
 
-    def wait(self, timeout=None):
+    def wait(self, timeout: typing.Optional[float] = None) -> bool:
+        """等待事件触发，超时返回 False，已触发或等到返回 True。"""
         if timeout is not None and float(timeout) < 0:
             raise ValueError('timeout must be >= 0')
         deadline = None if timeout is None else time.monotonic() + float(timeout)
@@ -955,19 +1033,23 @@ class FiberEvent:
 
 
 class FiberCondition:
+    """协作式条件变量：基于给定锁在 wait 时释放锁并等待通知。"""
     def __init__(self, lock):
         self._lock = lock
         self._wq = fiber._wq_new()
 
-    def notify(self, n=1):
+    def notify(self, n: int = 1) -> None:
+        """唤醒至多 n 个等待中的线程。"""
         n = int(n)
         if n > 0:
             fiber._wq_wake(self._wq, n)
 
-    def notify_all(self):
+    def notify_all(self) -> None:
+        """唤醒所有等待中的线程。"""
         fiber._wq_wake_all(self._wq)
 
-    def wait(self, timeout=None):
+    def wait(self, timeout: typing.Optional[float] = None) -> bool:
+        """释放锁并等待通知，返回是否被通知（超时返回 False）。"""
         if timeout is not None and float(timeout) < 0:
             raise ValueError('timeout must be >= 0')
         deadline = None if timeout is None else time.monotonic() + float(timeout)
@@ -991,13 +1073,15 @@ class FiberCondition:
 
 
 class FiberRWLock:
+    """协作式读写锁：允许多个读者并发或单个写者独占。"""
     def __init__(self):
         self._readers = 0
         self._writer = False
         self._rq = fiber._wq_new()
         self._wq = fiber._wq_new()
 
-    def acquire_read(self, timeout=None):
+    def acquire_read(self, timeout: typing.Optional[float] = None) -> bool:
+        """获取读锁，写者持锁时等待；超时返回 False，成功返回 True。"""
         if timeout is not None and float(timeout) < 0:
             raise ValueError('timeout must be >= 0')
         deadline = None if timeout is None else time.monotonic() + float(timeout)
@@ -1015,13 +1099,15 @@ class FiberRWLock:
         self._readers += 1
         return True
 
-    def release_read(self):
+    def release_read(self) -> None:
+        """释放读锁，最后一个读者释放时唤醒等待的写者。"""
         if self._readers > 0:
             self._readers -= 1
             if self._readers == 0:
                 fiber._wq_wake_all(self._wq)
 
-    def acquire_write(self, timeout=None):
+    def acquire_write(self, timeout: typing.Optional[float] = None) -> bool:
+        """获取写锁，有读者或写者持锁时等待；超时返回 False，成功返回 True。"""
         if timeout is not None and float(timeout) < 0:
             raise ValueError('timeout must be >= 0')
         deadline = None if timeout is None else time.monotonic() + float(timeout)
@@ -1039,20 +1125,23 @@ class FiberRWLock:
         self._writer = True
         return True
 
-    def release_write(self):
+    def release_write(self) -> None:
+        """释放写锁并唤醒等待的读者与写者。"""
         self._writer = False
         fiber._wq_wake_all(self._rq)
         fiber._wq_wake_all(self._wq)
 
 
 class FiberBarrier:
+    """协作式屏障：等待指定数量的线程到达后统一放行。"""
     def __init__(self, parties):
         self._parties = int(parties)
         self._waiting = 0
         self._seq = 0
         self._wq = fiber._wq_new()
 
-    def wait(self, timeout=None):
+    def wait(self, timeout: typing.Optional[float] = None) -> bool:
+        """等待屏障集齐所有线程；超时返回 False，通过屏障返回 True。"""
         if timeout is not None and float(timeout) < 0:
             raise ValueError('timeout must be >= 0')
         deadline = None if timeout is None else time.monotonic() + float(timeout)
@@ -1086,29 +1175,34 @@ class FiberBarrier:
 
 
 class CancellationToken:
+    """取消令牌：可派生子令牌并绑定线程，取消时级联传播。"""
     def __init__(self):
         self._cancelled = False
         self._reason = None
         self._children = []
 
     @property
-    def token(self):
+    def token(self) -> typing.Any:
+        """返回令牌自身，便于统一以 token 属性访问。"""
         return self
 
-    def child(self):
+    def child(self) -> typing.Any:
+        """创建并返回子令牌，父令牌已取消时会立即级联取消。"""
         c = CancellationToken()
         self._children.append(c)
         if self._cancelled:
             c.cancel(self._reason)
         return c
 
-    def bind(self, thread):
+    def bind(self, thread: GreenThread) -> GreenThread:
+        """把线程绑定到令牌（已取消则立即取消该线程），返回该线程。"""
         if self._cancelled:
             thread.cancel(self._reason)
         self._children.append(thread)
         return thread
 
-    def cancel(self, reason=None):
+    def cancel(self, reason: typing.Optional[str] = None) -> None:
+        """取消令牌并级联取消所有子令牌与已绑定的线程。"""
         if self._cancelled:
             return
         self._cancelled = True
@@ -1119,26 +1213,31 @@ class CancellationToken:
             elif hasattr(c, 'cancel'):
                 c.cancel(reason)
 
-    def is_cancelled(self):
+    def is_cancelled(self) -> bool:
+        """返回令牌是否已取消。"""
         return self._cancelled
 
-    def check_cancelled(self):
+    def check_cancelled(self) -> None:
+        """若令牌已取消则抛出 RuntimeError。"""
         if self._cancelled:
             raise RuntimeError('cancelled: ' + str(self._reason))
 
     @property
-    def reason(self):
+    def reason(self) -> typing.Optional[str]:
+        """返回取消原因，未取消时为 None。"""
         return self._reason
 
 
 class FiberGroup:
+    """线程组：批量派生、限制并发、取消并汇合子线程，收集首个错误。"""
     def __init__(self, max_concurrency=None):
         self.children = []
         self.active_count = 0
         self.first_error = None
         self._max_concurrency = max_concurrency
 
-    def spawn(self, fn, *args, **kwargs):
+    def spawn(self, fn: typing.Callable[..., typing.Any], *args: typing.Any, **kwargs: typing.Any) -> GreenThread:
+        """派生一个子线程加入组中并返回；超过并发上限时抛出 CapacityError。"""
         mc = self._max_concurrency
         if mc is None:
             mc = _LIMITS['max_group_concurrency']
@@ -1151,20 +1250,24 @@ class FiberGroup:
         self.active_count = alive + 1
         return t
 
-    def cancel_all(self):
+    def cancel_all(self) -> None:
+        """取消组内所有仍存活的子线程。"""
         for t in self.children:
             if t.alive():
                 t.cancel('group cancelled')
 
-    def cancel(self):
+    def cancel(self) -> None:
+        """取消组内所有子线程（cancel_all 的别名行为）。"""
         self.cancel_all()
 
-    def wait_any(self, timeout=None):
+    def wait_any(self, timeout: typing.Optional[float] = None) -> typing.Optional[GreenThread]:
+        """等待组内任一子线程完成，返回该线程；超时或组为空返回 None。"""
         if not self.children:
             return None
         return wait_any(self.children, timeout=timeout)
 
-    def join(self, timeout=None):
+    def join(self, timeout: typing.Optional[float] = None) -> typing.Optional[BaseException]:
+        """等待组内全部子线程完成，返回首个错误（无错误为 None）。"""
         if self.children:
             fiber._sched_wait(2, [t._ft for t in self.children], 0.0 if timeout is None else float(timeout))
         self.first_error = None
@@ -1189,6 +1292,7 @@ TaskGroup = FiberGroup
 
 
 class ChannelClosedError(RuntimeError):
+    """向已关闭的 Channel 发送数据时抛出的异常。"""
     pass
 
 
@@ -1202,10 +1306,12 @@ class Channel:
         self._closed = False
 
     @property
-    def closed(self):
+    def closed(self) -> bool:
+        """返回 Channel 是否已关闭。"""
         return self._closed
 
-    def qsize(self):
+    def qsize(self) -> int:
+        """返回缓冲区中当前缓存的数据项数量。"""
         return len(self._buf)
 
     def _has_send_waiters(self):
@@ -1214,10 +1320,12 @@ class Channel:
                 return True
         return False
 
-    def empty(self):
+    def empty(self) -> bool:
+        """返回 Channel 是否为空（无缓冲数据且无等待发送者）。"""
         return len(self._buf) == 0 and not self._has_send_waiters()
 
-    def full(self):
+    def full(self) -> bool:
+        """返回 Channel 缓冲区是否已达容量上限。"""
         return self.maxsize > 0 and len(self._buf) >= self.maxsize
 
     def _done_future(self, value):
@@ -1258,7 +1366,8 @@ class Channel:
                 except BaseException:
                     pass
 
-    def close(self):
+    def close(self) -> None:
+        """关闭 Channel：等待接收者收到 EOFError，等待发送者收到 ChannelClosedError。"""
         if self._closed:
             return
         self._closed = True
@@ -1278,7 +1387,8 @@ class Channel:
                 except BaseException:
                     pass
 
-    def send_future(self, item):
+    def send_future(self, item: typing.Any) -> Future:
+        """异步发送 item 并返回表示发送结果的 Future。"""
         if self._closed:
             return self._failed_future(ChannelClosedError('channel closed'))
         rf = self._take_recv()
@@ -1295,7 +1405,8 @@ class Channel:
         self._sendq.append([item, f])
         return f
 
-    def recv_future(self):
+    def recv_future(self) -> Future:
+        """异步接收一个数据项并返回对应结果的 Future。"""
         if self._buf:
             v = self._buf.pop(0)
             self._fill_buf()
@@ -1314,13 +1425,16 @@ class Channel:
         self._recvq.append(f)
         return f
 
-    def send(self, item):
+    def send(self, item: typing.Any) -> typing.Any:
+        """同步发送 item，必要时协作式等待直到发送完成并返回结果。"""
         return self.send_future(item).result()
 
-    def recv(self):
+    def recv(self) -> typing.Any:
+        """同步接收一个数据项，必要时协作式等待并返回数据。"""
         return self.recv_future().result()
 
-    def send_nowait(self, item):
+    def send_nowait(self, item: typing.Any) -> bool:
+        """非阻塞发送 item，成功返回 True，缓冲已满无法发送返回 False。"""
         if self._closed:
             raise ChannelClosedError('channel closed')
         rf = self._take_recv()
@@ -1335,7 +1449,8 @@ class Channel:
         self._buf.append(item)
         return True
 
-    def recv_nowait(self):
+    def recv_nowait(self) -> typing.Any:
+        """非阻塞接收数据，无数据时返回 None，Channel 已关闭时抛出 EOFError。"""
         if self._buf:
             v = self._buf.pop(0)
             self._fill_buf()
@@ -1365,18 +1480,21 @@ class Supervisor:
         self._driver = None
         self._stopped = False
 
-    def spawn(self, fn, *args, **kwargs):
+    def spawn(self, fn: typing.Callable[..., typing.Any], *args: typing.Any, **kwargs: typing.Any) -> GreenThread:
+        """派生受监督的子线程，失败时由监督驱动按上限重启。"""
         t = spawn(fn, *args, **kwargs)
         t._supervised = True
         self.children.append([(fn, args, kwargs), t, False])
         return t
 
-    def start(self):
+    def start(self) -> typing.Any:
+        """启动监督驱动线程（若未启动），返回自身。"""
         if self._driver is None:
             self._driver = spawn(lambda: self._run())
         return self
 
-    def stop(self):
+    def stop(self) -> None:
+        """请求停止监督驱动循环。"""
         self._stopped = True
 
     def _run(self):
@@ -1403,7 +1521,8 @@ class Supervisor:
                 return True
             yield_(None)
 
-    def join(self, timeout=None):
+    def join(self, timeout: typing.Optional[float] = None) -> typing.Any:
+        """等待监督驱动结束；未启动时直接返回 True。"""
         if self._driver is not None:
             return join(self._driver, timeout=timeout)
         return True

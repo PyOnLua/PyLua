@@ -9,6 +9,15 @@
 # ============================================================================
 import _hashlib
 
+class _LazyTyping:
+    """按需加载 typing 模块的代理，避免导入本模块时立即加载 typing。"""
+    def __getattr__(self, name: str) -> object:
+        """首次访问属性时导入 typing 并转交属性读取。"""
+        import typing as _t
+        return getattr(_t, name)
+
+typing = _LazyTyping()
+
 _ALGORITHMS = ('md5', 'sha1', 'sha224', 'sha256', 'sha384', 'sha512')
 
 algorithms_guaranteed = frozenset(_ALGORITHMS)
@@ -55,7 +64,8 @@ class _Hash:
         return self._h.block_size
 
 
-def new(name, data=b'', **kwargs):
+def new(name: str, data: typing.Union[bytes, bytearray] = b'', **kwargs: typing.Any) -> _Hash:
+    """按算法名 name 创建哈希对象，可选地用 data 初始化。"""
     name = _check_name(name)
     _check_data(data)
     h = _Hash(_hashlib.new(name))
@@ -68,27 +78,33 @@ def _make(name, data):
     return new(name, data)
 
 
-def md5(data=b'', **kwargs):
+def md5(data: typing.Union[bytes, bytearray] = b'', **kwargs: typing.Any) -> _Hash:
+    """创建 MD5 哈希对象，可选地用 data 初始化。"""
     return _make('md5', data)
 
 
-def sha1(data=b'', **kwargs):
+def sha1(data: typing.Union[bytes, bytearray] = b'', **kwargs: typing.Any) -> _Hash:
+    """创建 SHA-1 哈希对象，可选地用 data 初始化。"""
     return _make('sha1', data)
 
 
-def sha224(data=b'', **kwargs):
+def sha224(data: typing.Union[bytes, bytearray] = b'', **kwargs: typing.Any) -> _Hash:
+    """创建 SHA-224 哈希对象，可选地用 data 初始化。"""
     return _make('sha224', data)
 
 
-def sha256(data=b'', **kwargs):
+def sha256(data: typing.Union[bytes, bytearray] = b'', **kwargs: typing.Any) -> _Hash:
+    """创建 SHA-256 哈希对象，可选地用 data 初始化。"""
     return _make('sha256', data)
 
 
-def sha384(data=b'', **kwargs):
+def sha384(data: typing.Union[bytes, bytearray] = b'', **kwargs: typing.Any) -> _Hash:
+    """创建 SHA-384 哈希对象，可选地用 data 初始化。"""
     return _make('sha384', data)
 
 
-def sha512(data=b'', **kwargs):
+def sha512(data: typing.Union[bytes, bytearray] = b'', **kwargs: typing.Any) -> _Hash:
+    """创建 SHA-512 哈希对象，可选地用 data 初始化。"""
     return _make('sha512', data)
 
 
@@ -114,7 +130,10 @@ def _hmac_digest(name, key, msg):
     return outer.digest()
 
 
-def pbkdf2_hmac(hash_name, password, salt, iterations, dklen=None):
+def pbkdf2_hmac(hash_name: str, password: typing.Union[bytes, bytearray],
+                salt: typing.Union[bytes, bytearray], iterations: int,
+                dklen: typing.Optional[int] = None) -> bytes:
+    """以 PBKDF2-HMAC 派生密钥，返回长度 dklen（默认等于摘要长度）的字节串。"""
     name = _check_name(hash_name)
     if not isinstance(password, (bytes, bytearray)):
         raise TypeError('password must be bytes or bytearray')
@@ -140,7 +159,8 @@ def pbkdf2_hmac(hash_name, password, salt, iterations, dklen=None):
     return _hashlib.pbkdf2_hmac(name, password, salt, iterations, dklen)
 
 
-def file_digest(fileobj, digest):
+def file_digest(fileobj: typing.Any, digest: typing.Any) -> typing.Any:
+    """分块读取类文件对象 fileobj 并更新哈希对象后返回它；digest 可为算法名或可调用对象。"""
     if isinstance(digest, str):
         h = new(digest)
     elif hasattr(digest, '__call__'):

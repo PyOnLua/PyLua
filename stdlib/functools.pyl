@@ -4,26 +4,39 @@
 from _functools import reduce, lru_cache as _lru_native, partial, cmp_to_key as _cmp_to_key_native
 
 
+class _LazyTyping:
+    """按需加载 typing 模块的代理，避免导入本模块时立即加载 typing。"""
+    def __getattr__(self, name: str) -> object:
+        """首次访问属性时导入 typing 并转交属性读取。"""
+        import typing as _t
+        return getattr(_t, name)
+
+typing = _LazyTyping()
+
+
 # lru_cache 原生内核（2026-11-28 批次5B-B8）：_functools.lru_cache 构造 T_LRU 包装——
 # 真 LRU（命中 O(1) 重排到尾 + 有界淘汰摘头，用户裁定 2026-11-29 对齐 CPython）；
 # cache_info/cache_clear/__wrapped__ 由内核提供。原脚本 _LruWrapper 是 FIFO（命中不重排）
 # ——语义就此对齐 CPython（差分对拍依据）
 _LRU_UNSET = object()
 
-def lru_cache(fn=_LRU_UNSET, maxsize=128, typed=False):
+def lru_cache(fn: typing.Any = _LRU_UNSET, maxsize: typing.Optional[int] = 128,
+              typed: bool = False) -> typing.Any:
+    """创建最近最少使用缓存装饰器，支持 @lru_cache、@lru_cache(maxsize) 等形式。"""
     # @lru_cache(128) / @lru_cache(None) / @lru_cache(128, True)：首参是 maxsize 而非被装饰函数
     if fn is not _LRU_UNSET and not callable(fn):
         if isinstance(maxsize, bool) and typed is False:
             typed = maxsize
         maxsize, fn = fn, _LRU_UNSET
-    def deco(f):
+    def deco(f: typing.Callable[..., typing.Any]) -> typing.Any:
+        """把目标函数封装为带 LRU 缓存的新函数。"""
         return _lru_native(f, maxsize, typed)
     if fn is _LRU_UNSET:
         return deco
     return deco(fn)
 
 # ---- 2026-11-22 借鉴轮 B 补件 ----
-def cache(fn):
+def cache(fn: typing.Callable[..., typing.Any]) -> typing.Any:
     """无界缓存 = lru_cache(maxsize=None)。"""
     return lru_cache(fn, maxsize=None)
 
@@ -44,16 +57,17 @@ class _CmpKey:
     def __ge__(self, other):
         return self._cmp(self.obj, other.obj) >= 0
 
-def cmp_to_key(mycmp):
+def cmp_to_key(mycmp: typing.Callable[[typing.Any, typing.Any], int]) -> typing.Any:
     """sorted(key=cmp_to_key(cmp))：旧式 cmp(a,b)→-1/0/1 转键对象（原生键快路）。"""
     return _cmp_to_key_native(mycmp)
 
-def wraps(wrapped, assigned=('__module__', '__name__', '__qualname__', '__doc__',
-                             '__annotations__', '__type_params__'),
-          updated=('__dict__',)):
+def wraps(wrapped: typing.Any, assigned: typing.Iterable[str] = ('__module__', '__name__', '__qualname__', '__doc__',
+                                                                  '__annotations__', '__type_params__'),
+          updated: typing.Iterable[str] = ('__dict__',)) -> typing.Callable[[typing.Any], typing.Any]:
     """CPython 语义：把 wrapped 的元数据复制到 wrapper（assigned=覆盖；updated=字典合并）。
     函数对象已支持挂属性（阶段 1 的 Function.attrs）与槽位覆写（阶段 5 的 __name__ 等）。"""
-    def deco(wrapper):
+    def deco(wrapper: typing.Any) -> typing.Any:
+        """将 wrapped 的元数据复制到 wrapper 并返回 wrapper。"""
         for attr in assigned:
             try:
                 v = getattr(wrapped, attr)
@@ -79,7 +93,7 @@ def wraps(wrapped, assigned=('__module__', '__name__', '__qualname__', '__doc__'
         return wrapper
     return deco
 
-def total_ordering(cls):
+def total_ordering(cls: typing.Type[typing.Any]) -> typing.Type[typing.Any]:
     """已定义至少一个比较根（__lt__/__le__/__gt__/__ge__）→ 补齐其余三件
     （CPython functools.total_ordering 同型转换表：不是简单取反，等值分量必须显式参与）。"""
     has = lambda n: getattr(cls, n, None) is not None
@@ -201,7 +215,7 @@ class _Dispatch:
         self.registry[tp] = f
         return f
 
-def singledispatch(func):
+def singledispatch(func: typing.Callable[..., typing.Any]) -> typing.Any:
     """泛型多分派（CLOS→Python 化身）：沿 MRO 与 ABC 虚拟子类回退。"""
     return _Dispatch(func)
 
