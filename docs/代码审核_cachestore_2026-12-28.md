@@ -1,6 +1,6 @@
 # 代码审核：`_cachestore` 模块（2026-12-28）
 
-- **范围**：内置原生模块 `_cachestore`（`src/runtime/cachestore_mod.h`、`src/runtime/cachestore_mod.cpp`），含注册入口（`src/runtime/rt_lifecycle.cpp:868`）、`MISS` 哨兵驻留串（`src/core/string.cpp:90`）、脚本前端 `stdlib/cache.pyl` 与原生接口的契约边界，以及设计文档 `docs/缓存注解设计_2026-12-09.md §4.2`。
+- **范围**：内置原生模块 `_cachestore`（`src/runtime/cachestore_mod.h`、`src/runtime/cachestore_mod.cpp`），含注册入口（`src/runtime/rt_lifecycle.cpp:868`）、`MISS` 哨兵驻留串（`src/core/string.cpp:90`）、脚本前端 `stdlib/cache.pyl` 与原生接口的契约边界，以及设计/实现说明 `docs/缓存注解使用说明.md §13.3`（原设计文档已合并）。
 - **基线**：分支 `fiber`，HEAD `fb6efedd`；工作区干净。
 - **方式**：只读代码审核；复现探针写在仓库外 `C:\Temp\p_cs_audit.pyl` / `p_cs_audit2.pyl` / `p_cs_audit3.pyl`，用仓库现有 `build/pylua.exe` 运行。
 - **结论**：**无 FATAL / HIGH**（未发现越界读写、GC 根悬垂或原生重入漏防；所有 `cs_set`/`cs_unlink` 目标均有尺寸校验，`RootScope` + 忙守卫 + 回调后重取纪律完整）。发现 **MEDIUM 1 项、LOW 6 项、PERF 2 项、DOC 1 项、INFO 2 项**。
@@ -20,7 +20,7 @@
 | `src/core/obj_dict.cpp`、`src/core/obj_primitives.cpp`、`src/core/obj_containers.cpp`、`src/mm/gc.cpp` | 核对 `dict_get/dict_set/dict_del/dict_del_at/dict_clear`、`v_as_int64/v_as_double_chk`、分配是否产 GC 点、写屏障行为 |
 | `stdlib/cache.pyl` | 仅核对与原生接口的调用契约（`new/get/put/evict/info/purge_expired/MISS`、参数域、注册表生命周期），未做前端装饰器逻辑的全量复审 |
 | `tests/suite/750_cachestore_reentry.pyl`、`758_cachestore_validate.pyl`、`765_audit_cache_more.pyl` | 现有回归覆盖点 |
-| `docs/缓存注解设计_2026-12-09.md §4.2` | 设计契约核对 |
+| `docs/缓存注解使用说明.md §13.3` | 设计契约核对（原设计文档已合并） |
 
 ### 1.2 未覆盖
 
@@ -200,9 +200,9 @@ after (0, 0, 2, 1) get a __pylua_cachestore_MISS_sentinel_v1__ get b 2
 
 ## 5. DOC
 
-### DOC-01 设计文档 §4.2 的 store 布局未包含 `CS_BUSY` 字段与忙守卫语义
+### DOC-01 原设计文档 §4.2 的 store 布局未包含 `CS_BUSY` 字段与忙守卫语义（已在合并后的使用说明 §13.3 同步）
 
-- `docs/缓存注解设计_2026-12-09.md:271` 写的布局是 9 个槽：`[map, head, tail, hits, misses, maxsize, ttl, magic, scan_pos]`。
+- 原设计文档写的布局是 9 个槽：`[map, head, tail, hits, misses, maxsize, ttl, magic, scan_pos]`；合并后的 `docs/缓存注解使用说明.md §13.3` 已同步为 10 槽（含 `busy`）。
 - 实现自 `f3935a88` 起为 10 个槽（`src/runtime/cachestore_mod.cpp:18-30`），末尾增加 `CS_BUSY = 9`（`busy` 标志）与 `CsBusyGuard`（原生更新窗口内拒绝同一 store 重入，抛 `RuntimeError: cachestore: reentrant ... during native update`）。设计文档 §4.2 未同步该字段与重入行为说明；`docs/标准库说明.md` 的 API 表也未提及忙守卫。
 - 建议更新设计文档布局与“根与重入纪律”小节，避免后续维护者按 9 槽布局理解或误删字段。
 
