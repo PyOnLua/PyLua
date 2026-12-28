@@ -4,7 +4,7 @@
 > 原生底座：`_psycopg.pil`（外置插件）+ 运行期动态加载的 **libpq**
 > 接口基线：**psycopg 3.3.9**（同步核心、异步核心、pipeline、服务端游标、COPY、类型适配）
 > 口径：主要接口兼容——模块/类/方法/属性名称与调用形状、返回值结构、异常类型一致；错误文案与细节行为不逐字对齐。
-> 设计文档：[psycopg驱动设计.md](psycopg驱动设计.md)；差异清单：[已知问题.md](已知问题.md) §3.3；公共 DB-API 层：[DB-API设计.md](DB-API设计.md)。
+> 差异清单：[已知问题.md](已知问题.md) §3.3；公共 DB-API 层：[DB-API设计.md](DB-API设计.md)；原生层/脚本包装实现说明见 §10.4。
 > 回归用例：离线 `tests/suite/603_psycopg_offline.pyl`、`604_psycopg_pq.pyl`；联机 `tests/db/605–609`（需 `PYLUA_TEST_POSTGRES`，尚未在真实服务器录制基线）。
 
 ---
@@ -112,6 +112,7 @@ src/ext/psycopg/*.cpp → build/Lib/_psycopg.pil   原生层（动态加载 libp
 ```
 
 - 顶层 `psycopg` 只转发公开面并把 `psycopg.*` 子模块登记到 `sys.modules`：`psycopg.sql is db.drivers.psycopg.sql`、`psycopg.types.json.Jsonb is db.drivers.psycopg.types.json.Jsonb`，类身份不分裂。
+- 本仓导入机制在 `pyl_import_module` 先查 `sys.modules`、再查“父模块属性即子模块”；仅靠 `from db.drivers.psycopg import *` 不会复制模块对象与下划线名，因此 shim 显式导入并登记所有子模块（含 `pq.*`、`types.*` 与内部 `_*` 模块）到 `sys.modules`，保证嵌套导入路径与上游一致。
 - 类定义处的 `__module__` 固定为 `db.drivers.psycopg.*`；顶层 `psycopg` 是兼容 shim。
 - `psycopg.__all__` 与上游一致（53 项），并额外提供 `psycopg.sql`、`psycopg.errors`、`psycopg.rows`、`psycopg.types`、`psycopg.pq`、`psycopg.adapters`、`psycopg.postgres`、`psycopg.dbapi20`、`psycopg.conninfo` 等子模块属性。
 - `psycopg.pq.__impl__ == "pil"`（上游可能是 `c`/`binary`/`python`）。
@@ -997,13 +998,13 @@ with conn.transaction():
 ### 9.1 实现架构
 
 - libpq 的非阻塞调用封装为同步生成器：需要等待时 `yield Wait.R / Wait.W / Wait.RW`（或连接阶段的 `(fileno, wait_state)` 二元组）；等待方处理后就绪事件，再用 `gen.send(ready)` 送回 `Ready` 掩码或 `0`（间隔/超时到期）。
-- 同步等待 `waiting.wait` 使用 `select.select` 按当前 `Wait` 掩码等待 fd；`wait_conn` 捕获 `KeyboardInterrupt`/`SystemExit` 时若连接 `ACTIVE` 尝试取消查询并消费结果。
+- 同步等待 `waiting.wait` 使用 `select.select` 按当前 `Wait` 掩码等待 fd，每轮重算读/写集，间隔到期向生成器发送 `0`，超时抛 `errors._WaitTimeout`；`OSError` 归一为 `OperationalError("connection socket closed")`；`Connection.wait(gen, interval=_WAIT_INTERVAL, timeout=None)` 传入 `pgconn.socket`，`wait_conn` 捕获 `KeyboardInterrupt`/`SystemExit` 时若连接 `ACTIVE` 尝试取消查询并消费结果。
 - 异步等待 `waiting.wait_async` 使用 `asyncio.get_running_loop()`：
   - `loop.add_reader(fileno, wakeup, READY_R)` / `loop.add_writer(...)` 登记就绪回调；
   - `loop.call_later(t, timedout)` 做间隔/超时定时器；
   - `await loop.create_future()` 挂起，`finally` 中移除 reader/writer 并取消定时器。
 - 写就绪快路径：状态含 `WAIT_W` 时先用零超时 `select` 探测，可写则直接 `gen.send(READY_W)`，避免 pipeline/COPY 每轮命令都走事件循环往返；忙等待超过 `MAX_BUSY_TIME=0.005` 后用 running-loop 未来让出一次（`_yield_loop`，**不调用 `asyncio.sleep(0)`**）。
-- 每个异步连接持有 `ALock`（异步锁）串行化同一连接上的操作；同步连接在本仓单线程协作模型下的 `Lock` 为空实现。
+- 每个异步连接持有 `ALock`（异步锁）串行化同一连接上的操作（基于 `get_running_loop()` + 等待 future，取消时处理所有权交接）；同步连接在本仓单线程协作模型下的 `Lock` 为空实现。
 - 异步上下文管理器/异步迭代器用显式 `__aenter__/__aexit__/__aiter__/__anext__` 类实现（`AsyncConnection.transaction()`、`pipeline()`、`notifies()`、`AsyncCursor.results()`、`stream()`、`copy()`），避免异步生成器提前退出的清理不确定性。
 - 本仓生成器耗尽时 `gen.send()` 直接返回 return 值而不抛 `StopIteration`；驱动等待层按返回值判定完成并先返回结果再检查超时。
 - 异步 DNS（`conninfo_attempts_async`）使用同步 `socket.getaddrinfo`（本仓 asyncio 无 `loop.getaddrinfo`）；异步 `cancel_safe` 在 libpq < 17 时直接调用同步 `cancel()`（无 `asyncio.to_thread`）。
@@ -1149,7 +1150,16 @@ build\pylua.exe --test-suite tests\db
 ```
 
 - 本机无服务器时，可用离线用例与 `pq.version()` / `_psycopg.available()` 检查运行库部署。
-- 历史构建验证（2026-12-23）：`./build.sh release`、suite 694/0/21、`build/tests.exe` 36460/0/26、`./build.sh check` PASS、`EXT GATE OK`；`release embed` 与缺 `libpq.dll` 验证见设计文档 §9。
+- 历史构建验证（2026-12-23）：`./build.sh release`、suite 694/0/21、`build/tests.exe` 36460/0/26、`./build.sh check` PASS、`EXT GATE OK`；`release embed` 与缺 `libpq.dll` 验证见 §10.1。
+
+### 10.4 原生层与脚本包装实现
+
+- **原生插件文件**：`src/ext/psycopg/{psycopg_core,psycopg_conn,psycopg_result,psycopg_cancel}.cpp` + `psycopg_internal.h`/`libpq_abi.h`，按 ABI v12 以 `-std=c++20 -fexceptions -fno-rtti` 编译，`PIL=_psycopg` 可单独重建；不链接 libpq 导入库，按候选名动态加载。`PGnotice` 是内部诊断快照对象；`PGconn`/`PGresult`/`PGcancel`/`PGcancelConn` 为公开插件类型（契约对齐上游 `pq/abc.py`）。
+- **`pq/__init__.pyl` 脚本包装补充**：在插件类型上挂 `PGconn.connect`/`connect_start`/`ping` classmethod、`PGconn.info` 属性（经原生 `info_raw` 别名取 `ConninfoOption` 列表）、`get_copy_data`（返回 `memoryview`，经 `get_copy_data_raw` 调原生实现）、`notifies`（返回 `PGnotify` 命名元组）、`get_error_message` 清洗；`PGresult`/`PGcancelConn.get_error_message` 同理。
+- **异常分发**：`psycopg_core.cpp` 的 `raise_named` 优先通过 `new_exception` 实例化 `db.drivers.psycopg.errors.<类名>` 再 `raise_value`（该模块已加载时）；未加载（裸用 `_psycopg`）或创建失败时回落 `db.dbapi.<类名>`，因此 `except psycopg.errors.X` 与 `except db.dbapi.X` 均可接住。
+- **所有权与回调纪律**：原生对象由 `PgConnPtr`/`PgResPtr`/`PgCancelPtr`/`PgCancelConnPtr`/`PgMemPtr`/`MallocPtr`/`PgNoticeOwner` 等 RAII 包装持有；裸指针只出现在 C ABI 参数、libpq 出参与插件对象 `self` 视图，不新增拥有型裸指针。通知/警告回调在 libpq 调用返回后由 VM 投递，回调期只做快照拷贝（不触 VM）。
+- **脚本内部组织**：`BaseConnection` 负责 `conninfo_to_dict`/`make_conninfo`/`timeout_from_conninfo`、多 host 尝试（`conninfo_attempts`/`conninfo_attempts_async`）、事务状态机与 `PrepareManager`（`prepare_threshold`/`prepared_max`/自动 DEALLOCATE）；`ClientCursor`/`RawCursor` 分别经 `PostgresClientQuery`/`PostgresRawQuery`；COPY 文本/二进制由 `TextFormatter`/`BinaryFormatter` 处理；`register_default_types` 建 `TypesRegistry`（含内置 range/multirange 二级键），`register_default_adapters` 注册默认适配器，`types.array.register_all_arrays` 注册数组适配；`dbapi20` 提供 `Binary`/`Date`/`Time`/`Timestamp`/`*FromTicks` 与 `register_dbapi20_adapters`；`_errors_gen.pyl` 由 `tools/gen_psycopg_tables.py` 从上游 `errors.py` 生成 254 个 SQLSTATE 类与 `_sqlcodes` 码/名表。
+- **构建/分发备注**：Windows 需将 `tools/postgresql-win/<arch>/` 的 `libpq.dll`、`libintl-8.dll`、`libiconv-2.dll` 复制到 `build/Lib/`；libpq 的 OpenSSL 依赖复用 `_ssl` 步骤复制的 `tools/openssl-win-3.5` 同名 DLL；`embed` 构建把 `psycopg` shim 与 `db/drivers/psycopg` 内嵌，移走 `build/Lib` 后脚本导入仍成功，`libpq` 保持外置。
 
 ---
 
@@ -1176,7 +1186,7 @@ build\pylua.exe --test-suite tests\db
 
 ## 12. 参考与相关文档
 
-- [psycopg驱动设计.md](psycopg驱动设计.md)（分层、同步/异步模型、类型适配、阶段记录、测试与分发）
+- 架构、原生层/脚本包装与实现维护：本文 §10.4、§10.2
 - [已知问题.md](已知问题.md) §3.3（差异与验证状态）
 - [MariaDB数据库驱动使用说明及示例.md](MariaDB数据库驱动使用说明及示例.md)（另一套驱动，便于对比同步/异步风格）
 - [DB-API设计.md](DB-API设计.md)（公共 DB-API 约定）
