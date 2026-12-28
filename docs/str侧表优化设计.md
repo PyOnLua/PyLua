@@ -35,7 +35,7 @@ struct Str       { GCObject h; uint32_t hash; uint32_t len; char data[]; };
   - `s[a:b]`：`slice_container` 从字节 0 扫到 b（`object.cpp:4826-4841`）；
   - `s[a:b:step]`（`step != 1`）：分配 `cplen * (sizeof(char*) + sizeof(uint32_t))` 的临时偏移表并解码整串（`object.cpp:4843-4861`）。
 
-对长非 ASCII 串做 `for i in range(len(s)): s[i]` 会退化为 O(N²)；按码点计的切片、带 start/end 的查找同样要先扫描。现有建议是整体转成 `u32str`（`docs/语言规范.md:28-29`），但 `u32str` 需要一次完整转换，且在 `getattr` 名、kwargs 键、`import`/`open` 路径、`re`/`json`/`eval` 等边界要显式 `str(u)`。
+对长非 ASCII 串做 `for i in range(len(s)): s[i]` 会退化为 O(N²)；按码点计的切片、带 start/end 的查找同样要先扫描。设计期曾建议整体转成 `u32str`（该类型已于 2026-12-22 删除）；当前方案是保留 UTF-8 `str`，用本侧表/自动索引解决热点串的码点访问。
 
 ### 1.2 目标
 
@@ -61,7 +61,7 @@ s[100:2000:3]            # O(结果字节数) 拷贝，不再建 12*cplen 临时
 - **不自动为所有字符串建表**：必须脚本显式调用 `_enable_side_table()`。
 - **不改变任何语义**：`len`/索引/切片的码点口径、越界错误、负下标、负步长、非法 UTF-8 的处理与现状一致。
 - **不新增 ABI 槽、不升 PLC 版本、不新增 TypeTag**。
-- **不替代 `u32str`**：`u32str` 仍是整串密集码点操作的首选；侧表适合“保留原 `str`、只对个别热点串按需付费”。
+- **不替代其他字符串策略**：原 `u32str` 类型已删除；非 ASCII 密集访问以 UTF-8 `str` + 本侧表/自动索引为准（见[str字符串系统设计和使用说明](str字符串系统设计和使用说明.md)）。
 
 ---
 
@@ -548,11 +548,11 @@ reg_method(vm, PK_STR, "_enable_side_table", m_str_enable_side_table);
 
 未启用串在 `len`/索引/切片热路径只多一次 `mark_flags` 位测试（`test` + 分支），没有哈希探测；这是把“是否启用”放在对象头而不是查表判断的主要收益。
 
-与 `u32str` 的取舍：
+与已删除 `u32str` 的历史取舍：
 
-- `u32str`：整串转 UTF-32，`len`/索引 O(1)、切片 O(结果)，数据 4B/码点；边界处要 `str(u)`。
-- 侧表：保留原 `str`（UTF-8 3B/码点 + offs 4B/码点 ≈ 7B/码点 for CJK），只对显式启用的串付费，无类型边界转换。
-- 建议：整串密集随机访问优先 `u32str`；只对少数热点 `str` 做 `_enable_side_table()`。
+- `u32str` 已在 2026-12-22 删除，不再作为可选路径；历史对比仅说明设计取舍。
+- 当前方案：保留原 `str`（UTF-8 3B/码点 + offs 4B/码点 ≈ 7B/码点 for CJK），只对显式启用的串付费，无类型边界转换；非 ASCII 串的 `len()` 已由尾部码点长度槽 O(1) 提供。
+- 建议：只对少数热点 `str` 做 `_enable_side_table()`（或依赖自动 checkpoint 索引）。
 
 ---
 

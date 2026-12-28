@@ -139,7 +139,7 @@ EmailMessage(policy=None)  # policy 省略时使用 email.policy.default
 
 - **`policy.default` 的简化点**：`header_factory` 返回 `_SimpleHeader(name, value)`，`header_fetch_parse` 继承 `Compat32` 的行为；普通 `msg['Subject']` 返回 `str`（不是 CPython 的 `UnstructuredHeader`/`_UniqueUnstructuredHeader` 对象）。`set_content(headers=[...])` 存入的轻量 header 对象在序列化时可用，但不要依赖完整 header 属性。
 - `policy.default` 生成 `EmailMessage`；`policy.compat32` 生成 `Message`。解析复杂 MIME 并需要 `get_content()` / `get_body()` 时，应显式传 `policy=default`。
-- `email.headerregistry` 模块本身可导入并支持基础 `HeaderRegistry` / `Address` / `Group`（本轮实测），但 `policy.default` 未把它接入 `header_factory`；这与 `docs/已知问题.md` 中“未接入”的描述一致，不要假设 `msg['Subject']` 是结构化 Header 对象。
+- `email.headerregistry` 模块本身可导入并支持基础 `HeaderRegistry` / `Address` / `Group`（本轮实测），但 `policy.default` 未把它接入 `header_factory`；这与 `../已知问题.md` 中“未接入”的描述一致，不要假设 `msg['Subject']` 是结构化 Header 对象。
 
 ### 2.5 `email.mime`、`email.encoders` 与 `email.charset`
 

@@ -45,8 +45,7 @@ _struct（原生内核，惰性注册，perf_kernels.cpp）
 ### 1.2 能力边界
 
 - **已支持**：`calcsize`、`pack`、`pack_into`、`unpack`、`unpack_from`、`iter_unpack`、`Struct`、`error`；格式字符 `x c b B ? h H i I l L q Q n N e f d s p P`；重复计数、空格/制表符、字节序/对齐前缀 `@ = < > !`；native 对齐、半精度 `e`、Pascal 字符串 `p`、定长字节串 `s`、`?` 真值、`x` 填充。
-- **未实现/限制**：不接受 `memoryview` 或其他任意 buffer 协议（只接受 `bytes`/`bytearray`）；`n/N/P` 仅 native 模式；无 `struct.Struct.__repr__`/CPython 内部 `_clearcache` 等非公开接口；`p` 宽度超过 256 时长度字节按 uint8 截断（见 §6）。
-- **与 `docs/已知问题.md` 旧条目的说明**：已知问题文件中 `struct` 条目写为“纯脚本/模块级函数每次解析格式（无格式缓存）”，这是旧描述；当前源码已是 `_struct` 原生内核 + `struct` 脚本前端，并带线程局部格式缓存（`909_struct_cache_fastpath.pyl` 覆盖）。本文以当前源码与实际行为为准。
+- **未实现/限制**：不接受 `memoryview` 或其他任意 buffer 协议（只接受 `bytes`/`bytearray`）；`n/N/P` 仅 native 模式；无 `struct.Struct.__repr__`/CPython 内部 `_clearcache` 等非公开接口；`p` 宽度超过 256 时长度字节按 uint8 截断（见 §6）；当前源码为 `_struct` 原生内核 + `struct` 脚本前端，带线程局部格式缓存（`909_struct_cache_fastpath.pyl` 覆盖；与 `../已知问题.md` 的 `struct` 条目一致）。
 
 ---
 

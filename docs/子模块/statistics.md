@@ -255,7 +255,7 @@ build\pylua.exe tests\suite\763_audit_low_misc.pyl
 1. **无 `NormalDist`/`kde`/`kde_random`**：分布类、核密度估计与相关接口未实现；需要正态分布计算请使用 `math` 或自行实现。
 2. **float 两遍算法**：`variance`/`pvariance`/`stdev`/`pstdev`/`covariance`/`correlation`/`linear_regression`/`quantiles` 均以 float 运算；未复刻 CPython 精确 `Fraction` 内核，极端大整数/高精度输入下与 CPython 可能产生末位差异或溢出行为不同。
 3. **`mean` 的整数路径**：仅当所有元素为 `int` 且总和整除样本数时返回 `int`；否则走 float 路径；混合 `int`/`float` 或非 `int` 类型统一按 float 处理，不保留 `Fraction`/`Decimal` 精确值。
-4. **加权 `fmean` 末位**：加权和/权重和使用 `math.fsum`，但未使用双精度补偿的 `math.sumprod`，结果末位可能差 1 ulp（见 `docs/已知问题.md`）。
+4. **加权 `fmean` 末位**：加权和/权重和使用 `math.fsum`，但未使用双精度补偿的 `math.sumprod`，结果末位可能差 1 ulp（见 `../已知问题.md`）。
 5. **`correlation` 仅 `linear`**：只支持 Pearson 线性相关；`method` 非 `'linear'` 抛普通 `ValueError`；输入任一常量序列抛 `StatisticsError`。
 6. **`linear_regression` 细节**：x/y 为位置参数，`proportional` 为 keyword-only；`proportional=True` 时未检查 `sxx == 0`（全零 x 会除零）；`LinearRegression` 不在 `__all__`，`from statistics import *` 不会导入该名称。
 7. **`geometric_mean`/`harmonic_mean` 边界**：负数抛 `StatisticsError`；含 0 时通常返回 `0.0`（`geometric_mean` 在对数总和为 inf 时返回 NaN）；`harmonic_mean` 无权重单元素直接返回原值（可保留 `int`），加权模式返回 float。

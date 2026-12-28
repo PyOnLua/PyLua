@@ -265,7 +265,7 @@ Python 语义里有一类非常特殊的“高频控制流失败”，比如 `St
 
 ### 一、先看病根：为什么裸指针必然出事？
 
-回顾本次审计里反复出现的同一种 Bug（如 [object.cpp:4442](file:///d:/RSocket/PyOnLua/src/core/object.cpp#L4442-L4456) 的 `pyl_inst_setattr_generic`、[methods.cpp:1896](file:///d:/RSocket/PyOnLua/src/runtime/methods.cpp#L1896-L1929) 的 `m_mv_cast`、[zlib_mod.cpp:200](file:///d:/RSocket/PyOnLua/src/runtime/zlib_mod.cpp#L200-L201) 的 `zn_compress`）：
+回顾本次审计里反复出现的同一种 Bug（如 `object.cpp:4442` 的 `pyl_inst_setattr_generic`（现 `src/core/obj_attr.cpp`）、`methods.cpp:1896` 的 `m_mv_cast`（现 `src/runtime/methods_bytes_io.cpp`）、`zlib_mod.cpp:200` 的 `zn_compress`）：
 
 ```cpp
 // 典型事故现场：
@@ -374,7 +374,7 @@ static inline void gc_assert_allowed(VM& vm, const char* site) {
 
 ### 四、用本次审计的真实 Bug 对比效果
 
-以 [object.cpp:4442](file:///d:/RSocket/PyOnLua/src/core/object.cpp#L4442-L4475) 的 `pyl_inst_setattr_generic` 为例：
+以 `object.cpp:4442`（现 `src/core/obj_attr.cpp`）的 `pyl_inst_setattr_generic` 为例：
 
 **改造前（本次审出的 Critical UAF）**：
 ```cpp
@@ -412,7 +412,7 @@ void pyl_inst_setattr_generic(VM& vm, Handle<Instance> in, Handle<Str> name, Han
 }
 ```
 
-再看 [methods.cpp:1833](file:///d:/RSocket/PyOnLua/src/runtime/methods.cpp#L1833-L1954) 的 `m_mv_cast`：
+再看 `methods.cpp:1833`（现 `src/runtime/methods_bytes_io.cpp`）的 `m_mv_cast`：
 - 如果 `m` 是 `Handle<MemView>`、`shp` 是 `Handle<Object>`，在 `for` 循环里调用 `v_as_int64` 时，因为不能在跨循环处持有 `NoGCGuard`（否则第一次 `__index__` 就会触发 `no_gc_depth > 0` 直接 `abort()`），开发者就被迫把 `raw_m` 局限在循环外的 `{ NoGCGuard nogc(vm); ... }` 块里，搬迁 UAF 从结构上写不出来。
 
 ---
@@ -625,7 +625,7 @@ Immix 把堆内存划成严格对齐的两级结构：
 
 ### 4. 在 `pyl_ApiV1` 里补齐安全的字符串/边界原语，避免每个 C 扩展重复踩坑
 本次在 `_ssl`、`_socket`、`_sqlite3`、`_mariadb`、`_psycopg`、`_expat`、`hashlib` 7 个 C 扩展里反复出现了**同一个问题**：未拒绝嵌入的 `\0` 字节（NUL 截断）以及各自手写长度上限检查。
-- **建议**：在 `pyl_ApiV1`（升级 ABI v9 时）直接提供一个标准辅助槽，例如 `api->str_cstr(vm, val, &len)`——内部统一保证 NUL 结尾、自动检查 `memchr(s, '\0', len)` 并在含嵌入 `\0` 时直接登记 `ValueError`。这样所有 C 扩展天然免疫 NUL 截断，不用每个 `.c` 文件各自重复造轮子。
+- **建议（后续 ABI 已提供 `str_data`/`str_copy`/`bytes_copy`/`byte_len` 槽，见 [插件开发](插件开发.md)）**：在 `pyl_ApiV1` 提供统一字符串/长度辅助槽，内部保证边界检查并在含嵌入 `\0` 时直接登记 `ValueError`。这样所有 C 扩展天然免疫 NUL 截断，不用每个 `.c` 文件各自重复造轮子。
 - **对 `stdlib/` 的安全默认原则**：对于尚未完整实现的安全相关参数或模块（如 `ssl` 的 `cadata`/`options`、`getpass` 无回显、`threading` 锁、`subprocess` 的 `shell=False`），**宁可显式抛 `NotImplementedError` 或发 `Warning`，也不要静默忽略或静默回退**。
 
 ---

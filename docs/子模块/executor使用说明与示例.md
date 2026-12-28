@@ -147,6 +147,19 @@ await f                   # asyncio 中直接 await（见 4.7）
   - 执行器对象随源 VM 销毁时，原生 `pyl_fiber_executor_destroy` 会强制停止并 join 所有 worker。
   - `submit` 必须在**创建 Executor 的源 VM 线程**上调用；不要跨 VM 共享/传递 `Executor` 对象。
 
+### 2.5 原生内核 `_fiber_executor` 与设计要点
+
+- **分层**：原生内核 `_fiber_executor`（`src/runtime/executor_mod.cpp`，惰性注册）不直接面向脚本；脚本前端 `stdlib/executor.pyl` 提供 `Executor`/`submit`/`shutdown`、pump Fiber 与 worker 循环。`Executor` 两种执行模式（`workers=0` 本线程/本 VM、`workers>0` 常驻 worker VM 线程池）的统一结果原语是 `greenthread.Future`。
+- **原生接口**：`create/submit/next_job/complete/set_pump/take_one/wait_result/shutdown/release/call/mod_classes`。
+  - `create(workers, max_pending, slot_size)` 创建执行器核心、`thread_shared` 任务队列槽环与 `AioWake` 引用，并启动 worker 线程；
+  - `set_pump(exec_id, fiber_id, generation)` 向执行器核心登记源 VM 事件队列观察句柄与 pump Fiber 句柄；
+  - `submit/next_job/complete` 负责入队、取任务、写完成表，并由 worker 完成后投递 `FiberEvent(WAKE)` + `AioWake`；
+  - `take_one` / `wait_result` 分别供 pump Fiber 收割完成表与主上下文阻塞等待；
+  - `call` 在 worker VM 内调用任务函数；`mod_classes` 扫描任务模块中的类供 `serialize` 解码；
+  - `release` 从注册表摘除并释放队列/唤醒引用；`shutdown` 停止接收新任务并回收 worker。
+- **设计边界**：worker 与源 VM 只交换 `serialize` v4 可编码值或 `thread_shared` 共享区 `id`/`name`，不在 worker 线程触碰源 VM 的 GC 对象；`Executor` 对象属于源 VM，不能跨 VM 传递；源 VM 销毁时由 `pyl_fiber_executor_destroy` 兜底停止并 join worker。
+- **生命周期**：`Executor` 支持 `with`，退出调用 `shutdown(wait=True)`；`__del__` 仅作兜底，建议显式关闭。`workers=0` 的 `shutdown` 只置停止标志。
+
 ---
 
 ## 3. 本线程 VM 内的调用（`workers=0`）
@@ -939,8 +952,10 @@ fiber._wq_set_active(pump_wq, False)
   - `stdlib/blocking.pyl`、`stdlib/thread_shared.pyl`：同类桥接与跨 VM 共享区。
 - 设计/说明文档：
   - [Fiber_用户态纤程_使用示例.md](../Fiber_用户态纤程_使用示例.md)
-  - [Fiber_用户态纤程_使用示例.md](../Fiber_用户态纤程_使用示例.md)
+  - [asyncio使用说明与示例.md](asyncio使用说明与示例.md)
   - [线程共享数据结构.md](../线程共享数据结构.md)
+  - [thread_shared 模块](thread_shared.md)
+  - [serialize 模块](serialize_序列化.md)
 - 回归测试（`tests/suite/`）：
   - `852_executor_local.pyl`：`workers=0` 内联/GreenThread 协作、回调、异常、Future 基础语义。
   - `853_executor_workers.pyl`：worker 线程池、序列化传参、并发、错误、回调、`thread_shared`、大小限制、Fiber 协作等待、关闭语义。

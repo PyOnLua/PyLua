@@ -38,7 +38,7 @@
 | [base64](base64.md) | `_base64`（`.pil`） | `base64` | RFC 4648 / Ascii85 编解码 |
 | [csv](csv.md) | `_csv`（`.pil`） | `csv` | CSV 状态机 + 方言/字典读写前端 |
 | [locale](locale.md) | `_locale` | `locale` | 系统首选编码 |
-| [functools](functools.md) | `_functools`（`reduce` / `partial` / `cmp_to_key` / `_lru` 节点） | `functools`（`lru_cache` / `cache` / `wraps` / `total_ordering` / `singledispatch` / `cached_property`） | 函数归约、偏函数、LRU 缓存、元数据复制、比较补全、单分派与属性缓存 |
+| [functools](functools.md) | `_functools`（`reduce` / `partial` / `cmp_to_key` / `lru_cache`） | `functools`（`lru_cache` / `cache` / `wraps` / `total_ordering` / `singledispatch` / `cached_property`） | 函数归约、偏函数、LRU 缓存、元数据复制、比较补全、单分派与属性缓存 |
 | [collections](collections.md) | `_collections`（`deque` / `defaultdict` / 计数原语） | `collections`（`Counter` / `namedtuple` / `OrderedDict` / `ChainMap` / `abc`） | 双端队列、默认字典、计数器、命名元组、链式映射、有序字典与 `collections.abc` |
 | [contextlib](contextlib.md) | —（纯脚本标准库工具） | `contextlib` | `@contextmanager`、`suppress`/`closing`/`nullcontext`/`aclosing`、`ExitStack`、`redirect_*`/`chdir`、`ContextDecorator` |
 | [shutil](shutil.md) | —（纯脚本标准库工具） | `shutil` | 文件/目录复制、目录树复制、移动、递归删除、`which` 与终端尺寸占位；无归档/`disk_usage`/`chown`，符号链接复制为内容复制 |
@@ -60,7 +60,6 @@
 | [struct](struct.md) | `_struct` | `struct` | 二进制打包/解包；原生格式解析/16 槽线程局部缓存 + 脚本 `Struct`/`pack_into`/`iter_unpack`/`error` 包装 |
 | [itertools](itertools.md) | `_itertools`（惰性注册） | `itertools`（无限 / 组合 / 过滤 / 分组 / 并行迭代） | 无限序列、切片、累积、排列/组合/笛卡尔积、`groupby`/`tee`/`batched` 等；原生快路径 + 脚本生成器 |
 | [thread_shared](thread_shared.md) | `_thread_shared` | `thread_shared` | 进程内共享内存、队列、映射与同步原语 |
-| [executor](executor.md) | `_fiber_executor` | `executor` | 常驻 worker VM 线程池 |
 | [blocking](blocking.md) | `_blocking` | `blocking` | 阻塞 Worker 池与 Future 适配 |
 
 ### 1.3 纯原生内部模块 / 类型底座
@@ -87,7 +86,7 @@
 | 文档 | 所属/导入名 | 说明 |
 |---|---|---|
 | [asyncio使用说明与示例](asyncio使用说明与示例.md) | `asyncio` | 无栈事件循环、Task/Future、超时/取消、流、同步原语与并发示例 |
-| [executor使用说明与示例](executor使用说明与示例.md) | `executor` | `Executor` 本线程/跨线程模式、`greenthread.Future`、`FiberEvent` 与完整使用示例（与 §1.2 `executor` 核文档互补） |
+| [executor使用说明与示例](executor使用说明与示例.md) | `executor`（原生内核 `_fiber_executor`） | `Executor` 本线程/跨线程模式、原生内核接口与分层设计、`greenthread.Future`、`FiberEvent` 与完整使用示例 |
 | [logging日志模块设计及使用说明](logging日志模块设计及使用说明.md) | `logging` | 层级 Logger、Handler/Formatter/Filter、格式化与限制 |
 | [mimalloc使用说明](mimalloc使用说明.md) | 分配器覆盖库 | mimalloc 3.7.2 全进程覆盖、构建开关、同源覆盖/回落边界与验证 |
 | [serialize序列化协议设计](serialize序列化协议设计.md) | `serialize` | v4 二进制线格式、tag/encoding、容器/memo、校验与性能口径（与 §1.1 `serialize` 接口说明互补） |

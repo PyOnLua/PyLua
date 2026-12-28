@@ -2,7 +2,7 @@
 
 本文从整体视角说明 PyOnLua 虚拟机（VM）的架构、核心数据结构、编译与执行流程、内存/GC 协议、重入限制与性能优化方向。具体模块细节分别见 [技术方案](../技术方案.md)、[GC内存管理机制](GC内存管理机制.md)、[字节码规范](字节码规范.md)、[Fiber_用户态纤程_使用示例](Fiber_用户态纤程_使用示例.md)、[asyncio使用说明与示例](子模块/asyncio使用说明与示例.md)、[jit实时编译性能优化使用说明与参考示例](jit实时编译性能优化使用说明与参考示例.md)、[simd向量库性能优化使用说明与示例](子模块/simd向量库性能优化使用说明与示例.md)。
 
-> 基线说明：`fiber` 分支当前实现；`OP_COUNT == 111`、`PYL_PLC_VER_PLAIN == 28` / `PYL_PLC_VER_CRYPT == 29`、`PYL_ABI_VERSION == 12`。部分设计文档中的旧数字（如 110 op / ABI v9 / PLC v25）为历史快照，以源码 `src/pyl.h` 为准。
+> 基线说明：当前实现 `OP_COUNT == 111`、`PYL_PLC_VER_PLAIN == 28` / `PYL_PLC_VER_CRYPT == 29`、`PYL_ABI_VERSION == 12`（以源码 `src/pyl.h` 为准）。
 
 ---
 
@@ -141,7 +141,7 @@
 `Proto` 是编译产物（字节码/常量/元数据），热字段压缩在结构前两条 cache line：
 
 - 热字段：`code/ncode/nk/k`、`ics/ic_map/ic_n`（紧凑 IC 侧表，40B/槽，懒建）、`upvals`、参数/关键字名、`tryb/ntry`（异常表）、`protos`、`numparams/ndefaults/is_vararg/has_kwargs/maxstack/nposonly`、`flags`（PF_GENERATOR/CLASSBODY/VARARGS/ASYNC/ASYNCGEN）、`jit_data/jit_hot`。
-- 冷字段：`name/source/module_name/lines/cols/doc/qualname/annot`、`varnames/localvars`（`.plc` v18+ 局部变量调试信息）、`mon_data`、`quick_state/quick_cap`、`arrays`（反序列化合并块）。
+- 冷字段：`name/source/module_name/lines/cols/doc/qualname/annot`、`varnames/localvars`（局部变量调试信息，v18 起引入；当前 `.plc` v28/v29）、`mon_data`、`quick_state/quick_cap`、`arrays`（反序列化合并块）。
 - `Function` 持有 `Proto*`、闭包 `Upvalue**`、默认参数、`attrs`/`slots` 字典。
 - **IC 槽（`ICSlot`，40B）**：`key1/key2`、`val`/`aux` union、`ver1`、`ver2`、`addr`（地址 epoch/年轻代标志）、`valid`（`ic_epoch`）、`kind`。当前 kind 1–14 覆盖：`GETFIELD` 方法/值/实例槽、`GETGLOBAL` 值/槽/大 env 值、`SELF|GETFIELD` shape 槽/方法、`CALL` 被调者、`SETGLOBAL` 写槽、`GETTABLE/SETTABLE` dict[str] 槽、描述符 get/set 直调。
 - **IC 失效**：`ic_epoch` 回绕清空全堆 IC；`ic_addr_epoch`（老年代/非指针键，major 清扫释放地址后递增）；`ic_young_epoch`（年轻代键，minor 搬迁/回收后递增）；`ic_sync_check_stamps` 预计算合并戳，命中路径一次 24 位比较。
@@ -185,7 +185,7 @@
 
 ### 4.1 唯一收集器 `mm::Heap`
 
-- **年轻代（Immix，可搬）**：32 KiB Block 按 Line 分配；minor GC 为 STW，从根/记忆集/栈复制存活对象到目标区或晋升老年代；支持 no-move 窗口（原址 mark-sweep/pin）；字符串族（`T_STR`/`T_BYTES`/`T_U32STR`）可搬（驻留串出生老年代）。
+- **年轻代（Immix，可搬）**：32 KiB Block 按 Line 分配；minor GC 为 STW，从根/记忆集/栈复制存活对象到目标区或晋升老年代；支持 no-move 窗口（原址 mark-sweep/pin）；字符串族（`T_STR`/`T_BYTES`）可搬（驻留串出生老年代）。
 - **老年代（OldSpace，非移动）**：晋升幸存者、大对象、`kTypeNonMoving`/`kTypeLargeOnly` 类型按 28 个尺寸分箱以 16 KiB 页管理（256 KiB Arena 切出）；小页空闲链存在槽内偏移 8，不破坏对象头；`finish_sweep` 回收完全空闲 Arena（至少留 1 个）。
 - **原始块页**：≤512 B 裸块（容器外置块、`StrBuf`、Proto 侧表、异常回溯、协程初栈等）走 OldSpace 原始块页，页 `is_raw` 标记；按页表判断是否池内；不是 GC 对象，不参与扫描/计数。
 - **major（三色标记 + 增量）**：翻 epoch/白 + 分配债预算分片步进 + Steele 前向三色屏障（黑持白时标灰子对象）+ 原子阶段（重扫根/记忆集、弱槽、终结器复活）+ 按预算逐对象清扫；`gc.stats()` 暴露 pause/throughput/bytes/object/block 统计。
@@ -254,7 +254,7 @@
 iABC：A/B/C + k 位；iABx：A + 17 位 Bx；iAsBx：A + 有符号 sBx；iJ：全宽 JMP
 ```
 
-- 当前 `OP_COUNT == 111`（`src/pyl.h`），含加载/移动、全局/上值、属性/下标、容器构造、调用/返回/尾调用、算术/位运算/格式化、比较/融合跳转、迭代/`FORPREP`/`FORLOOP`、异常/协程、`SLICE_GET`、`UNPACK_SEQUENCE`、`TOSTR`/`TOREPR`、`CALL_KW`、`OP_MISC` 二级子操作码（`NEWSET`/`SET_INSERT`/`CLOSE`/`MISC_YIELD_FROM` 等）以及运行时特化变体（`FORITER_*`/`FORLOOP_*`/`CALL_PY_EXACT`/`CALL_NATIVE_FAST`，不落盘）。
+- 当前 `OP_COUNT == 111`（`src/pyl.h`），含加载/移动、全局/上值、属性/下标、容器构造、调用/返回/尾调用、算术/位运算/格式化、比较/融合跳转、迭代/`FORPREP`/`FORLOOP`、异常/协程、`SLICE_GET`、`UNPACK_SEQUENCE`、`TOSTR`（`k=0` str / `k=1` repr）、`CALL_KW`、`OP_MISC` 二级子操作码（`NEWSET`/`SET_INSERT`/`CLOSE`/`MISC_YIELD_FROM` 等）以及运行时特化变体（`FORITER_*`/`FORLOOP_*`/`CALL_PY_EXACT`/`CALL_NATIVE_FAST`，不落盘）。
 - 寄存器窗口：每帧最多 `maxstack`（uint8）个寄存器；`EXTEND` 扩展属性名常量下标高位；`R(A)` 相对帧基址，`K(Bx)` 常量池，`Upval(n)` 闭包上值。
 - **零开销异常表**：`TryBlock { start, end, handler, depth, hend }` 覆盖 `try/except/finally/with`；正常执行无指令开销；异常只存 `vm.err`/`err_pending` 或 `PylThrown`，展开时按表查 handler。
 - **尾调用**：`return f(...)`（不在 `try`/`with`/生成器保护内）编译为 `OP_TAILCALL`，复用当前帧与帧槽。
@@ -290,7 +290,7 @@ vm_create(alloc_fn?, alloc_ud?)
   8. vm_bootstrap(vm)：
        rt_register_methods / rt_register_stdlib / rt_register_import / rt_register_loadlib
        → rt_run_prelude（异常类层级等）
-       → rt_register_lru → rt_run_script_modules（collections/itertools/functools 等）
+       → rt_register_lru → rt_run_script_modules（预置钩子，当前为空；脚本标准库全部懒载）
   9. pyl_event_register(vm, &vm.main_co)；gc.freeze--；返回 VM*
 ```
 
@@ -614,7 +614,7 @@ CLI/宿主启动
 ### 8.6 嵌入 / 插件
 
 - **宿主 API**：`pylua::Engine` 直接调用/`call_async`/STL 自动转换/`hold` 持久根；减少边界重复转换；长宿主回调中调 `gc_poll()`。
-- **插件 ABI v12**：C99 71 槽 + `pyl_value` 句柄；批量数据用 `bytes_copy`/`str_copy`/缓冲视图减少拷贝；跨调用值用持久句柄；避免在插件热路径频繁创建/释放句柄；插件内长循环 `api->gc_poll`。
+- **插件 ABI v12**：C99 70 槽 + `pyl_value` 句柄；批量数据用 `bytes_copy`/`str_copy`/缓冲视图减少拷贝；跨调用值用持久句柄；避免在插件热路径频繁创建/释放句柄；插件内长循环 `api->gc_poll`。
 - **模块装载**：懒原生模块注册/脚本 stdlib 按需导入减少启动；`.plc` 缓存加速重复加载；`.plz` 打包分发。
 
 ### 8.7 测量与门禁

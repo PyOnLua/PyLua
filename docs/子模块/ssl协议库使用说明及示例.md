@@ -611,7 +611,7 @@ with urllib.request.urlopen('https://127.0.0.1:%d/' % port, context=ctx, timeout
 ### 9.3 `http.server` / `socketserver`
 
 - `http.server.HTTPServer`/`ThreadingHTTPServer` 本身不自动启用 TLS；可在子类中把 `server.socket` 用服务端 `SSLContext.wrap_socket(..., server_side=True)` 包装（参考 `tests/suite/pyl_558_https_srv.py`）。
-- `socketserver` 的 `ThreadingMixIn` 在本仓退化为串行执行（详见 `docs/socket网络基础库使用说明及示例.md`）；TLS 服务端并发需结合多 VM 或 `asyncio`。
+- `socketserver` 的 `ThreadingMixIn` 在本仓退化为串行执行（详见 `socket网络基础库使用说明及示例.md`）；TLS 服务端并发需结合多 VM 或 `asyncio`。
 
 ---
 

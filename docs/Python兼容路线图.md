@@ -11,9 +11,9 @@
 
 - PyOnLua/PyLua 的定位是"语法像 Python、内核像 Lua 的轻量脚本语言"，语义基线为 **Python 3.15**（2026-12-03 起由 3.12 上调），`sys.version` 报 `3.15.2`；尚未对齐的语义偏差仍以[已知问题](已知问题.md)为准。
 - 标准库为三层架构（详见[标准库说明](标准库说明.md)）：
-  - **原生层**：C++ 直实现，`vm_bootstrap` 注册（`math/time/sys/json/gc/serialize/weakref/zlib/array` + 10 个单下划线内核）。
+  - **原生层**：C++ 直实现，`vm_bootstrap` 注册；公开模块/内核（`math`/`sys`/`gc`/`serialize`/`weakref`/`zlib`/`array` 与 `_time`/`_json`/`_os`/`_re`/`_random`/`_decimal` 等）多数配 `stdlib/` 脚本前端，其余原生模块首次导入懒注册（见[标准库说明 §1](标准库说明.md)）。
   - **脚本层**：`stdlib/` 顶层模块 + 包目录（`email/html/http/urllib/xml` 镜像 CPython；`db`、`debugger` 为项目扩展，顶层留兼容 shim）。
-  - **外置 `.pil` 层**：二进制插件（v7 C ABI，62 槽；v7 最终布局删除了 `pin/unpin`）+ 脚本前端，先例为 `_ctypes.pil`。
+  - **外置 `.pil` 层**：二进制插件（当前 C99 ABI v12，70 槽；ABI 演进见 [插件开发](插件开发.md)）+ 脚本前端，先例为 `_ctypes.pil`。
 - 不支持 CPython `.pyd`/`.so` C 扩展 ABI；`import` 探测链为源码/`.py`/`.plc`/`.pil`。
 - 兼容口径是**接口级**：模块可导入、常用 API 存在、常见路径行为正确；边界与偏差逐条写入[已知问题](已知问题.md) §3.3。
 
@@ -35,7 +35,7 @@
 
 ---
 
-## 2. 现状盘点
+## 2. 现状盘点（2026-12-01 定稿时快照）
 
 - **已提供**：45 个懒载脚本模块 + `_prelude`；原生公开模块 9 个 + 原生内核 10 个；`_ctypes.pil` 外置插件；`tests/suite` 实际覆盖约 48 个模块名。
 - **主要缺口不是单个库，而是共用底座**（见 §3）；整模块缺失集中在六簇：
@@ -98,9 +98,9 @@
 ### 5.3 `.pil` 的固有限制（写入文档，实施时必须遵守）
 
 - 单文件 `embed` 构建**不内嵌 `.pil`**（`build.sh` 只内嵌脚本标准库；`_ctypes.pil` 同款限制）。
-- 每平台单独构建/签名；插件 ABI 当前为 v7（`pyl_ApiV1` 62 槽；v5 追加 `new_tuple/new_set/new_exception/raise_exception/barrier` 与迭代槽 `getiter/iternext`；v6 追加 asyncio 事件桥 9 槽与通用 8 槽；v7 删除 `pin/unpin`、新增 `gc_poll` 与 `roots_mark/roots_push/roots_release`）。C++ 插件可选薄封装 `src/host/pylua_ext.hpp`（见 `插件C++封装.md`）。
+- 每平台单独构建/签名；插件 ABI 当前为 v12（`pyl_ApiV1` 70 槽；历史 ABI 演进与 v12 兼容口径见 [插件开发](插件开发.md)）。C++ 插件可选薄封装 `src/host/pylua_ext.hpp`（见 `插件C++封装.md`）。
 - 插件对象（v5）：每个 `pyl_obj_hooks` 对应真类型（`type`/`isinstance`/类属性），支持 `getattr/setattr/free` 与 `mark/iter/next/len/getitem/contains/call/repr` 钩子、`PYL_OBJ_ALLOW_ATTRS` 脚本属性字典；**仍不支持** `setitem`/`delitem`/`hash`/`eq`/比较、原生句柄代理子类与从 C 造类（见 `已知问题.md` §3.4）。
-- v1–v4 插件继续按 `struct_size` 兼容加载（v7 最终布局因删除 `pin/unpin` 导致函数槽偏移变化，旧 `.pil` 需重编；`pyl_obj_hooks` 的 `struct_size` 兼容规则不变）；旧 `[value, error]` 列表错误约定冻结，v5 新代码统一抛真实异常。
+- 当前 ABI 不保留旧 `.pil` 二进制兼容（`PYL_ABI_VERSION == PYL_ABI_MIN_VERSION == 12`），旧插件须按 v12 头重编；`pyl_obj_hooks` 的 `struct_size` 兼容规则不变；旧 `[value, error]` 列表错误约定冻结，新代码统一抛真实异常。
 - 宿主分配的指针不能交给插件 `free`（反之亦然）；`.pil` DLL 有自己的 CRT。
 - 7 步导入链中 `.pil` 是最后一步；入口符号为 `pyl_module_<name>`（`.` 换 `_`）。
 
@@ -191,7 +191,7 @@ mimalloc 可选 override。
 
 `sys.monitoring`（PEP 669 风格事件层 + tool 生命周期 + 全局/局部事件 + DISABLE/restart）、Frame/Code 对象与
 `sys._getframe/_current_frames`、`sys.settrace/setprofile` 兼容桥、`cmd/codeop/bdb/pdb`、`breakpoint()` 与
-`pylua --pdb`；`.plc` v18 增加局部变量调试信息（v16/v17 只读兼容）。偏差与限制见[内置调试功能支持](内置调试功能支持.md)与 [pdb/bdb 调试使用说明](pdb_bdb调试使用说明.md)。
+`pylua --pdb`；局部变量调试信息自 `.plc` v18 格式引入（当前 `.plc` v28 明文 / v29 加密携带，只接受当前版本）。偏差与限制见[内置调试功能支持](内置调试功能支持.md)与 [pdb/bdb 调试使用说明](pdb_bdb调试使用说明.md)。
 后续：远程附加（`--debug-listen`/`sys.remote_exec`）、tracing/sampling 剖析、post-mortem 帧对象。
 
 ### Phase F — DB-API 2.0 与 SQLite 驱动（已完成 2026-12-04，用例 588–595）

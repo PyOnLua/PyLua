@@ -71,7 +71,7 @@ with socket.create_server(('127.0.0.1', 0), backlog=16) as srv:
     conn.close()
 ```
 
-> 服务端和客户端在同一个 VM 中无法同时阻塞等待对方；通常把服务端放到独立 `threads` VM 线程（参见 `docs/多线程使用说明与示例.md`），或使用 `asyncio.start_server`（参见 `docs/asyncio使用说明与示例.md`）。
+> 服务端和客户端在同一个 VM 中无法同时阻塞等待对方；通常把服务端放到独立 `threads` VM 线程（参见 `../多线程使用说明与示例.md`），或使用 `asyncio.start_server`（参见 `asyncio使用说明与示例.md`）。
 
 ### 1.3 UDP
 
@@ -572,7 +572,7 @@ print('listening on', port)
 - `TCPServer(server_address, RequestHandlerClass, bind_and_activate=True)` 在构造时创建 socket、绑定并 `listen`；绑定到端口 0 后 `server.server_address` 更新为实际分配的 `(host, port)`。
 - `allow_reuse_address` / `allow_reuse_port` 默认 `False`；需要复用端口时可定义子类或设置类属性（`server_bind()` 中若 `allow_reuse_address=True` 且 socket 有 `SO_REUSEADDR` 则设置；`SO_REUSEPORT` 本仓未导出，因此 `allow_reuse_port` 实际不生效）。
 - `serve_forever(poll_interval=0.5)` 使用 `SelectSelector` 监听 `self`，循环处理请求直到关闭标志；`handle_request()` 处理一个请求并遵守 `self.timeout`（若 `timeout` 到期则调用 `handle_timeout()`）。
-- **单 VM 限制**：`BaseServer.shutdown()` 使用单线程 `_Event` 桩（无真实线程唤醒）；在单 VM 内调用 `serve_forever()` 会阻塞当前 VM，且 `shutdown()` 不能从另一个 VM 直接操作同一个服务器对象。本仓推荐用 `handle_request()` 循环处理固定数量请求，或在独立 VM 中运行服务器并自行通过 `threads`/共享区协调生命周期（参见 `docs/多线程使用说明与示例.md`）。
+- **单 VM 限制**：`BaseServer.shutdown()` 使用单线程 `_Event` 桩（无真实线程唤醒）；在单 VM 内调用 `serve_forever()` 会阻塞当前 VM，且 `shutdown()` 不能从另一个 VM 直接操作同一个服务器对象。本仓推荐用 `handle_request()` 循环处理固定数量请求，或在独立 VM 中运行服务器并自行通过 `threads`/共享区协调生命周期（参见 `../多线程使用说明与示例.md`）。
 - `ThreadingMixIn` 的 `process_request` 是串行 fallback，**不会**并发处理多个连接；`ThreadingTCPServer`/`ThreadingUDPServer` 仅保持 API 形状。需要并发服务时，可结合多 VM（`threads.spawn`）或使用 `asyncio.start_server`。
 - `StreamRequestHandler.wbufsize=0` 时 `wfile` 是无缓冲 `_SocketWriter`（`write` 直接 `sendall`，`flush` 为空操作）；`finish()` 关闭 `wfile`/`rfile`。
 - `DatagramRequestHandler` 在 `finish()` 把 `wfile.getvalue()` 发回 `client_address`；不需要手动 `sendto`。
