@@ -33,11 +33,23 @@ from redis.commands.scripting import ScriptingCommands
 from redis.commands.streams import StreamCommands
 from redis.commands.sentinel import SentinelCommands
 
+class _LazyTyping:
+    """按需加载 typing 模块的代理，避免导入本模块时立即加载 typing。"""
+    def __getattr__(self, name: str) -> object:
+        """首次访问属性时导入 typing 并转交属性读取。"""
+        import typing as _t
+        return getattr(_t, name)
+
+
+typing = _LazyTyping()
+
 EMPTY_RESPONSE = 'EMPTY_RESPONSE'
 NEVER_DECODE = 'NEVER_DECODE'
 
 
 class AsyncScript:
+    """已注册 Lua 脚本的异步执行包装，缓存脚本 SHA 后通过 EVALSHA 调用。"""
+
     def __init__(self, registered_client, script):
         self.registered_client = registered_client
         self.script = script
@@ -71,6 +83,8 @@ class Redis(
     StreamCommands,
     SentinelCommands,
 ):
+    """异步 Redis 客户端，提供命令执行、连接池管理与异步扫描迭代能力。"""
+
     def __init__(
         self,
         host='localhost',
@@ -156,21 +170,34 @@ class Redis(
 
     # ---- 配置访问 ----
 
-    def get_encoder(self):
+    def get_encoder(self) -> typing.Any:
+        """返回连接池共享的编解码器实例。"""
         return self.connection_pool.get_encoder()
 
-    def get_connection_kwargs(self):
+    def get_connection_kwargs(self) -> typing.Dict[str, typing.Any]:
+        """返回当前连接池连接参数的副本。"""
         return dict(self.connection_pool.connection_kwargs)
 
-    def set_response_callback(self, command, callback):
+    def set_response_callback(
+        self, command: str, callback: typing.Callable[..., typing.Any]
+    ) -> None:
+        """为指定命令注册响应解析回调。"""
         self.response_callbacks[command] = callback
 
-    def get_response_callbacks(self):
+    def get_response_callbacks(self) -> typing.Any:
+        """返回命令到响应解析回调的映射表。"""
         return self.response_callbacks
 
     # ---- 执行 ----
 
-    async def parse_response(self, connection, command_name, raw_fut, **options):
+    async def parse_response(
+        self,
+        connection: typing.Any,
+        command_name: str,
+        raw_fut: typing.Any,
+        **options: typing.Any
+    ) -> typing.Any:
+        """解析连接返回的原始响应，并按需应用对应的响应回调。"""
         try:
             never_decode = options.pop(NEVER_DECODE, False)
             response = await connection.finish_response(raw_fut, disable_decoding=never_decode)
@@ -190,7 +217,8 @@ class Redis(
             return callback(response, **options)
         return response
 
-    async def execute_command(self, *args, **options):
+    async def execute_command(self, *args: typing.Any, **options: typing.Any) -> typing.Any:
+        """获取连接执行单条命令，解析响应后释放或丢弃连接。"""
         if not args:
             raise ValueError('execute_command requires at least one argument')
         conn = await self.connection_pool.get_connection(args[0])
@@ -213,7 +241,14 @@ class Redis(
 
     # ---- 异步迭代覆写（同步 mixin 的 _iter 是同步生成器，不能直接复用） ----
 
-    async def scan_iter(self, match=None, count=None, _type=None, **kwargs):
+    async def scan_iter(
+        self,
+        match: typing.Optional[str] = None,
+        count: typing.Optional[int] = None,
+        _type: typing.Optional[str] = None,
+        **kwargs: typing.Any
+    ) -> typing.AsyncIterator[typing.Any]:
+        """异步迭代 SCAN 游标返回的所有键。"""
         cursor = 0
         while True:
             cursor, keys = await self.scan(cursor=cursor, match=match, count=count, _type=_type, **kwargs)
@@ -222,7 +257,13 @@ class Redis(
             if cursor == 0:
                 break
 
-    async def hscan_iter(self, name, match=None, count=None):
+    async def hscan_iter(
+        self,
+        name: str,
+        match: typing.Optional[str] = None,
+        count: typing.Optional[int] = None
+    ) -> typing.AsyncIterator[typing.Tuple[typing.Any, typing.Any]]:
+        """异步迭代哈希表的字段与值。"""
         cursor = 0
         while True:
             cursor, data = await self.hscan(name, cursor=cursor, match=match, count=count)
@@ -231,7 +272,13 @@ class Redis(
             if cursor == 0:
                 break
 
-    async def sscan_iter(self, name, match=None, count=None):
+    async def sscan_iter(
+        self,
+        name: str,
+        match: typing.Optional[str] = None,
+        count: typing.Optional[int] = None
+    ) -> typing.AsyncIterator[typing.Any]:
+        """异步迭代集合中的所有成员。"""
         cursor = 0
         while True:
             cursor, data = await self.sscan(name, cursor=cursor, match=match, count=count)
@@ -240,7 +287,14 @@ class Redis(
             if cursor == 0:
                 break
 
-    async def zscan_iter(self, name, match=None, count=None, score_cast_func=float):
+    async def zscan_iter(
+        self,
+        name: str,
+        match: typing.Optional[str] = None,
+        count: typing.Optional[int] = None,
+        score_cast_func: typing.Callable[[str], typing.Any] = float
+    ) -> typing.AsyncIterator[typing.Tuple[typing.Any, typing.Any]]:
+        """异步迭代有序集合的成员与分数。"""
         cursor = 0
         while True:
             cursor, data = await self.zscan(
@@ -251,20 +305,28 @@ class Redis(
             if cursor == 0:
                 break
 
-    def register_script(self, script):
+    def register_script(self, script: str) -> typing.Any:
+        """注册一段 Lua 脚本并返回可调用脚本对象。"""
         return AsyncScript(self, script)
 
-    def pipeline(self, transaction=True, shard_hint=None):
+    def pipeline(
+        self, transaction: bool = True, shard_hint: typing.Optional[str] = None
+    ) -> typing.Any:
+        """创建一个异步管道，用于批量入队并一次性执行命令。"""
         from redis.asyncio.pipeline import Pipeline
 
         return Pipeline(self.connection_pool, self.response_callbacks, transaction, shard_hint)
 
-    def pubsub(self, **kwargs):
+    def pubsub(self, **kwargs: typing.Any) -> typing.Any:
+        """创建并返回绑定当前连接池的发布订阅对象。"""
         from redis.asyncio.pubsub import PubSub
 
         return PubSub(self.connection_pool, **kwargs)
 
-    def json(self, encoder=None, decoder=None):
+    def json(
+        self, encoder: typing.Any = None, decoder: typing.Any = None
+    ) -> typing.Any:
+        """创建 JSON 命令访问对象，可指定编解码器。"""
         from json import JSONDecoder, JSONEncoder
         from redis.commands.json import AsyncJSON
 
@@ -274,42 +336,50 @@ class Redis(
             decoder = JSONDecoder()
         return AsyncJSON(self, encoder=encoder, decoder=decoder)
 
-    def ft(self, index_name='idx'):
+    def ft(self, index_name: str = 'idx') -> typing.Any:
+        """返回 RediSearch 异步命令访问对象。"""
         from redis.commands.search import AsyncSearch
 
         return AsyncSearch(self, index_name=index_name)
 
-    def ts(self):
+    def ts(self) -> typing.Any:
+        """返回 RedisTimeSeries 异步命令访问对象。"""
         from redis.commands.timeseries import AsyncTimeSeries
 
         return AsyncTimeSeries(self)
 
-    def bf(self):
+    def bf(self) -> typing.Any:
+        """返回布隆过滤器异步命令访问对象。"""
         from redis.commands.bf import AsyncBFBloom
 
         return AsyncBFBloom(self)
 
-    def cf(self):
+    def cf(self) -> typing.Any:
+        """返回计数布谷鸟过滤器异步命令访问对象。"""
         from redis.commands.bf import AsyncCFBloom
 
         return AsyncCFBloom(self)
 
-    def cms(self):
+    def cms(self) -> typing.Any:
+        """返回 Count-Min Sketch 异步命令访问对象。"""
         from redis.commands.bf import AsyncCMSBloom
 
         return AsyncCMSBloom(self)
 
-    def topk(self):
+    def topk(self) -> typing.Any:
+        """返回 Top-K 异步命令访问对象。"""
         from redis.commands.bf import AsyncTOPKBloom
 
         return AsyncTOPKBloom(self)
 
-    def tdigest(self):
+    def tdigest(self) -> typing.Any:
+        """返回 t-digest 异步命令访问对象。"""
         from redis.commands.bf import AsyncTDigestBloom
 
         return AsyncTDigestBloom(self)
 
-    def vset(self):
+    def vset(self) -> typing.Any:
+        """返回向量集合异步命令访问对象。"""
         from redis.commands.vectorset import AsyncVectorSet
 
         return AsyncVectorSet(self)
@@ -317,7 +387,8 @@ class Redis(
     # ---- 构造/生命周期 ----
 
     @classmethod
-    def from_pool(cls, connection_pool):
+    def from_pool(cls, connection_pool: typing.Any) -> typing.Any:
+        """基于已有连接池构造 Redis 客户端实例。"""
         kw = getattr(connection_pool, 'connection_kwargs', {}) or {}
         return cls(
             connection_pool=connection_pool,
@@ -326,7 +397,8 @@ class Redis(
         )
 
     @classmethod
-    def from_url(cls, url, **kwargs):
+    def from_url(cls, url: str, **kwargs: typing.Any) -> typing.Any:
+        """根据 Redis URL 构造客户端，支持查询串参数与额外关键字参数。"""
         params = parse_url(url)
         keep = dict(kwargs)
         cc = keep.pop('connection_class', None)
@@ -346,10 +418,12 @@ class Redis(
             cc = SSLConnection
         return cls(connection_class=cc, **merged)
 
-    async def aclose(self):
+    async def aclose(self) -> None:
+        """关闭连接池并断开所有连接（含正在使用的连接）。"""
         await self.connection_pool.disconnect(inuse_connections=True)
 
-    async def close(self):
+    async def close(self) -> None:
+        """关闭客户端，行为等同于 aclose()。"""
         await self.aclose()
 
     async def __aenter__(self):

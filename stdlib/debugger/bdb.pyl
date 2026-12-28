@@ -3,10 +3,27 @@
 # f_locals 是寄存器快照（只读）——条件求值/p 读取正常，写回不生效（见 docs/调试支持.md）。
 import sys
 
+
+class _LazyTyping:
+    """按需加载 typing 模块的代理，避免导入本模块时立即加载 typing。"""
+    def __getattr__(self, name: str) -> object:
+        """首次访问属性时导入 typing 并转交属性读取。"""
+        import typing as _t
+        return getattr(_t, name)
+
+
+typing = _LazyTyping()
+
+
 class BdbQuit(Exception):
+    """调试器请求退出时抛出的异常。"""
+
     pass
 
+
 class Breakpoint:
+    """断点描述对象，记录位置、条件、忽略次数与命中次数等信息。"""
+
     def __init__(self, file, line, temporary=False, cond=None, funcname=None):
         self.file = file
         self.line = line
@@ -44,6 +61,8 @@ class Breakpoint:
         return s + ')'
 
 class Bdb:
+    """调试器核心基类，管理断点并通过跟踪钩子分发调试事件。"""
+
     def __init__(self, backend='settrace'):
         self.backend = backend
         self._mon_tool = None
@@ -62,7 +81,8 @@ class Bdb:
         self._next_bp_number = 1
 
     # ---- 控制 ----
-    def reset(self):
+    def reset(self) -> None:
+        """重置调试器状态，清除栈帧引用与单步状态。"""
         self.botframe = None
         self.stopframe = None
         self.quitting = False
@@ -71,7 +91,8 @@ class Bdb:
         self._next_lineno = -1
         self._return_frame = None
 
-    def set_trace(self):
+    def set_trace(self) -> None:
+        """在调用者帧处启动跟踪，立即进入单步模式。"""
         if self.backend == 'monitoring':
             self._set_trace_monitoring()
             return
@@ -171,29 +192,34 @@ class Bdb:
             mon.free_tool_id(tool)
         self._mon_tool = None
 
-    def set_continue(self):
+    def set_continue(self) -> None:
+        """关闭单步模式并继续运行，仅在断点处暂停。"""
         self._step = False
         self._next_frame = None
         self._return_frame = None
         self.stopframe = None
 
-    def set_step(self):
+    def set_step(self) -> None:
+        """进入单步模式，在下一事件处暂停。"""
         self._step = True
         self._next_frame = None
         self._return_frame = None
 
-    def set_next(self, frame):
+    def set_next(self, frame: typing.Any) -> None:
+        """在指定帧的下一行（跳过函数调用内部）暂停。"""
         self._step = False
         self._next_frame = frame
         self._next_lineno = frame.f_lineno
         self._return_frame = None
 
-    def set_return(self, frame):
+    def set_return(self, frame: typing.Any) -> None:
+        """在指定帧返回时暂停。"""
         self._step = False
         self._next_frame = None
         self._return_frame = frame
 
-    def set_until(self, frame, lineno=None):
+    def set_until(self, frame: typing.Any, lineno: typing.Optional[int] = None) -> None:
+        """运行到指定帧的目标行号（默认当前行后续行）时暂停。"""
         self._step = False
         self._return_frame = None
         if lineno is None:
@@ -201,7 +227,8 @@ class Bdb:
         self._next_frame = frame
         self._next_lineno = lineno
 
-    def set_quit(self):
+    def set_quit(self) -> None:
+        """标记退出调试并关闭跟踪钩子。"""
         self.quitting = True
         self._mon_off()
         sys.settrace(None)
@@ -213,7 +240,8 @@ class Bdb:
         return fn in ('bdb', 'pdb', 'cmd', 'codeop', '<prelude>',
                       'debugger.bdb', 'debugger.pdb')
 
-    def trace_dispatch(self, frame, event, arg):
+    def trace_dispatch(self, frame: typing.Any, event: str, arg: typing.Any) -> typing.Any:
+        """跟踪钩子入口，按事件类型分发到对应的处理方法。"""
         if self.quitting:
             raise BdbQuit
         if event == 'call':
@@ -226,7 +254,8 @@ class Bdb:
             return self.dispatch_exception(frame, arg)
         return self.trace_dispatch
 
-    def dispatch_call(self, frame, arg):
+    def dispatch_call(self, frame: typing.Any, arg: typing.Any) -> typing.Any:
+        """处理函数调用事件，按需在调用点暂停。"""
         if self.botframe is None:
             self.botframe = frame
         if self._skip_frame(frame):
@@ -242,7 +271,8 @@ class Bdb:
                 raise BdbQuit
         return self.trace_dispatch
 
-    def dispatch_line(self, frame):
+    def dispatch_line(self, frame: typing.Any) -> typing.Any:
+        """处理行事件，在单步、next 或断点命中时暂停。"""
         if self._skip_frame(frame):
             return self.trace_dispatch
         hit = self._step
@@ -256,7 +286,8 @@ class Bdb:
                 raise BdbQuit
         return self.trace_dispatch
 
-    def dispatch_return(self, frame, arg):
+    def dispatch_return(self, frame: typing.Any, arg: typing.Any) -> typing.Any:
+        """处理函数返回事件，在返回断点或 next 结束时调整暂停位置。"""
         if frame is self._return_frame:
             self._return_frame = None
             self._next_frame = frame.f_back
@@ -271,7 +302,8 @@ class Bdb:
             self._next_lineno = -1
         return self.trace_dispatch
 
-    def dispatch_exception(self, frame, arg):
+    def dispatch_exception(self, frame: typing.Any, arg: typing.Any) -> typing.Any:
+        """处理异常事件，并通知用户异常钩子。"""
         if frame is self._return_frame:
             pass
         if not self._skip_frame(frame):
@@ -279,13 +311,16 @@ class Bdb:
         return self.trace_dispatch
 
     # ---- 用户钩子（Pdb 重写） ----
-    def user_line(self, frame):
+    def user_line(self, frame: typing.Any) -> None:
+        """在代码行处暂停时调用的用户钩子，默认不做任何事。"""
         pass
 
-    def user_return(self, frame, retval):
+    def user_return(self, frame: typing.Any, retval: typing.Any) -> None:
+        """函数返回时调用的用户钩子，默认不做任何事。"""
         pass
 
-    def user_exception(self, frame, exc):
+    def user_exception(self, frame: typing.Any, exc: typing.Any) -> None:
+        """异常发生时调用的用户钩子，默认不做任何事。"""
         pass
 
     # ---- 断点 ----
@@ -311,14 +346,23 @@ class Bdb:
         self._last_hit = bp
         return True
 
-    def break_here(self, frame):
+    def break_here(self, frame: typing.Any) -> bool:
+        """判断指定帧当前行是否命中启用的断点。"""
         fn = frame.f_code.co_filename
         bps = self.breaks.get(fn)
         if not bps:
             return False
         return self._check_bp(bps.get(frame.f_lineno), bps, frame.f_lineno, frame)
 
-    def set_break(self, filename, lineno, temporary=False, cond=None, funcname=None):
+    def set_break(
+        self,
+        filename: str,
+        lineno: typing.Optional[int],
+        temporary: bool = False,
+        cond: typing.Optional[str] = None,
+        funcname: typing.Optional[str] = None
+    ) -> Breakpoint:
+        """在指定文件行或函数名处设置断点并返回断点对象。"""
         if funcname and not lineno:
             bp = Breakpoint(filename, 0, temporary, cond, funcname)
             bp.number = self._next_bp_number
@@ -332,7 +376,8 @@ class Bdb:
         bps[lineno] = bp
         return bp
 
-    def get_break_by_number(self, number):
+    def get_break_by_number(self, number: int) -> typing.Optional[Breakpoint]:
+        """按断点编号查找断点，未找到返回 None。"""
         for bps in self.breaks.values():
             for bp in bps.values():
                 if bp.number == number:
@@ -342,7 +387,8 @@ class Bdb:
                 return bp
         return None
 
-    def clear_break_by_number(self, number):
+    def clear_break_by_number(self, number: int) -> bool:
+        """按编号删除断点，删除成功返回 True。"""
         for bps in list(self.breaks.values()):
             for lineno in list(bps.keys()):
                 if bps[lineno].number == number:
@@ -354,36 +400,43 @@ class Bdb:
                 return True
         return False
 
-    def clear_break(self, filename, lineno):
+    def clear_break(self, filename: str, lineno: int) -> bool:
+        """删除指定文件行号的断点，删除成功返回 True。"""
         bps = self.breaks.get(filename)
         if bps and lineno in bps:
             del bps[lineno]
             return True
         return False
 
-    def clear_func_break(self, funcname):
+    def clear_func_break(self, funcname: str) -> bool:
+        """删除指定函数名的断点，删除成功返回 True。"""
         if funcname in self.func_breaks:
             del self.func_breaks[funcname]
             return True
         return False
 
-    def clear_all_breaks(self):
+    def clear_all_breaks(self) -> None:
+        """清空所有文件行断点与函数断点。"""
         self.breaks = {}
         self.func_breaks = {}
 
-    def get_break(self, filename, lineno):
+    def get_break(self, filename: str, lineno: int) -> typing.Optional[Breakpoint]:
+        """返回指定文件行号的断点，不存在则返回 None。"""
         bps = self.breaks.get(filename)
         return bps.get(lineno) if bps else None
 
-    def get_breaks(self, filename, lineno):
+    def get_breaks(self, filename: str, lineno: int) -> typing.List[Breakpoint]:
+        """返回指定文件行号的断点列表（不存在则为空列表）。"""
         bp = self.get_break(filename, lineno)
         return [bp] if bp else []
 
-    def get_file_breaks(self, filename):
+    def get_file_breaks(self, filename: str) -> typing.List[Breakpoint]:
+        """返回指定文件中的所有断点。"""
         bps = self.breaks.get(filename)
         return list(bps.values()) if bps else []
 
-    def get_all_breaks(self):
+    def get_all_breaks(self) -> typing.Dict[str, typing.List[Breakpoint]]:
+        """返回按文件名分组的全部断点映射。"""
         out = {}
         for fn, bps in self.breaks.items():
             out[fn] = list(bps.values())
@@ -392,7 +445,10 @@ class Bdb:
         return out
 
     # ---- 栈 ----
-    def get_stack(self, frame, tbidx=None):
+    def get_stack(
+        self, frame: typing.Any, tbidx: typing.Optional[typing.Any] = None
+    ) -> typing.Tuple[typing.List[typing.Tuple[typing.Any, int]], int]:
+        """返回从最外层到指定帧的栈列表及当前帧索引。"""
         stack = []
         f = frame
         while f is not None:
@@ -410,7 +466,13 @@ class Bdb:
         return stack, i
 
     # ---- 运行入口 ----
-    def run(self, cmd, globals=None, locals=None):
+    def run(
+        self,
+        cmd: typing.Any,
+        globals: typing.Optional[typing.Dict[str, typing.Any]] = None,
+        locals: typing.Optional[typing.Dict[str, typing.Any]] = None
+    ) -> None:
+        """在调试器跟踪下执行给定代码（字符串或代码对象）。"""
         if globals is None:
             globals = {'__name__': '__main__'}
         env = globals
@@ -432,7 +494,10 @@ class Bdb:
             self._mon_off()
             sys.settrace(None)
 
-    def runcall(self, func, *args, **kwds):
+    def runcall(
+        self, func: typing.Callable[..., typing.Any], *args: typing.Any, **kwds: typing.Any
+    ) -> typing.Any:
+        """在调试器跟踪下调用函数并返回其结果。"""
         self.reset()
         self._step = True
         if self.backend == 'monitoring':

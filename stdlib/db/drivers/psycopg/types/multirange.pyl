@@ -16,6 +16,17 @@ from .._struct import pack_len, unpack_len
 from .._typeinfo import TypeInfo
 
 
+class _LazyTyping:
+    """按需加载 typing 模块的代理，避免导入本模块时立即加载 typing。"""
+    def __getattr__(self, name: str) -> object:
+        """首次访问属性时导入 typing 并转交属性读取。"""
+        import typing as _t
+        return getattr(_t, name)
+
+
+typing = _LazyTyping()
+
+
 class MultirangeInfo(TypeInfo):
     """Manage information about a multirange type."""
 
@@ -95,32 +106,41 @@ class Multirange:
     def __delitem__(self, index):
         del self._ranges[index]
 
-    def insert(self, index, value):
+    def insert(self, index: int, value: Range) -> None:
+        """在指定位置插入一个范围。"""
         self._ranges.insert(index, self._check_type(value))
 
-    def append(self, value):
+    def append(self, value: Range) -> None:
+        """在末尾追加一个范围。"""
         self._ranges.append(self._check_type(value))
 
-    def extend(self, values):
+    def extend(self, values: typing.Iterable[Range]) -> None:
+        """在末尾追加多个范围。"""
         for v in values:
             self._ranges.append(self._check_type(v))
 
-    def pop(self, index=-1):
+    def pop(self, index: int = -1) -> Range:
+        """移除并返回指定位置的范围。"""
         return self._ranges.pop(index)
 
-    def remove(self, value):
+    def remove(self, value: Range) -> None:
+        """移除首个等于给定值的范围。"""
         self._ranges.remove(value)
 
-    def clear(self):
+    def clear(self) -> None:
+        """清空所有范围。"""
         self._ranges.clear()
 
-    def index(self, value, *args):
+    def index(self, value: Range, *args: typing.Any) -> int:
+        """返回首个等于给定值的范围索引。"""
         return self._ranges.index(value, *args)
 
-    def count(self, value):
+    def count(self, value: Range) -> int:
+        """统计等于给定值的范围数量。"""
         return self._ranges.count(value)
 
-    def reverse(self):
+    def reverse(self) -> None:
+        """原地反转范围顺序。"""
         self._ranges.reverse()
 
     def __eq__(self, other):
@@ -148,30 +168,44 @@ class Multirange:
 # Subclasses to specify a specific subtype.
 
 class Int4Multirange(Multirange):
+    """int4 多范围类型对应的 Python 表示。"""
+
     pass
 
 
 class Int8Multirange(Multirange):
+    """int8 多范围类型对应的 Python 表示。"""
+
     pass
 
 
 class NumericMultirange(Multirange):
+    """numeric 多范围类型对应的 Python 表示。"""
+
     pass
 
 
 class DateMultirange(Multirange):
+    """date 多范围类型对应的 Python 表示。"""
+
     pass
 
 
 class TimestampMultirange(Multirange):
+    """timestamp 多范围类型对应的 Python 表示。"""
+
     pass
 
 
 class TimestamptzMultirange(Multirange):
+    """timestamptz 多范围类型对应的 Python 表示。"""
+
     pass
 
 
 class BaseMultirangeDumper(RecursiveDumper):
+    """多范围类型转储器的基类，负责解析子类型并准备边界转储函数。"""
+
     subtype_oid = INVALID_OID
 
     def __init__(self, cls, context=None):
@@ -182,7 +216,8 @@ class BaseMultirangeDumper(RecursiveDumper):
         if self.subtype_oid != INVALID_OID:
             self._dump_bound = make_bound_dump(self._tx, self.subtype_oid, self.format)
 
-    def get_key(self, obj, format):
+    def get_key(self, obj: typing.Any, format: PyFormat) -> typing.Any:
+        """返回用于区分多范围元素类型的缓存键。"""
         if self.cls is not Multirange:
             return self.cls
         item = self._get_item(obj)
@@ -191,7 +226,8 @@ class BaseMultirangeDumper(RecursiveDumper):
             return (self.cls, sd.get_key(item, format))
         return (self.cls,)
 
-    def upgrade(self, obj, format):
+    def upgrade(self, obj: typing.Any, format: PyFormat) -> "BaseMultirangeDumper":
+        """根据元素实际类型返回适配后的多范围转储器。"""
         if self.cls is not Multirange:
             return self
         item = self._get_item(obj)
@@ -240,7 +276,8 @@ class BaseMultirangeDumper(RecursiveDumper):
 class MultirangeDumper(BaseMultirangeDumper):
     """Dumper for multirange types."""
 
-    def dump(self, obj):
+    def dump(self, obj: typing.Any) -> bytes:
+        """将多范围对象转储为 PostgreSQL 文本字面量字节串。"""
         if not obj:
             return b"{}"
         dump = self._get_dump_bound(obj)
@@ -253,9 +290,12 @@ class MultirangeDumper(BaseMultirangeDumper):
 
 
 class MultirangeBinaryDumper(BaseMultirangeDumper):
+    """以二进制格式转储多范围对象的转储器。"""
+
     format = Format.BINARY
 
-    def dump(self, obj):
+    def dump(self, obj: typing.Any) -> bytes:
+        """将多范围对象转储为 PostgreSQL 二进制格式字节串。"""
         dump = self._get_dump_bound(obj)
         out = [pack_len(len(obj))]
         for r in obj:
@@ -266,6 +306,8 @@ class MultirangeBinaryDumper(BaseMultirangeDumper):
 
 
 class BaseMultirangeLoader(RecursiveLoader):
+    """多范围类型加载器基类，负责查找子类型加载函数。"""
+
     subtype_oid = 0
 
     def __init__(self, oid, context=None):
@@ -274,7 +316,10 @@ class BaseMultirangeLoader(RecursiveLoader):
 
 
 class MultirangeLoader(BaseMultirangeLoader):
-    def load(self, data):
+    """将 PostgreSQL 文本多范围数据加载为 Multirange 对象。"""
+
+    def load(self, data: typing.Any) -> Multirange:
+        """解析文本格式的多范围数据并返回 Multirange 实例。"""
         if not isinstance(data, bytes):
             data = bytes(data)
         if not data or data[0] != _START_INT:
@@ -319,9 +364,12 @@ _END_INT = ord("}")
 
 
 class MultirangeBinaryLoader(BaseMultirangeLoader):
+    """将 PostgreSQL 二进制多范围数据加载为 Multirange 对象。"""
+
     format = Format.BINARY
 
-    def load(self, data):
+    def load(self, data: typing.Any) -> Multirange:
+        """解析二进制格式的多范围数据并返回 Multirange 实例。"""
         if not isinstance(data, bytes):
             data = bytes(data)
         if len(data) < 4:
@@ -347,7 +395,7 @@ class MultirangeBinaryLoader(BaseMultirangeLoader):
         return out
 
 
-def register_multirange(info, context=None):
+def register_multirange(info: MultirangeInfo, context: typing.Any = None) -> None:
     """Register the adapters to load and dump a multirange type."""
     if not info:
         raise TypeError("no info passed. Is the requested multirange available?")
@@ -380,114 +428,163 @@ def _make_binary_loader(name, oid):
 
 
 class Int4MultirangeDumper(MultirangeDumper):
+    """int4 多范围类型的文本转储器。"""
+
     oid = _oids.INT4MULTIRANGE_OID
     subtype_oid = _oids.INT4_OID
 
 
 class Int8MultirangeDumper(MultirangeDumper):
+    """int8 多范围类型的文本转储器。"""
+
     oid = _oids.INT8MULTIRANGE_OID
     subtype_oid = _oids.INT8_OID
 
 
 class NumericMultirangeDumper(MultirangeDumper):
+    """numeric 多范围类型的文本转储器。"""
+
     oid = _oids.NUMMULTIRANGE_OID
     subtype_oid = _oids.NUMERIC_OID
 
 
 class DateMultirangeDumper(MultirangeDumper):
+    """date 多范围类型的文本转储器。"""
+
     oid = _oids.DATEMULTIRANGE_OID
     subtype_oid = _oids.DATE_OID
 
 
 class TimestampMultirangeDumper(MultirangeDumper):
+    """timestamp 多范围类型的文本转储器。"""
+
     oid = _oids.TSMULTIRANGE_OID
     subtype_oid = _oids.TIMESTAMP_OID
 
 
 class TimestamptzMultirangeDumper(MultirangeDumper):
+    """timestamptz 多范围类型的文本转储器。"""
+
     oid = _oids.TSTZMULTIRANGE_OID
     subtype_oid = _oids.TIMESTAMPTZ_OID
 
 
 class Int4MultirangeBinaryDumper(MultirangeBinaryDumper):
+    """int4 多范围类型的二进制转储器。"""
+
     oid = _oids.INT4MULTIRANGE_OID
     subtype_oid = _oids.INT4_OID
 
 
 class Int8MultirangeBinaryDumper(MultirangeBinaryDumper):
+    """int8 多范围类型的二进制转储器。"""
+
     oid = _oids.INT8MULTIRANGE_OID
     subtype_oid = _oids.INT8_OID
 
 
 class NumericMultirangeBinaryDumper(MultirangeBinaryDumper):
+    """numeric 多范围类型的二进制转储器。"""
+
     oid = _oids.NUMMULTIRANGE_OID
     subtype_oid = _oids.NUMERIC_OID
 
 
 class DateMultirangeBinaryDumper(MultirangeBinaryDumper):
+    """date 多范围类型的二进制转储器。"""
+
     oid = _oids.DATEMULTIRANGE_OID
     subtype_oid = _oids.DATE_OID
 
 
 class TimestampMultirangeBinaryDumper(MultirangeBinaryDumper):
+    """timestamp 多范围类型的二进制转储器。"""
+
     oid = _oids.TSMULTIRANGE_OID
     subtype_oid = _oids.TIMESTAMP_OID
 
 
 class TimestamptzMultirangeBinaryDumper(MultirangeBinaryDumper):
+    """timestamptz 多范围类型的二进制转储器。"""
+
     oid = _oids.TSTZMULTIRANGE_OID
     subtype_oid = _oids.TIMESTAMPTZ_OID
 
 
 class Int4MultirangeLoader(MultirangeLoader):
+    """int4 多范围类型的文本加载器。"""
+
     subtype_oid = _oids.INT4_OID
 
 
 class Int8MultirangeLoader(MultirangeLoader):
+    """int8 多范围类型的文本加载器。"""
+
     subtype_oid = _oids.INT8_OID
 
 
 class NumericMultirangeLoader(MultirangeLoader):
+    """numeric 多范围类型的文本加载器。"""
+
     subtype_oid = _oids.NUMERIC_OID
 
 
 class DateMultirangeLoader(MultirangeLoader):
+    """date 多范围类型的文本加载器。"""
+
     subtype_oid = _oids.DATE_OID
 
 
 class TimestampMultirangeLoader(MultirangeLoader):
+    """timestamp 多范围类型的文本加载器。"""
+
     subtype_oid = _oids.TIMESTAMP_OID
 
 
 class TimestampTZMultirangeLoader(MultirangeLoader):
+    """timestamptz 多范围类型的文本加载器。"""
+
     subtype_oid = _oids.TIMESTAMPTZ_OID
 
 
 class Int4MultirangeBinaryLoader(MultirangeBinaryLoader):
+    """int4 多范围类型的二进制加载器。"""
+
     subtype_oid = _oids.INT4_OID
 
 
 class Int8MultirangeBinaryLoader(MultirangeBinaryLoader):
+    """int8 多范围类型的二进制加载器。"""
+
     subtype_oid = _oids.INT8_OID
 
 
 class NumericMultirangeBinaryLoader(MultirangeBinaryLoader):
+    """numeric 多范围类型的二进制加载器。"""
+
     subtype_oid = _oids.NUMERIC_OID
 
 
 class DateMultirangeBinaryLoader(MultirangeBinaryLoader):
+    """date 多范围类型的二进制加载器。"""
+
     subtype_oid = _oids.DATE_OID
 
 
 class TimestampMultirangeBinaryLoader(MultirangeBinaryLoader):
+    """timestamp 多范围类型的二进制加载器。"""
+
     subtype_oid = _oids.TIMESTAMP_OID
 
 
 class TimestampTZMultirangeBinaryLoader(MultirangeBinaryLoader):
+    """timestamptz 多范围类型的二进制加载器。"""
+
     subtype_oid = _oids.TIMESTAMPTZ_OID
 
 
-def register_default_adapters(context):
+def register_default_adapters(context: typing.Any) -> None:
+    """为上下文注册所有多范围类型的默认转储器与加载器。"""
     adapters = context.adapters
     adapters.register_dumper(Multirange, MultirangeBinaryDumper)
     adapters.register_dumper(Multirange, MultirangeDumper)
