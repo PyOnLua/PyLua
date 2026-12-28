@@ -8,6 +8,7 @@
 from email._policybase import Compat32, Policy, compat32, validate_header_name
 from email.contentmanager import raw_data_manager
 from email.message import EmailMessage
+from typing import Any
 
 __all__ = [
     'Compat32',
@@ -41,11 +42,14 @@ class _SimpleHeader:
 
 
 class EmailPolicy(Compat32):
+    """兼容策略，提供 raw_data_manager 与轻量 header_factory。"""
+
     utf8 = False
     content_manager = raw_data_manager
     message_factory = EmailMessage
 
-    def header_factory(self, name, value):
+    def header_factory(self, name: str, value: Any) -> Any:
+        """为给定头部名称和值创建轻量 header 对象。"""
         return _SimpleHeader(name, value)
 
 

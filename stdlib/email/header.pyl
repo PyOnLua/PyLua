@@ -12,6 +12,7 @@ __all__ = [
 
 import re
 import binascii
+from typing import Any, Optional
 
 import email.quoprimime
 import email.base64mime
@@ -56,7 +57,7 @@ _embedded_header = re.compile(r'\n[^ \t]+:')
 _max_append = email.quoprimime._max_append
 
 
-def decode_header(header):
+def decode_header(header: Any) -> Any:
     """Decode a message header value without converting charset.
 
     For historical reasons, this function may return either:
@@ -156,8 +157,9 @@ def decode_header(header):
     return collapsed
 
 
-def make_header(decoded_seq, maxlinelen=None, header_name=None,
-                continuation_ws=' '):
+def make_header(decoded_seq: Any, maxlinelen: Optional[int] = None,
+                header_name: Optional[str] = None,
+                continuation_ws: str = ' ') -> Any:
     """Create a Header from a sequence of pairs as returned by decode_header()
 
     decode_header() takes a header value string and returns a sequence of
@@ -182,6 +184,8 @@ def make_header(decoded_seq, maxlinelen=None, header_name=None,
 
 
 class Header:
+    """表示可包含多种字符集的 MIME 头部。"""
+
     def __init__(self, s=None, charset=None,
                  maxlinelen=None, header_name=None,
                  continuation_ws=' ', errors='strict'):
@@ -267,7 +271,8 @@ class Header:
         # args and do another comparison.
         return other == str(self)
 
-    def append(self, s, charset=None, errors='strict'):
+    def append(self, s: Any, charset: Any = None,
+               errors: str = 'strict') -> None:
         """Append a string to the MIME header.
 
         Optional charset, if given, should be a Charset instance or the name
@@ -315,7 +320,9 @@ class Header:
         """
         return s.isspace() or s in ('(', ')', '\\')
 
-    def encode(self, splitchars=';, \t', maxlinelen=None, linesep='\n'):
+    def encode(self, splitchars: str = ';, \t',
+               maxlinelen: Optional[int] = None,
+               linesep: str = '\n') -> str:
         r"""Encode a message header into an RFC-compliant format.
 
         There are many issues involved in converting a given string for use in

@@ -11,6 +11,7 @@ __all__ = [
 
 import codecs
 from functools import partial
+from typing import Any, Optional
 
 import email.base64mime
 import email.quoprimime
@@ -136,7 +137,9 @@ CODEC_MAP = {
 
 
 # Convenience functions for extending the above mappings
-def add_charset(charset, header_enc=None, body_enc=None, output_charset=None):
+def add_charset(charset: str, header_enc: Optional[int] = None,
+                body_enc: Optional[int] = None,
+                output_charset: Optional[str] = None) -> None:
     """Add character set properties to the global registry.
 
     charset is the input character set, and must be the canonical name of a
@@ -164,7 +167,7 @@ def add_charset(charset, header_enc=None, body_enc=None, output_charset=None):
     CHARSETS[charset] = (header_enc, body_enc, output_charset)
 
 
-def add_alias(alias, canonical):
+def add_alias(alias: str, canonical: str) -> None:
     """Add a character set alias.
 
     alias is the alias name, e.g. latin-1
@@ -173,7 +176,7 @@ def add_alias(alias, canonical):
     ALIASES[alias] = canonical
 
 
-def add_codec(charset, codecname):
+def add_codec(charset: str, codecname: str) -> None:
     """Add a codec that map characters in the given charset to/from Unicode.
 
     charset is the canonical name of a character set.  codecname is the name
@@ -286,7 +289,7 @@ class Charset:
     def __eq__(self, other):
         return str(self) == str(other).lower()
 
-    def get_body_encoding(self):
+    def get_body_encoding(self) -> Any:
         """Return the content-transfer-encoding used for body encoding.
 
         This is either the string 'quoted-printable' or 'base64' depending on
@@ -307,7 +310,7 @@ class Charset:
         else:
             return encode_7or8bit
 
-    def get_output_charset(self):
+    def get_output_charset(self) -> str:
         """Return the output character set.
 
         This is self.output_charset if that is not None, otherwise it is
@@ -315,7 +318,7 @@ class Charset:
         """
         return self.output_charset or self.input_charset
 
-    def header_encode(self, string):
+    def header_encode(self, string: str) -> str:
         """Header-encode a string by converting it first to bytes.
 
         The type of encoding (base64 or quoted-printable) will be based on
@@ -334,7 +337,8 @@ class Charset:
             return string
         return encoder_module.header_encode(header_bytes, codec)
 
-    def header_encode_lines(self, string, maxlengths):
+    def header_encode_lines(self, string: str,
+                            maxlengths: Any) -> list[Optional[str]]:
         """Header-encode a string by converting it first to bytes.
 
         This is similar to `header_encode()` except that the string is fit
@@ -410,7 +414,7 @@ class Charset:
         else:
             return None
 
-    def body_encode(self, string):
+    def body_encode(self, string: Any) -> Any:
         """Body-encode a string by converting it first to bytes.
 
         The type of encoding (base64 or quoted-printable) will be based on

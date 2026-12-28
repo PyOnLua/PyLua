@@ -13,6 +13,7 @@ import random
 
 from copy import deepcopy
 from io import StringIO, BytesIO
+from typing import Any, Optional
 from email.utils import _has_surrogates
 from email.errors import HeaderWriteError
 
@@ -67,11 +68,13 @@ class Generator:
         self.maxheaderlen = maxheaderlen
         self.policy = policy
 
-    def write(self, s):
+    def write(self, s: str) -> None:
+        """将字符串 s 写入底层输出文件对象。"""
         # Just delegate to the file object
         self._fp.write(s)
 
-    def flatten(self, msg, unixfrom=False, linesep=None):
+    def flatten(self, msg: Any, unixfrom: bool = False,
+                linesep: Optional[str] = None) -> None:
         r"""Print the message object tree rooted at msg to the output file
         specified when the Generator instance was created.
 
@@ -120,7 +123,7 @@ class Generator:
             self.policy = old_gen_policy
             msg.policy = old_msg_policy
 
-    def clone(self, fp):
+    def clone(self, fp: Any) -> Any:
         """Clone this generator with the exact same options."""
         return self.__class__(fp,
                               self._mangle_from_,
@@ -417,7 +420,8 @@ class BytesGenerator(Generator):
     The outfp object must accept bytes in its write method.
     """
 
-    def write(self, s):
+    def write(self, s: str) -> None:
+        """将字符串 s 编码为 ASCII 字节并写入底层二进制输出对象。"""
         self._fp.write(s.encode('ascii', 'surrogateescape'))
 
     def _new_buffer(self):

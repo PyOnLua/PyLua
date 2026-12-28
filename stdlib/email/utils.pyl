@@ -27,6 +27,7 @@ import re
 import time
 import datetime
 import urllib.parse
+from typing import Any, Optional
 
 from email._parseaddr import quote
 from email._parseaddr import AddressList as _AddressList
@@ -69,7 +70,7 @@ def _sanitize(string):
 
 # Helpers
 
-def formataddr(pair, charset='utf-8'):
+def formataddr(pair: Any, charset: Any = 'utf-8') -> str:
     """The inverse of parseaddr(), this takes a 2-tuple of the form
     (realname, email_address) and returns the string value suitable
     for an RFC 2822 From, To or Cc header.
@@ -146,7 +147,7 @@ def _strip_quoted_realnames(addr):
 
 supports_strict_parsing = True
 
-def getaddresses(fieldvalues, *, strict=True):
+def getaddresses(fieldvalues: Any, *, strict: bool = True) -> Any:
     """Return a list of (REALNAME, EMAIL) or ('','') for each fieldvalue.
 
     When parsing fails for a fieldvalue, a 2-tuple of ('', '') is returned in
@@ -236,7 +237,8 @@ def _format_timetuple_and_zone(timetuple, zone):
         timetuple[0], timetuple[3], timetuple[4], timetuple[5],
         zone)
 
-def formatdate(timeval=None, localtime=False, usegmt=False):
+def formatdate(timeval: Optional[float] = None, localtime: bool = False,
+               usegmt: bool = False) -> str:
     """Returns a date string as specified by RFC 2822, e.g.:
 
     Fri, 09 Nov 2001 01:08:47 -0000
@@ -265,7 +267,7 @@ def formatdate(timeval=None, localtime=False, usegmt=False):
         dt = dt.replace(tzinfo=None)
     return format_datetime(dt, usegmt)
 
-def format_datetime(dt, usegmt=False):
+def format_datetime(dt: datetime.datetime, usegmt: bool = False) -> str:
     """Turn a datetime into a date string as specified in RFC 2822.
 
     If usegmt is True, dt must be an aware datetime with an offset of zero.  In
@@ -284,7 +286,8 @@ def format_datetime(dt, usegmt=False):
     return _format_timetuple_and_zone(now, zone)
 
 
-def make_msgid(idstring=None, domain=None):
+def make_msgid(idstring: Optional[str] = None,
+               domain: Optional[str] = None) -> str:
     """Returns a string suitable for RFC 2822 compliant Message-ID, e.g:
 
     <142480216486.20800.16526388040877946887@nightshade.la.mastaler.com>
@@ -313,7 +316,8 @@ def make_msgid(idstring=None, domain=None):
     return msgid
 
 
-def parsedate_to_datetime(data):
+def parsedate_to_datetime(data: Any) -> datetime.datetime:
+    """将日期字符串解析为 datetime 对象，格式无效时抛出 ValueError。"""
     parsed_date_tz = _parsedate_tz(data)
     if parsed_date_tz is None:
         raise ValueError('Invalid date value or format "%s"' % str(data))
@@ -378,7 +382,7 @@ def _simple_addr(a):
     return True
 
 
-def parseaddr(addr, *, strict=True):
+def parseaddr(addr: Any, *, strict: bool = True) -> tuple[str, str]:
     """
     Parse addr into its constituent realname and email address parts.
 
@@ -413,7 +417,7 @@ def parseaddr(addr, *, strict=True):
 
 
 # rfc822.unquote() doesn't properly de-backslash-ify in Python pre-2.3.
-def unquote(str):
+def unquote(str: str) -> str:
     """Remove quotes from a string."""
     if len(str) > 1:
         if str.startswith('"') and str.endswith('"'):
@@ -425,7 +429,7 @@ def unquote(str):
 
 
 # RFC2231-related functions - parameter encoding and decoding
-def decode_rfc2231(s):
+def decode_rfc2231(s: str) -> tuple[Optional[str], Optional[str], str]:
     """Decode string according to RFC 2231"""
     parts = s.split(TICK, 2)
     if len(parts) <= 2:
@@ -433,7 +437,8 @@ def decode_rfc2231(s):
     return parts
 
 
-def encode_rfc2231(s, charset=None, language=None):
+def encode_rfc2231(s: str, charset: Optional[str] = None,
+                   language: Optional[str] = None) -> str:
     """Encode string according to RFC 2231.
 
     If neither charset nor language is given, then s is returned as-is.  If
@@ -451,7 +456,7 @@ def encode_rfc2231(s, charset=None, language=None):
 rfc2231_continuation = re.compile(r'^(?P<name>\w+)\*((?P<num>[0-9]+)\*?)?$',
     re.ASCII)
 
-def decode_params(params):
+def decode_params(params: Any) -> Any:
     """Decode parameters list according to RFC 2231.
 
     params is a sequence of 2-tuples containing (param name, string value).
@@ -505,8 +510,9 @@ def decode_params(params):
                 new_params.append((name, '"%s"' % value))
     return new_params
 
-def collapse_rfc2231_value(value, errors='replace',
-                           fallback_charset='us-ascii'):
+def collapse_rfc2231_value(value: Any, errors: str = 'replace',
+                           fallback_charset: str = 'us-ascii') -> str:
+    """将 RFC 2231 参数值解码为字符串。"""
     if not isinstance(value, tuple) or len(value) != 3:
         return unquote(value)
     # While value comes to us as a string, we need it to be a bytes
@@ -535,7 +541,7 @@ def collapse_rfc2231_value(value, errors='replace',
 # better than not having it.
 #
 
-def localtime(dt=None):
+def localtime(dt: Optional[datetime.datetime] = None) -> datetime.datetime:
     """Return local time as an aware datetime object.
 
     If called without arguments, return current time.  Otherwise *dt*

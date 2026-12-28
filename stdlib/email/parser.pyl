@@ -8,12 +8,15 @@ __all__ = ['Parser', 'HeaderParser', 'BytesParser', 'BytesHeaderParser',
            'FeedParser', 'BytesFeedParser']
 
 from io import StringIO, TextIOWrapper
+from typing import Any
 
 from email.feedparser import FeedParser, BytesFeedParser
 from email._policybase import compat32
 
 
 class Parser:
+    """RFC 5322 与 MIME 邮件消息解析器。"""
+
     def __init__(self, _class=None, *, policy=compat32):
         """Parser of RFC 5322 and MIME email messages.
 
@@ -38,7 +41,7 @@ class Parser:
         self._class = _class
         self.policy = policy
 
-    def parse(self, fp, headersonly=False):
+    def parse(self, fp: Any, headersonly: bool = False) -> Any:
         """Create a message structure from the data in a file.
 
         Reads all the data from the file and returns the root of the message
@@ -53,7 +56,7 @@ class Parser:
             feedparser.feed(data)
         return feedparser.close()
 
-    def parsestr(self, text, headersonly=False):
+    def parsestr(self, text: str, headersonly: bool = False) -> Any:
         """Create a message structure from a string.
 
         Returns the root of the message structure.  Optional headersonly is a
@@ -65,14 +68,19 @@ class Parser:
 
 
 class HeaderParser(Parser):
-    def parse(self, fp, headersonly=True):
+    """仅解析邮件头部的解析器。"""
+
+    def parse(self, fp: Any, headersonly: bool = True) -> Any:
+        """解析邮件头并返回消息对象树的根节点。"""
         return Parser.parse(self, fp, True)
 
-    def parsestr(self, text, headersonly=True):
+    def parsestr(self, text: str, headersonly: bool = True) -> Any:
+        """从字符串解析邮件头并返回消息对象树的根节点。"""
         return Parser.parsestr(self, text, True)
 
 
 class BytesParser:
+    """二进制 RFC 5322 与 MIME 邮件消息解析器。"""
 
     def __init__(self, *args, **kw):
         """Parser of binary RFC 5322 and MIME email messages.
@@ -92,7 +100,7 @@ class BytesParser:
         """
         self.parser = Parser(*args, **kw)
 
-    def parse(self, fp, headersonly=False):
+    def parse(self, fp: Any, headersonly: bool = False) -> Any:
         """Create a message structure from the data in a binary file.
 
         Reads all the data from the file and returns the root of the message
@@ -107,7 +115,7 @@ class BytesParser:
             fp.detach()
 
 
-    def parsebytes(self, text, headersonly=False):
+    def parsebytes(self, text: bytes, headersonly: bool = False) -> Any:
         """Create a message structure from a byte string.
 
         Returns the root of the message structure.  Optional headersonly is a
@@ -120,8 +128,12 @@ class BytesParser:
 
 
 class BytesHeaderParser(BytesParser):
-    def parse(self, fp, headersonly=True):
+    """仅解析邮件头部的二进制解析器。"""
+
+    def parse(self, fp: Any, headersonly: bool = True) -> Any:
+        """解析二进制流中的邮件头并返回消息对象树的根节点。"""
         return BytesParser.parse(self, fp, headersonly=True)
 
-    def parsebytes(self, text, headersonly=True):
+    def parsebytes(self, text: bytes, headersonly: bool = True) -> Any:
+        """从字节串解析邮件头并返回消息对象树的根节点。"""
         return BytesParser.parsebytes(self, text, headersonly=True)
