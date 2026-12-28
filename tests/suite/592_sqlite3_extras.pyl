@@ -52,8 +52,8 @@ con4 = sqlite3.connect(':memory:', factory=MyConnection)
 print(type(con4).__name__, con4.tag())
 
 
-def cursor_factory(cls):
-    return MyCursor
+def cursor_factory(conn):
+    return MyCursor(conn)
 
 
 cur4 = con4.cursor(cursor_factory)

@@ -10,12 +10,12 @@ if not _ssl.available():
 ctx = _ssl.ctx_new(0)
 
 try:
-    ctx.wrap_socket(-1, 0, 'a' * 300, 1)
+    ctx.wrap_socket(0, 0, 'a' * 300, 1)
 except Exception as e:
     print('toolong', type(e).__name__, e)
 
 try:
-    ctx.wrap_socket(-1, 0, '', 1)
+    ctx.wrap_socket(0, 0, '', 1)
 except Exception as e:
     print('nohost', type(e).__name__, e)
 

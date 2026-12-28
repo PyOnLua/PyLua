@@ -730,6 +730,8 @@ gt.run_until_complete(main)
 
 ## 9. `Executor` 与 `asyncio` 集成
 
+> 更详细的 `executor` 说明（本线程同 VM / 跨线程独立 VM / FiberEvent 事件机制与排错）见 [executor 使用说明与示例](executor使用说明与示例.md)。
+
 ### 示例 9.1 `workers=0` 本线程执行
 
 ```python

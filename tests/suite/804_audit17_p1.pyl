@@ -39,11 +39,11 @@ print('final', ev)
 if _ssl.available():
     ctx = _ssl.ctx_new(0)
     try:
-        ctx.wrap_socket(-1, 0, '127.0.0.1', 'bad')
+        ctx.wrap_socket(0, 0, '127.0.0.1', 'bad')
         print('sslbad NOERR')
     except Exception:
         print('sslbad raise')
-    r = ctx.wrap_socket(-1, 0, '127.0.0.1', 1)
+    r = ctx.wrap_socket(0, 0, '127.0.0.1', 1)
     print('sslip', type(r).__name__, len(r), r[1])
     print('sslcerts', ctx.load_default_certs()[0] in (0, 1))
 else:

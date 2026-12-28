@@ -66,13 +66,12 @@ gc.collect()
 gc.collect()
 print("box dtor delta:", c.box_dtor_count() - k)
 
-# 失败路径（hooks 表为空：宿主登记 pending 后返回 UNDEF、不抛异常）：封装须报失败且属主仍持有，
-# 返回后属主析构恰好一次（若封装把这种失败当成功，会 release 属主：state 为 -1 且不析构）
+# 失败路径（hooks 表为空）：new_object_protected 直接返回失败且不登记 pending，
+# 插件返回 PYL_UNDEF（结果仅作语句丢弃，不赋值）；属主仍持有，返回后析构恰好一次
+# （若封装把这种失败当成功，会 release 属主：state 为 -1 且不析构）
 k = c.box_dtor_count()
-try:
-    c.box_bad_hooks()
-except ValueError as e:
-    print("badhooks:", c.box_bad_hooks_result(), e)
+c.box_bad_hooks()
+print("badhooks:", c.box_bad_hooks_result())
 print("badhooks dtor delta:", c.box_dtor_count() - k)
 
 # share_nothrow：两个插件对象共享一份原生状态（uses 均为 2），全部回收后状态恰好析构一次
