@@ -8,6 +8,7 @@
 
 import json as _json
 import weakref as _weakref
+from typing import Any, Callable, Optional, Union
 
 _REGISTRY = _weakref.WeakValueDictionary()   # 类名 → 类（from_json 嵌套重建查表）
 
@@ -48,14 +49,17 @@ class field:
 
 
 class FrozenInstanceError(AttributeError):
+    """尝试修改冻结（frozen）dataclass 实例属性时引发的异常。"""
     pass
 
 
-def dataclass(cls=None, *, init=True, repr=True, eq=True, order=False,
-              frozen=False, slots=False, kw_only=False):
+def dataclass(cls: Optional[type] = None, *, init: bool = True, repr: bool = True,
+              eq: bool = True, order: bool = False, frozen: bool = False,
+              slots: bool = False, kw_only: bool = False) -> Union[type, Callable[[type], type]]:
     """@dataclass 与 @dataclass(...) 两种形式；选项按 CPython 子集实现。
     slots 仅记录 __slots__（类已创建，真实槽位由 VM 布局决定——占位语义）。"""
-    def wrap(c):
+    def wrap(c: type) -> type:
+        """将 dataclass 选项应用到类 c 并返回该类。"""
         return _dataclass_impl(c, init, repr, eq, order, frozen, slots, kw_only)
     if cls is None:
         return wrap
@@ -319,12 +323,12 @@ def _deep(v, tup, dict_factory=dict, tuple_factory=tuple):
     import copy as _copy
     return _copy.deepcopy(v)
 
-def asdict(obj, *, dict_factory=dict):
+def asdict(obj: Any, *, dict_factory: Callable[[list[tuple[str, Any]]], dict[str, Any]] = dict) -> dict[str, Any]:
     """dataclass 实例 → 递归 dict（嵌套 dataclass/list/tuple/dict 下钻）。"""
     items = [(f, _deep(getattr(obj, f), False, dict_factory)) for f in obj.__dataclass_fields__]
     return dict_factory(items)
 
-def astuple(obj, *, tuple_factory=tuple):
+def astuple(obj: Any, *, tuple_factory: Callable[[list[Any]], tuple[Any, ...]] = tuple) -> tuple[Any, ...]:
     """dataclass 实例 → 递归 tuple（嵌套 dataclass 转 tuple；list/dict/tuple 的元素递归，容器类型不变）。"""
     return tuple_factory([_deep(getattr(obj, f), True, tuple_factory=tuple_factory)
                           for f in obj.__dataclass_fields__])
@@ -379,7 +383,7 @@ def _coerce(v, t):
         return from_dict(cls, v)
     return v
 
-def from_dict(cls, d):
+def from_dict(cls: type, d: dict[str, Any]) -> Any:
     """dict → dataclass 实例（多余键忽略、缺键走默认、嵌套注解递归）。"""
     ann = _cls_annotations(cls)
     vals = {}
@@ -397,7 +401,7 @@ def from_dict(cls, d):
         # 两无 → 缺参交 __init__ 报 missing
     return cls(**vals)
 
-def from_json(cls, s):
+def from_json(cls: type, s: Union[str, dict[str, Any]]) -> Any:
     """json 串/dict → dataclass 实例（cls.from_json(s) 入口见 dataclass 装饰器外挂）。"""
     if isinstance(s, str):
         s = _json.loads(s)

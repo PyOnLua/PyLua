@@ -12,6 +12,14 @@
 
 
 import operator
+class _LazyTyping:
+    """按需加载 typing 模块的代理，避免 annotationlib 与 typing 顶层 import 循环。"""
+    def __getattr__(self, name: str) -> object:
+        """首次访问属性时导入 typing 并转交属性读取。"""
+        import typing as _t
+        return getattr(_t, name)
+
+typing = _LazyTyping()
 
 
 class _FormatMember:
@@ -149,7 +157,10 @@ class ForwardRef:
             return owner.__dict__
         return None
 
-    def evaluate(self, *, globals=None, locals=None, type_params=None, owner=None, format=Format.VALUE):
+    def evaluate(self, *, globals: typing.Optional[dict[str, typing.Any]] = None,
+                 locals: typing.Optional[dict[str, typing.Any]] = None,
+                 type_params: typing.Optional[typing.Sequence[typing.Any]] = None,
+                 owner: typing.Optional[typing.Any] = None, format: Format = Format.VALUE) -> typing.Any:
         """在给定的全局命名空间里求值（缺省取所属对象的）；解析不了照常抛 NameError。
         format=STRING 返回源码串；format=FORWARDREF 时解析不了返回自身。"""
         if format == Format.STRING:
@@ -174,12 +185,13 @@ class ForwardRef:
                 return self
             raise
 
-    def copy_with_module(self, module):
+    def copy_with_module(self, module: typing.Optional[str]) -> 'ForwardRef':
+        """返回带有指定模块名的新 ForwardRef 副本。"""
         return ForwardRef(self.__arg__, module=module, owner=self._ForwardRef__owner__,
                           is_argument=self.__forward_is_argument__, is_class=self.__forward_is_class__)
 
 
-def call_annotate_function(annotate, format, *, owner=None):
+def call_annotate_function(annotate: typing.Callable[..., typing.Any], format: Format, *, owner: typing.Optional[typing.Any] = None) -> dict[str, typing.Any]:
     """调 __annotate__(format)。本解释器的 __annotate__ 原生支持三种格式，无需重建函数；owner 写到它的
     __ann_owner__ 上（前向引用格式据此给 ForwardRef 带上所属对象）。VALUE_WITH_FAKE_GLOBALS 仅内部使用。"""
     if format == Format.VALUE_WITH_FAKE_GLOBALS:
@@ -192,12 +204,12 @@ def call_annotate_function(annotate, format, *, owner=None):
     return annotate(format)
 
 
-def call_evaluate_function(evaluate, format, *, owner=None):
+def call_evaluate_function(evaluate: typing.Callable[..., typing.Any], format: Format, *, owner: typing.Optional[typing.Any] = None) -> typing.Any:
     """ForwardRef.evaluate 的转发形态（typing.get_type_hints 用）：evaluate(evaluate, format=..., owner=...)。"""
     return evaluate(format=format, owner=owner)
 
 
-def type_repr(value):
+def type_repr(value: typing.Any) -> str:
     """值 → 源码串格式用的文本：类 / 函数给"模块.限定名"（builtins 或无模块时不带前缀），... 给 "..."，
     其余给 repr()。函数类限定同 3.15（type/FunctionType/BuiltinFunctionType）——宽 callable 分支
     会把 Unpack[Ts] 这类可调用别名按 __name__ 印成 "typing.Unpack" 丢参数（H-6 实测定界）。"""
@@ -219,7 +231,7 @@ def type_repr(value):
     return repr(value)
 
 
-def annotations_to_string(annotations):
+def annotations_to_string(annotations: typing.Mapping[str, typing.Any]) -> dict[str, str]:
     """注解字典（值形态）→ 近似的源码串格式字典。恒返回新字典。"""
     return {n: t if isinstance(t, str) else type_repr(t) for n, t in annotations.items()}
 
@@ -245,7 +257,7 @@ def _get_dunder_annotations(obj):
     return ann
 
 
-def get_annotate_from_class_namespace(obj):
+def get_annotate_from_class_namespace(obj: typing.Mapping[str, typing.Any]) -> typing.Optional[typing.Callable[..., typing.Any]]:
     """从类体命名空间字典取 __annotate__ 函数（metaclass.__new__ 里用）。
     没有 __annotate__ 就取 __annotate_func__，都没有返回 None。CPython 同名。"""
     try:
@@ -254,7 +266,9 @@ def get_annotate_from_class_namespace(obj):
         return obj.get("__annotate_func__", None)
 
 
-def get_annotations(obj, *, globals=None, locals=None, eval_str=False, format=Format.VALUE):
+def get_annotations(obj: typing.Any, *, globals: typing.Optional[dict[str, typing.Any]] = None,
+                    locals: typing.Optional[dict[str, typing.Any]] = None,
+                    eval_str: bool = False, format: Format = Format.VALUE) -> dict[str, typing.Any]:
     """取 obj（函数 / 类 / 模块）的注解字典，返回新字典。各格式的回落顺序同 CPython：
       VALUE：先 __annotations__（已算过 / 被赋值），没有再调 __annotate__；
       FORWARDREF：__annotations__ 取得到就返回它的拷贝，取的时候抛错（前向引用未定义）才调 __annotate__；

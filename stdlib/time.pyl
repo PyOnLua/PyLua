@@ -6,6 +6,14 @@
 # 整数/切片。tm_zone 恒 None、tm_gmtoff 恒 0。
 import _time
 from _time import time, clock, monotonic, sleep, time_ns
+class _LazyTyping:
+    """按需加载 typing 模块的代理，避免 time 导入时提前加载 typing。"""
+    def __getattr__(self, name: str) -> object:
+        """首次访问属性时导入 typing 并转交属性读取。"""
+        import typing as _t
+        return getattr(_t, name)
+
+typing = _LazyTyping()
 
 _FIELDS = ('tm_year', 'tm_mon', 'tm_mday', 'tm_hour', 'tm_min', 'tm_sec',
            'tm_wday', 'tm_yday', 'tm_isdst')
@@ -94,23 +102,27 @@ def _as_seq(t):
     return tuple(t)
 
 
-def localtime(secs=None):
+def localtime(secs: typing.Optional[float] = None) -> struct_time:
+    """将自纪元起的秒数转换为本地时间的 struct_time。"""
     if secs is None:
         return _wrap(_time.localtime())
     return _wrap(_time.localtime(secs))
 
 
-def gmtime(secs=None):
+def gmtime(secs: typing.Optional[float] = None) -> struct_time:
+    """将自纪元起的秒数转换为 UTC 时间的 struct_time。"""
     if secs is None:
         return _wrap(_time.gmtime())
     return _wrap(_time.gmtime(secs))
 
 
-def mktime(t):
+def mktime(t: typing.Union[struct_time, typing.Sequence[typing.Any]]) -> float:
+    """将本地时间的 struct_time 或 9 元组转换为自纪元起的秒数。"""
     return float(_time.mktime(_as_seq(t)))
 
 
-def strftime(format, t=None):
+def strftime(format: str, t: typing.Optional[typing.Union[struct_time, typing.Sequence[typing.Any]]] = None) -> str:
+    """按指定格式把时间元组格式化为字符串。"""
     # 原生 strftime 与 CPython gettmarg 同型：接收 Python 元组（tm_wday 周一=0），
     # 内部自行转成 libc 的 0=周日约定。脚本层不再预先转换。
     src = _time.localtime() if t is None else _as_seq(t)
@@ -122,7 +134,8 @@ _MON_ABBR = ('Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun',
              'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec')
 
 
-def asctime(t=None):
+def asctime(t: typing.Optional[typing.Union[struct_time, typing.Sequence[typing.Any]]] = None) -> str:
+    """将时间元组转换为 'Mon Jan  1 00:00:00 1970' 形式的字符串。"""
     if t is None:
         t = localtime()
     elif not isinstance(t, struct_time):
@@ -132,7 +145,8 @@ def asctime(t=None):
         t.tm_hour, t.tm_min, t.tm_sec, t.tm_year)
 
 
-def ctime(secs=None):
+def ctime(secs: typing.Optional[float] = None) -> str:
+    """将自纪元起的秒数转换为本地时间的字符串表示。"""
     return asctime(localtime(secs))
 
 
@@ -349,7 +363,8 @@ def _strptime(string, format):
     return struct_time((y, mo, d, hh, mm, ss, wd, yd, -1))
 
 
-def strptime(string, format):
+def strptime(string: str, format: str) -> struct_time:
+    """按指定格式解析时间字符串并返回 struct_time。"""
     if not isinstance(string, str) or not isinstance(format, str):
         raise TypeError('strptime() argument 1 must be str, not %s' %
                         (type(string).__name__,))
