@@ -28,7 +28,7 @@
 
 | 文档 | 原生内核 | 脚本前端 | 说明 |
 |---|---|---|---|
-| [time](time.md) | `_time` | `time` | 系统时钟、时区拆分与格式化 |
+| [time](time.md) | `_time` | `time` | 系统时钟、`struct_time`、`strftime`/`strptime`/`asctime`/`ctime` |
 | [json](json.md) | `_json` | `json` | yyjson 编解码 + 流式/钩子前端 |
 | [os](os.md) | `_os` | `os` | 系统调用、环境变量、fd 与路径底座 |
 | [random](random.md) | `_random` | `random` | xorshift64* 内核 + 分布函数前端 |
@@ -42,7 +42,7 @@
 | [cProfile](cProfile.md) | `_cProfile` | `cProfile` + `pstats` | 安全点采样剖析器 |
 | [io](io.md) | `_io` | `io` | `StringIO` / `BytesIO` 原生缓冲 |
 | [binascii](binascii.md) | `_binascii` | `binascii` | hex / quoted-printable 热路径与二进制转换 |
-| [datetime](datetime.md) | `_datetime` | `datetime` | 日期/时间算术与 ISO 解析热路径 |
+| [datetime](datetime.md) | `_datetime` | `datetime` | `date`/`time`/`datetime`/`timedelta`/`timezone`、ISO/`strftime`/`strptime`、算术与时区 |
 | [bisect](bisect.md) | `_bisect` | `bisect` | 二分查找与有序插入 |
 | [heapq](heapq.md) | `_heapq` | `heapq` | 原地堆与有界 Top-N |
 | [struct](struct.md) | `_struct` | `struct` | 二进制打包/解包 |
