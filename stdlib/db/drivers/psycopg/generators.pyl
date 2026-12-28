@@ -5,6 +5,7 @@
 # gen.send(ready) 送回 Ready 掩码；send 0/None 表示超时未就绪，继续等。
 import logging
 from collections import deque
+from typing import Any, Generator, Optional
 
 from . import errors as e
 from . import pq
@@ -206,7 +207,7 @@ def _consume_notifies(pgconn):
             pgconn.notify_handler(n)
 
 
-def notifies(pgconn):
+def notifies(pgconn: Any) -> Generator[Any, Any, list[Any]]:
     """Generator waiting for data from the server and returning the notifications."""
     while not (yield WAIT_R):
         continue
@@ -224,7 +225,8 @@ def notifies(pgconn):
     return ns
 
 
-def copy_from(pgconn):
+def copy_from(pgconn: Any) -> Generator[Any, Any, Any]:
+    """生成器：从 PostgreSQL 的 COPY OUT 流中读取一块数据，结束时返回最终结果。"""
     while True:
         nbytes, data = pgconn.get_copy_data(1)
         if nbytes != 0:
@@ -251,7 +253,8 @@ def copy_from(pgconn):
     return result
 
 
-def copy_to(pgconn, buffer, flush=True):
+def copy_to(pgconn: Any, buffer: bytes, flush: bool = True) -> Generator[Any, Any, None]:
+    """生成器：向 PostgreSQL 的 COPY IN 流写入一块数据，可选立即刷新到服务端。"""
     # Retry enqueuing data until successful.
     while pgconn.put_copy_data(buffer) == 0:
         while not (yield WAIT_W):
@@ -266,7 +269,8 @@ def copy_to(pgconn, buffer, flush=True):
                 break
 
 
-def copy_end(pgconn, error):
+def copy_end(pgconn: Any, error: Optional[str]) -> Generator[Any, Any, Any]:
+    """生成器：结束 COPY 操作并返回服务端的最终执行结果。"""
     # Retry enqueuing end copy message until successful
     while pgconn.put_copy_end(error) == 0:
         while not (yield WAIT_W):

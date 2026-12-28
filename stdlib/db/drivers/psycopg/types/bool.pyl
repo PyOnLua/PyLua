@@ -1,40 +1,56 @@
 # types.bool — 布尔适配（上游 types/bool.py）
+from typing import Any
+
 from .. import _oids
 from ..pq import Format
 from ..adapt import Dumper, Loader
 
 
 class BoolDumper(Dumper):
+    """将 Python 布尔值以文本格式（t/f）转储为 PostgreSQL bool 类型。"""
+
     oid = _oids.BOOL_OID
 
-    def dump(self, obj):
+    def dump(self, obj: Any) -> bytes:
+        """将布尔对象转换为文本格式的 b't' 或 b'f'。"""
         return b"t" if obj else b"f"
 
-    def quote(self, obj):
+    def quote(self, obj: Any) -> bytes:
+        """返回用于 SQL 字面量的 b'true' 或 b'false'。"""
         return b"true" if obj else b"false"
 
 
 class BoolBinaryDumper(Dumper):
+    """将 Python 布尔值以二进制格式（单字节 1/0）转储为 PostgreSQL bool 类型。"""
+
     format = Format.BINARY
     oid = _oids.BOOL_OID
 
-    def dump(self, obj):
+    def dump(self, obj: Any) -> bytes:
+        """将布尔对象转换为二进制格式的 b'\\x01' 或 b'\\x00'。"""
         return b"\x01" if obj else b"\x00"
 
 
 class BoolLoader(Loader):
-    def load(self, data):
+    """将 PostgreSQL bool 的文本格式数据（t/f）加载为 Python 布尔值。"""
+
+    def load(self, data: Any) -> bool:
+        """按文本格式解析数据，等于 b't' 时返回 True。"""
         return data == b"t"
 
 
 class BoolBinaryLoader(Loader):
+    """将 PostgreSQL bool 的二进制格式数据加载为 Python 布尔值。"""
+
     format = Format.BINARY
 
-    def load(self, data):
+    def load(self, data: Any) -> bool:
+        """按二进制格式解析数据，非零字节返回 True。"""
         return data != b"\x00"
 
 
-def register_default_adapters(context):
+def register_default_adapters(context: Any) -> None:
+    """向 context 的适配器映射登记 bool 的默认转储器与加载器。"""
     adapters = context.adapters
     adapters.register_dumper(bool, BoolDumper)
     adapters.register_dumper(bool, BoolBinaryDumper)

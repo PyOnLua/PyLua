@@ -1,4 +1,6 @@
 # types.uuid — UUID 适配（上游 types/uuid.py）
+from typing import Any
+
 from .. import _oids
 from ..pq import Format
 from ..adapt import Dumper, Loader
@@ -8,39 +10,52 @@ UUID = None
 
 
 class UUIDDumper(Dumper):
+    """将 uuid.UUID 以文本格式转储为 PostgreSQL uuid 类型。"""
+
     oid = _oids.UUID_OID
 
-    def dump(self, obj):
+    def dump(self, obj: Any) -> bytes:
+        """将 UUID 对象转换为 32 位小写十六进制 ASCII 字节串。"""
         # 本仓 bytes 不支持 % 格式化；与上游 b"%032x" % obj.int 等价
         return format(obj.int, "032x").encode("ascii")
 
 
 class UUIDBinaryDumper(UUIDDumper):
+    """将 uuid.UUID 以二进制格式转储为 PostgreSQL uuid 类型。"""
+
     format = Format.BINARY
 
-    def dump(self, obj):
+    def dump(self, obj: Any) -> bytes:
+        """将 UUID 对象转换为 16 字节大端二进制表示。"""
         return obj.int.to_bytes(16, "big")
 
 
 class UUIDLoader(Loader):
+    """将 PostgreSQL uuid 的文本格式数据加载为 uuid.UUID 对象。"""
+
     def __init__(self, oid, context=None):
         super().__init__(oid, context)
         global UUID
         if UUID is None:
             from uuid import UUID
 
-    def load(self, data):
+    def load(self, data: Any) -> Any:
+        """按文本格式解析数据并返回 uuid.UUID 对象。"""
         return UUID(bytes(data).decode("utf-8"))
 
 
 class UUIDBinaryLoader(UUIDLoader):
+    """将 PostgreSQL uuid 的二进制格式数据加载为 uuid.UUID 对象。"""
+
     format = Format.BINARY
 
-    def load(self, data):
+    def load(self, data: Any) -> Any:
+        """按二进制格式解析数据并返回 uuid.UUID 对象。"""
         return UUID(bytes=(bytes(data) if isinstance(data, memoryview) else data))
 
 
-def register_default_adapters(context):
+def register_default_adapters(context: Any) -> None:
+    """向 context 的适配器映射登记 uuid.UUID 的默认转储器与加载器。"""
     adapters = context.adapters
     adapters.register_dumper("uuid.UUID", UUIDDumper)
     adapters.register_dumper("uuid.UUID", UUIDBinaryDumper)

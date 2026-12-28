@@ -1,6 +1,8 @@
 # _adapters_map — Python 类型/OID → Dumper/Loader 的映射（上游 _adapters_map.py）
 # ----------------------------------------------------------------------------
 # 写时复制：从模板构造后共享底层映射，首次修改时才复制（连接/游标各自独立）。
+from typing import Any
+
 from . import errors as e
 from . import pq
 from ._enums import PyFormat
@@ -46,14 +48,16 @@ class AdaptersMap:
 
     # implement the AdaptContext protocol too
     @property
-    def adapters(self):
+    def adapters(self) -> "AdaptersMap":
+        """返回自身，使映射也可作为 AdaptContext 使用。"""
         return self
 
     @property
-    def connection(self):
+    def connection(self) -> Any:
+        """返回关联的连接；映射级别没有连接，恒为 None。"""
         return None
 
-    def register_dumper(self, cls, dumper):
+    def register_dumper(self, cls: Any, dumper: Any) -> None:
         """Configure the context to use dumper to convert objects of type cls."""
         if not (cls is None or isinstance(cls, (str, type))):
             raise TypeError(f"dumpers should be registered on classes, got {cls} instead")
@@ -74,7 +78,7 @@ class AdaptersMap:
                 self._own_dumpers_by_oid[fi] = True
             self._dumpers_by_oid[fi][dumper.oid] = dumper
 
-    def register_loader(self, oid, loader):
+    def register_loader(self, oid: Any, loader: Any) -> None:
         """Configure the context to use loader to convert data of oid."""
         if isinstance(oid, str):
             oid = self.types[oid].oid
@@ -90,7 +94,7 @@ class AdaptersMap:
         if self._register_loader_callback:
             self._register_loader_callback(oid, loader)
 
-    def get_dumper(self, cls, format):
+    def get_dumper(self, cls: Any, format: PyFormat) -> Any:
         """Return the dumper class for the given type and format."""
         try:
             # Fast path: the class has a known dumper.
@@ -123,7 +127,7 @@ class AdaptersMap:
             f" (format: {fmt.name})"
         )
 
-    def get_dumper_by_oid(self, oid, format):
+    def get_dumper_by_oid(self, oid: int, format: Any) -> Any:
         """Return the dumper class for the given oid and format."""
         fi = int(format)
         if fi < 0 or fi >= len(self._dumpers_by_oid):
@@ -146,7 +150,7 @@ class AdaptersMap:
                 )
             raise e.ProgrammingError(msg)
 
-    def get_loader(self, oid, format):
+    def get_loader(self, oid: int, format: Any) -> Any:
         """Return the loader class for the given oid and format (None if not found)."""
         return self._loaders[int(format)].get(oid)
 

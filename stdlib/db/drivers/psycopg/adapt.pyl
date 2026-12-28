@@ -1,5 +1,7 @@
 # adapt — 适配系统入口（上游 adapt.py）：Dumper / Loader 基类、Recursive 变体；
 # 并重导出 PyFormat / Transformer / AdaptersMap。
+from typing import Any
+
 from . import pq
 from ._enums import PyFormat as PyFormat
 from ._transformer import Transformer as Transformer
@@ -25,10 +27,11 @@ class Dumper:
             f" (oid={self.oid}) at 0x{id(self):x}>"
         )
 
-    def dump(self, obj):
+    def dump(self, obj: Any) -> bytes:
+        """将 Python 对象转换为 PostgreSQL 表示形式（子类必须实现）。"""
         raise NotImplementedError
 
-    def quote(self, obj):
+    def quote(self, obj: Any) -> bytes:
         """By default return the dump() value quoted and sanitised."""
         value = self.dump(obj)
         if value is None:
@@ -50,10 +53,12 @@ class Dumper:
             rv = rv.replace(b"\\", b"\\\\")
         return rv
 
-    def get_key(self, obj, format):
+    def get_key(self, obj: Any, format: PyFormat) -> Any:
+        """返回用于缓存该 dumper 的键（默认为目标类）。"""
         return self.cls
 
-    def upgrade(self, obj, format):
+    def upgrade(self, obj: Any, format: PyFormat) -> "Dumper":
+        """将当前 dumper 升级为适用于给定对象和格式的 dumper（默认返回自身）。"""
         return self
 
 
@@ -66,7 +71,8 @@ class Loader:
         self.oid = oid
         self.connection = context.connection if context else None
 
-    def load(self, data):
+    def load(self, data: Any) -> Any:
+        """将 PostgreSQL 原始数据转换为 Python 对象（子类必须实现）。"""
         raise NotImplementedError
 
 

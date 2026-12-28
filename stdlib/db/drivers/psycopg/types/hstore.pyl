@@ -4,6 +4,7 @@
 import re
 from struct import Struct
 from functools import cache
+from typing import Any, Optional
 
 from .. import errors as e
 from .. import postgres
@@ -44,13 +45,17 @@ def _len4(n):
 
 
 class BaseHstoreDumper(RecursiveDumper):
-    def dump(self, obj):
+    """将 dict 以文本格式转储为 PostgreSQL hstore 值。"""
+
+    def dump(self, obj: Any) -> bytes:
+        """将字典对象序列化为 hstore 文本格式字节串。"""
         if not obj:
             return b""
 
         tokens = []
 
-        def add_token(s):
+        def add_token(s: str) -> None:
+            """将按 hstore 规则转义后的字符串以双引号包裹追加到 tokens。"""
             tokens.append('"')
             tokens.append(_escape_hstore(s))
             tokens.append('"')
@@ -75,6 +80,8 @@ class BaseHstoreDumper(RecursiveDumper):
 
 
 class BaseHstoreBinaryDumper(RecursiveDumper):
+    """将 dict 以二进制格式转储为 PostgreSQL hstore 值。"""
+
     format = Format.BINARY
 
     def __init__(self, cls, context=None):
@@ -82,7 +89,8 @@ class BaseHstoreBinaryDumper(RecursiveDumper):
         enc = conn_encoding(self.connection)
         self.encoding = enc if enc != "ascii" else "utf-8"
 
-    def dump(self, obj):
+    def dump(self, obj: Any) -> bytes:
+        """将字典对象序列化为 hstore 二进制格式字节串。"""
         if not obj:
             return b"\x00\x00\x00\x00"
 
@@ -106,7 +114,10 @@ class BaseHstoreBinaryDumper(RecursiveDumper):
 
 
 class HstoreLoader(RecursiveLoader):
-    def load(self, data):
+    """将 PostgreSQL hstore 的文本格式数据加载为 Python 字典。"""
+
+    def load(self, data: Any) -> dict[str, Optional[str]]:
+        """解析 hstore 文本数据并返回键到字符串或 None 的映射。"""
         loader = self._tx.get_loader(TEXT_OID, self.format)
         s = loader.load(data)
 
@@ -129,6 +140,8 @@ class HstoreLoader(RecursiveLoader):
 
 
 class HstoreBinaryLoader(RecursiveLoader):
+    """将 PostgreSQL hstore 的二进制格式数据加载为 Python 字典。"""
+
     format = Format.BINARY
 
     def __init__(self, oid, context=None):
@@ -136,7 +149,8 @@ class HstoreBinaryLoader(RecursiveLoader):
         enc = conn_encoding(self.connection)
         self.encoding = enc if enc != "ascii" else "utf-8"
 
-    def load(self, data):
+    def load(self, data: Any) -> dict[str, Optional[str]]:
+        """解析 hstore 二进制数据并返回键到字符串或 None 的映射。"""
         if len(data) < 12:  # Fast-path if too small to contain any data.
             return {}
 
@@ -167,7 +181,7 @@ class HstoreBinaryLoader(RecursiveLoader):
         return result
 
 
-def register_hstore(info, context=None):
+def register_hstore(info: Any, context: Any = None) -> None:
     """Register the adapters to load and dump hstore."""
     if not info:
         raise TypeError("no info passed. Is the 'hstore' extension loaded?")

@@ -2,15 +2,17 @@
 import os
 from functools import lru_cache
 from ipaddress import ip_address
+from typing import Any, Optional
 
 from . import errors as e
 from . import pq
 
 
-def split_attempts(params):
+def split_attempts(params: dict[str, Any]) -> list[dict[str, Any]]:
     """Split connection parameters with a sequence of hosts into separate attempts."""
 
-    def split_val(key):
+    def split_val(key: str) -> list[str]:
+        """按逗号拆分连接参数 key 的取值，未设置时返回空列表。"""
         val = get_param(params, key)
         return val.split(",") if val else []
 
@@ -53,7 +55,7 @@ def split_attempts(params):
     return rv
 
 
-def get_param(params, name):
+def get_param(params: dict[str, Any], name: str) -> Optional[str]:
     """Return a value from a connection string (also PG* env var fallback)."""
     if name in params:
         return str(params[name])
@@ -79,7 +81,7 @@ class ParamDef:
 _param_defs_cache = {}
 
 
-def get_param_def(keyword):
+def get_param_def(keyword: str) -> Optional[ParamDef]:
     """Return the ParamDef of a connection string parameter."""
     if not _param_defs_cache:
         for d in pq.Conninfo.get_defaults():
@@ -93,7 +95,7 @@ def get_param_def(keyword):
 
 
 @lru_cache()
-def is_ip_address(s):
+def is_ip_address(s: str) -> bool:
     """Return True if the string represents a valid ip address."""
     try:
         ip_address(s)
@@ -102,6 +104,6 @@ def is_ip_address(s):
     return True
 
 
-def gssapi_requested(params):
+def gssapi_requested(params: dict[str, Any]) -> bool:
     """Return True if gssencmode was specified explicitly."""
     return bool(get_param(params, "gssencmode"))
