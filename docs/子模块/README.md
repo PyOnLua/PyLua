@@ -58,6 +58,7 @@
 |---|---|---|---|
 | [_cachestore](cachestore_内置缓存注解.md) | `_cachestore` | `src/runtime/cachestore_mod.cpp` | `cache` 装饰器前端的 LRU/TTL 存储内核 |
 | [fiber](fiber.md) | `fiber` | `src/runtime/fiber_mod.cpp` | 用户态 Fiber、调度器、等待队列与事件内核 |
+| [bigint](bigint.md) | —（无导入名） | `src/core/bigint.cpp` | 任意精度整数子系统（`int48` → `Int64` → `BigInt` 自动升级/规范化，非可 import 模块） |
 
 ### 1.4 外置 `.pil` 插件前端
 
