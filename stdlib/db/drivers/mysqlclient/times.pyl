@@ -7,6 +7,7 @@ Use Python datetime module to handle date and time columns.
 
 from datetime import date, datetime, time, timedelta
 from time import localtime
+from typing import Any, Optional, Union
 
 from ._mysql import string_literal
 
@@ -19,17 +20,17 @@ DateTimeDeltaType = timedelta
 DateTimeType = datetime
 
 
-def DateFromTicks(ticks):
+def DateFromTicks(ticks: Union[int, float]) -> date:
     """Convert UNIX ticks into a date instance."""
     return date(*localtime(ticks)[:3])
 
 
-def TimeFromTicks(ticks):
+def TimeFromTicks(ticks: Union[int, float]) -> time:
     """Convert UNIX ticks into a time instance."""
     return time(*localtime(ticks)[3:6])
 
 
-def TimestampFromTicks(ticks):
+def TimestampFromTicks(ticks: Union[int, float]) -> datetime:
     """Convert UNIX ticks into a datetime instance."""
     return datetime(*localtime(ticks)[:6])
 
@@ -37,7 +38,8 @@ def TimestampFromTicks(ticks):
 format_TIME = format_DATE = str
 
 
-def format_TIMEDELTA(v):
+def format_TIMEDELTA(v: timedelta) -> str:
+    """将 timedelta 格式化为 MySQL 的 ``[-]天 时:分:秒[.微秒]`` 字符串。"""
     # Negative timedeltas store the sign in days and keep seconds positive.
     # Format the absolute value so the sign is not applied twice by MySQL.
     sign = ""
@@ -54,7 +56,7 @@ def format_TIMEDELTA(v):
     return f"{sign}{v.days} {hours}:{minutes}:{seconds}"
 
 
-def format_TIMESTAMP(d):
+def format_TIMESTAMP(d: datetime) -> str:
     """
     :type d: datetime.datetime
     """
@@ -75,7 +77,8 @@ def format_TIMESTAMP(d):
     return fmt.format(d)
 
 
-def DateTime_or_None(s):
+def DateTime_or_None(s: str) -> Optional[datetime]:
+    """将 MySQL 日期时间字符串解析为 datetime，格式无效时返回 None。"""
     try:
         if len(s) < 11:
             return Date_or_None(s)
@@ -104,7 +107,8 @@ def DateTime_or_None(s):
         return None
 
 
-def TimeDelta_or_None(s):
+def TimeDelta_or_None(s: str) -> Optional[timedelta]:
+    """将 MySQL 时间字符串解析为 timedelta，格式无效时返回 None。"""
     try:
         h, m, s = s.split(":")
         if "." in s:
@@ -127,7 +131,8 @@ def TimeDelta_or_None(s):
         return None
 
 
-def Time_or_None(s):
+def Time_or_None(s: str) -> Optional[time]:
+    """将 MySQL 时间字符串解析为 time，格式无效时返回 None。"""
     try:
         h, m, s = s.split(":")
         if "." in s:
@@ -141,7 +146,8 @@ def Time_or_None(s):
         return None
 
 
-def Date_or_None(s):
+def Date_or_None(s: str) -> Optional[date]:
+    """将 MySQL 日期字符串解析为 date，格式无效时返回 None。"""
     try:
         return date(
             int(s[:4]),
@@ -152,11 +158,11 @@ def Date_or_None(s):
         return None
 
 
-def DateTime2literal(d, c):
+def DateTime2literal(d: datetime, c: Any) -> bytes:
     """Format a DateTime object as an ISO timestamp."""
     return string_literal(format_TIMESTAMP(d))
 
 
-def DateTimeDelta2literal(d, c):
+def DateTimeDelta2literal(d: timedelta, c: Any) -> bytes:
     """Format a DateTimeDelta object as a time."""
     return string_literal(format_TIMEDELTA(d))

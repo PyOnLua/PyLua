@@ -33,6 +33,7 @@ MySQL.connect().
 
 import array
 from decimal import Decimal
+from typing import Any
 
 from ._exceptions import ProgrammingError
 from ._mysql import string_literal
@@ -56,11 +57,13 @@ except AttributeError:
     ArrayType = array.array
 
 
-def Bool2Str(s, d):
+def Bool2Str(s: Any, d: Any) -> bytes:
+    """将布尔值转换为 SQL 字面量 ``b"1"`` 或 ``b"0"``。"""
     return b"1" if s else b"0"
 
 
-def Set2Str(s, d):
+def Set2Str(s: Any, d: Any) -> bytes:
+    """将集合转换为逗号分隔的 SQL 字符串字面量（已弃用）。"""
     # Only support ascii string.  Not tested.
     import warnings
 
@@ -68,12 +71,13 @@ def Set2Str(s, d):
     return string_literal(",".join(s))
 
 
-def Thing2Str(s, d):
+def Thing2Str(s: Any, d: Any) -> str:
     """Convert something into a string via str()."""
     return str(s)
 
 
-def Float2Str(o, d):
+def Float2Str(o: Any, d: Any) -> str:
+    """将浮点数转换为 MySQL 可接受的科学计数法字符串。"""
     s = repr(o)
     if s in ("inf", "-inf", "nan"):
         raise ProgrammingError("%s can not be used with MySQL" % s)
@@ -82,12 +86,12 @@ def Float2Str(o, d):
     return s
 
 
-def None2NULL(o, d):
+def None2NULL(o: Any, d: Any) -> bytes:
     """Convert None to NULL."""
     return b"NULL"
 
 
-def Thing2Literal(o, d):
+def Thing2Literal(o: Any, d: Any) -> bytes:
     """Convert something into a SQL string literal.  If using
     MySQL-3.23 or newer, string_literal() is a method of the
     _mysql.MYSQL object, and this function will be overridden with
@@ -95,11 +99,13 @@ def Thing2Literal(o, d):
     return string_literal(o)
 
 
-def Decimal2Literal(o, d):
+def Decimal2Literal(o: Decimal, d: Any) -> str:
+    """将 Decimal 对象转换为不带指数的定点数字符串。"""
     return format(o, "f")
 
 
-def array2Str(o, d):
+def array2Str(o: Any, d: Any) -> bytes:
+    """将数组对象转换为 SQL 字符串字面量。"""
     return Thing2Literal(o.tostring(), d)
 
 

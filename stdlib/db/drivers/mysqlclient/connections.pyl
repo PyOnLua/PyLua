@@ -6,6 +6,7 @@ override Connection.default_cursor with a non-standard Cursor class.
 """
 
 import re
+from typing import Any, Optional, Tuple, Type, Union
 
 from . import _mysql, cursors
 from ._compat import bytes_format
@@ -34,7 +35,7 @@ _charset_to_encoding = {
 re_numeric_part = re.compile(r"^(\d+)")
 
 
-def numeric_part(s):
+def numeric_part(s: str) -> Optional[int]:
     """Returns the leading numeric part of a string.
 
     >>> numeric_part("20-alpha")
@@ -280,12 +281,15 @@ class Connection(_mysql.connection):
     def __exit__(self, exc_type, exc_value, traceback):
         self.close()
 
-    def autocommit(self, on):
+    def autocommit(self, on: bool) -> None:
+        """设置或取消连接自动提交模式。"""
         on = bool(on)
         if self.get_autocommit() != on:
             _mysql.connection.autocommit(self, on)
 
-    def cursor(self, cursorclass=None):
+    def cursor(
+        self, cursorclass: Optional[Type[cursors.BaseCursor]] = None
+    ) -> cursors.BaseCursor:
         """
         Create a cursor on which queries may be performed. The
         optional cursorclass parameter is used to create the
@@ -294,7 +298,8 @@ class Connection(_mysql.connection):
         """
         return (cursorclass or self.cursorclass)(self)
 
-    def query(self, query):
+    def query(self, query: Union[str, bytes, bytearray]) -> None:
+        """向服务器发送原始 SQL 查询。"""
         # Since _mysql releases GIL while querying, we need immutable buffer.
         if isinstance(query, bytearray):
             query = bytes(query)
@@ -316,7 +321,7 @@ class Connection(_mysql.connection):
                 raise TypeError("set elements must be strings")
         return self.string_literal(",".join(s))
 
-    def literal(self, o):
+    def literal(self, o: Any) -> bytes:
         """If o is a single object, returns an SQL literal as a string.
         If o is a non-string sequence, the items of the sequence are
         converted and returned as a sequence.
@@ -340,14 +345,14 @@ class Connection(_mysql.connection):
         assert isinstance(s, bytes)
         return s
 
-    def begin(self):
+    def begin(self) -> None:
         """Explicitly begin a connection.
 
         This method is not used when autocommit=False (default).
         """
         self.query(b"BEGIN")
 
-    def set_character_set(self, charset, collation=None):
+    def set_character_set(self, charset: str, collation: Optional[str] = None) -> None:
         """Set the connection character set to charset."""
         super().set_character_set(charset)
         self.encoding = _charset_to_encoding.get(charset, charset)
@@ -355,7 +360,7 @@ class Connection(_mysql.connection):
             self.query(f"SET NAMES {charset} COLLATE {collation}")
             self.store_result()
 
-    def set_sql_mode(self, sql_mode):
+    def set_sql_mode(self, sql_mode: str) -> None:
         """Set the connection sql_mode. See MySQL documentation for
         legal values."""
         if self._server_version < (4, 1):
@@ -363,7 +368,7 @@ class Connection(_mysql.connection):
         self.query("SET SESSION sql_mode='%s'" % sql_mode)
         self.store_result()
 
-    def show_warnings(self):
+    def show_warnings(self) -> Tuple[Tuple[Any, ...], ...]:
         """Return detailed information about warnings as a
         sequence of tuples of (Level, Code, Message). This
         is only supported in MySQL-4.1 and up. If your server

@@ -5,6 +5,7 @@ default, MySQLdb uses the Cursor class.
 """
 
 import re
+from typing import Any, Optional, Sequence, Tuple, Union
 
 from ._exceptions import InternalError, MySQLError, ProgrammingError
 from .constants import CLIENT, CR
@@ -136,7 +137,7 @@ class BaseCursor:
         while con.next_result() == 0:  # -1 means no more data.
             con.discard_result()
 
-    def close(self):
+    def close(self) -> None:
         """Close the cursor. No further queries will be possible."""
         try:
             if self.connection is None:
@@ -157,7 +158,7 @@ class BaseCursor:
         if not self._executed:
             raise ProgrammingError("execute() first")
 
-    def nextset(self):
+    def nextset(self) -> Optional[int]:
         """Advance to the next result set.
 
         Returns None if there are no more result sets.
@@ -189,10 +190,10 @@ class BaseCursor:
     def _post_get_result(self):
         pass
 
-    def setinputsizes(self, *args):
+    def setinputsizes(self, *args: Any) -> None:
         """Does nothing, required by DB API."""
 
-    def setoutputsizes(self, *args):
+    def setoutputsizes(self, *args: Any) -> None:
         """Does nothing, required by DB API."""
 
     def _get_db(self):
@@ -201,7 +202,9 @@ class BaseCursor:
             raise ProgrammingError("cursor closed")
         return con
 
-    def execute(self, query, args=None):
+    def execute(
+        self, query: Union[str, bytes, bytearray], args: Optional[Any] = None
+    ) -> int:
         """Execute a query.
 
         query -- string, query to execute on server
@@ -245,7 +248,9 @@ class BaseCursor:
 
         return query
 
-    def mogrify(self, query, args=None):
+    def mogrify(
+        self, query: Union[str, bytes, bytearray], args: Optional[Any] = None
+    ) -> str:
         """Return query after binding args.
 
         query -- string, query to mogrify
@@ -259,7 +264,9 @@ class BaseCursor:
         """
         return self._mogrify(query, args).decode(self._get_db().encoding)
 
-    def executemany(self, query, args):
+    def executemany(
+        self, query: Union[str, bytes, bytearray], args: Any
+    ) -> Optional[int]:
         # type: (str, list) -> int
         """Execute a multi-row query.
 
@@ -450,7 +457,9 @@ class BaseCursor:
         self.rowcount = rows
         return rows
 
-    def callproc(self, procname, args=()):
+    def callproc(
+        self, procname: Union[str, bytes], args: Sequence[Any] = ()
+    ) -> Sequence[Any]:
         """Execute stored procedure procname with args
 
         procname -- string, name of procedure to execute on server
@@ -566,7 +575,7 @@ class CursorStoreResultMixIn:
         self._rows = self._fetch_row(0)
         self._result = None
 
-    def fetchone(self):
+    def fetchone(self) -> Optional[Any]:
         """Fetches a single row from the cursor. None indicates that
         no more rows are available."""
         self._check_executed()
@@ -576,7 +585,7 @@ class CursorStoreResultMixIn:
         self.rownumber = self.rownumber + 1
         return result
 
-    def fetchmany(self, size=None):
+    def fetchmany(self, size: Optional[int] = None) -> Tuple[Any, ...]:
         """Fetch up to size rows from the cursor. Result set may be smaller
         than size. If size is not defined, cursor.arraysize is used."""
         self._check_executed()
@@ -585,7 +594,7 @@ class CursorStoreResultMixIn:
         self.rownumber = min(end, len(self._rows))
         return result
 
-    def fetchall(self):
+    def fetchall(self) -> Tuple[Any, ...]:
         """Fetches all available rows from the cursor."""
         self._check_executed()
         if self.rownumber:
@@ -595,7 +604,7 @@ class CursorStoreResultMixIn:
         self.rownumber = len(self._rows)
         return result
 
-    def scroll(self, value, mode="relative"):
+    def scroll(self, value: int, mode: str = "relative") -> None:
         """Scroll the cursor in the result set to a new position according
         to mode.
 
@@ -624,7 +633,7 @@ class CursorUseResultMixIn:
     def _get_result(self):
         return self._get_db().use_result()
 
-    def fetchone(self):
+    def fetchone(self) -> Optional[Any]:
         """Fetches a single row from the cursor."""
         self._check_executed()
         r = self._fetch_row(1)
@@ -634,7 +643,7 @@ class CursorUseResultMixIn:
         self.rownumber = self.rownumber + 1
         return r[0]
 
-    def fetchmany(self, size=None):
+    def fetchmany(self, size: Optional[int] = None) -> Tuple[Any, ...]:
         """Fetch up to size rows from the cursor. Result set may be smaller
         than size. If size is not defined, cursor.arraysize is used."""
         self._check_executed()
@@ -645,7 +654,7 @@ class CursorUseResultMixIn:
         self.rownumber = self.rownumber + len(r)
         return r
 
-    def fetchall(self):
+    def fetchall(self) -> Tuple[Any, ...]:
         """Fetches all available rows from the cursor."""
         self._check_executed()
         r = self._fetch_row(0)
