@@ -6,7 +6,18 @@ import linecache
 import sys
 
 
+class _LazyTyping:
+    """按需加载 typing 模块的代理，避免导入本模块时立即加载 typing。"""
+    def __getattr__(self, name: str) -> object:
+        """首次访问属性时导入 typing 并转交属性读取。"""
+        import typing as _t
+        return getattr(_t, name)
+
+typing = _LazyTyping()
+
+
 class FrameSummary:
+    """单个栈帧的摘要信息（文件名、行号、函数名与源码行）。"""
     def __init__(self, filename, lineno, name, line=None):
         self.filename = filename
         self.lineno = lineno
@@ -23,7 +34,8 @@ class FrameSummary:
                 self.filename == other.filename and
                 self.lineno == other.lineno and self.name == other.name)
 
-    def format(self):
+    def format(self) -> str:
+        """把该栈帧格式化为一行可读文本。"""
         out = '  File "%s", line %s, in %s\n' % (
             self.filename, self.lineno, self.name)
         if self.line:
@@ -32,16 +44,19 @@ class FrameSummary:
 
 
 class StackSummary(list):  # CPython：list 子类（isinstance(x, list) 成立）
+    """由 FrameSummary 组成的栈摘要列表。"""
     def __init__(self, frames=None):
         list.__init__(self)
         if frames is not None:
             for f in frames:
                 self.append(f)
 
-    def format(self):
+    def format(self) -> typing.List[str]:
+        """把所有栈帧格式化为字符串列表。"""
         return [f.format() for f in self]
 
-    def extract(self, f, limit=None):
+    def extract(self, f: typing.Any, limit: typing.Optional[int] = None) -> "StackSummary":
+        """从当前栈摘要提取帧列表（兼容 CPython 接口，直接返回自身）。"""
         return self
 
 
@@ -77,7 +92,8 @@ def _text_of(tb):
     return ''
 
 
-def extract_tb(tb, limit=None):
+def extract_tb(tb: typing.Any, limit: typing.Optional[int] = None) -> StackSummary:
+    """从回溯文本或异常对象的 __traceback__ 中提取栈帧摘要。"""
     text = _text_of(tb)
     frames = []
     for ln in text.splitlines():
@@ -97,15 +113,18 @@ def extract_tb(tb, limit=None):
     return StackSummary(frames)
 
 
-def extract_stack(f=None, limit=None):
+def extract_stack(f: typing.Any = None, limit: typing.Optional[int] = None) -> StackSummary:
+    """提取当前调用栈摘要（此处返回空栈摘要）。"""
     return StackSummary([])
 
 
-def format_tb(tb, limit=None):
+def format_tb(tb: typing.Any, limit: typing.Optional[int] = None) -> typing.List[str]:
+    """把回溯格式化为栈帧文本行列表。"""
     return extract_tb(tb, limit).format()
 
 
-def format_exception_only(exc, value=None):
+def format_exception_only(exc: typing.Any, value: typing.Any = None) -> typing.List[str]:
+    """仅格式化异常类型与消息，不含栈帧。"""
     if value is None:
         if isinstance(exc, BaseException):
             value = exc
@@ -122,7 +141,9 @@ def format_exception_only(exc, value=None):
     return [etype.__name__ + '\n']
 
 
-def format_exception(exc, value=None, tb=None, limit=None, chain=True):
+def format_exception(exc: typing.Any, value: typing.Any = None, tb: typing.Any = None,
+                     limit: typing.Optional[int] = None, chain: bool = True) -> typing.List[str]:
+    """格式化完整的异常（栈帧 + 异常类型消息）。"""
     if isinstance(exc, BaseException):
         if value is None:
             value = exc
@@ -138,6 +159,7 @@ def format_exception(exc, value=None, tb=None, limit=None, chain=True):
 
 
 class TracebackException:
+    """异常及其回溯的格式化对象（对齐 CPython TracebackException 常用接口）。"""
     def __init__(self, exc_type, exc_value, exc_traceback=None, **kw):
         self.exc_type = exc_type
         self.exc_value = exc_value
@@ -145,45 +167,58 @@ class TracebackException:
         self.stack = extract_tb(exc_traceback)
 
     @classmethod
-    def from_exception(cls, exc, **kw):
+    def from_exception(cls, exc: BaseException, **kw: typing.Any) -> "TracebackException":
+        """从异常实例构造 TracebackException。"""
         tb = getattr(exc, '__traceback__', None)
         return cls(type(exc), exc, tb, **kw)
 
-    def format(self, *, chain=True):
+    def format(self, *, chain: bool = True) -> typing.List[str]:
+        """格式化栈帧与异常消息，返回文本行列表。"""
         return self.stack.format() + self.format_exception_only()
 
-    def format_exception_only(self):
+    def format_exception_only(self) -> typing.List[str]:
+        """仅格式化异常类型与消息。"""
         return format_exception_only(self.exc_type, self.exc_value)
 
     def __str__(self):
         return ''.join(self.format())
 
 
-def print_exception(exc, value=None, tb=None, limit=None, file=None, chain=True):
+def print_exception(exc: typing.Any, value: typing.Any = None, tb: typing.Any = None,
+                    limit: typing.Optional[int] = None, file: typing.Any = None,
+                    chain: bool = True) -> None:
+    """把格式化后的异常文本写入指定文件（默认 stderr）。"""
     if file is None:
         file = sys.stderr
     file.write(''.join(format_exception(exc, value, tb, limit)))
 
 
-def print_exc(limit=None, file=None, chain=True):
+def print_exc(limit: typing.Optional[int] = None, file: typing.Any = None,
+              chain: bool = True) -> None:
+    """打印当前正在处理的异常。"""
     etype, value, tb = sys.exc_info()
     print_exception(etype, value, tb, limit, file)
 
 
-def format_exc(limit=None, chain=True):
+def format_exc(limit: typing.Optional[int] = None, chain: bool = True) -> str:
+    """返回当前正在处理的异常的格式化文本。"""
     etype, value, tb = sys.exc_info()
     if value is None:
         return 'NoneType: None\n'
     return ''.join(format_exception(etype, value, tb, limit))
 
 
-def print_stack(f=None, limit=None, file=None):
+def print_stack(f: typing.Any = None, limit: typing.Optional[int] = None,
+                file: typing.Any = None) -> None:
+    """打印当前调用栈（此处为空操作）。"""
     return None
 
 
-def format_stack(f=None, limit=None):
+def format_stack(f: typing.Any = None, limit: typing.Optional[int] = None) -> typing.List[typing.Any]:
+    """返回当前调用栈的格式化文本（此处返回空列表）。"""
     return []
 
 
-def clear_frames(tb):
+def clear_frames(tb: typing.Any) -> None:
+    """清除回溯帧中的局部变量引用（此处为空操作）。"""
     return None

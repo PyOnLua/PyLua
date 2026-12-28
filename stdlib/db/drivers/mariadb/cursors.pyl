@@ -23,6 +23,17 @@ from db.drivers.mariadb._sql import (
     uses_binary_protocol)
 from db.drivers.mariadb.constants import CURSOR, INDICATOR, STATUS
 
+
+class _LazyTyping:
+    """按需加载 typing 模块的代理，避免导入本模块时立即加载 typing。"""
+    def __getattr__(self, name: str) -> object:
+        """首次访问属性时导入 typing 并转交属性读取。"""
+        import typing as _t
+        return getattr(_t, name)
+
+typing = _LazyTyping()
+
+
 ROWS_ALL = -1
 
 RESULT_TUPLE = 0
@@ -107,7 +118,8 @@ class Cursor:
         self._res = None        # 当前结果源：原生结果对象或预编译语句
         self._reset()
 
-    def check_closed(self):
+    def check_closed(self) -> None:
+        """检查游标/连接是否已关闭或连接是否已重建，否则抛出 ProgrammingError。"""
         if self._thread_id != self.connection.thread_id:
             raise ProgrammingError('Cursor cannot be used anymore '
                                    '(the connection aborted and reconnected).')
@@ -243,7 +255,8 @@ class Cursor:
         stmt.execute(params)
 
     # ---- 执行 ----
-    def execute(self, statement, data=(), buffered=None):
+    def execute(self, statement: str, data: typing.Any = (),
+                buffered: typing.Optional[bool] = None) -> None:
         """准备并执行一条语句。占位符为 ?（paramstyle='qmark'），也接受 %s/%d 与
         %(name)s（同一语句内不能混用）。返回 None；结果经 fetch* 取。"""
         conn = self._connection
@@ -343,7 +356,7 @@ class Cursor:
             out.append(val)
         return out
 
-    def executemany(self, statement, parameters):
+    def executemany(self, statement: str, parameters: typing.Iterable[typing.Any]) -> None:
         """对参数序列里的每一行执行 INSERT/UPDATE/REPLACE/DELETE。
         不走 MariaDB 批量协议，用循环 execute 模拟（上游对 MySQL 服务器的回退路径）。"""
         conn = self._connection
@@ -385,7 +398,7 @@ class Cursor:
                         stmt.close()
         self._rowcount = count
 
-    def callproc(self, sp, data=()):
+    def callproc(self, sp: str, data: typing.Any = ()) -> None:
         """调用存储过程 sp；data 里每个元素对应一个参数占位符。
         输出参数要经 fetch* 取，sp_outparams 指示当前结果集是否为输出参数。"""
         conn = self._connection
@@ -399,7 +412,7 @@ class Cursor:
         self._rowcount = 0
         self.execute('CALL %s(%s)' % (sp, params), data)
 
-    def nextset(self):
+    def nextset(self) -> typing.Optional[bool]:
         """跳到下一个结果集（丢弃当前集剩余的行）；没有更多结果集返回 None。"""
         self.check_closed()
         r = self._res
@@ -408,7 +421,7 @@ class Cursor:
         self._init_result()
         return True
 
-    def close(self):
+    def close(self) -> None:
         """关闭游标：未读完的结果被丢弃，之后不能再使用。"""
         self._data = None
         self._release()      # 预编译语句若正是当前结果源，_release 不会关它
@@ -419,10 +432,10 @@ class Cursor:
             stmt.close()
         self._closed = True
 
-    def setinputsizes(self, sizes):
+    def setinputsizes(self, sizes: typing.Any) -> None:
         """PEP 249 要求的接口；本驱动不做任何事。"""
 
-    def setoutputsize(self, size, column=None):
+    def setoutputsize(self, size: typing.Any, column: typing.Optional[int] = None) -> None:
         """PEP 249 要求的接口；本驱动不做任何事。"""
 
     def __enter__(self):
@@ -454,12 +467,12 @@ class Cursor:
         self._fetched += 1
         return row
 
-    def fetchone(self):
+    def fetchone(self) -> typing.Any:
         """取结果集的下一行；没有更多数据返回 None。"""
         self.check_closed()
         return self._fetch_row()
 
-    def fetchmany(self, size=0):
+    def fetchmany(self, size: typing.Optional[int] = 0) -> typing.List[typing.Any]:
         """取最多 size 行的列表；size 为 0 或 None 时取 arraysize 行。"""
         self.check_closed()
         if size is None or size == 0:
@@ -472,7 +485,7 @@ class Cursor:
             rows.append(row)
         return rows
 
-    def fetchall(self):
+    def fetchall(self) -> typing.List[typing.Any]:
         """取结果集余下的全部行（列表）。"""
         self.check_closed()
         rows = []
@@ -493,7 +506,7 @@ class Cursor:
 
     next = fetchone
 
-    def scroll(self, value, mode='relative'):
+    def scroll(self, value: int, mode: str = 'relative') -> None:
         """在缓冲结果集内移动位置：relative 按当前偏移，absolute 按绝对行号。"""
         self.check_closed()
         if self._field_count == 0:
@@ -517,18 +530,18 @@ class Cursor:
 
     # ---- 属性 ----
     @property
-    def description(self):
+    def description(self) -> typing.Any:
         """7 项 PEP 249 描述 + 表名/原始列名/原始表名共 11 项一列：
         (名, 类型码, 显示宽度, 内部长度, 精度, 小数位, 可空, 标志, 表, 原始列名, 原始表名)。"""
         return self._description
 
     @property
-    def metadata(self):
+    def metadata(self) -> typing.Any:
         """按键取列信息的字典（catalog/schema/field/type/flags 等 13 项），值是各列的元组。"""
         return self._metadata
 
     @property
-    def rowcount(self):
+    def rowcount(self) -> int:
         """SELECT 类语句：结果集行数（非缓冲游标为已取行数）；其它语句：影响行数；
         没有执行过语句为 -1。"""
         if not self.buffered:
@@ -545,44 +558,46 @@ class Cursor:
         return self._affected_rows
 
     @property
-    def rownumber(self):
+    def rownumber(self) -> typing.Optional[int]:
         """已取行数（结果集内的当前位置）；没有结果集为 None。"""
         if not self._field_count:
             return None
         return self._pos if self.buffered else self._fetched
 
     @property
-    def field_count(self):
+    def field_count(self) -> int:
+        """当前结果集的列数。"""
         return self._field_count
 
     @property
-    def affected_rows(self):
+    def affected_rows(self) -> int:
         """已弃用：受影响行数，有结果集时为 0（请用 rowcount）。"""
         return 0 if self._field_count else self._affected_rows
 
     @property
-    def lastrowid(self):
+    def lastrowid(self) -> typing.Optional[int]:
         """AUTO_INCREMENT 列或 LAST_INSERT_ID() 生成的 id；没有为 None。"""
         self.check_closed()
         return self.insert_id if self.insert_id > 0 else None
 
     @property
-    def sp_outparams(self):
+    def sp_outparams(self) -> bool:
         """当前结果集是否为存储过程的输出参数。"""
         self.check_closed()
         return bool(self._connection.server_status & STATUS.PS_OUT_PARAMS)
 
     @property
-    def warnings(self):
+    def warnings(self) -> int:
         """上一条语句的告警数。"""
         return self._warnings
 
     @property
-    def closed(self):
+    def closed(self) -> bool:
+        """游标或所属连接是否已关闭。"""
         return bool(self._closed or self._connection._closed)
 
     @property
-    def connection(self):
+    def connection(self) -> typing.Any:
         """创建本游标的连接对象。"""
         return self._connection
 
@@ -591,28 +606,38 @@ class AsyncCursor(Cursor):
     """2.0 的异步游标门面：方法与上游 mariadb.AsyncCursor 同为协程，内部直接走同步
     实现——I/O 期间不释放事件循环。支持 async with 与 async for。"""
 
-    async def close(self):
+    async def close(self) -> None:
+        """异步关闭游标。"""
         Cursor.close(self)
 
-    async def execute(self, statement, data=(), buffered=None):
+    async def execute(self, statement: str, data: typing.Any = (),
+                      buffered: typing.Optional[bool] = None) -> None:
+        """异步执行一条语句。"""
         Cursor.execute(self, statement, data, buffered)
 
-    async def executemany(self, statement, parameters):
+    async def executemany(self, statement: str,
+                          parameters: typing.Iterable[typing.Any]) -> None:
+        """异步批量执行语句。"""
         Cursor.executemany(self, statement, parameters)
 
-    async def fetchone(self):
+    async def fetchone(self) -> typing.Any:
+        """异步取结果集的下一行。"""
         return Cursor.fetchone(self)
 
-    async def fetchmany(self, size=None):
+    async def fetchmany(self, size: typing.Optional[int] = None) -> typing.List[typing.Any]:
+        """异步取最多 size 行的列表。"""
         return Cursor.fetchmany(self, size)
 
-    async def fetchall(self):
+    async def fetchall(self) -> typing.List[typing.Any]:
+        """异步取结果集余下的全部行。"""
         return Cursor.fetchall(self)
 
-    async def scroll(self, value, mode='relative'):
+    async def scroll(self, value: int, mode: str = 'relative') -> None:
+        """异步在缓冲结果集内移动位置。"""
         Cursor.scroll(self, value, mode)
 
-    async def callproc(self, sp, data=()):
+    async def callproc(self, sp: str, data: typing.Any = ()) -> None:
+        """异步调用存储过程。"""
         Cursor.callproc(self, sp, data)
 
     def __aiter__(self):

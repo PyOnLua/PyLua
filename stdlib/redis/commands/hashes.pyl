@@ -1,8 +1,22 @@
 # redis.commands.hashes — Hash 命令
 
 
+class _LazyTyping:
+    """按需加载 typing 模块的代理，避免导入本模块时立即加载 typing。"""
+    def __getattr__(self, name: str) -> object:
+        """首次访问属性时导入 typing 并转交属性读取。"""
+        import typing as _t
+        return getattr(_t, name)
+
+typing = _LazyTyping()
+
+
 class HashCommands:
-    def hset(self, name, key=None, value=None, mapping=None):
+    """Redis 哈希（Hash）命令 mixin，封装 HSET/HGET 等字段操作。"""
+    def hset(self, name: typing.Any, key: typing.Optional[typing.Any] = None,
+             value: typing.Optional[typing.Any] = None,
+             mapping: typing.Optional[typing.Mapping[typing.Any, typing.Any]] = None) -> typing.Any:
+        """设置哈希中一个或多个字段的值。"""
         pieces = [name]
         if key is not None:
             pieces.append(key)
@@ -13,51 +27,67 @@ class HashCommands:
                 pieces.append(mapping[k])
         return self.execute_command('HSET', *pieces)
 
-    def hsetnx(self, name, key, value):
+    def hsetnx(self, name: typing.Any, key: typing.Any, value: typing.Any) -> typing.Any:
+        """仅当字段不存在时设置哈希字段的值。"""
         return self.execute_command('HSETNX', name, key, value)
 
-    def hmset(self, name, mapping):
+    def hmset(self, name: typing.Any,
+              mapping: typing.Mapping[typing.Any, typing.Any]) -> typing.Any:
+        """批量设置哈希中多个字段的值。"""
         pieces = [name]
         for k in mapping:
             pieces.append(k)
             pieces.append(mapping[k])
         return self.execute_command('HMSET', *pieces)
 
-    def hget(self, name, key):
+    def hget(self, name: typing.Any, key: typing.Any) -> typing.Any:
+        """获取哈希中指定字段的值。"""
         return self.execute_command('HGET', name, key)
 
-    def hmget(self, name, keys, *args):
+    def hmget(self, name: typing.Any, keys: typing.Any, *args: typing.Any) -> typing.Any:
+        """获取哈希中一个或多个字段的值。"""
         if not args and isinstance(keys, (list, tuple)):
             keys = list(keys)
         else:
             keys = [keys] + list(args)
         return self.execute_command('HMGET', name, *keys)
 
-    def hgetall(self, name):
+    def hgetall(self, name: typing.Any) -> typing.Any:
+        """获取哈希中所有字段及其值。"""
         return self.execute_command('HGETALL', name)
 
-    def hdel(self, name, *keys):
+    def hdel(self, name: typing.Any, *keys: typing.Any) -> typing.Any:
+        """删除哈希中一个或多个字段。"""
         return self.execute_command('HDEL', name, *keys)
 
-    def hexists(self, name, key):
+    def hexists(self, name: typing.Any, key: typing.Any) -> typing.Any:
+        """判断哈希中是否存在指定字段。"""
         return self.execute_command('HEXISTS', name, key)
 
-    def hincrby(self, name, key, amount=1):
+    def hincrby(self, name: typing.Any, key: typing.Any, amount: int = 1) -> typing.Any:
+        """将哈希字段的整数值增加指定增量。"""
         return self.execute_command('HINCRBY', name, key, amount)
 
-    def hincrbyfloat(self, name, key, amount=1.0):
+    def hincrbyfloat(self, name: typing.Any, key: typing.Any,
+                     amount: float = 1.0) -> typing.Any:
+        """将哈希字段的浮点值增加指定增量。"""
         return self.execute_command('HINCRBYFLOAT', name, key, amount)
 
-    def hkeys(self, name):
+    def hkeys(self, name: typing.Any) -> typing.Any:
+        """获取哈希中的所有字段名。"""
         return self.execute_command('HKEYS', name)
 
-    def hvals(self, name):
+    def hvals(self, name: typing.Any) -> typing.Any:
+        """获取哈希中的所有字段值。"""
         return self.execute_command('HVALS', name)
 
-    def hlen(self, name):
+    def hlen(self, name: typing.Any) -> typing.Any:
+        """获取哈希中字段的数量。"""
         return self.execute_command('HLEN', name)
 
-    def hrandfield(self, name, count=None, withvalues=False):
+    def hrandfield(self, name: typing.Any, count: typing.Optional[int] = None,
+                   withvalues: bool = False) -> typing.Any:
+        """随机返回哈希中的一个或多个字段（可选同时返回值）。"""
         pieces = [name]
         if count is not None:
             pieces.append(count)
@@ -65,7 +95,10 @@ class HashCommands:
                 pieces.append('WITHVALUES')
         return self.execute_command('HRANDFIELD', *pieces)
 
-    def hscan(self, name, cursor=0, match=None, count=None):
+    def hscan(self, name: typing.Any, cursor: int = 0,
+              match: typing.Optional[typing.Any] = None,
+              count: typing.Optional[int] = None) -> typing.Any:
+        """增量迭代哈希中的字段与值，返回新的游标与数据。"""
         pieces = [name, cursor]
         if match is not None:
             pieces.extend(['MATCH', match])
@@ -73,7 +106,10 @@ class HashCommands:
             pieces.extend(['COUNT', count])
         return self.execute_command('HSCAN', *pieces)
 
-    def hscan_iter(self, name, match=None, count=None):
+    def hscan_iter(self, name: typing.Any,
+                   match: typing.Optional[typing.Any] = None,
+                   count: typing.Optional[int] = None) -> typing.Iterator[typing.Tuple[typing.Any, typing.Any]]:
+        """逐个迭代哈希中的字段值对（基于 HSCAN 的生成器）。"""
         cursor = 0
         while True:
             cursor, data = self.hscan(name, cursor=cursor, match=match, count=count)

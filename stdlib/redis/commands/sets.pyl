@@ -1,54 +1,83 @@
 # redis.commands.sets — Set 命令
 
 
+class _LazyTyping:
+    """按需加载 typing 模块的代理，避免导入本模块时立即加载 typing。"""
+    def __getattr__(self, name: str) -> object:
+        """首次访问属性时导入 typing 并转交属性读取。"""
+        import typing as _t
+        return getattr(_t, name)
+
+typing = _LazyTyping()
+
+
 class SetCommands:
-    def sadd(self, name, *values):
+    """Redis 集合（Set）命令 mixin，封装 SADD/SREM 等集合操作。"""
+    def sadd(self, name: typing.Any, *values: typing.Any) -> typing.Any:
+        """向集合添加一个或多个成员。"""
         return self.execute_command('SADD', name, *values)
 
-    def srem(self, name, *values):
+    def srem(self, name: typing.Any, *values: typing.Any) -> typing.Any:
+        """从集合移除一个或多个成员。"""
         return self.execute_command('SREM', name, *values)
 
-    def smembers(self, name):
+    def smembers(self, name: typing.Any) -> typing.Any:
+        """获取集合中的所有成员。"""
         return self.execute_command('SMEMBERS', name)
 
-    def sismember(self, name, value):
+    def sismember(self, name: typing.Any, value: typing.Any) -> typing.Any:
+        """判断给定值是否为集合成员。"""
         return self.execute_command('SISMEMBER', name, value)
 
-    def scard(self, name):
+    def scard(self, name: typing.Any) -> typing.Any:
+        """获取集合的基数（成员数量）。"""
         return self.execute_command('SCARD', name)
 
-    def spop(self, name, count=None):
+    def spop(self, name: typing.Any, count: typing.Optional[int] = None) -> typing.Any:
+        """随机移除并返回集合中的一个或多个成员。"""
         if count is None:
             return self.execute_command('SPOP', name)
         return self.execute_command('SPOP', name, count)
 
-    def srandmember(self, name, number=None):
+    def srandmember(self, name: typing.Any,
+                    number: typing.Optional[int] = None) -> typing.Any:
+        """随机返回集合中的一个或多个成员，不移除。"""
         if number is None:
             return self.execute_command('SRANDMEMBER', name)
         return self.execute_command('SRANDMEMBER', name, number)
 
-    def sinter(self, *keys):
+    def sinter(self, *keys: typing.Any) -> typing.Any:
+        """返回所有给定集合的交集。"""
         return self.execute_command('SINTER', *keys)
 
-    def sunion(self, *keys):
+    def sunion(self, *keys: typing.Any) -> typing.Any:
+        """返回所有给定集合的并集。"""
         return self.execute_command('SUNION', *keys)
 
-    def sdiff(self, *keys):
+    def sdiff(self, *keys: typing.Any) -> typing.Any:
+        """返回给定集合之间的差集。"""
         return self.execute_command('SDIFF', *keys)
 
-    def sinterstore(self, dest, *keys):
+    def sinterstore(self, dest: typing.Any, *keys: typing.Any) -> typing.Any:
+        """计算给定集合的交集并存入目标集合。"""
         return self.execute_command('SINTERSTORE', dest, *keys)
 
-    def sunionstore(self, dest, *keys):
+    def sunionstore(self, dest: typing.Any, *keys: typing.Any) -> typing.Any:
+        """计算给定集合的并集并存入目标集合。"""
         return self.execute_command('SUNIONSTORE', dest, *keys)
 
-    def sdiffstore(self, dest, *keys):
+    def sdiffstore(self, dest: typing.Any, *keys: typing.Any) -> typing.Any:
+        """计算给定集合的差集并存入目标集合。"""
         return self.execute_command('SDIFFSTORE', dest, *keys)
 
-    def smove(self, src, dst, value):
+    def smove(self, src: typing.Any, dst: typing.Any, value: typing.Any) -> typing.Any:
+        """把成员从源集合移动到目标集合。"""
         return self.execute_command('SMOVE', src, dst, value)
 
-    def sscan(self, name, cursor=0, match=None, count=None):
+    def sscan(self, name: typing.Any, cursor: int = 0,
+              match: typing.Optional[typing.Any] = None,
+              count: typing.Optional[int] = None) -> typing.Any:
+        """增量迭代集合中的元素，返回新的游标与元素列表。"""
         pieces = [name, cursor]
         if match is not None:
             pieces.extend(['MATCH', match])
@@ -56,7 +85,10 @@ class SetCommands:
             pieces.extend(['COUNT', count])
         return self.execute_command('SSCAN', *pieces)
 
-    def sscan_iter(self, name, match=None, count=None):
+    def sscan_iter(self, name: typing.Any,
+                   match: typing.Optional[typing.Any] = None,
+                   count: typing.Optional[int] = None) -> typing.Iterator[typing.Any]:
+        """逐个迭代集合中的元素（基于 SSCAN 的生成器）。"""
         cursor = 0
         while True:
             cursor, data = self.sscan(name, cursor=cursor, match=match, count=count)

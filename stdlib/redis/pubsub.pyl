@@ -9,7 +9,18 @@ from redis.utils import str_if_bytes
 HEALTH_CHECK_MESSAGE = 'redis-py-health-check'
 
 
+class _LazyTyping:
+    """按需加载 typing 模块的代理，避免导入本模块时立即加载 typing。"""
+    def __getattr__(self, name: str) -> object:
+        """首次访问属性时导入 typing 并转交属性读取。"""
+        import typing as _t
+        return getattr(_t, name)
+
+typing = _LazyTyping()
+
+
 class PubSub:
+    """同步 Redis 发布订阅对象，管理订阅频道/模式与消息读取。"""
     PUBLISH_MESSAGE_TYPES = ('message', 'pmessage', 'smessage')
     UNSUBSCRIBE_MESSAGE_TYPES = ('unsubscribe', 'punsubscribe', 'sunsubscribe')
 
@@ -36,7 +47,8 @@ class PubSub:
         self.health_check_response_counter = 0
 
     @property
-    def subscribed(self):
+    def subscribed(self) -> bool:
+        """当前是否已订阅任意频道、模式或分片频道。"""
         return bool(self.channels or self.patterns or self.shard_channels)
 
     def __enter__(self):
@@ -45,7 +57,8 @@ class PubSub:
     def __exit__(self, exc_type, exc_val, exc_tb):
         self.reset()
 
-    def reset(self):
+    def reset(self) -> None:
+        """重置订阅状态、停止后台线程并断开当前连接。"""
         wt = self._worker_thread
         self._worker_thread = None
         if wt is not None:
@@ -72,7 +85,8 @@ class PubSub:
         self.pending_unsubscribe_shard_channels = set()
         self.health_check_response_counter = 0
 
-    def close(self):
+    def close(self) -> None:
+        """关闭 PubSub 并释放连接与后台线程。"""
         self.reset()
 
     def _make_connection(self):
@@ -96,7 +110,7 @@ class PubSub:
             return enc.decode(self.encoder.encoding, self.encoder.encoding_errors)
         return enc
 
-    def execute_command(self, *args):
+    def execute_command(self, *args: typing.Any) -> None:
         '只发送命令，不解析回复（订阅确认与消息统一在读取路径消费）'
         wt = self._worker_thread
         if wt is not None:
@@ -107,7 +121,8 @@ class PubSub:
         conn = self._ensure_connection()
         conn.send_command(*args)
 
-    def check_health(self):
+    def check_health(self) -> None:
+        """检查连接健康状态，必要时发送健康检查 PING。"""
         conn = self.connection
         if conn is None:
             return
@@ -117,7 +132,8 @@ class PubSub:
             self.health_check_response_counter += 1
             conn.next_health_check = time.time() + interval
 
-    def is_health_check_response(self, response):
+    def is_health_check_response(self, response: typing.Any) -> bool:
+        """判断响应是否为健康检查 PING 的应答。"""
         if self.encoder.decode_responses:
             return (
                 response == self.health_check_response
@@ -128,7 +144,8 @@ class PubSub:
             or response == self.health_check_message_b
         )
 
-    def clean_health_check_responses(self):
+    def clean_health_check_responses(self) -> None:
+        """读取并清理通道中残留的健康检查应答。"""
         conn = self.connection
         while conn is not None and self.health_check_response_counter > 0:
             try:
@@ -142,7 +159,8 @@ class PubSub:
             else:
                 break
 
-    def subscribe(self, *args, **kwargs):
+    def subscribe(self, *args: typing.Any, **kwargs: typing.Any) -> None:
+        """订阅一个或多个频道，可选传入频道对应的消息回调。"""
         names = []
         handlers = {}
         for a in args:
@@ -161,7 +179,8 @@ class PubSub:
             self.channels[k] = handlers.get(k, None)
             self.pending_unsubscribe_channels.discard(k)
 
-    def unsubscribe(self, *args):
+    def unsubscribe(self, *args: typing.Any) -> None:
+        """取消订阅给定频道（省略参数时取消全部频道）。"""
         names = []
         for a in args:
             if isinstance(a, (list, tuple)):
@@ -177,7 +196,8 @@ class PubSub:
                 self.pending_unsubscribe_channels.add(k)
             self.execute_command('UNSUBSCRIBE')
 
-    def psubscribe(self, *args, **kwargs):
+    def psubscribe(self, *args: typing.Any, **kwargs: typing.Any) -> None:
+        """按模式订阅一个或多个频道，可选传入模式对应的回调。"""
         names = []
         handlers = {}
         for a in args:
@@ -196,7 +216,8 @@ class PubSub:
             self.patterns[k] = handlers.get(k, None)
             self.pending_unsubscribe_patterns.discard(k)
 
-    def punsubscribe(self, *args):
+    def punsubscribe(self, *args: typing.Any) -> None:
+        """取消订阅给定模式（省略参数时取消全部模式）。"""
         names = []
         for a in args:
             if isinstance(a, (list, tuple)):
@@ -212,7 +233,8 @@ class PubSub:
                 self.pending_unsubscribe_patterns.add(k)
             self.execute_command('PUNSUBSCRIBE')
 
-    def ssubscribe(self, *args, **kwargs):
+    def ssubscribe(self, *args: typing.Any, **kwargs: typing.Any) -> None:
+        """订阅一个或多个分片频道。"""
         names = []
         for a in args:
             if isinstance(a, (list, tuple)):
@@ -227,7 +249,8 @@ class PubSub:
             self.shard_channels[k] = None
             self.pending_unsubscribe_shard_channels.discard(k)
 
-    def sunsubscribe(self, *args):
+    def sunsubscribe(self, *args: typing.Any) -> None:
+        """取消订阅给定分片频道（省略参数时取消全部分片频道）。"""
         names = []
         for a in args:
             if isinstance(a, (list, tuple)):
@@ -243,11 +266,14 @@ class PubSub:
                 self.pending_unsubscribe_shard_channels.add(k)
             self.execute_command('SUNSUBSCRIBE')
 
-    def ping(self, message=None):
+    def ping(self, message: typing.Optional[typing.Any] = None) -> typing.Any:
+        """向 Redis 发送 PING（可携带自定义消息）。"""
         args = ['PING', message] if message is not None else ['PING']
         return self.execute_command(*args)
 
-    def parse_response(self, block=True, timeout=0):
+    def parse_response(self, block: bool = True,
+                       timeout: typing.Union[int, float] = 0) -> typing.Any:
+        """从连接读取并解析一条订阅/消息响应（可阻塞或限时）。"""
         wt = self._worker_thread
         if wt is not None:
             return wt._recv_response(block, timeout)
@@ -285,7 +311,9 @@ class PubSub:
                 continue
             return response
 
-    def get_message(self, ignore_subscribe_messages=False, timeout=0.0):
+    def get_message(self, ignore_subscribe_messages: bool = False,
+                    timeout: typing.Optional[float] = 0.0) -> typing.Optional[typing.Dict[str, typing.Any]]:
+        """读取一条消息并归一化为字典；无消息时返回 None。"""
         if not self.subscribed:
             return None
         block = timeout is None
@@ -294,7 +322,9 @@ class PubSub:
             return self.handle_message(response, ignore_subscribe_messages)
         return None
 
-    def handle_message(self, response, ignore_subscribe_messages=False):
+    def handle_message(self, response: typing.Any,
+                       ignore_subscribe_messages: bool = False) -> typing.Optional[typing.Dict[str, typing.Any]]:
+        """把原始响应解析为消息字典；若命中回调则执行并返回 None。"""
         if response is None:
             return None
         if isinstance(response, (bytes, bytearray)):
@@ -357,7 +387,8 @@ class PubSub:
                 return None
         return message
 
-    def listen(self):
+    def listen(self) -> typing.Iterator[typing.Dict[str, typing.Any]]:
+        """持续监听并生成接收到的消息字典。"""
         while self.subscribed:
             response = self.handle_message(self.parse_response(block=True))
             if response is not None:
@@ -367,12 +398,12 @@ class PubSub:
 
     def run_in_thread(
         self,
-        sleep_time=0,
-        daemon=False,
-        exception_handler=None,
-        queue_capacity=64,
-        queue_slot_size=65536,
-    ):
+        sleep_time: typing.Union[int, float] = 0,
+        daemon: bool = False,
+        exception_handler: typing.Optional[typing.Callable[..., typing.Any]] = None,
+        queue_capacity: int = 64,
+        queue_slot_size: int = 65536,
+    ) -> "PubSubWorkerThread":
         '后台线程监听（独立 VM/连接，经 thread_shared 队列回传帧；主线程 get_message/listen 消费）'
         thread = PubSubWorkerThread(
             self,
@@ -411,7 +442,8 @@ class PubSubWorkerThread:
         self._started = False
         self._stopped = False
 
-    def start(self):
+    def start(self) -> "PubSubWorkerThread":
+        """启动后台监听线程并返回自身。"""
         if self._started:
             raise RuntimeError('threads can only be started once')
         self._started = True
@@ -456,7 +488,8 @@ class PubSubWorkerThread:
         ps._worker_thread = self
         return self
 
-    def is_alive(self):
+    def is_alive(self) -> bool:
+        """判断后台监听线程是否仍存活。"""
         if self._thread is None:
             return False
         try:
@@ -464,7 +497,8 @@ class PubSubWorkerThread:
         except Exception:
             return False
 
-    def join(self, timeout=None):
+    def join(self, timeout: typing.Optional[float] = None) -> typing.Any:
+        """等待后台监听线程结束（可设置超时）。"""
         if self._thread is None:
             return None
         try:
@@ -474,7 +508,8 @@ class PubSubWorkerThread:
                 return None
             raise
 
-    def stop(self):
+    def stop(self) -> None:
+        """请求后台监听线程停止运行。"""
         if self._stopped:
             return
         self._stopped = True
