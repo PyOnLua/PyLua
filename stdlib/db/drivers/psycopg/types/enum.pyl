@@ -9,6 +9,16 @@ from ..adapt import Dumper, Loader
 from .._typeinfo import TypeInfo
 from .._encodings import conn_encoding
 
+
+class _LazyTyping:
+    """按需加载 typing 模块的代理，避免导入本模块时立即加载 typing。"""
+    def __getattr__(self, name: str) -> object:
+        """首次访问属性时导入 typing 并转交属性读取。"""
+        import typing as _t
+        return getattr(_t, name)
+
+typing = _LazyTyping()
+
 TEXT = Format.TEXT
 BINARY = Format.BINARY
 
@@ -76,15 +86,19 @@ class EnumDumper(Dumper):
         super().__init__(cls, context)
         self._encoding = conn_encoding(self.connection)
 
-    def dump(self, value):
+    def dump(self, value: Enum) -> bytes:
+        """将枚举成员转储为其名称的字节串。"""
         return value.name.encode(self._encoding)
 
 
 class EnumBinaryDumper(EnumDumper):
+    """用于枚举类型的二进制格式转储器。"""
     format = BINARY
 
 
-def register_enum(info, context=None, enum=None, *, mapping=None):
+def register_enum(info: EnumInfo, context: typing.Any = None,
+                  enum: typing.Optional[Enum] = None,
+                  *, mapping: typing.Any = None) -> None:
     """Register the adapters to load and dump an enum type."""
     if not info:
         raise TypeError("no info passed. Is the requested enum available?")
@@ -182,6 +196,7 @@ def _make_dump_map(info, enum, mapping, context):
     return tuple(rv)
 
 
-def register_default_adapters(context):
+def register_default_adapters(context: typing.Any) -> None:
+    """注册用于枚举类型的默认适配器。"""
     context.adapters.register_dumper(Enum, EnumBinaryDumper)
     context.adapters.register_dumper(Enum, EnumDumper)

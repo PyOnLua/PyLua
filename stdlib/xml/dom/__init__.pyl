@@ -74,51 +74,67 @@ class DOMException(Exception):
 
 
 class IndexSizeErr(DOMException):
+    """索引或大小越界时引发的 DOM 异常（INDEX_SIZE_ERR）。"""
     code = INDEX_SIZE_ERR
 
 class DomstringSizeErr(DOMException):
+    """DOMString 大小超出范围时引发的 DOM 异常（DOMSTRING_SIZE_ERR）。"""
     code = DOMSTRING_SIZE_ERR
 
 class HierarchyRequestErr(DOMException):
+    """节点层级请求非法时引发的 DOM 异常（HIERARCHY_REQUEST_ERR）。"""
     code = HIERARCHY_REQUEST_ERR
 
 class WrongDocumentErr(DOMException):
+    """节点属于错误文档时引发的 DOM 异常（WRONG_DOCUMENT_ERR）。"""
     code = WRONG_DOCUMENT_ERR
 
 class InvalidCharacterErr(DOMException):
+    """使用非法字符时引发的 DOM 异常（INVALID_CHARACTER_ERR）。"""
     code = INVALID_CHARACTER_ERR
 
 class NoDataAllowedErr(DOMException):
+    """节点不允许包含数据时引发的 DOM 异常（NO_DATA_ALLOWED_ERR）。"""
     code = NO_DATA_ALLOWED_ERR
 
 class NoModificationAllowedErr(DOMException):
+    """对象不允许修改时引发的 DOM 异常（NO_MODIFICATION_ALLOWED_ERR）。"""
     code = NO_MODIFICATION_ALLOWED_ERR
 
 class NotFoundErr(DOMException):
+    """未找到目标节点时引发的 DOM 异常（NOT_FOUND_ERR）。"""
     code = NOT_FOUND_ERR
 
 class NotSupportedErr(DOMException):
+    """操作不受支持时引发的 DOM 异常（NOT_SUPPORTED_ERR）。"""
     code = NOT_SUPPORTED_ERR
 
 class InuseAttributeErr(DOMException):
+    """属性已被其他元素使用时引发的 DOM 异常（INUSE_ATTRIBUTE_ERR）。"""
     code = INUSE_ATTRIBUTE_ERR
 
 class InvalidStateErr(DOMException):
+    """对象处于非法状态时引发的 DOM 异常（INVALID_STATE_ERR）。"""
     code = INVALID_STATE_ERR
 
 class SyntaxErr(DOMException):
+    """解析或序列化出现语法错误时引发的 DOM 异常（SYNTAX_ERR）。"""
     code = SYNTAX_ERR
 
 class InvalidModificationErr(DOMException):
+    """节点修改方式非法时引发的 DOM 异常（INVALID_MODIFICATION_ERR）。"""
     code = INVALID_MODIFICATION_ERR
 
 class NamespaceErr(DOMException):
+    """命名空间相关操作非法时引发的 DOM 异常（NAMESPACE_ERR）。"""
     code = NAMESPACE_ERR
 
 class InvalidAccessErr(DOMException):
+    """访问方式非法时引发的 DOM 异常（INVALID_ACCESS_ERR）。"""
     code = INVALID_ACCESS_ERR
 
 class ValidationErr(DOMException):
+    """验证失败时引发的 DOM 异常（VALIDATION_ERR）。"""
     code = VALIDATION_ERR
 
 class UserDataHandler:

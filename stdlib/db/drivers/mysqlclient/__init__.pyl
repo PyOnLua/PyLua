@@ -16,6 +16,16 @@ MySQLdb.converters module.
 from . import _mysql
 from .release import version_info
 
+
+class _LazyTyping:
+    """按需加载 typing 模块的代理，避免导入本模块时立即加载 typing。"""
+    def __getattr__(self, name: str) -> object:
+        """首次访问属性时导入 typing 并转交属性读取。"""
+        import typing as _t
+        return getattr(_t, name)
+
+typing = _LazyTyping()
+
 if version_info != _mysql.version_info:
     raise ImportError(
         f"this is MySQLdb version {version_info}, "
@@ -88,7 +98,8 @@ class DBAPISet:
     def __hash__(self):
         return hash(self._frozen)
 
-    def difference(self, other):
+    def difference(self, other: typing.Any) -> typing.FrozenSet[typing.Any]:
+        """返回仅存在于当前集合中的元素组成的新冻结集合。"""
         return self._frozen.difference(other)
 
     def __repr__(self):
@@ -124,27 +135,32 @@ DATETIME = TIMESTAMP
 ROWID = DBAPISet()
 
 
-def test_DBAPISet_set_equality():
+def test_DBAPISet_set_equality() -> None:
+    """测试 DBAPISet 与自身的相等比较。"""
     assert STRING == STRING  # noqa
 
 
-def test_DBAPISet_set_inequality():
+def test_DBAPISet_set_inequality() -> None:
+    """测试两个不同 DBAPISet 的不相等比较。"""
     assert STRING != NUMBER
 
 
-def test_DBAPISet_set_equality_membership():
+def test_DBAPISet_set_equality_membership() -> None:
+    """测试字段类型常量作为 DBAPISet 成员的相等比较。"""
     assert FIELD_TYPE.VAR_STRING == STRING
 
 
-def test_DBAPISet_set_inequality_membership():
+def test_DBAPISet_set_inequality_membership() -> None:
+    """测试非成员字段类型常量与 DBAPISet 的不相等比较。"""
     assert FIELD_TYPE.DATE != STRING
 
 
-def Binary(x):
+def Binary(x: typing.Any) -> bytes:
+    """将输入对象转换为字节串。"""
     return bytes(x)
 
 
-def Connect(*args, **kwargs):
+def Connect(*args: typing.Any, **kwargs: typing.Any) -> typing.Any:
     """Factory function for connections.Connection."""
     from MySQLdb.connections import Connection
 

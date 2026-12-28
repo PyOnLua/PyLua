@@ -44,13 +44,25 @@ __all__ = ["NodeList", "EmptyNodeList", "StringTypes", "defproperty"]
 
 import xml.dom
 
+
+class _LazyTyping:
+    """按需加载 typing 模块的代理，避免导入本模块时立即加载 typing。"""
+    def __getattr__(self, name: str) -> object:
+        """首次访问属性时导入 typing 并转交属性读取。"""
+        import typing as _t
+        return getattr(_t, name)
+
+typing = _LazyTyping()
+
 StringTypes = (str,)
 
 
 class NodeList(list):
+    """轻量级 NodeList 实现，基于 list 并暴露只读的 length 属性。"""
     __slots__ = ()
 
-    def item(self, index):
+    def item(self, index: int) -> typing.Any:
+        """返回指定索引处的节点，越界时返回 None。"""
         if 0 <= index < len(self):
             return self[index]
 
@@ -72,6 +84,7 @@ class NodeList(list):
 
 
 class EmptyNodeList(tuple):
+    """始终为空且不可变的 NodeList 实现。"""
     __slots__ = ()
 
     def __add__(self, other):
@@ -84,7 +97,8 @@ class EmptyNodeList(tuple):
         NL.extend(other)
         return NL
 
-    def item(self, index):
+    def item(self, index: int) -> None:
+        """始终返回 None。"""
         return None
 
     def _get_length(self):
@@ -98,9 +112,11 @@ class EmptyNodeList(tuple):
                       doc="The number of nodes in the NodeList.")
 
 
-def defproperty(klass, name, doc):
+def defproperty(klass: type, name: str, doc: str) -> None:
+    """为类定义只读属性，将 _get_<name> 包装为 property。"""
     get = getattr(klass, ("_get_" + name))
-    def set(self, value, name=name):
+    def set(self, value: typing.Any, name: str = name) -> None:
+        """修改只读属性时抛出 NoModificationAllowedErr。"""
         raise xml.dom.NoModificationAllowedErr(
             "attempt to modify read-only attribute " + repr(name))
     assert not hasattr(klass, "_set_" + name), \

@@ -52,6 +52,16 @@ import copy
 from . import ElementTree
 from urllib.parse import urljoin
 
+
+class _LazyTyping:
+    """按需加载 typing 模块的代理，避免导入本模块时立即加载 typing。"""
+    def __getattr__(self, name: str) -> object:
+        """首次访问属性时导入 typing 并转交属性读取。"""
+        import typing as _t
+        return getattr(_t, name)
+
+typing = _LazyTyping()
+
 XINCLUDE = "{http://www.w3.org/2001/XInclude}"
 
 XINCLUDE_INCLUDE = XINCLUDE + "include"
@@ -65,10 +75,12 @@ DEFAULT_MAX_INCLUSION_DEPTH = 6
 # Fatal include error.
 
 class FatalIncludeError(SyntaxError):
+    """无法完成 XInclude 包含时引发的致命错误。"""
     pass
 
 
 class LimitedRecursiveIncludeError(FatalIncludeError):
+    """递归包含深度超过上限时引发的错误。"""
     pass
 
 
@@ -84,7 +96,9 @@ class LimitedRecursiveIncludeError(FatalIncludeError):
 #    or raise an OSError exception.
 # @throws OSError If the loader fails to load the resource.
 
-def default_loader(href, parse, encoding=None):
+def default_loader(href: str, parse: str,
+                   encoding: typing.Optional[str] = None) -> typing.Any:
+    """从磁盘加载被包含的外部资源。"""
     if parse == "xml":
         with open(href, 'rb') as file:
             data = ElementTree.parse(file).getroot()
@@ -114,8 +128,11 @@ def default_loader(href, parse, encoding=None):
 # @throws ValueError If negative {@link max_depth} is passed.
 # @returns None. Modifies tree pointed by {@link elem}
 
-def include(elem, loader=None, base_url=None,
-            max_depth=DEFAULT_MAX_INCLUSION_DEPTH):
+def include(elem: ElementTree.Element,
+            loader: typing.Optional[typing.Callable[..., typing.Any]] = None,
+            base_url: typing.Optional[str] = None,
+            max_depth: typing.Optional[int] = DEFAULT_MAX_INCLUSION_DEPTH) -> None:
+    """展开元素树中的 XInclude 指令，原地修改元素树。"""
     if max_depth is None:
         max_depth = -1
     elif max_depth < 0:

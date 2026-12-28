@@ -25,10 +25,20 @@ __all__ = [
     ]
 
 
+class _LazyTyping:
+    """按需加载 typing 模块的代理，避免导入本模块时立即加载 typing。"""
+    def __getattr__(self, name: str) -> object:
+        """首次访问属性时导入 typing 并转交属性读取。"""
+        import typing as _t
+        return getattr(_t, name)
+
+typing = _LazyTyping()
+
+
 # Some convenience routines.  Don't import Parser and Message as side-effects
 # of importing email since those cascadingly import most of the rest of the
 # email package.
-def message_from_string(s, *args, **kws):
+def message_from_string(s: str, *args: typing.Any, **kws: typing.Any) -> typing.Any:
     """Parse a string into a Message object model.
 
     Optional _class and strict are passed to the Parser constructor.
@@ -36,7 +46,7 @@ def message_from_string(s, *args, **kws):
     from email.parser import Parser
     return Parser(*args, **kws).parsestr(s)
 
-def message_from_bytes(s, *args, **kws):
+def message_from_bytes(s: bytes, *args: typing.Any, **kws: typing.Any) -> typing.Any:
     """Parse a bytes string into a Message object model.
 
     Optional _class and strict are passed to the Parser constructor.
@@ -44,7 +54,8 @@ def message_from_bytes(s, *args, **kws):
     from email.parser import BytesParser
     return BytesParser(*args, **kws).parsebytes(s)
 
-def message_from_file(fp, *args, **kws):
+def message_from_file(fp: typing.IO[str], *args: typing.Any,
+                      **kws: typing.Any) -> typing.Any:
     """Read a file and parse its contents into a Message object model.
 
     Optional _class and strict are passed to the Parser constructor.
@@ -52,7 +63,8 @@ def message_from_file(fp, *args, **kws):
     from email.parser import Parser
     return Parser(*args, **kws).parse(fp)
 
-def message_from_binary_file(fp, *args, **kws):
+def message_from_binary_file(fp: typing.IO[bytes], *args: typing.Any,
+                             **kws: typing.Any) -> typing.Any:
     """Read a binary file and parse its contents into a Message object model.
 
     Optional _class and strict are passed to the Parser constructor.

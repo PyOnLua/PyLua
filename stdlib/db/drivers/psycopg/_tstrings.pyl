@@ -2,14 +2,28 @@
 from . import errors as e
 
 
+class _LazyTyping:
+    """按需加载 typing 模块的代理，避免导入本模块时立即加载 typing。"""
+    def __getattr__(self, name: str) -> object:
+        """首次访问属性时导入 typing 并转交属性读取。"""
+        import typing as _t
+        return getattr(_t, name)
+
+typing = _LazyTyping()
+
+
 class TemplateProcessor:
+    """模板字符串处理器（本仓不支持模板字符串，实例化即报错）。"""
+
     def __init__(self, *args, **kwargs):
         raise e.NotSupportedError("template strings are not supported")
 
 
-def as_string(t, context=None):
+def as_string(t: typing.Any, context: typing.Any = None) -> str:
+    """将模板字符串处理为字符串（本仓不支持，调用即报错）。"""
     raise e.NotSupportedError("template strings are not supported")
 
 
-def as_bytes(t, context=None):
+def as_bytes(t: typing.Any, context: typing.Any = None) -> bytes:
+    """将模板字符串处理为字节串（本仓不支持，调用即报错）。"""
     raise e.NotSupportedError("template strings are not supported")
