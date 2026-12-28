@@ -1,0 +1,18 @@
+cron1 True True False False
+next1 2026 1 5 12 0 30
+cron5 True False False
+sun True False
+wrap True True False
+or True True False
+leap 2028 2 29
+bad ok
+bad ok
+bad ok
+bad ok
+helpers True 1
+seq ['00:00:01', '00:00:02', '00:00:03'] True
+par ['a', 'b'] ['a:ok', 'b:ok'] 0
+fcron 1 True 0
+start ['late'] True 0
+err 1 ['ValueError'] ['ok'] 0
+basefiber ['f'] True True

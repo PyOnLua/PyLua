@@ -1,50 +1,447 @@
 # sched — 事件调度器（CPython 3.15 Lib/sched.py 接口级移植）
+# 扩展：crontab 风格时间表达式（从秒开始，6 字段）+ Fiber/GreenThread 并行定时任务。
 # 偏差：无 RLock（单线程语义）；序列号用普通整数。
 import time
 import heapq
 from collections import namedtuple
+from datetime import datetime, timedelta
 from time import monotonic as _time
 
-__all__ = ["scheduler"]
+__all__ = [
+    "scheduler",
+    "FiberScheduler",
+    "CronScheduler",
+    "fiber_scheduler",
+    "CronExpression",
+    "Cron",
+    "CronEvent",
+    "CronError",
+    "parse_cron",
+    "cron_parse",
+    "cron_expression",
+    "cron_matches",
+    "cron_next",
+]
 
 Event = namedtuple('Event', 'time, priority, sequence, action, argument, kwargs')
+# 第 7 字段 cron 为可变状态列表 [CronExpression, cancelled]；取消后共享该状态的句柄/新事件都会失效。
+CronEvent = namedtuple('CronEvent', 'time, priority, sequence, action, argument, kwargs, cron')
 _sentinel = object()
 
 
+class CronError(ValueError):
+    pass
+
+
+_MONTH_NAMES = {
+    'jan': 1, 'feb': 2, 'mar': 3, 'apr': 4, 'may': 5, 'jun': 6,
+    'jul': 7, 'aug': 8, 'sep': 9, 'oct': 10, 'nov': 11, 'dec': 12,
+}
+_DOW_NAMES = {
+    'sun': 0, 'mon': 1, 'tue': 2, 'wed': 3, 'thu': 4, 'fri': 5, 'sat': 6,
+}
+
+
+class CronExpression:
+    """crontab 风格时间表达式（从秒开始，6 字段）：
+       秒 分 时 日 月 星期
+    支持 *、?、列表、范围、步长、月份/星期英文缩写；星期 0/7 均为周日。
+    日与星期同时受限时按经典 cron 语义取 OR（任一匹配即可）。
+    """
+    def __init__(self, expression):
+        if not isinstance(expression, str):
+            raise TypeError('cron expression must be a str')
+        text = expression.strip()
+        self.expression = text
+        fields = text.split()
+        if len(fields) == 5:
+            # 兼容标准 5 字段 crontab：省略秒字段（视为 0）。
+            fields = ['0'] + fields
+        elif len(fields) != 6:
+            raise CronError('cron expression must have 6 fields (sec min hour day month weekday): ' + text)
+        self.seconds, self._sec_star = self._parse_field(fields[0], 0, 59, None, False)
+        self.minutes, self._min_star = self._parse_field(fields[1], 0, 59, None, False)
+        self.hours, self._hour_star = self._parse_field(fields[2], 0, 23, None, False)
+        self.dom, self.dom_star = self._parse_field(fields[3], 1, 31, None, False)
+        self.months, self._month_star = self._parse_field(fields[4], 1, 12, _MONTH_NAMES, False)
+        self.dow, self.dow_star = self._parse_field(fields[5], 0, 7, _DOW_NAMES, True)
+
+    def _parse_value(self, token, lo, hi, names, is_dow):
+        t = token.strip().lower()
+        if not t:
+            raise CronError('empty cron field value: ' + self.expression)
+        if names is not None and t in names:
+            return names[t]
+        try:
+            v = int(t)
+        except ValueError:
+            raise CronError('invalid cron field value: ' + token)
+        if v < lo or v > hi:
+            raise CronError('cron field value out of range: ' + token)
+        return v
+
+    def _parse_field(self, field, lo, hi, names, is_dow):
+        raw = field.strip()
+        if not raw:
+            raise CronError('empty cron field: ' + self.expression)
+        star = raw.startswith('*') or raw == '?'
+        if raw == '?':
+            raw = '*'
+        values = set()
+        for part in raw.split(','):
+            part = part.strip()
+            if not part:
+                raise CronError('empty cron list item: ' + field)
+            step = 1
+            has_step = False
+            if '/' in part:
+                base, step_text = part.split('/', 1)
+                has_step = True
+                try:
+                    step = int(step_text)
+                except ValueError:
+                    raise CronError('invalid cron step: ' + part)
+                if step <= 0:
+                    raise CronError('cron step must be > 0: ' + part)
+            else:
+                base = part
+            if base in ('*', '?'):
+                start = lo
+                end = hi
+            elif '-' in base:
+                a, b = base.split('-', 1)
+                start = self._parse_value(a, lo, hi, names, is_dow)
+                end = self._parse_value(b, lo, hi, names, is_dow)
+            else:
+                start = self._parse_value(base, lo, hi, names, is_dow)
+                end = hi if has_step else start
+            if start <= end:
+                seq = list(range(start, end + 1))
+            else:
+                # 支持跨边界范围（如 22-2 时、fri-mon 星期）。
+                seq = list(range(start, hi + 1)) + list(range(lo, end + 1))
+            i = 0
+            while i < len(seq):
+                v = seq[i]
+                if is_dow and v == 7:
+                    v = 0
+                values.add(v)
+                i += step
+        if not values:
+            raise CronError('cron field matched no values: ' + field)
+        return values, star
+
+    def _match_day(self, dt):
+        dom_ok = dt.day in self.dom
+        cron_dow = (dt.weekday() + 1) % 7
+        dow_ok = cron_dow in self.dow
+        if self.dom_star and self.dow_star:
+            return True
+        if self.dom_star:
+            return dow_ok
+        if self.dow_star:
+            return dom_ok
+        return dom_ok or dow_ok
+
+    def _coerce_datetime(self, when):
+        if when is None:
+            return datetime.now()
+        if isinstance(when, datetime):
+            return when
+        if isinstance(when, time.struct_time):
+            return datetime(when.tm_year, when.tm_mon, when.tm_mday,
+                            when.tm_hour, when.tm_min, when.tm_sec)
+        if isinstance(when, (int, float)):
+            return datetime.fromtimestamp(float(when))
+        raise TypeError('expected datetime, struct_time, timestamp or None')
+
+    def matches(self, when=None):
+        dt = self._coerce_datetime(when)
+        if dt.second not in self.seconds:
+            return False
+        if dt.minute not in self.minutes:
+            return False
+        if dt.hour not in self.hours:
+            return False
+        if dt.month not in self.months:
+            return False
+        return self._match_day(dt)
+
+    def __contains__(self, when):
+        return self.matches(when)
+
+    def next_time(self, after=None, inclusive=False):
+        """返回 after 之后（默认严格大于；inclusive=True 时允许等于整秒）的下一个匹配时间。"""
+        cur = self._coerce_datetime(after)
+        if inclusive and cur.microsecond == 0:
+            dt = cur.replace(microsecond=0)
+        else:
+            dt = cur.replace(microsecond=0) + timedelta(seconds=1)
+        limit = dt + timedelta(days=366 * 10)
+        while dt <= limit:
+            if dt.month not in self.months:
+                y = dt.year
+                m = dt.month + 1
+                if m > 12:
+                    m = 1
+                    y += 1
+                dt = dt.replace(year=y, month=m, day=1, hour=0, minute=0, second=0, microsecond=0)
+                continue
+            if not self._match_day(dt):
+                dt = dt.replace(hour=0, minute=0, second=0, microsecond=0) + timedelta(days=1)
+                continue
+            if dt.hour not in self.hours:
+                dt = dt.replace(minute=0, second=0, microsecond=0) + timedelta(hours=1)
+                continue
+            if dt.minute not in self.minutes:
+                dt = dt.replace(second=0, microsecond=0) + timedelta(minutes=1)
+                continue
+            if dt.second not in self.seconds:
+                dt = dt + timedelta(seconds=1)
+                continue
+            return dt
+        raise CronError('no matching time within 10 years: ' + self.expression)
+
+    def next_times(self, count, after=None, inclusive=False):
+        out = []
+        cur = after
+        inc = inclusive
+        i = 0
+        while i < int(count):
+            nxt = self.next_time(cur, inc)
+            out.append(nxt)
+            cur = nxt
+            inc = False
+            i += 1
+        return out
+
+    def iter_times(self, after=None, inclusive=False):
+        cur = after
+        inc = inclusive
+        while True:
+            nxt = self.next_time(cur, inc)
+            yield nxt
+            cur = nxt
+            inc = False
+
+    next = next_time
+    match = matches
+
+    def __repr__(self):
+        return 'CronExpression(%r)' % (self.expression,)
+
+    def __str__(self):
+        return self.expression
+
+
+def _as_cron_expression(expression):
+    if isinstance(expression, CronExpression):
+        return expression
+    return CronExpression(expression)
+
+
+def parse_cron(expression):
+    return _as_cron_expression(expression)
+
+
+cron_expression = parse_cron
+cron_parse = parse_cron
+Cron = CronExpression
+
+
+def cron_matches(expression, when=None):
+    return _as_cron_expression(expression).matches(when)
+
+
+def cron_next(expression, after=None, inclusive=False):
+    return _as_cron_expression(expression).next_time(after, inclusive)
+
+
+def _sched_run_action(sched_obj, action, argument, kwargs):
+    import greenthread as _gt
+    try:
+        action(*argument, **kwargs)
+    except BaseException as e:
+        sched_obj.errors.append(e)
+        if sched_obj.on_error is not None:
+            try:
+                sched_obj.on_error(e)
+            except BaseException:
+                pass
+    finally:
+        t = _gt.current()
+        lst = sched_obj._active_threads
+        i = 0
+        while i < len(lst):
+            if lst[i] is t:
+                lst.pop(i)
+                break
+            i += 1
+        if sched_obj.event is not None:
+            sched_obj.event.set()
+
+
+def _sched_driver_loop(sched_obj, blocking, forever):
+    return sched_obj._driver_loop_impl(blocking, forever)
+
+
 class scheduler:
-    def __init__(self, timefunc=_time, delayfunc=time.sleep):
+    def __init__(self, timefunc=_time, delayfunc=time.sleep, fiber=False,
+                 event=None, fiber_event=None, on_error=None, wall_timefunc=None,
+                 use_fiber=None):
+        if use_fiber is not None:
+            fiber = use_fiber
         self._queue = []
         self.timefunc = timefunc
         self.delayfunc = delayfunc
         self._seq = 0
+        self._fiber = bool(fiber)
+        self.event = event if event is not None else fiber_event
+        self.fiber_event = self.event
+        self.on_error = on_error
+        self.wall_timefunc = wall_timefunc
+        self.errors = []
+        self._active_threads = []
+        self._driver_thread = None
+        self._running = False
+        self._stopped = False
+        if self._fiber:
+            self._ensure_fiber()
 
+    # ---- 内部：墙钟/唤醒/Fiber 基础设施 ----
+    def _ensure_fiber(self):
+        if self.event is None:
+            import greenthread as _gt
+            self.event = _gt.FiberEvent()
+            self.fiber_event = self.event
+        return self.event
+
+    def _wall_now_dt(self):
+        if self.wall_timefunc is not None:
+            v = self.wall_timefunc()
+            if isinstance(v, datetime):
+                return v
+            if isinstance(v, (int, float)):
+                return datetime.fromtimestamp(float(v))
+            if isinstance(v, time.struct_time):
+                return datetime(v.tm_year, v.tm_mon, v.tm_mday,
+                                v.tm_hour, v.tm_min, v.tm_sec)
+            raise TypeError('wall_timefunc() must return datetime or timestamp')
+        return datetime.now()
+
+    def _cron_delay(self, expression, now_dt=None):
+        if now_dt is None:
+            now_dt = self._wall_now_dt()
+        nxt = expression.next_time(now_dt)
+        delay = nxt.timestamp() - now_dt.timestamp()
+        if delay < 0:
+            delay = 0.0
+        return delay, nxt
+
+    def notify(self):
+        if self.event is None:
+            self._ensure_fiber()
+        self.event.set()
+        return True
+
+    wake = notify
+
+    def _wake_if_running(self):
+        if self._running and self.event is not None:
+            self.event.set()
+
+    # ---- 事件入队/取消 ----
     def enterabs(self, time, priority, action, argument=(), kwargs=_sentinel):
         if kwargs is _sentinel:
             kwargs = {}
         event = Event(time, priority, self._seq, action, argument, kwargs)
         self._seq = self._seq + 1
         heapq.heappush(self._queue, event)
+        self._wake_if_running()
         return event
 
     def enter(self, delay, priority, action, argument=(), kwargs=_sentinel):
         t = self.timefunc() + delay
         return self.enterabs(t, priority, action, argument, kwargs)
 
+    def enter_cron(self, expression, action, argument=(), kwargs=_sentinel, priority=0):
+        # 同时兼容 enter_cron(expr, action, ...) 与 enter_cron(expr, priority, action, ...)
+        if isinstance(action, (int, float)) and callable(argument):
+            old_priority = int(action)
+            old_action = argument
+            old_argument = ()
+            old_kwargs = {}
+            if kwargs is not _sentinel:
+                if isinstance(kwargs, dict):
+                    old_kwargs = kwargs
+                else:
+                    old_argument = kwargs
+            if isinstance(priority, dict):
+                old_kwargs = priority
+            action = old_action
+            argument = old_argument
+            kwargs = old_kwargs
+            priority = old_priority
+        if kwargs is _sentinel:
+            kwargs = {}
+        expr = _as_cron_expression(expression)
+        delay, _nxt = self._cron_delay(expr)
+        state = [expr, False]
+        event = CronEvent(self.timefunc() + delay, priority, self._seq,
+                          action, argument, kwargs, state)
+        self._seq = self._seq + 1
+        heapq.heappush(self._queue, event)
+        self._wake_if_running()
+        return event
+
+    # 常用别名
+    add_cron = enter_cron
+    schedule_cron = enter_cron
+    cron = enter_cron
+
+    def _reschedule_cron_event(self, event):
+        state = event.cron
+        if state[1]:
+            return None
+        delay, _nxt = self._cron_delay(state[0])
+        new_event = CronEvent(self.timefunc() + delay, event.priority, self._seq,
+                              event.action, event.argument, event.kwargs, state)
+        self._seq = self._seq + 1
+        heapq.heappush(self._queue, new_event)
+        return new_event
+
     def cancel(self, event):
+        if isinstance(event, CronEvent):
+            state = event.cron
+            state[1] = True
+            q = self._queue
+            i = 0
+            while i < len(q):
+                e = q[i]
+                if isinstance(e, CronEvent) and e.cron is state:
+                    q.pop(i)
+                else:
+                    i += 1
+            heapq.heapify(q)
+            return
         self._queue.remove(event)
         heapq.heapify(self._queue)
 
     def empty(self):
         return not self._queue
 
-    def run(self, blocking=True):
+    # ---- 顺序执行（CPython 兼容路径，支持 CronEvent 续排）----
+    def run(self, blocking=True, forever=False):
+        if self._fiber:
+            return self.run_fibers(blocking, forever)
         q = self._queue
         delayfunc = self.delayfunc
         timefunc = self.timefunc
         while True:
             if not q:
                 break
-            (t, priority, sequence, action, argument, kwargs) = q[0]
+            ev = q[0]
+            t = ev.time
             now = timefunc()
             if t > now:
                 delay = True
@@ -56,9 +453,149 @@ class scheduler:
                     return t - now
                 delayfunc(t - now)
             else:
-                action(*argument, **kwargs)
+                ev.action(*ev.argument, **ev.kwargs)
+                if isinstance(ev, CronEvent) and not ev.cron[1]:
+                    self._reschedule_cron_event(ev)
                 delayfunc(0)
+
+    # ---- Fiber/GreenThread 并行执行路径 ----
+    def _dispatch_event(self, ev):
+        import greenthread as _gt
+        self._ensure_fiber()
+        try:
+            t = _gt.spawn(_sched_run_action, self, ev.action, ev.argument, ev.kwargs,
+                          priority=int(ev.priority))
+        except BaseException as e:
+            self.errors.append(e)
+            if self.on_error is not None:
+                try:
+                    self.on_error(e)
+                except BaseException:
+                    pass
+            self.notify()
+            return None
+        self._active_threads.append(t)
+        return t
+
+    def _driver_loop_impl(self, blocking, forever):
+        import greenthread as _gt
+        self._ensure_fiber()
+        if self._running:
+            raise RuntimeError('scheduler already running')
+        self._running = True
+        try:
+            q = self._queue
+            while True:
+                if self._stopped:
+                    break
+                now = self.timefunc()
+                fired = False
+                while q and q[0].time <= now:
+                    ev = heapq.heappop(q)
+                    if isinstance(ev, CronEvent):
+                        if ev.cron[1]:
+                            continue
+                        self._reschedule_cron_event(ev)
+                    self._dispatch_event(ev)
+                    fired = True
+                if fired:
+                    # 让刚派发的 Fiber 立即获得协作运行机会（并行任务交错执行）。
+                    _gt.yield_(None)
+                    continue
+                if not blocking:
+                    if q:
+                        delay = q[0].time - self.timefunc()
+                        return delay if delay > 0 else 0.0
+                    return None
+                self.event.clear()
+                if self._stopped:
+                    break
+                if not q and not self._active_threads and not forever:
+                    break
+                if q:
+                    delay = q[0].time - self.timefunc()
+                    if delay <= 0:
+                        continue
+                    timeout = delay
+                else:
+                    timeout = None
+                self.event.wait(timeout)
+        finally:
+            self._running = False
+            if self.event is not None:
+                self.event.set()
+        return None
+
+    def run_fibers(self, blocking=True, forever=False):
+        import fiber as _fiber
+        import greenthread as _gt
+        if self._running:
+            raise RuntimeError('scheduler already running')
+        self._ensure_fiber()
+        self._stopped = False
+        if _fiber.current() is None:
+            return _gt.run_until_complete(_sched_driver_loop, self, blocking, forever)
+        t = _gt.spawn(_sched_driver_loop, self, blocking, forever)
+        return _gt.join(t)
+
+    run_fiber = run_fibers
+    run_parallel = run_fibers
+
+    def run_forever(self):
+        return self.run_fibers(True, True)
+
+    def start(self):
+        """在当前线程的 greenthread 调度器中启动后台驱动（随后由 gt.run() 驱动）。"""
+        import greenthread as _gt
+        if self._running:
+            raise RuntimeError('scheduler already running')
+        self._ensure_fiber()
+        if self._driver_thread is not None and self._driver_thread.alive():
+            raise RuntimeError('scheduler already started')
+        self._stopped = False
+        self._driver_thread = _gt.spawn(_sched_driver_loop, self, True, True)
+        return self._driver_thread
+
+    def join(self, timeout=None):
+        if self._driver_thread is not None:
+            return self._driver_thread.result if timeout is None else self._driver_thread.future().result(timeout)
+        return None
+
+    def stop(self, cancel=False):
+        self._stopped = True
+        if cancel:
+            for t in list(self._active_threads):
+                try:
+                    t.cancel('scheduler stopped')
+                except BaseException:
+                    pass
+        if self.event is not None:
+            self.event.set()
+        return self
+
+    shutdown = stop
+
+    @property
+    def running(self):
+        return self._running
+
+    def active_tasks(self):
+        return list(self._active_threads)
 
     @property
     def queue(self):
         return sorted(self._queue)
+
+
+class FiberScheduler(scheduler):
+    """单线程内并行运行多个定时任务的 Fiber 调度器（默认使用墙钟时间）。"""
+    def __init__(self, timefunc=time.time, delayfunc=time.sleep, event=None,
+                 fiber_event=None, on_error=None, wall_timefunc=None):
+        scheduler.__init__(self, timefunc, delayfunc, fiber=True,
+                           event=event, fiber_event=fiber_event,
+                           on_error=on_error, wall_timefunc=wall_timefunc)
+        self._ensure_fiber()
+
+
+CronScheduler = FiberScheduler
+fiber_scheduler = FiberScheduler
