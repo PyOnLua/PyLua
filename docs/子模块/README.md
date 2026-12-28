@@ -42,6 +42,7 @@
 | [cProfile](cProfile.md) | `_cProfile` | `cProfile` + `pstats` | 安全点采样剖析器 |
 | [io](io.md) | `_io` | `io` | `StringIO` / `BytesIO` 原生缓冲 |
 | [binascii](binascii.md) | `_binascii` | `binascii` | hex / quoted-printable 热路径与二进制转换 |
+| [codecs](codecs.md) | 核心 `src/core/codec.cpp`（无 `_codecs` 模块） | `codecs` | 字符编码转换、错误处理、`CodecInfo`/`lookup`/`codecs.open` |
 | [datetime](datetime.md) | `_datetime` | `datetime` | `date`/`time`/`datetime`/`timedelta`/`timezone`、ISO/`strftime`/`strptime`、算术与时区 |
 | [bisect](bisect.md) | `_bisect` | `bisect` | 二分查找与有序插入 |
 | [heapq](heapq.md) | `_heapq` | `heapq` | 原地堆与有界 Top-N |
