@@ -14,6 +14,17 @@ import sys
 import types
 import textwrap
 
+
+class _LazyTyping:
+    """按需加载 typing 模块的代理，避免导入本模块时立即加载 typing。"""
+    def __getattr__(self, name: str) -> object:
+        """首次访问属性时导入 typing 并转交属性读取。"""
+        import typing as _t
+        return getattr(_t, name)
+
+
+typing = _LazyTyping()
+
 _sentinel = object()
 
 
@@ -27,7 +38,7 @@ def _mro(t):
     return m2 if m2 is not None else ()
 
 
-def getattr_static(obj, attr, default=_sentinel):
+def getattr_static(obj: typing.Any, attr: str, default: typing.Any = _sentinel) -> typing.Any:
     """不触发动态查找的属性取值：实例字典优先，再沿类（或元类）MRO 的类字典找原始值。"""
     is_class = isinstance(obj, type)
     # 实例字典（CPython 同：实例属性覆盖类属性）
@@ -45,11 +56,13 @@ def getattr_static(obj, attr, default=_sentinel):
     raise AttributeError(attr)
 
 
-def isclass(obj):
+def isclass(obj: typing.Any) -> bool:
+    """判断对象是否为类（type 的实例）。"""
     return isinstance(obj, type)
 
 
-def getmro(cls):
+def getmro(cls: typing.Any) -> typing.Tuple[typing.Any, ...]:
+    """返回类的 MRO 元组；参数不是类时抛出 TypeError。"""
     m = getattr(cls, '__mro__', None)
     if m is not None:
         return m
@@ -58,31 +71,38 @@ def getmro(cls):
     return (cls,)
 
 
-def ismodule(obj):
+def ismodule(obj: typing.Any) -> bool:
+    """判断对象是否为模块。"""
     return isinstance(obj, types.ModuleType)
 
 
-def isfunction(obj):
+def isfunction(obj: typing.Any) -> bool:
+    """判断对象是否为普通 Python 函数。"""
     return isinstance(obj, types.FunctionType)
 
 
-def isbuiltin(obj):
+def isbuiltin(obj: typing.Any) -> bool:
+    """判断对象是否为内置函数或内置方法。"""
     return isinstance(obj, (types.BuiltinFunctionType, types.BuiltinMethodType))
 
 
-def ismethod(obj):
+def ismethod(obj: typing.Any) -> bool:
+    """判断对象是否为绑定方法。"""
     return isinstance(obj, types.MethodType)
 
 
-def isroutine(obj):
+def isroutine(obj: typing.Any) -> bool:
+    """判断对象是否为函数、内置函数或方法等可调用例程。"""
     return isfunction(obj) or isbuiltin(obj) or ismethod(obj)
 
 
-def isgeneratorfunction(obj):
+def isgeneratorfunction(obj: typing.Any) -> bool:
+    """判断对象是否为生成器函数。"""
     return isfunction(obj) and bool(obj.__code__.co_flags & 0x20)
 
 
-def isabstract(obj):
+def isabstract(obj: typing.Any) -> bool:
+    """判断对象是否为抽象类。"""
     if not isclass(obj):
         return False
     try:
@@ -91,7 +111,10 @@ def isabstract(obj):
         return False
 
 
-def getmembers(obj, predicate=None):
+def getmembers(
+    obj: typing.Any,
+    predicate: typing.Optional[typing.Callable[[typing.Any], bool]] = None,
+) -> typing.List[typing.Tuple[str, typing.Any]]:
     """dir + getattr；忽略取值期 AttributeError；按名排序（CPython 同）。"""
     out = []
     for name in sorted(dir(obj)):
@@ -104,7 +127,7 @@ def getmembers(obj, predicate=None):
     return out
 
 
-def cleandoc(doc):
+def cleandoc(doc: typing.Optional[str]) -> str:
     """对齐 CPython inspect.cleandoc：去首行后缩进、首尾空行。"""
     if doc is None:
         return ''
@@ -134,14 +157,16 @@ def cleandoc(doc):
     return text.strip('\n')
 
 
-def getdoc(obj):
+def getdoc(obj: typing.Any) -> typing.Optional[str]:
+    """返回对象的清理后文档字符串，无文档时返回 None。"""
     doc = getattr(obj, '__doc__', None)
     if not isinstance(doc, str):
         return None
     return cleandoc(doc)
 
 
-def getmodule(obj, default=None):
+def getmodule(obj: typing.Any, default: typing.Any = None) -> typing.Any:
+    """返回对象所属模块，找不到时返回 default。"""
     if ismodule(obj):
         return obj
     name = getattr(obj, '__module__', None)
@@ -152,7 +177,8 @@ def getmodule(obj, default=None):
     return default
 
 
-def getsourcefile(obj):
+def getsourcefile(obj: typing.Any) -> typing.Optional[str]:
+    """返回对象所在源文件路径，无法确定时返回 None。"""
     if ismodule(obj):
         return getattr(obj, '__file__', None)
     if isclass(obj):
@@ -174,6 +200,7 @@ class _ParameterKind:
 
 
 class Parameter:
+    """描述可调用对象的一个参数（名称、种类、默认值与注解）。"""
     POSITIONAL_ONLY = _ParameterKind.POSITIONAL_ONLY
     POSITIONAL_OR_KEYWORD = _ParameterKind.POSITIONAL_OR_KEYWORD
     VAR_POSITIONAL = _ParameterKind.VAR_POSITIONAL
@@ -193,8 +220,10 @@ class Parameter:
         self.default = default
         self.annotation = annotation
 
-    def replace(self, *, name=_sentinel, kind=_sentinel, default=_sentinel,
-                annotation=_sentinel):
+    def replace(self, *, name: typing.Any = _sentinel, kind: typing.Any = _sentinel,
+                default: typing.Any = _sentinel,
+                annotation: typing.Any = _sentinel) -> "Parameter":
+        """返回替换指定字段后的新 Parameter 实例。"""
         return Parameter(
             self.name if name is _sentinel else name,
             self.kind if kind is _sentinel else kind,
@@ -239,6 +268,7 @@ class _ParameterDict(dict):
 
 
 class Signature:
+    """描述可调用对象的参数列表与返回注解。"""
     empty = _sentinel
 
     def __init__(self, parameters=None, *, return_annotation=_sentinel):
@@ -252,7 +282,9 @@ class Signature:
                     self.parameters[p.name] = p
         self.return_annotation = return_annotation
 
-    def replace(self, *, parameters=_sentinel, return_annotation=_sentinel):
+    def replace(self, *, parameters: typing.Any = _sentinel,
+                return_annotation: typing.Any = _sentinel) -> "Signature":
+        """返回替换形参或返回注解后的新 Signature 实例。"""
         return Signature(
             self.parameters if parameters is _sentinel else parameters,
             return_annotation=self.return_annotation
@@ -289,10 +321,12 @@ class Signature:
                 list(self.parameters.values()) == list(other.parameters.values()) and
                 self.return_annotation == other.return_annotation)
 
-    def bind(self, *args, **kwargs):
+    def bind(self, *args: typing.Any, **kwargs: typing.Any) -> "BoundArguments":
+        """将位置/关键字参数绑定到签名并返回 BoundArguments。"""
         return self._bind(args, kwargs, False)
 
-    def bind_partial(self, *args, **kwargs):
+    def bind_partial(self, *args: typing.Any, **kwargs: typing.Any) -> "BoundArguments":
+        """部分绑定参数（允许缺失必填参数），返回 BoundArguments。"""
         return self._bind(args, kwargs, True)
 
     def _bind(self, args, kwargs, partial):
@@ -343,12 +377,14 @@ class Signature:
 
 
 class BoundArguments:
+    """保存 Signature 与实际绑定参数值的对象。"""
     def __init__(self, signature, arguments):
         self.signature = signature
         self.arguments = arguments
 
     @property
-    def args(self):
+    def args(self) -> typing.Tuple[typing.Any, ...]:
+        """返回绑定对应的位置参数元组。"""
         out = []
         for p in self.signature.parameters.values():
             if p.kind in (Parameter.KEYWORD_ONLY, Parameter.VAR_KEYWORD):
@@ -363,7 +399,8 @@ class BoundArguments:
         return tuple(out)
 
     @property
-    def kwargs(self):
+    def kwargs(self) -> typing.Dict[str, typing.Any]:
+        """返回绑定对应的关键字参数字典。"""
         out = {}
         started = False
         for p in self.signature.parameters.values():
@@ -383,7 +420,8 @@ class BoundArguments:
                     out[p.name] = v
         return out
 
-    def apply_defaults(self):
+    def apply_defaults(self) -> None:
+        """为尚未绑定的参数填充默认值。"""
         for p in self.signature.parameters.values():
             if p.name not in self.arguments and p.default is not Parameter.empty:
                 self.arguments[p.name] = p.default
@@ -436,7 +474,7 @@ def _signature_from_function(fn, skip_first=False):
     return Signature(params, return_annotation=ann.get('return', Signature.empty))
 
 
-def signature(obj, *, follow_wrapped=True):
+def signature(obj: typing.Any, *, follow_wrapped: bool = True) -> Signature:
     """返回可调用对象的 Signature；native 可调用回退 (*args, **kwargs)。"""
     try:
         import functools as _ft

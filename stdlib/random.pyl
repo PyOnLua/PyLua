@@ -15,6 +15,17 @@ from _random import (seed, random, randint, randrange, choice, shuffle, uniform,
                      getrandbits)
 import bisect as _bisect
 
+
+class _LazyTyping:
+    """按需加载 typing 模块的代理，避免导入本模块时立即加载 typing。"""
+    def __getattr__(self, name: str) -> object:
+        """首次访问属性时导入 typing 并转交属性读取。"""
+        import typing as _t
+        return getattr(_t, name)
+
+
+typing = _LazyTyping()
+
 NV_MAGICCONST = 4 * _math.exp(-0.5) / _math.sqrt(2.0)
 TWOPI = 2.0 * _math.pi
 LOG4 = _math.log(4.0)
@@ -46,7 +57,7 @@ class Random:
         self.gauss_next = None
 
     # ---- 内核转出（实例方法形）----
-    def seed(self, a=None, version=2):
+    def seed(self, a: typing.Any = None, version: int = 2) -> None:
         "Initialize internal state from a seed."
         v = _seed_to_int(a, version)
         if v is None:
@@ -55,11 +66,11 @@ class Random:
             _random.seed(v)
         self.gauss_next = None
 
-    def random(self):
+    def random(self) -> float:
         "Get the next random number in the range 0.0 <= X < 1.0."
         return _random.random()
 
-    def getrandbits(self, k):
+    def getrandbits(self, k: int) -> int:
         "Get k random bits (1 <= k <= 63)."
         return _random.getrandbits(k)
 
@@ -75,7 +86,7 @@ class Random:
             r = self.getrandbits(k)
         return r
 
-    def randrange(self, start, stop=None, step=1):
+    def randrange(self, start: int, stop: typing.Optional[int] = None, step: int = 1) -> int:
         "Return a randomly-selected element from range(start, stop, step)."
         if stop is None:
             if step != 1:
@@ -98,24 +109,24 @@ class Random:
             raise ValueError('empty range in randrange(%r, %r, %r)' % (start, stop, step))
         return start + step * self._randbelow(n)
 
-    def randint(self, a, b):
+    def randint(self, a: int, b: int) -> int:
         "Return random integer in range [a, b], including both end points."
         return self.randrange(a, b + 1)
 
-    def choice(self, seq):
+    def choice(self, seq: typing.Any) -> typing.Any:
         "Return a random element from a non-empty sequence."
         if not len(seq):
             raise IndexError('Cannot choose from an empty sequence')
         return seq[self._randbelow(len(seq))]
 
-    def shuffle(self, x):
+    def shuffle(self, x: typing.List[typing.Any]) -> None:
         "Shuffle list x in place, and return None."
         randbelow = self._randbelow
         for i in reversed(range(1, len(x))):
             j = randbelow(i + 1)
             x[i], x[j] = x[j], x[i]
 
-    def sample(self, population, k):
+    def sample(self, population: typing.Any, k: int) -> typing.List[typing.Any]:
         "Return a k length list of unique elements chosen from the population."
         if k == 0:
             return []  # CPython: 0 项不触发 len/物化（range 巨计数也不挂起）
@@ -131,18 +142,19 @@ class Random:
             pool.pop()
         return result
 
-    def uniform(self, a, b):
+    def uniform(self, a: float, b: float) -> float:
         "Get a random number in the range [a, b)."
         return a + (b - a) * self.random()
 
     # ---- 以下为脚本层（CPython random.py 同算法）----
-    def randbytes(self, n):
+    def randbytes(self, n: int) -> bytes:
         "Generate n random bytes."
         # A3（2026-11-28）：改调内核批量 randbytes——原先每字节一次 getrandbits(8)
         # 跨界调用（n 字节 = n 次），现单次调用内核循环填充
         return _random.randbytes(n)
 
-    def choices(self, population, weights=None, cum_weights=None, k=1):
+    def choices(self, population: typing.Any, weights: typing.Any = None,
+                cum_weights: typing.Any = None, k: int = 1) -> typing.List[typing.Any]:
         """Return a k sized list of population elements chosen with replacement.
 
         If the relative weights or cumulative weights are not specified,
@@ -168,7 +180,8 @@ class Random:
         bisect = _bisect.bisect
         return [population[bisect(cum_weights, random() * total, 0, hi)] for _ in range(k)]
 
-    def triangular(self, low=0.0, high=1.0, mode=None):
+    def triangular(self, low: float = 0.0, high: float = 1.0,
+                   mode: typing.Optional[float] = None) -> float:
         """Triangular distribution.
 
         Continuous distribution bounded by given lower and upper limits,
@@ -185,7 +198,7 @@ class Random:
             low, high = (high, low)
         return low + (high - low) * _math.sqrt(u * c)
 
-    def normalvariate(self, mu=0.0, sigma=1.0):
+    def normalvariate(self, mu: float = 0.0, sigma: float = 1.0) -> float:
         """Normal distribution.
 
         mu is the mean, and sigma is the standard deviation.
@@ -200,7 +213,7 @@ class Random:
                 break
         return mu + z * sigma
 
-    def gauss(self, mu=0.0, sigma=1.0):
+    def gauss(self, mu: float = 0.0, sigma: float = 1.0) -> float:
         """Gaussian distribution.
 
         mu is the mean, and sigma is the standard deviation.  This is
@@ -216,13 +229,13 @@ class Random:
             self.gauss_next = _math.sin(x2pi) * g2rad
         return mu + z * sigma
 
-    def lognormvariate(self, mu, sigma):
+    def lognormvariate(self, mu: float, sigma: float) -> float:
         """Log normal distribution.
 
         mu can have any value, and sigma must be greater than zero."""
         return _math.exp(self.normalvariate(mu, sigma))
 
-    def expovariate(self, lambd=1.0):
+    def expovariate(self, lambd: float = 1.0) -> float:
         """Exponential distribution.
 
         lambd is 1.0 divided by the desired mean.  It should be
@@ -231,7 +244,7 @@ class Random:
         """
         return -_math.log(1.0 - self.random()) / lambd
 
-    def vonmisesvariate(self, mu, kappa):
+    def vonmisesvariate(self, mu: float, kappa: float) -> float:
         """Circular data distribution.
 
         mu is the mean angle, expressed in radians between 0 and 2*pi, and
@@ -260,7 +273,7 @@ class Random:
             theta = (mu - _math.acos(f)) % TWOPI
         return theta
 
-    def gammavariate(self, alpha, beta):
+    def gammavariate(self, alpha: float, beta: float) -> float:
         """Gamma distribution.  alpha > 0.0 and beta > 0.0.
 
         The probability distribution function is:
@@ -304,7 +317,7 @@ class Random:
                 break
         return x * beta
 
-    def betavariate(self, alpha, beta):
+    def betavariate(self, alpha: float, beta: float) -> float:
         """Beta distribution.
 
         Conditions on the parameters are alpha > 0 and beta > 0.
@@ -315,12 +328,12 @@ class Random:
             return y / (y + self.gammavariate(beta, 1.0))
         return 0.0
 
-    def paretovariate(self, alpha):
+    def paretovariate(self, alpha: float) -> float:
         """Pareto distribution.  alpha is the shape parameter."""
         u = 1.0 - self.random()
         return u ** (-1.0 / alpha)
 
-    def weibullvariate(self, alpha, beta):
+    def weibullvariate(self, alpha: float, beta: float) -> float:
         """Weibull distribution.
 
         alpha is the scale parameter and beta is the shape parameter.
@@ -339,14 +352,16 @@ class SystemRandom(Random):
     def __init__(self, x=None):
         self.gauss_next = None
 
-    def seed(self, *args, **kwds):
+    def seed(self, *args: typing.Any, **kwds: typing.Any) -> None:
         "Stub method. Not used for a system random number generator."
         return None
 
-    def random(self):
+    def random(self) -> float:
+        """使用 os.urandom 返回 [0.0, 1.0) 内的随机浮点数。"""
         return self.getrandbits(53) / 9007199254740992.0
 
-    def getrandbits(self, k):
+    def getrandbits(self, k: int) -> int:
+        """使用 os.urandom 返回 k 位随机整数。"""
         if not isinstance(k, int):
             raise TypeError('getrandbits expects an int')
         if k < 0:
@@ -355,7 +370,8 @@ class SystemRandom(Random):
         x = int.from_bytes(self.randbytes(numbytes), 'big')
         return x >> (numbytes * 8 - k)
 
-    def randbytes(self, n):
+    def randbytes(self, n: int) -> bytes:
+        """使用 os.urandom 生成 n 个随机字节。"""
         if not isinstance(n, int):
             raise TypeError('randbytes expects an int')
         if n < 0:
@@ -373,15 +389,18 @@ class SystemRandom(Random):
             r = self.getrandbits(k)
         return r
 
-    def choice(self, seq):
+    def choice(self, seq: typing.Any) -> typing.Any:
+        """从非空序列中随机返回一个元素。"""
         if not seq:
             raise IndexError('Cannot choose from an empty sequence')
         return seq[self._randbelow(len(seq))]
 
-    def getstate(self):
+    def getstate(self) -> typing.Any:
+        """SystemRandom 不支持状态导出，调用会抛出 NotImplementedError。"""
         raise NotImplementedError('getstate() not supported for SystemRandom')
 
-    def setstate(self, state):
+    def setstate(self, state: typing.Any) -> None:
+        """SystemRandom 不支持状态恢复，调用会抛出 NotImplementedError。"""
         raise NotImplementedError('setstate() not supported for SystemRandom')
 
 

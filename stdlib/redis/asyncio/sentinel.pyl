@@ -8,11 +8,24 @@ from redis.asyncio.client import Redis
 from redis.commands.sentinel import SentinelCommands
 
 
+class _LazyTyping:
+    """按需加载 typing 模块的代理，避免导入本模块时立即加载 typing。"""
+    def __getattr__(self, name: str) -> object:
+        """首次访问属性时导入 typing 并转交属性读取。"""
+        import typing as _t
+        return getattr(_t, name)
+
+
+typing = _LazyTyping()
+
+
 class MasterNotFoundError(ConnectionError):
+    """未找到主节点时抛出的连接异常。"""
     pass
 
 
 class SlaveNotFoundError(ConnectionError):
+    """未找到从节点（副本）时抛出的连接异常。"""
     pass
 
 
@@ -20,6 +33,7 @@ ReplicaNotFoundError = SlaveNotFoundError
 
 
 class SentinelManagedConnection(Connection):
+    """由 Sentinel 管理、可在主从地址间切换的连接。"""
     def __init__(self, **kwargs):
         pool = kwargs.pop('connection_pool', None)
         Connection.__init__(self, **kwargs)
@@ -35,7 +49,8 @@ class SentinelManagedConnection(Connection):
             self.port,
         )
 
-    async def connect_to(self, address):
+    async def connect_to(self, address: typing.Tuple[str, int]) -> None:
+        """连接到指定地址（host, port），并按需执行 PING 校验。"""
         self.host, self.port = address
         await Connection.connect(self)
         pool = self.connection_pool
@@ -44,7 +59,8 @@ class SentinelManagedConnection(Connection):
             if reply not in (True, b'PONG', 'PONG'):
                 raise ConnectionError('Bad response from PING check connection')
 
-    async def connect(self):
+    async def connect(self) -> None:
+        """建立连接；主节点直连，从节点按轮询尝试直到成功。"""
         if self.is_connected:
             return
         pool = self.connection_pool
@@ -67,7 +83,9 @@ class SentinelManagedConnection(Connection):
             )
         raise SlaveNotFoundError("No slave found for %r" % (pool.service_name,))
 
-    async def finish_response(self, raw_fut, disable_decoding=False):
+    async def finish_response(self, raw_fut: typing.Any,
+                              disable_decoding: bool = False) -> typing.Any:
+        """完成响应解析；主节点变为从节点时抛出连接错误。"""
         try:
             return await Connection.finish_response(
                 self, raw_fut, disable_decoding=disable_decoding
@@ -81,10 +99,12 @@ class SentinelManagedConnection(Connection):
 
 
 class SentinelManagedSSLConnection(SentinelManagedConnection, SSLConnection):
+    """使用 SSL 的 Sentinel 托管连接。"""
     pass
 
 
 class SentinelConnectionPool(ConnectionPool):
+    """Sentinel 连接池，负责发现并维护主从节点连接。"""
     def __init__(self, service_name, sentinel_manager, **kwargs):
         cc = kwargs.pop('connection_class', None)
         ssl_flag = kwargs.pop('ssl', False)
@@ -107,24 +127,28 @@ class SentinelConnectionPool(ConnectionPool):
             role,
         )
 
-    async def reset(self):
+    async def reset(self) -> None:
+        """重置连接池并清除缓存的节点地址与轮询计数。"""
         await ConnectionPool.reset(self)
         self.master_address = None
         self.slave_rr_counter = None
 
-    def owns_connection(self, connection):
+    def owns_connection(self, connection: typing.Any) -> bool:
+        """判断给定连接是否仍由当前连接池拥有。"""
         return not self.is_master or (
             self.is_master
             and self.master_address == (connection.host, connection.port)
         )
 
-    def release(self, connection):
+    def release(self, connection: typing.Any) -> None:
+        """归还连接；不属于当前池的连接则直接丢弃。"""
         if not self.owns_connection(connection):
             self._discard(connection)
             return
         ConnectionPool.release(self, connection)
 
-    async def get_master_address(self):
+    async def get_master_address(self) -> typing.Tuple[str, int]:
+        """发现并返回当前主节点地址，必要时断开旧连接。"""
         master_address = await self.sentinel_manager.discover_master(self.service_name)
         if self.is_master and self.master_address != master_address:
             self.master_address = master_address
@@ -134,7 +158,8 @@ class SentinelConnectionPool(ConnectionPool):
                 pass
         return master_address
 
-    async def rotate_slaves(self):
+    async def rotate_slaves(self) -> typing.AsyncIterator[typing.Tuple[str, int]]:
+        """轮询从节点地址；无可用从节点时回退到主节点，否则抛出异常。"""
         slaves = await self.sentinel_manager.discover_slaves(self.service_name)
         if slaves:
             if self.slave_rr_counter is None:
@@ -148,11 +173,13 @@ class SentinelConnectionPool(ConnectionPool):
             pass
         raise SlaveNotFoundError("No slave found for %r" % (self.service_name,))
 
-    def rotate_replicas(self):
+    def rotate_replicas(self) -> typing.AsyncIterator[typing.Tuple[str, int]]:
+        """作为 rotate_slaves 的副本别名，返回从节点轮询迭代器。"""
         return self.rotate_slaves()
 
 
 class Sentinel(SentinelCommands):
+    """Redis Sentinel 客户端，用于发现主从节点并返回对应客户端。"""
     def __init__(
         self,
         sentinels,
@@ -176,7 +203,8 @@ class Sentinel(SentinelCommands):
         self.connection_kwargs = connection_kwargs
         self._force_master_ip = force_master_ip
 
-    async def execute_command(self, *args, **kwargs):
+    async def execute_command(self, *args: typing.Any, **kwargs: typing.Any) -> typing.Any:
+        """向一个或全部 Sentinel 执行命令，支持 once 与 return_responses 选项。"""
         once = bool(kwargs.pop('once', False))
         return_responses = bool(kwargs.pop('return_responses', False))
         if once:
@@ -201,7 +229,8 @@ class Sentinel(SentinelCommands):
             ','.join(addresses),
         )
 
-    async def aclose(self):
+    async def aclose(self) -> None:
+        """关闭所有 Sentinel 连接，并在出现异常时重新抛出首个异常。"""
         exc = None
         for sentinel in self.sentinels:
             try:
@@ -212,7 +241,8 @@ class Sentinel(SentinelCommands):
         if exc is not None:
             raise exc
 
-    async def close(self):
+    async def close(self) -> None:
+        """关闭 Sentinel 客户端（close 为 aclose 的别名）。"""
         await self.aclose()
 
     async def __aenter__(self):
@@ -222,14 +252,17 @@ class Sentinel(SentinelCommands):
         await self.aclose()
         return False
 
-    def check_master_state(self, state, service_name):
+    def check_master_state(self, state: typing.Dict[str, typing.Any],
+                           service_name: str) -> bool:
+        """检查主节点状态是否健康并满足最小 Sentinel 数量要求。"""
         if not state.get('is_master') or state.get('is_sdown') or state.get('is_odown'):
             return False
         if state.get('num-other-sentinels', 0) < self.min_other_sentinels:
             return False
         return True
 
-    async def discover_master(self, service_name):
+    async def discover_master(self, service_name: str) -> typing.Tuple[str, int]:
+        """发现指定服务的主节点地址（host, port）。"""
         collected_errors = []
         for sentinel_no in range(len(self.sentinels)):
             sentinel = self.sentinels[sentinel_no]
@@ -258,7 +291,11 @@ class Sentinel(SentinelCommands):
             'No master found for %r%s' % (service_name, error_info)
         )
 
-    def filter_slaves(self, slaves):
+    def filter_slaves(
+        self,
+        slaves: typing.Iterable[typing.Dict[str, typing.Any]],
+    ) -> typing.List[typing.Tuple[str, int]]:
+        """过滤已下线的从节点，返回存活的（ip, port）列表。"""
         alive = []
         for slave in slaves:
             if slave.get('is_odown') or slave.get('is_sdown'):
@@ -266,10 +303,15 @@ class Sentinel(SentinelCommands):
             alive.append((slave.get('ip'), slave.get('port')))
         return alive
 
-    def filter_replicas(self, replicas):
+    def filter_replicas(
+        self,
+        replicas: typing.Iterable[typing.Dict[str, typing.Any]],
+    ) -> typing.List[typing.Tuple[str, int]]:
+        """作为 filter_slaves 的副本别名，过滤已下线副本。"""
         return self.filter_slaves(replicas)
 
-    async def discover_slaves(self, service_name):
+    async def discover_slaves(self, service_name: str) -> typing.List[typing.Tuple[str, int]]:
+        """从 Sentinel 列表中发现指定服务的存活从节点。"""
         for sentinel in self.sentinels:
             try:
                 slaves = await sentinel.sentinel_slaves(service_name)
@@ -282,16 +324,18 @@ class Sentinel(SentinelCommands):
                 return slaves
         return []
 
-    async def discover_replicas(self, service_name):
+    async def discover_replicas(self, service_name: str) -> typing.List[typing.Tuple[str, int]]:
+        """作为 discover_slaves 的副本别名，发现指定服务的存活副本。"""
         return await self.discover_slaves(service_name)
 
     def master_for(
         self,
-        service_name,
-        redis_class=Redis,
-        connection_pool_class=SentinelConnectionPool,
-        **kwargs
-    ):
+        service_name: str,
+        redis_class: typing.Any = Redis,
+        connection_pool_class: typing.Any = SentinelConnectionPool,
+        **kwargs: typing.Any
+    ) -> typing.Any:
+        """返回指向指定服务主节点的 Redis 客户端。"""
         kwargs['is_master'] = True
         connection_kwargs = dict(self.connection_kwargs)
         connection_kwargs.update(kwargs)
@@ -301,11 +345,12 @@ class Sentinel(SentinelCommands):
 
     def slave_for(
         self,
-        service_name,
-        redis_class=Redis,
-        connection_pool_class=SentinelConnectionPool,
-        **kwargs
-    ):
+        service_name: str,
+        redis_class: typing.Any = Redis,
+        connection_pool_class: typing.Any = SentinelConnectionPool,
+        **kwargs: typing.Any
+    ) -> typing.Any:
+        """返回指向指定服务从节点的 Redis 客户端。"""
         kwargs['is_master'] = False
         connection_kwargs = dict(self.connection_kwargs)
         connection_kwargs.update(kwargs)
@@ -315,11 +360,12 @@ class Sentinel(SentinelCommands):
 
     def replica_for(
         self,
-        service_name,
-        redis_class=Redis,
-        connection_pool_class=SentinelConnectionPool,
-        **kwargs
-    ):
+        service_name: str,
+        redis_class: typing.Any = Redis,
+        connection_pool_class: typing.Any = SentinelConnectionPool,
+        **kwargs: typing.Any
+    ) -> typing.Any:
+        """作为 slave_for 的副本别名，返回从节点客户端。"""
         return self.slave_for(
             service_name,
             redis_class=redis_class,

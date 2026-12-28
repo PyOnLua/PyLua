@@ -1,51 +1,78 @@
 # redis.commands.lists — List 命令
 
 
+class _LazyTyping:
+    """按需加载 typing 模块的代理，避免导入本模块时立即加载 typing。"""
+    def __getattr__(self, name: str) -> object:
+        """首次访问属性时导入 typing 并转交属性读取。"""
+        import typing as _t
+        return getattr(_t, name)
+
+
+typing = _LazyTyping()
+
+
 class ListCommands:
-    def lpush(self, name, *values):
+    """Redis 列表（List）命令 mixin，封装 LPUSH/LPOP 等列表操作。"""
+    def lpush(self, name: typing.Any, *values: typing.Any) -> typing.Any:
+        """将一个或多个值插入列表头部。"""
         return self.execute_command('LPUSH', name, *values)
 
-    def rpush(self, name, *values):
+    def rpush(self, name: typing.Any, *values: typing.Any) -> typing.Any:
+        """将一个或多个值插入列表尾部。"""
         return self.execute_command('RPUSH', name, *values)
 
-    def lpushx(self, name, *values):
+    def lpushx(self, name: typing.Any, *values: typing.Any) -> typing.Any:
+        """仅当列表存在时将一个或多个值插入列表头部。"""
         return self.execute_command('LPUSHX', name, *values)
 
-    def rpushx(self, name, *values):
+    def rpushx(self, name: typing.Any, *values: typing.Any) -> typing.Any:
+        """仅当列表存在时将一个或多个值插入列表尾部。"""
         return self.execute_command('RPUSHX', name, *values)
 
-    def lpop(self, name, count=None):
+    def lpop(self, name: typing.Any, count: typing.Optional[int] = None) -> typing.Any:
+        """移除并返回列表头部的元素，可指定移除数量。"""
         if count is None:
             return self.execute_command('LPOP', name)
         return self.execute_command('LPOP', name, count)
 
-    def rpop(self, name, count=None):
+    def rpop(self, name: typing.Any, count: typing.Optional[int] = None) -> typing.Any:
+        """移除并返回列表尾部的元素，可指定移除数量。"""
         if count is None:
             return self.execute_command('RPOP', name)
         return self.execute_command('RPOP', name, count)
 
-    def llen(self, name):
+    def llen(self, name: typing.Any) -> typing.Any:
+        """获取列表的长度。"""
         return self.execute_command('LLEN', name)
 
-    def lrange(self, name, start, end):
+    def lrange(self, name: typing.Any, start: int, end: int) -> typing.Any:
+        """获取列表指定索引范围内的元素。"""
         return self.execute_command('LRANGE', name, start, end)
 
-    def lindex(self, name, index):
+    def lindex(self, name: typing.Any, index: int) -> typing.Any:
+        """获取列表指定索引处的元素。"""
         return self.execute_command('LINDEX', name, index)
 
-    def lset(self, name, index, value):
+    def lset(self, name: typing.Any, index: int, value: typing.Any) -> typing.Any:
+        """设置列表指定索引处的元素值。"""
         return self.execute_command('LSET', name, index, value)
 
-    def lrem(self, name, count, value):
+    def lrem(self, name: typing.Any, count: int, value: typing.Any) -> typing.Any:
+        """从列表中移除指定数量的匹配元素。"""
         return self.execute_command('LREM', name, count, value)
 
-    def ltrim(self, name, start, end):
+    def ltrim(self, name: typing.Any, start: int, end: int) -> typing.Any:
+        """裁剪列表，仅保留指定索引范围内的元素。"""
         return self.execute_command('LTRIM', name, start, end)
 
-    def linsert(self, name, where, refvalue, value):
+    def linsert(self, name: typing.Any, where: str, refvalue: typing.Any, value: typing.Any) -> typing.Any:
+        """在列表指定基准元素前或后插入新元素。"""
         return self.execute_command('LINSERT', name, where, refvalue, value)
 
-    def lpos(self, name, value, rank=None, count=None, maxlen=None):
+    def lpos(self, name: typing.Any, value: typing.Any, rank: typing.Optional[int] = None,
+             count: typing.Optional[int] = None, maxlen: typing.Optional[int] = None) -> typing.Any:
+        """查找列表中匹配元素的位置，可限制排名、数量与扫描长度。"""
         pieces = [name, value]
         if rank is not None:
             pieces.extend(['RANK', rank])
@@ -55,8 +82,11 @@ class ListCommands:
             pieces.extend(['MAXLEN', maxlen])
         return self.execute_command('LPOS', *pieces)
 
-    def lmove(self, first_list, second_list, wherefrom='LEFT', whereto='RIGHT'):
+    def lmove(self, first_list: typing.Any, second_list: typing.Any,
+              wherefrom: str = 'LEFT', whereto: str = 'RIGHT') -> typing.Any:
+        """从源列表弹出元素并推入目标列表。"""
         return self.execute_command('LMOVE', first_list, second_list, wherefrom, whereto)
 
-    def rpoplpush(self, src, dst):
+    def rpoplpush(self, src: typing.Any, dst: typing.Any) -> typing.Any:
+        """弹出源列表尾部元素并推入目标列表头部。"""
         return self.execute_command('RPOPLPUSH', src, dst)

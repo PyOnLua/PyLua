@@ -15,6 +15,17 @@ from html import unescape
 from html.entities import html5 as html5_entities
 
 
+class _LazyTyping:
+    """按需加载 typing 模块的代理，避免导入本模块时立即加载 typing。"""
+    def __getattr__(self, name: str) -> object:
+        """首次访问属性时导入 typing 并转交属性读取。"""
+        import typing as _t
+        return getattr(_t, name)
+
+
+typing = _LazyTyping()
+
+
 __all__ = ['HTMLParser']
 
 # Regular expressions used for parsing
@@ -149,7 +160,7 @@ class HTMLParser(_markupbase.ParserBase):
         self.scripting = scripting
         self.reset()
 
-    def reset(self):
+    def reset(self) -> None:
         """Reset this instance.  Loses all unprocessed data."""
         self.rawdata = ''
         self.lasttag = '???'
@@ -162,7 +173,7 @@ class HTMLParser(_markupbase.ParserBase):
         self._parse_threshold = 1
         super().reset()
 
-    def feed(self, data):
+    def feed(self, data: str) -> None:
         r"""Feed data to the parser.
 
         Call this as often as you want, with as little or as much text
@@ -192,7 +203,7 @@ class HTMLParser(_markupbase.ParserBase):
                 # Nothing was parsed; wait until the buffer doubles.
                 self._parse_threshold = len(self.rawdata)
 
-    def close(self):
+    def close(self) -> None:
         """Handle any buffered data."""
         if self._pending:
             self.rawdata += ''.join(self._pending)
@@ -202,11 +213,12 @@ class HTMLParser(_markupbase.ParserBase):
 
     __starttag_text = None
 
-    def get_starttag_text(self):
+    def get_starttag_text(self) -> typing.Optional[str]:
         """Return full source of start tag: '<...>'."""
         return self.__starttag_text
 
-    def set_cdata_mode(self, elem, *, escapable=False):
+    def set_cdata_mode(self, elem: str, *, escapable: bool = False) -> None:
+        """按元素名进入 CDATA 模式并切换解析关注的正则。"""
         self.cdata_elem = elem.lower()
         self._escapable = escapable
         if self.cdata_elem == 'plaintext':
@@ -218,7 +230,8 @@ class HTMLParser(_markupbase.ParserBase):
             self.interesting = re.compile(r'</%s(?=[\t\n\r\f />])' % self.cdata_elem,
                                           re.IGNORECASE|re.ASCII)
 
-    def clear_cdata_mode(self):
+    def clear_cdata_mode(self) -> None:
+        """清除 CDATA 模式并恢复普通解析。"""
         self.interesting = interesting_normal
         self.cdata_elem = None
         self._escapable = True
@@ -239,7 +252,8 @@ class HTMLParser(_markupbase.ParserBase):
     # Internal -- handle data as far as reasonable.  May leave state
     # and data to be processed by a subsequent call.  If 'end' is
     # true, force handling all data as if followed by EOF marker.
-    def goahead(self, end):
+    def goahead(self, end: bool) -> None:
+        """尽可能多地解析缓冲数据，必要时保留剩余内容供后续处理。"""
         rawdata = self.rawdata
         i = 0
         n = len(rawdata)
@@ -387,7 +401,8 @@ class HTMLParser(_markupbase.ParserBase):
     # Internal -- parse html declarations, return length or -1 if not terminated
     # See w3.org/TR/html5/tokenization.html#markup-declaration-open-state
     # See also parse_declaration in _markupbase
-    def parse_html_declaration(self, i):
+    def parse_html_declaration(self, i: int) -> int:
+        """解析 HTML 声明，返回结束位置或 -1（未结束）。"""
         rawdata = self.rawdata
         assert rawdata[i:i+2] == '<!', ('unexpected call to '
                                         'parse_html_declaration()')
@@ -412,7 +427,8 @@ class HTMLParser(_markupbase.ParserBase):
 
     # Internal -- parse comment, return length or -1 if not terminated
     # see https://html.spec.whatwg.org/multipage/parsing.html#comment-start-state
-    def parse_comment(self, i, report=True):
+    def parse_comment(self, i: int, report: bool = True) -> int:
+        """解析注释，返回结束位置或 -1（未结束）。"""
         rawdata = self.rawdata
         assert rawdata.startswith('<!--', i), 'unexpected call to parse_comment()'
         # An empty comment is abruptly closed by the first ">" or "->",
@@ -429,7 +445,8 @@ class HTMLParser(_markupbase.ParserBase):
 
     # Internal -- parse bogus comment, return length or -1 if not terminated
     # see https://html.spec.whatwg.org/multipage/parsing.html#bogus-comment-state
-    def parse_bogus_comment(self, i, report=1):
+    def parse_bogus_comment(self, i: int, report: int = 1) -> int:
+        """解析伪注释，返回结束位置或 -1（未结束）。"""
         rawdata = self.rawdata
         assert rawdata[i:i+2] in ('<!', '</'), ('unexpected call to '
                                                 'parse_bogus_comment()')
@@ -441,7 +458,8 @@ class HTMLParser(_markupbase.ParserBase):
         return pos + 1
 
     # Internal -- parse processing instr, return end or -1 if not terminated
-    def parse_pi(self, i):
+    def parse_pi(self, i: int) -> int:
+        """解析处理指令，返回结束位置或 -1（未结束）。"""
         rawdata = self.rawdata
         assert rawdata[i:i+2] == '<?', 'unexpected call to parse_pi()'
         match = piclose.search(rawdata, i+2) # >
@@ -453,7 +471,8 @@ class HTMLParser(_markupbase.ParserBase):
         return j
 
     # Internal -- handle starttag, return end or -1 if not terminated
-    def parse_starttag(self, i):
+    def parse_starttag(self, i: int) -> int:
+        """解析开始标签及其属性，返回结束位置或 -1（未结束）。"""
         # See the HTML5 specs section "13.2.5.8 Tag name state"
         # https://html.spec.whatwg.org/multipage/parsing.html#tag-name-state
         self.__starttag_text = None
@@ -503,7 +522,8 @@ class HTMLParser(_markupbase.ParserBase):
 
     # Internal -- check to see if we have a complete starttag; return end
     # or -1 if incomplete.
-    def check_for_whole_start_tag(self, i):
+    def check_for_whole_start_tag(self, i: int) -> int:
+        """检查开始标签是否完整，返回结束位置或 -1。"""
         rawdata = self.rawdata
         match = locatetagend.match(rawdata, i+1)
         assert match
@@ -513,7 +533,8 @@ class HTMLParser(_markupbase.ParserBase):
         return j
 
     # Internal -- parse endtag, return end or -1 if incomplete
-    def parse_endtag(self, i):
+    def parse_endtag(self, i: int) -> int:
+        """解析结束标签，返回结束位置或 -1（未结束）。"""
         # See the HTML5 specs section "13.2.5.7 End tag open state"
         # https://html.spec.whatwg.org/multipage/parsing.html#end-tag-open-state
         rawdata = self.rawdata
@@ -543,41 +564,59 @@ class HTMLParser(_markupbase.ParserBase):
         return j
 
     # Overridable -- finish processing of start+end tag: <tag.../>
-    def handle_startendtag(self, tag, attrs):
+    def handle_startendtag(
+        self,
+        tag: str,
+        attrs: typing.List[typing.Tuple[str, typing.Optional[str]]],
+    ) -> None:
+        """处理自闭合标签 <tag.../>，依次调用开始与结束标签处理器。"""
         self.handle_starttag(tag, attrs)
         self.handle_endtag(tag)
 
     # Overridable -- handle start tag
-    def handle_starttag(self, tag, attrs):
+    def handle_starttag(
+        self,
+        tag: str,
+        attrs: typing.List[typing.Tuple[str, typing.Optional[str]]],
+    ) -> None:
+        """处理开始标签，可被子类覆盖。"""
         pass
 
     # Overridable -- handle end tag
-    def handle_endtag(self, tag):
+    def handle_endtag(self, tag: str) -> None:
+        """处理结束标签，可被子类覆盖。"""
         pass
 
     # Overridable -- handle character reference
-    def handle_charref(self, name):
+    def handle_charref(self, name: str) -> None:
+        """处理字符引用，可被子类覆盖。"""
         pass
 
     # Overridable -- handle entity reference
-    def handle_entityref(self, name):
+    def handle_entityref(self, name: str) -> None:
+        """处理实体引用，可被子类覆盖。"""
         pass
 
     # Overridable -- handle data
-    def handle_data(self, data):
+    def handle_data(self, data: str) -> None:
+        """处理标签间的文本数据，可被子类覆盖。"""
         pass
 
     # Overridable -- handle comment
-    def handle_comment(self, data):
+    def handle_comment(self, data: str) -> None:
+        """处理注释内容，可被子类覆盖。"""
         pass
 
     # Overridable -- handle declaration
-    def handle_decl(self, decl):
+    def handle_decl(self, decl: str) -> None:
+        """处理文档类型声明，可被子类覆盖。"""
         pass
 
     # Overridable -- handle processing instruction
-    def handle_pi(self, data):
+    def handle_pi(self, data: str) -> None:
+        """处理处理指令数据，可被子类覆盖。"""
         pass
 
-    def unknown_decl(self, data):
+    def unknown_decl(self, data: str) -> None:
+        """处理未知声明，可被子类覆盖。"""
         pass
