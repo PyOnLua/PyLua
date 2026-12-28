@@ -76,6 +76,17 @@ from email import _encoded_words as _ew
 from email import errors
 from email import utils
 
+
+class _LazyTyping:
+    """按需加载 typing 模块的代理，避免导入本模块时立即加载 typing。"""
+    def __getattr__(self, name: str) -> object:
+        """首次访问属性时导入 typing 并转交属性读取。"""
+        import typing as _t
+        return getattr(_t, name)
+
+
+typing = _LazyTyping()
+
 #
 # Useful constants and functions
 #
@@ -97,18 +108,19 @@ NLSET = {'\n', '\r'}
 SPECIALSNL = SPECIALS | NLSET
 
 
-def make_quoted_pairs(value):
+def make_quoted_pairs(value: typing.Any) -> str:
     """Escape dquote and backslash for use within a quoted-string."""
     return str(value).replace('\\', '\\\\').replace('"', '\\"')
 
 
-def make_parenthesis_pairs(value):
+def make_parenthesis_pairs(value: typing.Any) -> str:
     """Escape parenthesis and backslash for use within a comment."""
     return str(value).replace('\\', '\\\\') \
         .replace('(', '\\(').replace(')', '\\)')
 
 
-def quote_string(value):
+def quote_string(value: typing.Any) -> str:
+    """用双引号包裹并按需转义字符串。"""
     escaped = make_quoted_pairs(value)
     return f'"{escaped}"'
 
@@ -130,6 +142,7 @@ rfc2047_matcher = re.compile(r'''
 #
 
 class TokenList(list):
+    """表示解析树中一个可递归包含子 token 的列表节点。"""
 
     token_type = None
     syntactic_break = True
@@ -147,26 +160,31 @@ class TokenList(list):
                              super().__repr__())
 
     @property
-    def value(self):
+    def value(self) -> str:
+        """返回该节点语义上的字符串值。"""
         return ''.join(x.value for x in self if x.value)
 
     @property
-    def all_defects(self):
+    def all_defects(self) -> typing.List[typing.Any]:
+        """返回该节点及其子树的全部缺陷列表。"""
         return sum((x.all_defects for x in self), self.defects)
 
-    def startswith_fws(self):
+    def startswith_fws(self) -> bool:
+        """判断该节点是否以折叠空白字符开头。"""
         return self[0].startswith_fws()
 
     as_ew_allowed = True
 
     @property
-    def comments(self):
+    def comments(self) -> typing.List[typing.Any]:
+        """返回该节点包含的所有注释内容。"""
         comments = []
         for token in self:
             comments.extend(token.comments)
         return comments
 
-    def contains_token_type(self, *token_types):
+    def contains_token_type(self, *token_types: str) -> bool:
+        """判断该节点或其子树是否包含指定类型的 token。"""
         if self.token_type in token_types:
             return True
         for t in self:
@@ -174,13 +192,16 @@ class TokenList(list):
                 return True
         return False
 
-    def fold(self, *, policy):
+    def fold(self, *, policy: typing.Any) -> str:
+        """按给定策略对该节点进行头部折叠。"""
         return _refold_parse_tree(self, policy=policy)
 
-    def pprint(self, indent=''):
+    def pprint(self, indent: str = '') -> None:
+        """打印该节点的解析树表示。"""
         print(self.ppstr(indent=indent))
 
-    def ppstr(self, indent=''):
+    def ppstr(self, indent: str = '') -> str:
+        """返回该节点解析树表示的字符串。"""
         return '\n'.join(self._pp(indent=indent))
 
     def _pp(self, indent=''):
@@ -202,41 +223,51 @@ class TokenList(list):
 
 
 class WhiteSpaceTokenList(TokenList):
+    """表示由空白字符组成的 token 列表。"""
 
     @property
-    def value(self):
+    def value(self) -> str:
+        """返回空白 token 列表的规范值（单个空格）。"""
         return ' '
 
     @property
-    def comments(self):
+    def comments(self) -> typing.List[typing.Any]:
+        """返回该空白 token 列表中注释的内容。"""
         return [x.content for x in self if x.token_type=='comment']
 
 
 class UnstructuredTokenList(TokenList):
+    """表示非结构化头部值的 token 列表。"""
     token_type = 'unstructured'
 
 
 class Phrase(TokenList):
+    """表示 RFC 5322 中 phrase 的 token 列表。"""
     token_type = 'phrase'
 
 class Word(TokenList):
+    """表示 word 的 token 列表。"""
     token_type = 'word'
 
 
 class CFWSList(WhiteSpaceTokenList):
+    """表示 CFWS（注释与折叠空白）的 token 列表。"""
     token_type = 'cfws'
 
 
 class Atom(TokenList):
+    """表示 atom 的 token 列表。"""
     token_type = 'atom'
 
 
 class Token(TokenList):
+    """表示 token 的 token 列表。"""
     token_type = 'token'
     encode_as_ew = False
 
 
 class EncodedWord(TokenList):
+    """表示 RFC 2047 编码词的 token 列表。"""
     token_type = 'encoded-word'
     cte = None
     charset = None
@@ -244,17 +275,20 @@ class EncodedWord(TokenList):
 
 
 class QuotedString(TokenList):
+    """表示 quoted-string 的 token 列表。"""
 
     token_type = 'quoted-string'
 
     @property
-    def content(self):
+    def content(self) -> typing.Optional[str]:
+        """返回裸引用字符串的原始内容。"""
         for x in self:
             if x.token_type == 'bare-quoted-string':
                 return x.value
 
     @property
-    def quoted_value(self):
+    def quoted_value(self) -> str:
+        """返回包含引号值的字符串。"""
         res = []
         for x in self:
             if x.token_type == 'bare-quoted-string':
@@ -264,13 +298,15 @@ class QuotedString(TokenList):
         return ''.join(res)
 
     @property
-    def stripped_value(self):
+    def stripped_value(self) -> typing.Optional[str]:
+        """返回去除首尾空白后的值。"""
         for token in self:
             if token.token_type == 'bare-quoted-string':
                 return token.value
 
 
 class BareQuotedString(QuotedString):
+    """表示不含首尾空白的裸引用字符串。"""
 
     token_type = 'bare-quoted-string'
 
@@ -278,11 +314,13 @@ class BareQuotedString(QuotedString):
         return quote_string(''.join(str(x) for x in self))
 
     @property
-    def value(self):
+    def value(self) -> str:
+        """返回裸引用字符串的实际内容。"""
         return ''.join(str(x) for x in self)
 
 
 class Comment(WhiteSpaceTokenList):
+    """表示注释的 token 列表。"""
 
     token_type = 'comment'
 
@@ -293,7 +331,8 @@ class Comment(WhiteSpaceTokenList):
                             [")"],
                             ], []))
 
-    def quote(self, value):
+    def quote(self, value: typing.Any) -> str:
+        """转义注释中的特殊字符并返回其字符串形式。"""
         if value.token_type == 'comment':
             return str(value)
         return str(value).replace('\\', '\\\\').replace(
@@ -301,43 +340,52 @@ class Comment(WhiteSpaceTokenList):
                                   ')', r'\)')
 
     @property
-    def content(self):
+    def content(self) -> str:
+        """返回注释的文本内容。"""
         return ''.join(str(x) for x in self)
 
     @property
-    def comments(self):
+    def comments(self) -> typing.List[str]:
+        """返回包含该注释内容的列表。"""
         return [self.content]
 
 class AddressList(TokenList):
+    """表示地址列表的 token 列表。"""
 
     token_type = 'address-list'
 
     @property
-    def addresses(self):
+    def addresses(self) -> typing.List[typing.Any]:
+        """返回地址列表中的地址 token。"""
         return [x for x in self if x.token_type=='address']
 
     @property
-    def mailboxes(self):
+    def mailboxes(self) -> typing.List[typing.Any]:
+        """返回所有邮箱 token。"""
         return sum((x.mailboxes
                     for x in self if x.token_type=='address'), [])
 
     @property
-    def all_mailboxes(self):
+    def all_mailboxes(self) -> typing.List[typing.Any]:
+        """返回所有邮箱 token（含无效邮箱）。"""
         return sum((x.all_mailboxes
                     for x in self if x.token_type=='address'), [])
 
 
 class Address(TokenList):
+    """表示单个地址（邮箱或组）的 token 列表。"""
 
     token_type = 'address'
 
     @property
-    def display_name(self):
+    def display_name(self) -> typing.Optional[str]:
+        """返回地址的显示名。"""
         if self[0].token_type == 'group':
             return self[0].display_name
 
     @property
-    def mailboxes(self):
+    def mailboxes(self) -> typing.List[typing.Any]:
+        """返回该地址包含的邮箱 token 列表。"""
         if self[0].token_type == 'mailbox':
             return [self[0]]
         elif self[0].token_type == 'invalid-mailbox':
@@ -345,7 +393,8 @@ class Address(TokenList):
         return self[0].mailboxes
 
     @property
-    def all_mailboxes(self):
+    def all_mailboxes(self) -> typing.List[typing.Any]:
+        """返回该地址包含的所有邮箱 token。"""
         if self[0].token_type == 'mailbox':
             return [self[0]]
         elif self[0].token_type == 'invalid-mailbox':
@@ -353,109 +402,130 @@ class Address(TokenList):
         return self[0].all_mailboxes
 
 class MailboxList(TokenList):
+    """表示邮箱列表的 token 列表。"""
 
     token_type = 'mailbox-list'
 
     @property
-    def mailboxes(self):
+    def mailboxes(self) -> typing.List[typing.Any]:
+        """返回邮箱列表中的邮箱 token。"""
         return [x for x in self if x.token_type=='mailbox']
 
     @property
-    def all_mailboxes(self):
+    def all_mailboxes(self) -> typing.List[typing.Any]:
+        """返回邮箱列表中的所有邮箱 token。"""
         return [x for x in self
             if x.token_type in ('mailbox', 'invalid-mailbox')]
 
 
 class GroupList(TokenList):
+    """表示组内地址列表的 token 列表。"""
 
     token_type = 'group-list'
 
     @property
-    def mailboxes(self):
+    def mailboxes(self) -> typing.List[typing.Any]:
+        """返回组列表中的邮箱 token。"""
         if not self or self[0].token_type != 'mailbox-list':
             return []
         return self[0].mailboxes
 
     @property
-    def all_mailboxes(self):
+    def all_mailboxes(self) -> typing.List[typing.Any]:
+        """返回组列表中的所有邮箱 token。"""
         if not self or self[0].token_type != 'mailbox-list':
             return []
         return self[0].all_mailboxes
 
 
 class Group(TokenList):
+    """表示地址组的 token 列表。"""
 
     token_type = "group"
 
     @property
-    def mailboxes(self):
+    def mailboxes(self) -> typing.List[typing.Any]:
+        """返回该组包含的邮箱 token。"""
         if self[2].token_type != 'group-list':
             return []
         return self[2].mailboxes
 
     @property
-    def all_mailboxes(self):
+    def all_mailboxes(self) -> typing.List[typing.Any]:
+        """返回该组包含的所有邮箱 token。"""
         if self[2].token_type != 'group-list':
             return []
         return self[2].all_mailboxes
 
     @property
-    def display_name(self):
+    def display_name(self) -> str:
+        """返回该组的显示名。"""
         return self[0].display_name
 
 
 class NameAddr(TokenList):
+    """表示 name-addr 形式的 token 列表。"""
 
     token_type = 'name-addr'
 
     @property
-    def display_name(self):
+    def display_name(self) -> typing.Optional[str]:
+        """返回该 name-addr 的显示名。"""
         if len(self) == 1:
             return None
         return self[0].display_name
 
     @property
-    def local_part(self):
+    def local_part(self) -> str:
+        """返回本地部分字符串。"""
         return self[-1].local_part
 
     @property
-    def domain(self):
+    def domain(self) -> typing.Optional[str]:
+        """返回域名部分。"""
         return self[-1].domain
 
     @property
-    def route(self):
+    def route(self) -> typing.Any:
+        """返回路由信息。"""
         return self[-1].route
 
     @property
-    def addr_spec(self):
+    def addr_spec(self) -> str:
+        """返回 addr-spec 字符串。"""
         return self[-1].addr_spec
 
 
 class AngleAddr(TokenList):
+    """表示 angle-addr 形式的 token 列表。"""
 
     token_type = 'angle-addr'
     as_ew_allowed = False
 
     @property
-    def local_part(self):
+    def local_part(self) -> typing.Optional[str]:
+        """返回该 angle-addr 的本地部分。"""
         for x in self:
             if x.token_type == 'addr-spec':
                 return x.local_part
 
     @property
-    def domain(self):
+    def domain(self) -> typing.Optional[str]:
+        """返回该 angle-addr 的域名部分。"""
         for x in self:
             if x.token_type == 'addr-spec':
                 return x.domain
 
     @property
-    def route(self):
+    def route(self) -> typing.Any:
+        """返回该 angle-addr 的路由信息。"""
         for x in self:
             if x.token_type == 'obs-route':
                 return x.domains
 
     @property
-    def addr_spec(self):
+    def addr_spec(self) -> str:
+        """返回该 angle-addr 的 addr-spec 字符串。"""
         for x in self:
             if x.token_type == 'addr-spec':
                 if x.local_part:
@@ -467,99 +537,119 @@ class AngleAddr(TokenList):
 
 
 class ObsRoute(TokenList):
+    """表示过时路由信息的 token 列表。"""
 
     token_type = 'obs-route'
 
     @property
-    def domains(self):
+    def domains(self) -> typing.List[typing.Any]:
+        """返回该路由包含的域名列表。"""
         return [x.domain for x in self if x.token_type == 'domain']
 
 
 class Mailbox(TokenList):
+    """表示邮箱的 token 列表。"""
 
     token_type = 'mailbox'
 
     @property
-    def display_name(self):
+    def display_name(self) -> typing.Optional[str]:
+        """返回邮箱的显示名。"""
         if self[0].token_type == 'name-addr':
             return self[0].display_name
 
     @property
-    def local_part(self):
+    def local_part(self) -> str:
+        """返回邮箱的本地部分。"""
         return self[0].local_part
 
     @property
-    def domain(self):
+    def domain(self) -> typing.Optional[str]:
+        """返回邮箱的域名部分。"""
         return self[0].domain
 
     @property
-    def route(self):
+    def route(self) -> typing.Any:
+        """返回邮箱的路由信息。"""
         if self[0].token_type == 'name-addr':
             return self[0].route
 
     @property
-    def addr_spec(self):
+    def addr_spec(self) -> str:
+        """返回邮箱的 addr-spec 字符串。"""
         return self[0].addr_spec
 
 
 class InvalidMailbox(TokenList):
+    """表示无效邮箱的 token 列表。"""
 
     token_type = 'invalid-mailbox'
 
     @property
-    def display_name(self):
+    def display_name(self) -> typing.Optional[str]:
+        """无效邮箱的显示名恒为 None。"""
         return None
 
     local_part = domain = route = addr_spec = display_name
 
 
 class Domain(TokenList):
+    """表示域名的 token 列表。"""
 
     token_type = 'domain'
     as_ew_allowed = False
 
     @property
-    def domain(self):
+    def domain(self) -> str:
+        """返回规范化后的域名字符串。"""
         return ''.join(super().value.split())
 
 
 class DotAtom(TokenList):
+    """表示 dot-atom 的 token 列表。"""
     token_type = 'dot-atom'
 
 
 class DotAtomText(TokenList):
+    """表示 dot-atom-text 的 token 列表。"""
     token_type = 'dot-atom-text'
     as_ew_allowed = True
 
 
 class NoFoldLiteral(TokenList):
+    """表示 no-fold-literal 的 token 列表。"""
     token_type = 'no-fold-literal'
     as_ew_allowed = False
 
 
 class AddrSpec(TokenList):
+    """表示 addr-spec 的 token 列表。"""
 
     token_type = 'addr-spec'
     as_ew_allowed = False
 
     @property
-    def local_part(self):
+    def local_part(self) -> str:
+        """返回本地部分字符串。"""
         return self[0].local_part
 
     @property
-    def domain(self):
+    def domain(self) -> typing.Optional[str]:
+        """返回域名部分，若不存在则为 None。"""
         if len(self) < 3:
             return None
         return self[-1].domain
 
     @property
-    def value(self):
+    def value(self) -> str:
+        """返回 addr-spec 的规范化字符串值。"""
         if len(self) < 3:
             return self[0].value
         return self[0].value.rstrip()+self[1].value+self[2].value.lstrip()
 
     @property
-    def addr_spec(self):
+    def addr_spec(self) -> str:
+        """返回该 addr-spec 的字符串表示。"""
         nameset = set(self.local_part)
         if len(nameset) > len(nameset-DOT_ATOM_ENDS):
             lp = quote_string(self.local_part)
@@ -571,18 +661,21 @@ class AddrSpec(TokenList):
 
 
 class ObsLocalPart(TokenList):
+    """表示过时本地部分的 token 列表。"""
 
     token_type = 'obs-local-part'
     as_ew_allowed = False
 
 
 class DisplayName(Phrase):
+    """表示显示名的 token 列表。"""
 
     token_type = 'display-name'
     ew_combine_allowed = False
 
     @property
-    def display_name(self):
+    def display_name(self) -> str:
+        """返回去除首尾 CFWS 后的显示名。"""
         res = TokenList(self)
         if len(res) == 0:
             return res.value
@@ -601,7 +694,8 @@ class DisplayName(Phrase):
         return res.value
 
     @property
-    def value(self):
+    def value(self) -> str:
+        """返回显示名的字符串值。"""
         quote = False
         if self.defects:
             quote = True
@@ -625,19 +719,22 @@ class DisplayName(Phrase):
 
 
 class LocalPart(TokenList):
+    """表示本地部分的 token 列表。"""
 
     token_type = 'local-part'
     as_ew_allowed = False
 
     @property
-    def value(self):
+    def value(self) -> str:
+        """返回本地部分的字符串值。"""
         if self[0].token_type == "quoted-string":
             return self[0].quoted_value
         else:
             return self[0].value
 
     @property
-    def local_part(self):
+    def local_part(self) -> str:
+        """返回规范化后的本地部分。"""
         # Strip whitespace from front, back, and around dots.
         res = [DOT]
         last = DOT
@@ -661,22 +758,26 @@ class LocalPart(TokenList):
 
 
 class DomainLiteral(TokenList):
+    """表示域字面量的 token 列表。"""
 
     token_type = 'domain-literal'
     as_ew_allowed = False
 
     @property
-    def domain(self):
+    def domain(self) -> str:
+        """返回规范化后的域名字符串。"""
         return ''.join(super().value.split())
 
     @property
-    def ip(self):
+    def ip(self) -> typing.Optional[str]:
+        """返回域字面量中的 IP 文本。"""
         for x in self:
             if x.token_type == 'ptext':
                 return x.value
 
 
 class MIMEVersion(TokenList):
+    """表示 MIME 版本的 token 列表。"""
 
     token_type = 'mime-version'
     major = None
@@ -684,6 +785,7 @@ class MIMEVersion(TokenList):
 
 
 class Parameter(TokenList):
+    """表示 MIME 参数的 token 列表。"""
 
     token_type = 'parameter'
     sectioned = False
@@ -691,13 +793,15 @@ class Parameter(TokenList):
     charset = 'us-ascii'
 
     @property
-    def section_number(self):
+    def section_number(self) -> int:
+        """返回参数的分节编号。"""
         # Because the first token, the attribute (name) eats CFWS, the second
         # token is always the section if there is one.
         return self[1].number if self.sectioned else 0
 
     @property
-    def param_value(self):
+    def param_value(self) -> str:
+        """返回参数的字符串值。"""
         # This is part of the "handle quoted extended parameters" hack.
         for token in self:
             if token.token_type == 'value':
@@ -712,32 +816,38 @@ class Parameter(TokenList):
 
 
 class InvalidParameter(Parameter):
+    """表示无效 MIME 参数的 token 列表。"""
 
     token_type = 'invalid-parameter'
 
 
 class Attribute(TokenList):
+    """表示 MIME 参数名的 token 列表。"""
 
     token_type = 'attribute'
 
     @property
-    def stripped_value(self):
+    def stripped_value(self) -> typing.Optional[str]:
+        """返回 attribute 的实际值文本。"""
         for token in self:
             if token.token_type.endswith('attrtext'):
                 return token.value
 
 class Section(TokenList):
+    """表示 RFC 2231 参数分节的 token 列表。"""
 
     token_type = 'section'
     number = None
 
 
 class Value(TokenList):
+    """表示参数值的 token 列表。"""
 
     token_type = 'value'
 
     @property
-    def stripped_value(self):
+    def stripped_value(self) -> str:
+        """返回 value 的实际值文本。"""
         token = self[0]
         if token.token_type == 'cfws':
             token = self[1]
@@ -748,12 +858,14 @@ class Value(TokenList):
 
 
 class MimeParameters(TokenList):
+    """表示一组 MIME 参数的 token 列表。"""
 
     token_type = 'mime-parameters'
     syntactic_break = False
 
     @property
-    def params(self):
+    def params(self) -> typing.Iterator[typing.Tuple[str, str]]:
+        """迭代产出解码后的（参数名, 参数值）对。"""
         # The RFC specifically states that the ordering of parameters is not
         # guaranteed and may be reordered by the transport layer.  So we have
         # to assume the RFC 2231 pieces can come in any order.  However, we
@@ -838,13 +950,15 @@ class MimeParameters(TokenList):
 
 
 class ParameterizedHeaderValue(TokenList):
+    """表示带参数头部值的 token 列表基类。"""
 
     # Set this false so that the value doesn't wind up on a new line even
     # if it and the parameters would fit there but not on the first line.
     syntactic_break = False
 
     @property
-    def params(self):
+    def params(self) -> typing.Any:
+        """返回该头部值关联的参数映射。"""
         for token in reversed(self):
             if token.token_type == 'mime-parameters':
                 return token.params
@@ -852,49 +966,60 @@ class ParameterizedHeaderValue(TokenList):
 
 
 class ContentType(ParameterizedHeaderValue):
+    """表示 Content-Type 头部值的 token 列表。"""
     token_type = 'content-type'
     maintype = 'text'
     subtype = 'plain'
 
 
 class ContentDisposition(ParameterizedHeaderValue):
+    """表示 Content-Disposition 头部值的 token 列表。"""
     token_type = 'content-disposition'
     content_disposition = None
 
 
 class ContentTransferEncoding(TokenList):
+    """表示 Content-Transfer-Encoding 头部值的 token 列表。"""
     token_type = 'content-transfer-encoding'
     cte = '7bit'
 
 
 class HeaderLabel(TokenList):
+    """表示头部字段名的 token 列表。"""
     token_type = 'header-label'
 
 
 class MsgID(TokenList):
+    """表示 msg-id 的 token 列表。"""
     token_type = 'msg-id'
     as_ew_allowed = False
 
-    def fold(self, policy):
+    def fold(self, policy: typing.Any) -> str:
+        """返回该消息 ID 的字符串表示并附加换行符。"""
         # message-id tokens may not be folded.
         return str(self) + policy.linesep
 
 
 class MessageID(MsgID):
+    """表示 Message-ID 头部值的 token 列表。"""
     token_type = 'message-id'
 
 
 class InvalidMessageID(MessageID):
+    """表示无效 Message-ID 头部值的 token 列表。"""
     token_type = 'invalid-message-id'
 
 class MessageIDList(TokenList):
+    """表示消息 ID 列表的 token 列表。"""
     token_type = 'message-id-list'
 
     @property
-    def message_ids(self):
+    def message_ids(self) -> typing.List[typing.Any]:
+        """返回消息 ID 列表中的 msg-id token。"""
         return [x for x in self if x.token_type=='msg-id']
 
 class Header(TokenList):
+    """表示整个头部值的 token 列表。"""
     token_type = 'header'
 
 
@@ -903,6 +1028,7 @@ class Header(TokenList):
 #
 
 class Terminal(str):
+    """表示解析树中不可再分的字符串终结符。"""
 
     as_ew_allowed = True
     ew_combine_allowed = True
@@ -917,11 +1043,13 @@ class Terminal(str):
     def __repr__(self):
         return "{}({})".format(self.__class__.__name__, super().__repr__())
 
-    def pprint(self):
+    def pprint(self) -> None:
+        """打印该终结符的类型信息。"""
         print(self.__class__.__name__ + '/' + self.token_type)
 
     @property
-    def all_defects(self):
+    def all_defects(self) -> typing.List[typing.Any]:
+        """返回该终结符的缺陷列表副本。"""
         return list(self.defects)
 
     def _pp(self, indent=''):
@@ -933,15 +1061,18 @@ class Terminal(str):
             '' if not self.defects else ' {}'.format(self.defects),
             )]
 
-    def pop_trailing_ws(self):
+    def pop_trailing_ws(self) -> None:
+        """终结符没有尾部空白需要弹出。"""
         # This terminates the recursion.
         return None
 
     @property
-    def comments(self):
+    def comments(self) -> typing.List[typing.Any]:
+        """终结符不包含注释，恒返回空列表。"""
         return []
 
-    def contains_token_type(self, *token_types):
+    def contains_token_type(self, *token_types: str) -> bool:
+        """判断该终结符是否属于指定 token 类型。"""
         return self.token_type in token_types
 
     def __getnewargs__(self):
@@ -949,29 +1080,37 @@ class Terminal(str):
 
 
 class WhiteSpaceTerminal(Terminal):
+    """表示空白字符的终结符。"""
 
     @property
-    def value(self):
+    def value(self) -> str:
+        """空白终结符的规范值为单个空格。"""
         return ' '
 
-    def startswith_fws(self):
+    def startswith_fws(self) -> typing.Any:
+        """判断该空白终结符是否以折叠空白字符开头。"""
         return self and self[0] in WSP
 
 
 class ValueTerminal(Terminal):
+    """表示普通文本值的终结符。"""
 
     @property
-    def value(self):
+    def value(self) -> str:
+        """返回值终结符的字符串值。"""
         return self
 
-    def startswith_fws(self):
+    def startswith_fws(self) -> bool:
+        """值终结符不以折叠空白字符开头。"""
         return False
 
 
 class EWWhiteSpaceTerminal(WhiteSpaceTerminal):
+    """表示编码词后空白字符的终结符。"""
 
     @property
-    def value(self):
+    def value(self) -> str:
+        """编码词后的空白终结符的规范值为空字符串。"""
         return ''
 
     def __str__(self):
@@ -1066,7 +1205,7 @@ def _get_ptext_to_endchars(value, endchars):
         pos = pos + 1
     return ''.join(vchars), ''.join([fragment[pos:]] + remainder), had_qp
 
-def get_fws(value):
+def get_fws(value: str) -> typing.Tuple[typing.Any, str]:
     """FWS = 1*WSP
 
     This isn't the RFC definition.  We're using fws to represent tokens where
@@ -1078,7 +1217,7 @@ def get_fws(value):
     fws = WhiteSpaceTerminal(value[:len(value)-len(newvalue)], 'fws')
     return fws, newvalue
 
-def get_encoded_word(value, terminal_type='vtext'):
+def get_encoded_word(value: str, terminal_type: str = 'vtext') -> typing.Tuple[typing.Any, str]:
     """ encoded-word = "=?" charset "?" encoding "?" encoded-text "?="
 
     """
@@ -1127,7 +1266,7 @@ def get_encoded_word(value, terminal_type='vtext'):
             "missing trailing whitespace after encoded-word"))
     return ew, value
 
-def get_unstructured(value):
+def get_unstructured(value: str) -> UnstructuredTokenList:
     """unstructured = (*([FWS] vchar) *WSP) / obs-unstruct
        obs-unstruct = *((*LF *CR *(obs-utext) *LF *CR)) / FWS)
        obs-utext = %d0 / obs-NO-WS-CTL / LF / CR
@@ -1194,7 +1333,7 @@ def get_unstructured(value):
         value = ''.join(remainder)
     return unstructured
 
-def get_qp_ctext(value):
+def get_qp_ctext(value: str) -> typing.Tuple[typing.Any, str]:
     r"""ctext = <printable ascii except \ ( )>
 
     This is not the RFC ctext, since we are handling nested comments in comment
@@ -1211,7 +1350,7 @@ def get_qp_ctext(value):
     _validate_xtext(ptext)
     return ptext, value
 
-def get_qcontent(value):
+def get_qcontent(value: str) -> typing.Tuple[typing.Any, str]:
     """qcontent = qtext / quoted-pair
 
     We allow anything except the DQUOTE character, but if we find any ASCII
@@ -1226,7 +1365,7 @@ def get_qcontent(value):
     _validate_xtext(ptext)
     return ptext, value
 
-def get_atext(value):
+def get_atext(value: str) -> typing.Tuple[typing.Any, str]:
     """atext = <matches _atext_matcher>
 
     We allow any non-ATOM_ENDS in atext, but add an InvalidATextDefect to
@@ -1242,7 +1381,7 @@ def get_atext(value):
     _validate_xtext(atext)
     return atext, value
 
-def get_bare_quoted_string(value):
+def get_bare_quoted_string(value: str) -> typing.Tuple[typing.Any, str]:
     """bare-quoted-string = DQUOTE *([FWS] qcontent) [FWS] DQUOTE
 
     A quoted-string without the leading or trailing white space.  Its
@@ -1284,7 +1423,7 @@ def get_bare_quoted_string(value):
         return bare_quoted_string, value
     return bare_quoted_string, value[1:]
 
-def get_comment(value):
+def get_comment(value: str) -> typing.Tuple[typing.Any, str]:
     """comment = "(" *([FWS] ccontent) [FWS] ")"
        ccontent = ctext / quoted-pair / comment
 
@@ -1309,7 +1448,7 @@ def get_comment(value):
         return comment, value
     return comment, value[1:]
 
-def get_cfws(value):
+def get_cfws(value: str) -> typing.Tuple[typing.Any, str]:
     """CFWS = (1*([FWS] comment) [FWS]) / FWS
 
     """
@@ -1322,7 +1461,7 @@ def get_cfws(value):
         cfws.append(token)
     return cfws, value
 
-def get_quoted_string(value):
+def get_quoted_string(value: str) -> typing.Tuple[typing.Any, str]:
     """quoted-string = [CFWS] <bare-quoted-string> [CFWS]
 
     'bare-quoted-string' is an intermediate class defined by this
@@ -1340,7 +1479,7 @@ def get_quoted_string(value):
         quoted_string.append(token)
     return quoted_string, value
 
-def get_atom(value):
+def get_atom(value: str) -> typing.Tuple[typing.Any, str]:
     """atom = [CFWS] 1*atext [CFWS]
 
     An atom could be an rfc2047 encoded word.
@@ -1367,7 +1506,7 @@ def get_atom(value):
         atom.append(token)
     return atom, value
 
-def get_dot_atom_text(value):
+def get_dot_atom_text(value: str) -> typing.Tuple[typing.Any, str]:
     """ dot-text = 1*atext *("." 1*atext)
 
     """
@@ -1386,7 +1525,7 @@ def get_dot_atom_text(value):
             "but found '{}'".format('.'+value))
     return dot_atom_text, value
 
-def get_dot_atom(value):
+def get_dot_atom(value: str) -> typing.Tuple[typing.Any, str]:
     """ dot-atom = [CFWS] dot-atom-text [CFWS]
 
     Any place we can have a dot atom, we could instead have an rfc2047 encoded
@@ -1411,7 +1550,7 @@ def get_dot_atom(value):
         dot_atom.append(token)
     return dot_atom, value
 
-def get_word(value):
+def get_word(value: str) -> typing.Tuple[typing.Any, str]:
     """word = atom / quoted-string
 
     Either atom or quoted-string may start with CFWS.  We have to peel off this
@@ -1445,7 +1584,7 @@ def get_word(value):
         token[:0] = [leader]
     return token, value
 
-def get_phrase(value):
+def get_phrase(value: str) -> typing.Tuple[typing.Any, str]:
     """ phrase = 1*word / obs-phrase
         obs-phrase = word *(word / "." / CFWS)
 
@@ -1493,7 +1632,7 @@ def get_phrase(value):
             phrase.append(token)
     return phrase, value
 
-def get_local_part(value):
+def get_local_part(value: str) -> typing.Tuple[typing.Any, str]:
     """ local-part = dot-atom / quoted-string / obs-local-part
 
     """
@@ -1527,7 +1666,7 @@ def get_local_part(value):
         local_part[0] = obs_local_part
     return local_part, value
 
-def get_obs_local_part(value):
+def get_obs_local_part(value: str) -> typing.Tuple[typing.Any, str]:
     """ obs-local-part = word *("." word)
     """
     obs_local_part = ObsLocalPart()
@@ -1579,7 +1718,7 @@ def get_obs_local_part(value):
         obs_local_part.token_type = 'invalid-obs-local-part'
     return obs_local_part, value
 
-def get_dtext(value):
+def get_dtext(value: str) -> typing.Tuple[typing.Any, str]:
     r""" dtext = <printable ascii except \ [ ]> / obs-dtext
         obs-dtext = obs-NO-WS-CTL / quoted-pair
 
@@ -1607,7 +1746,7 @@ def _check_for_early_dl_end(value, domain_literal):
     domain_literal.append(ValueTerminal(']', 'domain-literal-end'))
     return True
 
-def get_domain_literal(value):
+def get_domain_literal(value: str) -> typing.Tuple[typing.Any, str]:
     """ domain-literal = [CFWS] "[" *([FWS] dtext) [FWS] "]" [CFWS]
 
     """
@@ -1646,7 +1785,7 @@ def get_domain_literal(value):
         domain_literal.append(token)
     return domain_literal, value
 
-def get_domain(value):
+def get_domain(value: str) -> typing.Tuple[typing.Any, str]:
     """ domain = dot-atom / domain-literal / obs-domain
         obs-domain = atom *("." atom))
 
@@ -1684,7 +1823,7 @@ def get_domain(value):
             domain.append(token)
     return domain, value
 
-def get_addr_spec(value):
+def get_addr_spec(value: str) -> typing.Tuple[typing.Any, str]:
     """ addr-spec = local-part "@" domain
 
     """
@@ -1700,7 +1839,7 @@ def get_addr_spec(value):
     addr_spec.append(token)
     return addr_spec, value
 
-def get_obs_route(value):
+def get_obs_route(value: str) -> typing.Tuple[typing.Any, str]:
     """ obs-route = obs-domain-list ":"
         obs-domain-list = *(CFWS / ",") "@" domain *("," [CFWS] ["@" domain])
 
@@ -1743,7 +1882,7 @@ def get_obs_route(value):
     obs_route.append(ValueTerminal(':', 'end-of-obs-route-marker'))
     return obs_route, value[1:]
 
-def get_angle_addr(value):
+def get_angle_addr(value: str) -> typing.Tuple[typing.Any, str]:
     """ angle-addr = [CFWS] "<" addr-spec ">" [CFWS] / obs-angle-addr
         obs-angle-addr = [CFWS] "<" obs-route addr-spec ">" [CFWS]
 
@@ -1789,7 +1928,7 @@ def get_angle_addr(value):
         angle_addr.append(token)
     return angle_addr, value
 
-def get_display_name(value):
+def get_display_name(value: str) -> typing.Tuple[typing.Any, str]:
     """ display-name = phrase
 
     Because this is simply a name-rule, we don't return a display-name
@@ -1804,7 +1943,7 @@ def get_display_name(value):
     return display_name, value
 
 
-def get_name_addr(value):
+def get_name_addr(value: str) -> typing.Tuple[typing.Any, str]:
     """ name-addr = [display-name] angle-addr
 
     """
@@ -1840,7 +1979,7 @@ def get_name_addr(value):
     name_addr.append(token)
     return name_addr, value
 
-def get_mailbox(value):
+def get_mailbox(value: str) -> typing.Tuple[typing.Any, str]:
     """ mailbox = name-addr / addr-spec
 
     """
@@ -1861,7 +2000,7 @@ def get_mailbox(value):
     mailbox.append(token)
     return mailbox, value
 
-def get_invalid_mailbox(value, endchars):
+def get_invalid_mailbox(value: str, endchars: str) -> typing.Tuple[typing.Any, str]:
     """ Read everything up to one of the chars in endchars.
 
     This is outside the formal grammar.  The InvalidMailbox TokenList that is
@@ -1879,7 +2018,7 @@ def get_invalid_mailbox(value, endchars):
             invalid_mailbox.append(token)
     return invalid_mailbox, value
 
-def get_mailbox_list(value):
+def get_mailbox_list(value: str) -> typing.Tuple[typing.Any, str]:
     """ mailbox-list = (mailbox *("," mailbox)) / obs-mbox-list
         obs-mbox-list = *([CFWS] ",") mailbox *("," [mailbox / CFWS])
 
@@ -1936,7 +2075,7 @@ def get_mailbox_list(value):
     return mailbox_list, value
 
 
-def get_group_list(value):
+def get_group_list(value: str) -> typing.Tuple[typing.Any, str]:
     """ group-list = mailbox-list / CFWS / obs-group-list
         obs-group-list = 1*([CFWS] ",") [CFWS]
 
@@ -1973,7 +2112,7 @@ def get_group_list(value):
     group_list.append(token)
     return group_list, value
 
-def get_group(value):
+def get_group(value: str) -> typing.Tuple[typing.Any, str]:
     """ group = display-name ":" [group-list] ";" [CFWS]
 
     """
@@ -2003,7 +2142,7 @@ def get_group(value):
         group.append(token)
     return group, value
 
-def get_address(value):
+def get_address(value: str) -> typing.Tuple[typing.Any, str]:
     """ address = mailbox / group
 
     Note that counter-intuitively, an address can be either a single address or
@@ -2032,7 +2171,7 @@ def get_address(value):
     address.append(token)
     return address, value
 
-def get_address_list(value):
+def get_address_list(value: str) -> typing.Tuple[typing.Any, str]:
     """ address_list = (address *("," address)) / obs-addr-list
         obs-addr-list = *([CFWS] ",") address *("," [address / CFWS])
 
@@ -2085,7 +2224,7 @@ def get_address_list(value):
     return address_list, value
 
 
-def get_no_fold_literal(value):
+def get_no_fold_literal(value: str) -> typing.Tuple[typing.Any, str]:
     """ no-fold-literal = "[" *dtext "]"
     """
     no_fold_literal = NoFoldLiteral()
@@ -2107,7 +2246,7 @@ def get_no_fold_literal(value):
     no_fold_literal.append(ValueTerminal(']', 'no-fold-literal-end'))
     return no_fold_literal, value[1:]
 
-def get_msg_id(value):
+def get_msg_id(value: str) -> typing.Tuple[typing.Any, str]:
     """msg-id = [CFWS] "<" id-left '@' id-right  ">" [CFWS]
        id-left = dot-atom-text / obs-id-left
        id-right = dot-atom-text / no-fold-literal / obs-id-right
@@ -2176,7 +2315,7 @@ def get_msg_id(value):
     return msg_id, value
 
 
-def parse_message_id(value):
+def parse_message_id(value: str) -> MessageID:
     """message-id      =   "Message-ID:" msg-id CRLF
     """
     message_id = MessageID()
@@ -2196,7 +2335,7 @@ def parse_message_id(value):
 
     return message_id
 
-def parse_message_ids(value):
+def parse_message_ids(value: str) -> MessageIDList:
     """in-reply-to     =   "In-Reply-To:" 1*msg-id CRLF
        references      =   "References:" 1*msg-id CRLF
     """
@@ -2230,7 +2369,7 @@ def parse_message_ids(value):
 # be get_unstructured.
 #
 
-def parse_mime_version(value):
+def parse_mime_version(value: str) -> MIMEVersion:
     """ mime-version = [CFWS] 1*digit [CFWS] "." [CFWS] 1*digit [CFWS]
 
     """
@@ -2298,7 +2437,7 @@ def parse_mime_version(value):
         mime_version.append(ValueTerminal(value, 'xtext'))
     return mime_version
 
-def get_invalid_parameter(value):
+def get_invalid_parameter(value: str) -> typing.Tuple[typing.Any, str]:
     """ Read everything up to the next ';'.
 
     This is outside the formal grammar.  The InvalidParameter TokenList that is
@@ -2316,7 +2455,7 @@ def get_invalid_parameter(value):
             invalid_parameter.append(token)
     return invalid_parameter, value
 
-def get_ttext(value):
+def get_ttext(value: str) -> typing.Tuple[typing.Any, str]:
     """ttext = <matches _ttext_matcher>
 
     We allow any non-TOKEN_ENDS in ttext, but add defects to the token's
@@ -2335,7 +2474,7 @@ def get_ttext(value):
     _validate_xtext(ttext)
     return ttext, value
 
-def get_token(value):
+def get_token(value: str) -> typing.Tuple[typing.Any, str]:
     """token = [CFWS] 1*ttext [CFWS]
 
     The RFC equivalent of ttext is any US-ASCII chars except space, ctls, or
@@ -2358,7 +2497,7 @@ def get_token(value):
         mtoken.append(token)
     return mtoken, value
 
-def get_attrtext(value):
+def get_attrtext(value: str) -> typing.Tuple[typing.Any, str]:
     """attrtext = 1*(any non-ATTRIBUTE_ENDS character)
 
     We allow any non-ATTRIBUTE_ENDS in attrtext, but add defects to the
@@ -2377,7 +2516,7 @@ def get_attrtext(value):
     _validate_xtext(attrtext)
     return attrtext, value
 
-def get_attribute(value):
+def get_attribute(value: str) -> typing.Tuple[typing.Any, str]:
     """ [CFWS] 1*attrtext [CFWS]
 
     This version of the BNF makes the CFWS explicit, and as usual we use a
@@ -2400,7 +2539,7 @@ def get_attribute(value):
         attribute.append(token)
     return attribute, value
 
-def get_extended_attrtext(value):
+def get_extended_attrtext(value: str) -> typing.Tuple[typing.Any, str]:
     """attrtext = 1*(any non-ATTRIBUTE_ENDS character plus '%')
 
     This is a special parsing routine so that we get a value that
@@ -2418,7 +2557,7 @@ def get_extended_attrtext(value):
     _validate_xtext(attrtext)
     return attrtext, value
 
-def get_extended_attribute(value):
+def get_extended_attribute(value: str) -> typing.Tuple[typing.Any, str]:
     """ [CFWS] 1*extended_attrtext [CFWS]
 
     This is like the non-extended version except we allow % characters, so that
@@ -2440,7 +2579,7 @@ def get_extended_attribute(value):
         attribute.append(token)
     return attribute, value
 
-def get_section(value):
+def get_section(value: str) -> typing.Tuple[typing.Any, str]:
     """ '*' digits
 
     The formal BNF is more complicated because leading 0s are not allowed.  We
@@ -2470,7 +2609,7 @@ def get_section(value):
     return section, value
 
 
-def get_value(value):
+def get_value(value: str) -> typing.Tuple[typing.Any, str]:
     """ quoted-string / attribute
 
     """
@@ -2492,7 +2631,7 @@ def get_value(value):
     v.append(token)
     return v, value
 
-def get_parameter(value):
+def get_parameter(value: str) -> typing.Tuple[typing.Any, str]:
     """ attribute [section] ["*"] [CFWS] "=" value
 
     The CFWS is implied by the RFC but not made explicit in the BNF.  This
@@ -2633,7 +2772,7 @@ def get_parameter(value):
         value = remainder
     return param, value
 
-def parse_mime_parameters(value):
+def parse_mime_parameters(value: str) -> MimeParameters:
     """ parameter *( ";" parameter )
 
     That BNF is meant to indicate this routine should only be called after
@@ -2701,7 +2840,7 @@ def _find_mime_parameters(tokenlist, value):
     tokenlist.append(ValueTerminal(';', 'parameter-separator'))
     tokenlist.append(parse_mime_parameters(value[1:]))
 
-def parse_content_type_header(value):
+def parse_content_type_header(value: str) -> ContentType:
     """ maintype "/" subtype *( ";" parameter )
 
     The maintype and substype are tokens.  Theoretically they could
@@ -2757,7 +2896,7 @@ def parse_content_type_header(value):
     ctype.append(parse_mime_parameters(value[1:]))
     return ctype
 
-def parse_content_disposition_header(value):
+def parse_content_disposition_header(value: str) -> ContentDisposition:
     """ disposition-type *( ";" parameter )
 
     """
@@ -2787,7 +2926,7 @@ def parse_content_disposition_header(value):
     disp_header.append(parse_mime_parameters(value[1:]))
     return disp_header
 
-def parse_content_transfer_encoding_header(value):
+def parse_content_transfer_encoding_header(value: str) -> ContentTransferEncoding:
     """ mechanism
 
     """
