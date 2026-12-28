@@ -56,14 +56,14 @@ static void barrier_verify_value(void *ud, Value *slot) noexcept {
     if (!slot || c->has_young || !v_is_ptr(*slot))
         return;
     GCObject *child = v_ptr(*slot);
-    if (child && c->heap->is_young(child))
+    if (child && !hb_is_old(child))
         c->has_young = true;
 }
 static void barrier_verify_object(void *ud, GCObject **slot) noexcept {
     BarrierVerifyCtx *c = static_cast<BarrierVerifyCtx *>(ud);
     if (!slot || c->has_young || !*slot)
         return;
-    if (c->heap->is_young(*slot))
+    if (!hb_is_old(*slot))
         c->has_young = true;
 }
 
@@ -760,6 +760,14 @@ bool Heap::try_pin_conservative(uintptr_t word) noexcept {
         young_.mark_lines(obj);
         mark_object(obj); // push_or_abort：不会抛
         return true;
+    }
+
+    // young-large：物理上位于 OldSpace 大页但按 young 语义参与 minor 清扫；仅 C 栈裸指针引用时也须标活。
+    if (phase_ == Phase::MinorMark && !large_young_.empty()) {
+        if (GCObject *obj = old_.young_large_object_for(p)) {
+            mark_object(obj); // push_or_abort：不会抛
+            return true;
+        }
     }
 
     // 老年代非移动：MajorAtomic 阶段把栈上命中的对象标活即可（不搬、无需 pin）。
@@ -1694,7 +1702,10 @@ bool Heap::collect_minor(bool promote_all, bool no_move) {
         // 仅保留老年代灰对象：young 幸存者与晋升对象在 minor 结束时会由 promoted_this_minor_ /
         // remark_young_cb 重新置灰；若把 young 指针留在 saved_gray，young_.sweep 释放 chunk 后会 UAF。
         for (GCObject *obj : gray_) {
-            if (obj && hb_is_old(obj))
+            // 保留老年代灰对象与 young-large 灰对象（非 Immix、minor 不清扫）；Immix 幼年灰对象
+            // 在 minor 结束时会由 promoted_this_minor_ / remark_young_cb 重新置灰，留在
+            // saved_gray 会在 young_.sweep 释放 chunk 后 UAF。
+            if (obj && (hb_is_old(obj) || !young_.owns(obj)))
                 push_or_abort(saved_gray, obj);
         }
     }
@@ -1990,6 +2001,15 @@ bool Heap::major_step(size_t budget_bytes) {
             // young 颜色：否则下一轮 no-move minor 的 mark_object 遇到陈旧 BLACK 会早退，
             // 漏标 major 之后新增的子对象，sweep 后留下悬垂引用。
             young_.clear_marks(current_white_);
+            // young-large 对象（终结器回调期间分配、跨入本轮 major 的残留）与 Immix 幼年同口径：
+            // 清掉本轮 major 染上的颜色/epoch，留待下一轮 minor 重新标记。
+            for (GCObject *obj : large_young_) {
+                if (!obj)
+                    continue;
+                obj->marked &=
+                    static_cast<uint16_t>(~(OBJ_COLOR_MASK | OBJ_PINNED | OBJ_REMEMBERED | OBJ_EPOCH_MASK));
+                obj->marked |= current_white_;
+            }
             // 幸存老对象保留 OBJ_REMEMBERED（旧实现每轮全老重登，故在这里统一清位；
             // 精确记忆集下清位会丢掉“清扫窗口内新登记的老→幼边”，必须保留）。
             // remembered_ 也保持不变，下一轮 minor 按子图过滤。

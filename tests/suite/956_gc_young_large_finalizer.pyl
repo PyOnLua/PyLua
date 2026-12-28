@@ -1,0 +1,48 @@
+# 956_gc_young_large_finalizer — 2026-12-28 F-01 回归：
+# 终结器回调期间分配的 young-large 对象（>31 KiB）跨入 major 后不得被误判死/误回收。
+import gc
+
+keep = None
+
+
+class F:
+    def __del__(self):
+        global keep
+        keep = b'x' * 50000
+
+
+def mk():
+    f = F()
+    f = None
+
+
+mk()
+gc.collect()
+assert keep is not None and len(keep) == 50000 and keep[0] == 120 and keep[-1] == 120
+gc.collect()
+assert len(keep) == 50000 and keep[0] == 120 and keep[-1] == 120
+for i in range(20):
+    junk = b'y' * 40000
+    junk = None
+assert len(keep) == 50000 and keep[0] == 120 and keep[-1] == 120
+
+# 不可达的 young-large（终结器里分配后丢弃）：major 后由下一轮 minor 正常回收，不得留悬垂条目
+class G:
+    def __del__(self):
+        x = b'z' * 50000
+        x = None
+
+
+def mk2():
+    g = G()
+    g = None
+
+
+mk2()
+gc.collect()
+for i in range(20):
+    junk = b'w' * 40000
+    junk = None
+gc.collect()
+assert len(keep) == 50000 and keep[0] == 120 and keep[-1] == 120
+print('young-large-finalizer-ok')

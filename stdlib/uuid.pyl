@@ -61,11 +61,13 @@ class UUID:
             fast_done = False
             if type(hex) is str and len(hex) == 36 and hex[8] == '-' and hex[13] == '-' and \
                     hex[18] == '-' and hex[23] == '-':
-                try:
-                    int = int_(hex.replace('-', ''), 16)
-                    fast_done = True
-                except ValueError:
-                    pass
+                stripped = hex.replace('-', '')
+                if len(stripped) == 32:
+                    try:
+                        int = int_(stripped, 16)
+                        fast_done = True
+                    except ValueError:
+                        pass
             if not fast_done:
                 hex = hex.replace('urn:', '').replace('uuid:', '')
                 hex = hex.strip('{}').replace('-', '')

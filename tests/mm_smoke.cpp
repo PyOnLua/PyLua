@@ -115,6 +115,18 @@ static void* m01_alloc_fn(void* ud, void* ptr, size_t osize, size_t nsize) {
   static Allocator base = default_allocator();
   return base.fn(base.ud, ptr, osize, nsize);
 }
+// 2026-12-28 F-01 回归：终结器回调期间分配 young-large 对象并挂到全局根槽。
+struct YoungLargeFinCtx {
+  Heap* heap = nullptr;
+  Value keep = VAL_NONE;
+};
+static void young_large_fin_finalize(void* user, Value) {
+  YoungLargeFinCtx* st = static_cast<YoungLargeFinCtx*>(user);
+  auto* b = static_cast<Box*>(st->heap->allocate(1, kLargeObjectThreshold + 256));
+  b->child = VAL_TRUE;
+  st->keep = v_ptrv(b);
+}
+
 static void m01_finalize(void* user, Value v) {
   M01FinState* st = static_cast<M01FinState*>(user);
   st->calls++;
@@ -1187,6 +1199,67 @@ int main() {
     while (heap.phase() != Heap::Phase::Idle) (void)heap.major_step(SIZE_MAX);
     assert(heap.stats().old_bytes >= 2 * sizeof(Box));  // child 被重扫保活
     std::printf("audit16 holder barrier ok\n");
+  }
+
+  // 36) 2026-12-28 H-01：young-large 对象在 minor 中受保守栈扫描保护（裸指针路径）。
+  {
+    HeapConfig cfg;
+    cfg.initial_blocks = 2;
+    cfg.max_blocks = 32;
+    cfg.conservative_stack = true;
+    cfg.conservative_unpack_values = false; // 引擎侧口径：只认裸地址
+    Heap heap(default_allocator(), cfg);
+    heap.register_type(1, td);
+    auto* big = static_cast<Box*>(heap.allocate(1, kLargeObjectThreshold + 256));
+    big->child = VAL_TRUE;
+    assert(heap.stats().young_objects == 1);
+    volatile Box* raw_hold = big; // 仅 C 栈裸指针引用（不挂根槽）
+    (void)raw_hold;
+    heap.collect_minor(false);
+    assert(raw_hold != nullptr);
+    assert(heap.stats().young_objects == 1); // young-large 幸存（未被 minor 误收）
+    assert(raw_hold->tt == 1);
+    std::printf("young-large conservative pin ok\n");
+  }
+
+  // 37) 2026-12-28 F-01：终结器回调中分配的 young-large 对象跨入 major 后不得被误回收。
+  {
+    HeapConfig cfg;
+    cfg.initial_blocks = 4;
+    cfg.max_blocks = 32;
+    cfg.conservative_stack = false;
+    Heap heap(default_allocator(), cfg);
+    heap.register_type(1, td);
+    TypeDescriptor fin{};
+    fin.name = "Fin";
+    fin.traverse = &box_traverse;
+    fin.flags = kTypeMovable | kTypeFinalizable;
+    heap.register_type(2, fin);
+    YoungLargeFinCtx ctx;
+    ctx.heap = &heap;
+    ctx.keep = VAL_NONE;
+    heap.add_global_root(&ctx.keep);
+    HeapHooks hooks;
+    hooks.user = &ctx;
+    hooks.on_finalize = &young_large_fin_finalize;
+    heap.set_hooks(hooks);
+    auto* dead = static_cast<Box*>(heap.allocate(2, sizeof(Box)));
+    dead->child = VAL_NONE;
+    heap.collect_full();
+    assert(v_is_ptr(ctx.keep));
+    GCObject* big = v_ptr(ctx.keep);
+    assert(big->tt == 1);
+    heap.collect_full(); // 第二轮：start_major full-minor 必须晋升/保留该对象，不得误收
+    assert(v_is_ptr(ctx.keep) && v_ptr(ctx.keep) == big);
+    for (int i = 0; i < 8; i++) {
+      auto* junk = static_cast<Box*>(heap.allocate(1, kLargeObjectThreshold + 256));
+      junk->child = VAL_NONE;
+      (void)junk;
+    }
+    heap.collect_full();
+    assert(v_is_ptr(ctx.keep) && v_ptr(ctx.keep) == big);
+    assert(static_cast<Box*>(v_ptr(ctx.keep))->child == VAL_TRUE);
+    std::printf("young-large finalizer major ok\n");
   }
 
   std::printf("mm smoke: all ok\n");

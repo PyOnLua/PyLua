@@ -201,6 +201,8 @@ class OldSpace {
     [[nodiscard]] bool contains(const void *p) const noexcept;
     // 找到 p 所在对象（内部指针回溯到对象头）；未命中返回 nullptr。
     [[nodiscard]] GCObject *object_start_for(const void *p) const noexcept;
+    // p 落在 young-large 大对象页内时返回对象头（页级 young_large 标记）；否则 nullptr。
+    [[nodiscard]] GCObject *young_large_object_for(const void *p) const noexcept;
 
   private:
     struct OldPage {

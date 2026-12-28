@@ -1,0 +1,24 @@
+# 957_exc_setattr_fastpath — 2026-12-28 M-01 回归：
+# 默认异常构造快路不得绕过异常子类自定义的 __setattr__（BaseException.__init__ 会执行 self.args = args）。
+
+class E(Exception):
+    def __setattr__(self, k, v):
+        raise RuntimeError('blocked:' + k)
+
+try:
+    E(1, 2)
+    raise AssertionError('custom __setattr__ bypassed')
+except RuntimeError as ex:
+    assert str(ex) == 'blocked:args', str(ex)
+
+seen = []
+
+class F(Exception):
+    def __setattr__(self, k, v):
+        seen.append(k)
+        object.__setattr__(self, k, v)
+
+f = F(1)
+assert f.args == (1,)
+assert seen == ['args'], seen
+print('exc-setattr-fastpath-ok')

@@ -1,0 +1,28 @@
+# 958_uuid_urlencode_fastpath — 2026-12-28 M-02 / L-01 回归：
+# uuid.UUID(hex=...) 快路径必须拒绝长度不足/多连字符的畸形串；urlencode 须保留 bytes 子类语义。
+from uuid import UUID
+import urllib.parse as up
+
+for bad in ('00000000-0000-0000-0000-00000000000-',
+            '00000000-0000-0000-0000-0000000000-0',
+            '00000000-0000-0000-0000-00000000000g',
+            '00000000-0000-0000-0000-0000000000000'):
+    try:
+        UUID(bad)
+        raise AssertionError('accepted: ' + bad)
+    except ValueError:
+        pass
+
+u = UUID('12345678-1234-5678-1234-567812345678')
+assert str(u) == '12345678-1234-5678-1234-567812345678'
+assert UUID(hex='{12345678-1234-5678-1234-567812345678}') == u
+assert UUID(hex='urn:uuid:12345678-1234-5678-1234-567812345678') == u
+
+class MyBytes(bytes):
+    pass
+
+mb = MyBytes(b'a b')
+assert isinstance(mb, bytes)
+q = up.urlencode([(mb, MyBytes(b'c/d'))])
+assert q == 'a+b=c%2Fd', q
+print('audit-20261228-stdlib-ok')

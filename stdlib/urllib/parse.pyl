@@ -1232,14 +1232,14 @@ def urlencode(query, doseq=False, safe='', encoding=None, errors=None,
     if not doseq:
         for k, v in query:
             tk = type(k)
-            if tk is bytes:
+            if isinstance(k, bytes):
                 k = quote_via(k, safe)
             elif tk is str:
                 k = quote_via(k, safe, encoding, errors)
             else:
                 k = quote_via(str(k), safe, encoding, errors)
             tv = type(v)
-            if tv is bytes:
+            if isinstance(v, bytes):
                 v = quote_via(v, safe)
             elif tv is str:
                 v = quote_via(v, safe, encoding, errors)

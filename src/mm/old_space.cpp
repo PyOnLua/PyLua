@@ -891,6 +891,18 @@ GCObject *OldSpace::object_start_for(const void *p) const noexcept {
     return reinterpret_cast<GCObject *>(pg->base + static_cast<size_t>(idx) * pg->obj_size);
 }
 
+GCObject *OldSpace::young_large_object_for(const void *p) const noexcept {
+    if (!p || page_map_.empty())
+        return nullptr;
+    OldPage *pg = map_find_for_addr(p);
+    if (!pg || pg->is_raw || pg->class_id != kOldLargeClass || !pg->young_large)
+        return nullptr;
+    const uint8_t *cp = static_cast<const uint8_t *>(p);
+    if (cp < pg->base || cp >= pg->base + pg->capacity)
+        return nullptr;
+    return (pg->live_bits[0] & 1u) ? reinterpret_cast<GCObject *>(pg->base) : nullptr;
+}
+
 bool OldSpace::contains(const void *p) const noexcept { return object_start_for(p) != nullptr; }
 
 // ===========================================================================
@@ -1016,6 +1028,13 @@ bool OldSpace::sweep_step(Heap &heap, size_t budget_bytes) {
             continue;
         }
         if (pg->class_id == kOldLargeClass) {
+            // young-large 页归 minor 管理（Heap::sweep_large_young）：major 清扫不得判死或改写其标记。
+            if (pg->young_large) {
+                pg->in_sweep = 0;
+                sweep_page_idx_++;
+                sweep_slot_ = 0;
+                continue;
+            }
             if (sweep_slot_ == 0 && (pg->live_bits[0] & 1u)) {
                 GCObject *obj = reinterpret_cast<GCObject *>(pg->base);
                 const size_t osz = obj->size;
@@ -1136,6 +1155,8 @@ void OldSpace::finish_sweep() {
             continue;
         if (pg->class_id == kOldLargeClass) {
             pg->in_sweep = 0;
+            if (pg->young_large)
+                continue; // young-large 页未参与本轮 major 清扫，保留原样
             if (pg->pending_free == 1) {
                 // 先回收最旧缓存页给新死页腾位；池上限按页数与字节双控。
                 while (!large_free_pages_.empty() &&

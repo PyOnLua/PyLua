@@ -1680,10 +1680,11 @@ int precall(VM &vm, uint32_t func_idx, uint32_t nargs, Handle<Dict> kw, uint32_t
         }
         Type *inst_t = ((Instance *)v_ptr(instv))->type;
         Value init = type_find_attr(vm, inst_t, pyl_rstr(vm, RID_INIT));
+        Type *cls = (Type *)v_ptr(pt.get()); // 重入后从 Root 槽重取（Type 非搬运，防御性）
         // 内置/默认异常构造快路：继承 BaseException.__init__ 且无自定义 __setattr__/args 属性时，
         // 直接把 args 元组写入 shape 槽，免压 Python __init__ 帧执行 self.args = args。
-        if (init == vm.exc_default_init && vm.exc_default_init != VAL_UNDEF && !(t->vm_flags & TF_HAS_NEW) &&
-            !(inst_t->vm_flags & TF_CUSTOM_SETATTR) && !(kw && kw->elive) &&
+        if (init == vm.exc_default_init && vm.exc_default_init != VAL_UNDEF && !(cls->vm_flags & TF_HAS_NEW) &&
+            !pyl_type_has_custom_setattr(vm, inst_t) && !(kw && kw->elive) &&
             type_find_attr(vm, inst_t, pyl_rstr(vm, RID_ARGS)) == VAL_UNDEF) {
             bool is_exc = false;
             for (uint32_t mi = 0; mi < inst_t->nmro; mi++)
@@ -1721,13 +1722,13 @@ int precall(VM &vm, uint32_t func_idx, uint32_t nargs, Handle<Dict> kw, uint32_t
             else
                 iret = pyl_call(vm, init, co->vs.slots + func_idx + 1, nargs + 1);
             if (iret != VAL_NONE) {
-                // t 由 Root<Value> 钉住（非搬运），名称指针在 pyl_error 的 vsnprintf 阶段即被消费
-                pyl_error(vm, EXC_TYPE, "%s() should return None, not '%s'", t->name ? t->name->data : "?", // nonmoving
+                // cls 由 Root<Value> 钉住（非搬运），名称指针在 pyl_error 的 vsnprintf 阶段即被消费
+                pyl_error(vm, EXC_TYPE, "%s() should return None, not '%s'", cls->name ? cls->name->data : "?", // nonmoving
                           pyl_type_name(vm, iret));
             }
-        } else if ((nargs > 0 || (kw && kw->elive)) && !(t->vm_flags & TF_HAS_NEW)) {
+        } else if ((nargs > 0 || (kw && kw->elive)) && !(cls->vm_flags & TF_HAS_NEW)) {
             // CPython object.__init__ 同型：__new__ 与 __init__ 都没覆盖时多余实参才报错
-            pyl_error(vm, EXC_TYPE, "%s() takes no arguments", t->name ? t->name->data : "type");
+            pyl_error(vm, EXC_TYPE, "%s() takes no arguments", cls->name ? cls->name->data : "type");
         }
         gc_safepoint_blocked(vm);
         return PRE_NATIVE_DONE;

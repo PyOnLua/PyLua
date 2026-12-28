@@ -2587,7 +2587,7 @@ static Value rn_findall(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw) 
             int32_t a = caps[2], b = caps[3];
             item = a < 0 ? subj_empty(vm, sv.is_b) : subj_slice(vm, subj, a, b);
         } else {
-            List *t;
+            List *t = nullptr;
             Value sv_t = s.get(pin_scratch);
             if (sv_t == VAL_NONE) {
                 t = pyl_new_list(vm);
