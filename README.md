@@ -8,7 +8,7 @@
 - **单线程vm模式**。一个线程运行一个/多个vm虚拟机 ，vm实例之间相互隔离。提供多线程功能支持，线程之间通过io序列化或thread_shared支持的数据类型，实现数据交互。**优势**是多个vm不会有统一的**stw**，vm及gc实现都要简化很多。**劣势**是启动新线程要创建vm，启动性能上受影响，线程间通讯也慢一些，可以通过池化多个工作线程解决。
 - **可移动式分代GC**。新生代对象可移动/清理，老年代采用增量三色标记 + 增量清扫。提供gc.collect()主动清理。可移动式gc要注意指针的使用避免悬垂。gc参数可配置，也可运行时调整。
 - **Fiber纤程底层实现**。一个线程可以并行运行很多个fiber线程，以及通过fiber event传递事件等。通过提供的封装类，主线程可以调用自身以及其它工作线程上fiber函数及取得结果。
-- **simd/jit的性能优化**。支持基本的SIMD向量计算（区分不同cpu）。大量功能采用了JIT技术做优化。python本身的性能经过诸多技术大佬的优化，在相同的动态语言规范下，基本上已经达到了性能极致。本项目通过功能取舍，采用simd/jit技术，基本上将性能提高到了python同水平（见性能测试比较）。
+- **simd/jit的性能优化**。支持基本的SIMD向量计算（区分不同cpu）。大量功能采用了JIT技术做优化。python本身的性能经过诸多技术大佬的优化，在相同的动态语言规范下，基本上已经达到了性能极致。本项目通过功能取舍，采用simd/jit技术，基本上将性能提高到了python3.15.2同水平（见性能测试比较）。
 - **asyncio异步支持**。基于fiber技术，同时支持`async def`（无栈协程）、`fiber.Fiber` / `GreenThread`（栈式纤程）。
 - **内置缓存注解**。见 [缓存注解使用说明](docs/缓存注解使用说明.md)，@Cacheable / @CachePut / @CacheEvict 实现函数级结果缓存/清理。
 - **内置调试功能及性能监测**。`sys.monitoring` 事件层与 Frame/Code 内省、非交互式调试器 bdb、交互式调试器 pdb 与采样剖析 cProfile。
@@ -44,6 +44,22 @@
 ./build/pylua --test-suite tests/suite  # 一致性测试套件
 ./build/tests                         # C++ 内核单元测试
 ```
+
+### LLVM / llvm-mingw 编译环境
+
+- **Windows（推荐）**：使用 `llvm-mingw` UCRT Clang（验证版本 `llvm-mingw-20261215-ucrt-x86_64`，默认路径 `/d/Tools/llvm-mingw-20261215-ucrt-x86_64`），在 Git Bash / MSYS2 中执行 `build.sh`；除 Bash 外还需 `find`、`sha256sum`、`grep`、`sort` 等 POSIX 工具（Git Bash 自带）。
+- **自动接入**：`build.sh` 在 `PATH` 中找不到 `clang++` 且 `$LLVM_MINGW_HOME/bin` 存在时，会自动把该目录前置到 `PATH`（存在 `cygpath` 时先做路径转换）。
+- **工具链变量**：默认 `CXX=clang++`、`CC=clang`、`AR=llvm-ar`（找不到 `llvm-ar` 时回退 `ar`）；可显式覆盖：
+
+```bash
+# 指定 llvm-mingw 根目录（Git Bash 路径）
+LLVM_MINGW_HOME=/d/Tools/llvm-mingw-20261215-ucrt-x86_64 ./build.sh release
+# 或 PATH 中已有 LLVM 工具时直接指定
+CXX=clang++ CC=clang AR=llvm-ar ./build.sh release
+```
+
+- **Linux / macOS**：安装 Clang 15+（或 GCC 12+）及 `llvm-ar`，同样用 `CXX=clang++ CC=clang AR=llvm-ar ./build.sh release`；POSIX 下使用系统 OpenSSL/libsqlite3/libmariadb/libpq。
+- **注意**：不支持 MSVC 构建内核/CLI/库；`CXX` 为 Clang 时 `build.sh` 会清除 `C_INCLUDE_PATH`、`CPLUS_INCLUDE_PATH`、`CPATH`、`LIBRARY_PATH` 以免误收外部头/库路径，且不读取外部 `CXXFLAGS`/`CFLAGS`；`embed` 构建与 `check` 静态门禁需要 Python 3。完整依赖、平台库与 `.pil` 插件说明见 [build.sh 编译环境依赖、命令参数和使用说明](docs/build.sh编译环境依赖、命令参数和使用说明.md)。
 
 构建档位可选 `release`、`debug`、`apicheck`、`trace`、`check`、`mm`、`mm-apicheck`；附加第二参数 `embed` 生成内嵌标准库构建。外置 `.pil` 插件默认**增量生成**（已存在即跳过），需要重生成时使用 `PIL=all ./build.sh ...`，或只点名子集 `PIL=_ctypes,testext ./build.sh ...`（修改 `src/ext/` 或 ABI 头后必须点名）。`MIMALLOC=0/1` 可覆盖默认分配器开关。详见[使用说明](docs/使用说明.md#1-构建与档位)。
 
