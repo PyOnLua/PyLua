@@ -5,6 +5,7 @@
 
 import datetime
 import time
+from typing import Any, Union
 
 from db.drivers.mariadb.constants import FIELD_TYPE
 
@@ -79,39 +80,40 @@ DATETIME = TIMESTAMP = DbApiType([FIELD_TYPE.DATETIME,
 ROWID = DbApiType()
 
 
-def Binary(object):
+def Binary(object: Any) -> bytes:
     """Constructs an object capable of holding a binary value."""
     return bytes(object)
 
 
-def Date(year, month, day):
+def Date(year: int, month: int, day: int) -> datetime.date:
     """Constructs an object holding a date value."""
     return datetime.date(year, month, day)
 
 
-def Time(hour, minute, second):
+def Time(hour: int, minute: int, second: int) -> datetime.time:
     """Constructs an object holding a time value."""
     return datetime.time(hour, minute, second)
 
 
-def Timestamp(year, month, day, hour, minute, second):
+def Timestamp(year: int, month: int, day: int, hour: int, minute: int,
+              second: int) -> datetime.datetime:
     """Constructs an object holding a datetime value."""
     return datetime.datetime(year, month, day, hour, minute, second)
 
 
-def DateFromTicks(ticks):
+def DateFromTicks(ticks: Union[int, float]) -> datetime.date:
     """Constructs an object holding a date value from the given ticks value
        (number of seconds since the epoch)."""
     return Date(*time.localtime(ticks)[:3])
 
 
-def TimeFromTicks(ticks):
+def TimeFromTicks(ticks: Union[int, float]) -> datetime.time:
     """Constructs an object holding a time value from the given ticks value
        (number of seconds since the epoch)."""
     return Time(*time.localtime(ticks)[3:6])
 
 
-def TimestampFromTicks(ticks):
+def TimestampFromTicks(ticks: Union[int, float]) -> datetime.datetime:
     """Constructs an object holding a datetime value from the given ticks value
        (number of seconds since the epoch)."""
     return datetime.datetime(*time.localtime(ticks)[:6])

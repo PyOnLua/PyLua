@@ -8,6 +8,7 @@
 
 import datetime
 import decimal
+from typing import Any, Callable, Optional, Union
 
 from db.drivers.mariadb._base import NotSupportedError, ProgrammingError
 from db.drivers.mariadb.constants import INDICATOR
@@ -66,7 +67,7 @@ def _keyword_at(s, i, n, kw, klen):
     return s[i + klen] in _WS
 
 
-def parse_statement(statement, server_version=0):
+def parse_statement(statement: str, server_version: int = 0) -> ParseInfo:
     """解析一条语句，返回 ParseInfo。改写只把 %s/%d/%(name)s 换成 ?，字面量与注释
     原样保留（与上游一致：语句文本原样发给服务器，优化器提示等不受影响）。
     server_version 用于判定 /*!NNNNN 与 /*M!NNNNN 版本注释是否生效——生效时其中的
@@ -82,7 +83,8 @@ def parse_statement(statement, server_version=0):
     comment_eol = False   # # 或 -- 到行尾的注释内
     i = 0
 
-    def emit(s):
+    def emit(s: str) -> None:
+        """把文本片段追加到输出并累加改写后的偏移。"""
         nonlocal offset
         out.append(s)
         offset += len(s)
@@ -219,7 +221,7 @@ def parse_statement(statement, server_version=0):
 
 # ---------------------------------------------------------------- 参数取值
 
-def check_decimal_parameter(val):
+def check_decimal_parameter(val: Any) -> None:
     """上游 _check_decimal_parameter：float/Decimal 的 NaN 与无穷不受支持"""
     if isinstance(val, float) and repr(val) in ('nan', 'inf', '-inf'):
         raise NotSupportedError("Float value '" + repr(val) + "' is not supported.")
@@ -227,7 +229,7 @@ def check_decimal_parameter(val):
         raise NotSupportedError("Decimal value '" + str(val) + "' is not supported.")
 
 
-def uses_binary_protocol(data):
+def uses_binary_protocol(data: Any) -> bool:
     """上游 _check_text_types：参数里有 bytes/bytearray/date（含 datetime）即强制走
     二进制协议。文本/二进制的缺省另由命令类型决定（见 cursors.Cursor.execute）。"""
     for val in data:
@@ -236,7 +238,7 @@ def uses_binary_protocol(data):
     return False
 
 
-def format_timedelta(val):
+def format_timedelta(val: datetime.timedelta) -> str:
     """timedelta → TIME 字面量 [-]H:MM:SS[.ffffff]。上游在文本协议下直接用 str(timedelta)，
     MariaDB 解析不了（记入已知问题）；这里给可用的字面量。"""
     total = (val.days * 86400 + val.seconds) * 1000000 + val.microseconds
@@ -254,7 +256,7 @@ def format_timedelta(val):
     return ('-' if neg else '') + s
 
 
-def format_param(val, escape_string):
+def format_param(val: Any, escape_string: Callable[..., Any]) -> Union[str, bytes]:
     """文本协议的字面量（上游 _substitute_parameters 的取值规则）"""
     if val is None:
         return 'NULL'
@@ -281,7 +283,8 @@ def format_param(val, escape_string):
     return "'" + escape_string(str(val)) + "'"
 
 
-def substitute_parameters(sql, paramlist, values, escape_string):
+def substitute_parameters(sql: str, paramlist: Any, values: Any,
+                          escape_string: Callable[..., Any]) -> Optional[Union[str, bytes]]:
     """把值写进改写后语句的各个 ? 处。values 与 paramlist 一一对应。
     返回 None 表示这一行应跳过（IGNORE_ROW）；IGNORE（沿用上一行的值）由调用方先行替换。"""
     parts = []
@@ -312,7 +315,7 @@ def substitute_parameters(sql, paramlist, values, escape_string):
     return ''.join(parts)
 
 
-def normalize_param(val):
+def normalize_param(val: Any) -> Any:
     """二进制协议的参数归一：None/bool/int/float/str/bytes 原样，bytearray/memoryview →
     bytes，datetime/date/time/timedelta → 带标签的整数元组，Decimal → 十进制文本。"""
     t = type(val)
@@ -360,7 +363,7 @@ def _uri_value(s):
         return s
 
 
-def parse_uri(uri):
+def parse_uri(uri: str) -> Optional[dict[str, Any]]:
     """mariadb://[user[:password]@][host][:port][/database][?a=b&c=d] → 连接参数字典。
     不是 mariadb:// 连接串返回 None。
     urllib.parse 按需导入：只有用连接串时才需要它（内嵌构建不含 urllib 时其余功能照常）。"""

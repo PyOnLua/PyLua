@@ -10,6 +10,7 @@
 
 import datetime as _datetime
 import decimal as _decimal
+from typing import Any, Optional, Tuple
 
 import _mariadb
 from db.drivers.mariadb._base import (
@@ -242,7 +243,7 @@ class Connection():
         self._execute_command(stmt)
         self._read_response()
 
-    def cursor(self, cursorclass=None, **kwargs):
+    def cursor(self, cursorclass: Any = None, **kwargs: Any) -> Any:
         """返回一个新游标。cursorclass 缺省为 mariadb.Cursor；可选关键字：
         buffered（缺省 True）、dictionary、named_tuple、cursor_type、prepared、binary。"""
         self._check_closed()
@@ -253,7 +254,8 @@ class Connection():
                 kwargs[key] = self._cursor_defaults[key]
         return cursorclass(self, **kwargs)
 
-    def close(self):
+    def close(self) -> None:
+        """关闭连接；连接属于连接池时归还给池。"""
         if self._closed:
             return
         pool = self._pool
@@ -271,42 +273,42 @@ class Connection():
         self._check_closed()
         self.close()
 
-    def commit(self):
+    def commit(self) -> None:
         """提交当前事务。"""
         self._check_closed()
         if self.tpc_state > TPC_STATE.NONE:
             raise ProgrammingError('commit() is not allowed if a TPC transaction is active')
         self._cmd('COMMIT')
 
-    def rollback(self):
+    def rollback(self) -> None:
         """回滚当前事务。"""
         self._check_closed()
         if self.tpc_state > TPC_STATE.NONE:
             raise ProgrammingError('rollback() is not allowed if a TPC transaction is active')
         self._cmd('ROLLBACK')
 
-    def kill(self, id):
+    def kill(self, id: int) -> None:
         """请服务器杀掉指定连接 id（SHOW PROCESSLIST 可查）。"""
         self._check_closed()
         if not isinstance(id, int):
             raise ProgrammingError('id must be of type int.')
         self._cmd('KILL %s' % id)
 
-    def begin(self):
+    def begin(self) -> None:
         """开始一个事务，之后用 commit()/rollback() 结束。"""
         self._check_closed()
         self._cmd('BEGIN')
 
-    def select_db(self, new_db):
+    def select_db(self, new_db: str) -> None:
         """切换当前数据库。"""
         self._check_closed()
         self.database = new_db
 
-    def get_server_version(self):
+    def get_server_version(self) -> Tuple[int, int, int]:
         """以 (主, 次, 修订) 元组返回服务器版本。"""
         return self.server_version_info
 
-    def show_warnings(self):
+    def show_warnings(self) -> Any:
         """返回上一条语句的告警/备注行；没有告警返回 None。"""
         self._check_closed()
         if not self.warnings:
@@ -319,37 +321,40 @@ class Connection():
         return ret
 
     # ---- 原生能力的直通 ----
-    def ping(self):
+    def ping(self) -> None:
+        """向服务器发送 ping 检查连接是否可用。"""
         self._check_closed()
         self._conn.ping()
 
-    def reconnect(self):
+    def reconnect(self) -> None:
         """重新连接。已有的预编译语句随之失效（上游同）。"""
         self._check_closed()
         self._conn.reconnect()
         self._tls = bool(self._conn.ssl_cipher)
 
-    def reset(self):
+    def reset(self) -> None:
         """重置连接会话。已有的预编译语句随之失效（上游同）。"""
         self._check_closed()
         self._conn.reset()
 
-    def dump_debug_info(self):
+    def dump_debug_info(self) -> None:
+        """让服务器把调试信息转储到日志。"""
         self._check_closed()
         self._conn.dump_debug_info()
 
-    def escape_string(self, value):
+    def escape_string(self, value: str) -> str:
         """按连接字符集与 sql_mode 转义字面量（str 进 str 出）。"""
         self._check_closed()
         return self._conn.escape_string(value)
 
-    def change_user(self, user, password=None, database=None):
+    def change_user(self, user: str, password: Optional[str] = None,
+                    database: Optional[str] = None) -> None:
         """切换当前用户（可选同时改口令/默认库）。已有的预编译语句随之失效（上游同）。"""
         self._check_closed()
         self._conn.change_user(user, password, database)
 
     # ---- XA 两阶段提交（DB-API 的 TPC 扩展）----
-    def tpc_begin(self, xid):
+    def tpc_begin(self, xid: Any) -> None:
         """以 xid 开始一个 TPC 事务；须在事务外调用。"""
         self._check_closed()
         if type(xid).__name__ != 'xid':
@@ -366,7 +371,7 @@ class Connection():
         self._xid = None
         self.tpc_state = TPC_STATE.NONE
 
-    def tpc_commit(self, xid=None):
+    def tpc_commit(self, xid: Any = None) -> None:
         """提交 TPC 事务。未 prepare 过是一次性提交（ONE PHASE）；带 xid 调用用于恢复。"""
         self._check_closed()
         if not xid:
@@ -389,7 +394,7 @@ class Connection():
             raise
         self._tpc_reset()
 
-    def tpc_prepare(self):
+    def tpc_prepare(self) -> None:
         """执行 TPC 事务的第一阶段（PREPARE）。"""
         self._check_closed()
         if self.tpc_state == TPC_STATE.NONE:
@@ -405,7 +410,7 @@ class Connection():
             raise
         self.tpc_state = TPC_STATE.PREPARE
 
-    def tpc_rollback(self, xid=None):
+    def tpc_rollback(self, xid: Any = None) -> None:
         """回滚 TPC 事务。"""
         self._check_closed()
         if self.tpc_state == TPC_STATE.NONE:
@@ -423,7 +428,7 @@ class Connection():
             raise
         self._tpc_reset()
 
-    def tpc_recover(self):
+    def tpc_recover(self) -> Any:
         """返回待决 TPC 事务的 xid 列表。"""
         self._check_closed()
         cursor = self.cursor()
@@ -434,79 +439,84 @@ class Connection():
 
     # ---- 属性（名称与上游一致；server_name 是主机名、server_port 是端口）----
     @property
-    def tls_peer_cert_info(self):
+    def tls_peer_cert_info(self) -> None:
         """对端证书信息：本实现不解析证书，返回 None（见 docs/已知问题.md）。"""
         return None
 
     @property
-    def database(self):
+    def database(self) -> str:
         """当前默认数据库；赋值即执行 USE。"""
         self._check_closed()
         return self._conn.schema
 
     @database.setter
-    def database(self, schema):
+    def database(self, schema: str) -> None:
+        """设置默认数据库（执行 USE 切换）。"""
         self._check_closed()
         # H-27：标识符用反引号引用并转义内嵌反引号，禁止 multi_statements 注入
         ident = str(schema).replace('`', '``')
         self._cmd('USE `%s`' % ident)
 
     @property
-    def user(self):
+    def user(self) -> str:
         """当前连接的用户名（socket 认证等取不到时为空串）。"""
         self._check_closed()
         return self._conn.user
 
     @property
-    def character_set(self):
+    def character_set(self) -> str:
         """客户端字符集（缺省 utf8mb4）。"""
         return self._charset
 
     @property
-    def client_capabilities(self):
+    def client_capabilities(self) -> int:
+        """客户端能力标志位。"""
         self._check_closed()
         return self._conn.client_capabilities
 
     @property
-    def server_capabilities(self):
+    def server_capabilities(self) -> int:
+        """服务器能力标志位。"""
         self._check_closed()
         return self._conn.server_capabilities
 
     @property
-    def extended_server_capabilities(self):
+    def extended_server_capabilities(self) -> int:
         """扩展的服务器能力位（仅 MariaDB 服务器有）。"""
         self._check_closed()
         return self._conn.extended_server_capabilities
 
     @property
-    def server_port(self):
+    def server_port(self) -> int:
         """服务器 TCP/IP 端口；unix socket 连接时为 0。"""
         self._check_closed()
         return self._conn.port
 
     @property
-    def unix_socket(self):
+    def unix_socket(self) -> str:
+        """连接使用的 unix socket 路径；未使用 unix socket 时为空串。"""
         self._check_closed()
         return self._conn.unix_socket
 
     @property
-    def server_name(self):
+    def server_name(self) -> str:
         """服务器主机名或 IP。"""
         self._check_closed()
         return self._conn.host
 
     @property
-    def collation(self):
+    def collation(self) -> str:
+        """连接使用的排序规则。"""
         return self._conn.collation or _DEFAULT_COLLATION
 
     @property
-    def server_info(self):
+    def server_info(self) -> str:
         """服务器版本字符串。"""
         self._check_closed()
         return self._conn.server_info
 
     @property
-    def tls_cipher(self):
+    def tls_cipher(self) -> Optional[str]:
         """TLS 连接的密码套件；未加密返回 None。"""
         self._check_closed()
         if self._tls:
@@ -514,7 +524,7 @@ class Connection():
         return None
 
     @property
-    def tls_version(self):
+    def tls_version(self) -> Optional[str]:
         """TLS 协议版本；未加密返回 None。"""
         self._check_closed()
         if self._tls:
@@ -527,38 +537,39 @@ class Connection():
         return None
 
     @property
-    def server_status(self):
+    def server_status(self) -> int:
         """服务器状态标志位（见 constants.STATUS）。"""
         self._check_closed()
         return self._conn.server_status
 
     @property
-    def server_version(self):
+    def server_version(self) -> int:
         """服务器版本的数值形式：主*10000 + 次*100 + 修订。"""
         self._check_closed()
         return self._conn.server_version
 
     @property
-    def server_version_info(self):
+    def server_version_info(self) -> Tuple[int, int, int]:
         """(主, 次, 修订) 版本元组。"""
         self._check_closed()
         return self._conn.server_version_info
 
     @property
-    def autocommit(self):
+    def autocommit(self) -> bool:
         """自动提交模式（缺省关闭）。只影响支持事务的表引擎。"""
         self._check_closed()
         return bool(self.server_status & STATUS.AUTOCOMMIT)
 
     @autocommit.setter
-    def autocommit(self, mode):
+    def autocommit(self, mode: bool) -> None:
+        """设置自动提交模式。"""
         self._check_closed()
         if bool(mode) == self.autocommit:
             return
         self._cmd('SET AUTOCOMMIT=%s' % int(bool(mode)))
 
     @property
-    def socket(self):
+    def socket(self) -> Any:
         """连接使用的 socket 对象；重连后描述符变了会重新构造。"""
         self._check_closed()
         import socket
@@ -568,7 +579,7 @@ class Connection():
         return self._socket
 
     @property
-    def open(self):
+    def open(self) -> bool:
         """连接是否可用（会发一次 ping；有待处理结果集时可能失败）。"""
         self._check_closed()
         try:
@@ -578,36 +589,37 @@ class Connection():
         return True
 
     @property
-    def connection_id(self):
+    def connection_id(self) -> int:
         """服务器端连接 id（SHOW PROCESSLIST 可见）。"""
         self._check_closed()
         return self._conn.thread_id
 
     @property
-    def thread_id(self):
+    def thread_id(self) -> int:
         """connection_id 的别名。"""
         self._check_closed()
         return self.connection_id
 
     @property
-    def warnings(self):
+    def warnings(self) -> int:
         """上一条语句产生的告警数。"""
         self._check_closed()
         return self._conn.warning_count
 
     @property
-    def auto_reconnect(self):
+    def auto_reconnect(self) -> bool:
         """是否允许连接断开后自动重连。"""
         self._check_closed()
         return self._conn.auto_reconnect
 
     @auto_reconnect.setter
-    def auto_reconnect(self, mode):
+    def auto_reconnect(self, mode: bool) -> None:
+        """设置是否允许自动重连。"""
         self._check_closed()
         self._conn.set_auto_reconnect(1 if mode else 0)
 
     @property
-    def dsn(self):
+    def dsn(self) -> dict[str, Any]:
         """创建本连接时传入的连接参数（字典副本）。"""
         return dict(self._dsn)
 
@@ -626,46 +638,59 @@ class AsyncConnection(Connection):
 
     # PyOnLua 不支持 @classmethod 套 async def：classmethod 返回协程对象，await 结果相同
     @classmethod
-    def connect(cls, *args, **kwargs):
+    def connect(cls, *args: Any, **kwargs: Any) -> Any:
+        """创建异步连接（返回可等待的连接对象）。"""
         return _async_connect(cls, *args, **kwargs)
 
-    def cursor(self, cursorclass=None, **kwargs):
+    def cursor(self, cursorclass: Any = None, **kwargs: Any) -> Any:
         """返回异步游标（缺省 mariadb.AsyncCursor）。"""
         if cursorclass is None:
             from db.drivers.mariadb.cursors import AsyncCursor as cursorclass
         return Connection.cursor(self, cursorclass, **kwargs)
 
-    async def close(self):
+    async def close(self) -> None:
+        """关闭连接；连接属于连接池时归还给池。"""
         Connection.close(self)
 
-    async def ping(self):
+    async def ping(self) -> None:
+        """向服务器发送 ping 检查连接是否可用。"""
         Connection.ping(self)
 
-    async def reconnect(self):
+    async def reconnect(self) -> None:
+        """重新连接。已有的预编译语句随之失效（上游同）。"""
         Connection.reconnect(self)
 
-    async def reset(self):
+    async def reset(self) -> None:
+        """重置连接会话。已有的预编译语句随之失效（上游同）。"""
         Connection.reset(self)
 
-    async def dump_debug_info(self):
+    async def dump_debug_info(self) -> None:
+        """让服务器把调试信息转储到日志。"""
         Connection.dump_debug_info(self)
 
-    async def change_user(self, user, password=None, database=None):
+    async def change_user(self, user: str, password: Optional[str] = None,
+                          database: Optional[str] = None) -> None:
+        """切换当前用户（可选同时改口令/默认库）。已有的预编译语句随之失效（上游同）。"""
         Connection.change_user(self, user, password, database)
 
-    async def select_db(self, database):
+    async def select_db(self, database: str) -> None:
+        """切换当前数据库。"""
         Connection.select_db(self, database)
 
-    async def commit(self):
+    async def commit(self) -> None:
+        """提交当前事务。"""
         Connection.commit(self)
 
-    async def rollback(self):
+    async def rollback(self) -> None:
+        """回滚当前事务。"""
         Connection.rollback(self)
 
-    async def begin(self):
+    async def begin(self) -> None:
+        """开始一个事务，之后用 commit()/rollback() 结束。"""
         Connection.begin(self)
 
-    async def show_warnings(self):
+    async def show_warnings(self) -> Any:
+        """返回上一条语句的告警/备注行；没有告警返回 None。"""
         return Connection.show_warnings(self)
 
     async def __aenter__(self):
