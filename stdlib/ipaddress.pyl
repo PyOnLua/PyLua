@@ -14,6 +14,17 @@ and networks.
 import functools
 
 
+class _LazyTyping:
+    """按需加载 typing 模块的代理，避免导入本模块时立即加载 typing 与 collections。"""
+    def __getattr__(self, name: str) -> object:
+        """首次访问属性时导入 typing 并转交属性读取。"""
+        import typing as _t
+        return getattr(_t, name)
+
+
+typing = _LazyTyping()
+
+
 def _is_ascii(s):
     return s.isascii()
 
@@ -30,7 +41,7 @@ class NetmaskValueError(ValueError):
     """A Value Error related to the netmask."""
 
 
-def ip_address(address):
+def ip_address(address: typing.Union[str, int, bytes]) -> typing.Union['IPv4Address', 'IPv6Address']:
     """Take an IP string/int and return an object of the correct type.
 
     Args:
@@ -59,7 +70,7 @@ def ip_address(address):
     raise ValueError(f'{address!r} does not appear to be an IPv4 or IPv6 address')
 
 
-def ip_network(address, strict=True):
+def ip_network(address: typing.Union[str, int, bytes, tuple], strict: bool = True) -> typing.Union['IPv4Network', 'IPv6Network']:
     """Take an IP string/int and return an object of the correct type.
 
     Args:
@@ -88,7 +99,7 @@ def ip_network(address, strict=True):
     raise ValueError(f'{address!r} does not appear to be an IPv4 or IPv6 network')
 
 
-def ip_interface(address):
+def ip_interface(address: typing.Union[str, int, bytes, tuple]) -> typing.Union['IPv4Interface', 'IPv6Interface']:
     """Take an IP string/int and return an object of the correct type.
 
     Args:
@@ -122,7 +133,7 @@ def ip_interface(address):
     raise ValueError(f'{address!r} does not appear to be an IPv4 or IPv6 interface')
 
 
-def v4_int_to_packed(address):
+def v4_int_to_packed(address: int) -> bytes:
     """Represent an address as 4 packed bytes in network (big-endian) order.
 
     Args:
@@ -142,7 +153,7 @@ def v4_int_to_packed(address):
         raise ValueError("Address negative or too large for IPv4")
 
 
-def v6_int_to_packed(address):
+def v6_int_to_packed(address: int) -> bytes:
     """Represent an address as 16 packed bytes in network (big-endian) order.
 
     Args:
@@ -202,7 +213,7 @@ def _count_righthand_zero_bits(number, bits):
     return min(bits, (~number & (number-1)).bit_length())
 
 
-def summarize_address_range(first, last):
+def summarize_address_range(first: typing.Any, last: typing.Any) -> typing.Iterator[typing.Union['IPv4Network', 'IPv6Network']]:
     """Summarize a network range given the first and last IP addresses.
 
     Example:
@@ -306,7 +317,7 @@ def _collapse_addresses_internal(addresses):
         last = net
 
 
-def collapse_addresses(addresses):
+def collapse_addresses(addresses: typing.Iterable[typing.Any]) -> typing.Iterator[typing.Any]:
     """Collapse a list of IP objects.
 
     Example:
@@ -360,7 +371,7 @@ def collapse_addresses(addresses):
     return _collapse_addresses_internal(addrs + nets)
 
 
-def get_mixed_type_key(obj):
+def get_mixed_type_key(obj: typing.Any) -> typing.Any:
     """Return a key suitable for sorting between networks and addresses.
 
     Address and Network objects are not sortable by default; they're
@@ -1351,12 +1362,12 @@ class IPv4Address(_BaseV4, _BaseAddress):
         self._ip = self._ip_int_from_string(addr_str)
 
     @property
-    def packed(self):
+    def packed(self) -> bytes:
         """The binary representation of this address."""
         return v4_int_to_packed(self._ip)
 
     @property
-    def is_reserved(self):
+    def is_reserved(self) -> bool:
         """Test if the address is otherwise IETF reserved.
 
          Returns:
@@ -1368,7 +1379,7 @@ class IPv4Address(_BaseV4, _BaseAddress):
 
     @property
     @functools.lru_cache()
-    def is_private(self):
+    def is_private(self) -> bool:
         """``True`` if the address is defined as not globally reachable by
         iana-ipv4-special-registry_ (for IPv4) or iana-ipv6-special-registry_
         (for IPv6) with the following exceptions:
@@ -1390,7 +1401,7 @@ class IPv4Address(_BaseV4, _BaseAddress):
 
     @property
     @functools.lru_cache()
-    def is_global(self):
+    def is_global(self) -> bool:
         """``True`` if the address is defined as globally reachable by
         iana-ipv4-special-registry_ (for IPv4) or iana-ipv6-special-registry_
         (for IPv6) with the following exception:
@@ -1407,7 +1418,7 @@ class IPv4Address(_BaseV4, _BaseAddress):
         return self not in self._constants._public_network and not self.is_private
 
     @property
-    def is_multicast(self):
+    def is_multicast(self) -> bool:
         """Test if the address is reserved for multicast use.
 
         Returns:
@@ -1418,7 +1429,7 @@ class IPv4Address(_BaseV4, _BaseAddress):
         return self in self._constants._multicast_network
 
     @property
-    def is_unspecified(self):
+    def is_unspecified(self) -> bool:
         """Test if the address is unspecified.
 
         Returns:
@@ -1429,7 +1440,7 @@ class IPv4Address(_BaseV4, _BaseAddress):
         return self == self._constants._unspecified_address
 
     @property
-    def is_loopback(self):
+    def is_loopback(self) -> bool:
         """Test if the address is a loopback address.
 
         Returns:
@@ -1439,7 +1450,7 @@ class IPv4Address(_BaseV4, _BaseAddress):
         return self in self._constants._loopback_network
 
     @property
-    def is_link_local(self):
+    def is_link_local(self) -> bool:
         """Test if the address is reserved for link-local.
 
         Returns:
@@ -1449,7 +1460,7 @@ class IPv4Address(_BaseV4, _BaseAddress):
         return self in self._constants._linklocal_network
 
     @property
-    def ipv6_mapped(self):
+    def ipv6_mapped(self) -> 'IPv6Address':
         """Return the IPv4-mapped IPv6 address.
 
         Returns:
@@ -1460,6 +1471,7 @@ class IPv4Address(_BaseV4, _BaseAddress):
 
 
 class IPv4Interface(IPv4Address):
+    """IPv4 接口：表示绑定在特定网络上的 IPv4 地址。"""
 
     def __init__(self, address):
         addr, mask = self._split_addr_prefix(address)
@@ -1470,7 +1482,8 @@ class IPv4Interface(IPv4Address):
         self._prefixlen = self.network._prefixlen
 
     @property
-    def hostmask(self):
+    def hostmask(self) -> 'IPv4Address':
+        """返回该接口所属网络的主机掩码（hostmask）。"""
         return self.network.hostmask
 
     def __str__(self):
@@ -1507,26 +1520,31 @@ class IPv4Interface(IPv4Address):
     __reduce__ = _IPAddressBase.__reduce__
 
     @property
-    def ip(self):
+    def ip(self) -> 'IPv4Address':
+        """返回不带前缀长度的 IPv4 地址对象。"""
         return IPv4Address(self._ip)
 
     @property
-    def with_prefixlen(self):
+    def with_prefixlen(self) -> str:
+        """返回带前缀长度表示法的字符串，如 192.0.2.1/24。"""
         return '%s/%s' % (self._string_from_ip_int(self._ip),
                           self._prefixlen)
 
     @property
-    def with_netmask(self):
+    def with_netmask(self) -> str:
+        """返回带子网掩码表示法的字符串。"""
         return '%s/%s' % (self._string_from_ip_int(self._ip),
                           self.netmask)
 
     @property
-    def with_hostmask(self):
+    def with_hostmask(self) -> str:
+        """返回带主机掩码表示法的字符串。"""
         return '%s/%s' % (self._string_from_ip_int(self._ip),
                           self.hostmask)
 
     @property
-    def is_unspecified(self):
+    def is_unspecified(self) -> bool:
+        """判断该接口地址及其网络是否均为未指定地址。"""
         return self._ip == 0 and self.network.is_unspecified
 
 
@@ -1599,7 +1617,7 @@ class IPv4Network(_BaseV4, _BaseNetwork):
 
     @property
     @functools.lru_cache()
-    def is_global(self):
+    def is_global(self) -> bool:
         """Test if this address is allocated for public networks.
 
         Returns:
@@ -2067,7 +2085,7 @@ class IPv6Address(_BaseV6, _BaseAddress):
         return (self.__class__, (str(self),))
 
     @property
-    def scope_id(self):
+    def scope_id(self) -> typing.Optional[str]:
         """Identifier of a particular zone of the address's scope.
 
         See RFC 4007 for details.
@@ -2079,12 +2097,12 @@ class IPv6Address(_BaseV6, _BaseAddress):
         return self._scope_id
 
     @property
-    def packed(self):
+    def packed(self) -> bytes:
         """The binary representation of this address."""
         return v6_int_to_packed(self._ip)
 
     @property
-    def is_multicast(self):
+    def is_multicast(self) -> bool:
         """Test if the address is reserved for multicast use.
 
         Returns:
@@ -2098,7 +2116,7 @@ class IPv6Address(_BaseV6, _BaseAddress):
         return self in self._constants._multicast_network
 
     @property
-    def is_reserved(self):
+    def is_reserved(self) -> bool:
         """Test if the address is otherwise IETF reserved.
 
         Returns:
@@ -2112,7 +2130,7 @@ class IPv6Address(_BaseV6, _BaseAddress):
         return any(self in x for x in self._constants._reserved_networks)
 
     @property
-    def is_link_local(self):
+    def is_link_local(self) -> bool:
         """Test if the address is reserved for link-local.
 
         Returns:
@@ -2125,7 +2143,7 @@ class IPv6Address(_BaseV6, _BaseAddress):
         return self in self._constants._linklocal_network
 
     @property
-    def is_site_local(self):
+    def is_site_local(self) -> bool:
         """Test if the address is reserved for site-local.
 
         Note that the site-local address space has been deprecated by RFC 3879.
@@ -2140,7 +2158,7 @@ class IPv6Address(_BaseV6, _BaseAddress):
 
     @property
     @functools.lru_cache()
-    def is_private(self):
+    def is_private(self) -> bool:
         """``True`` if the address is defined as not globally reachable by
         iana-ipv4-special-registry_ (for IPv4) or iana-ipv6-special-registry_
         (for IPv6) with the following exceptions:
@@ -2164,7 +2182,7 @@ class IPv6Address(_BaseV6, _BaseAddress):
         )
 
     @property
-    def is_global(self):
+    def is_global(self) -> bool:
         """``True`` if the address is defined as globally reachable by
         iana-ipv4-special-registry_ (for IPv4) or iana-ipv6-special-registry_
         (for IPv6) with the following exception:
@@ -2184,7 +2202,7 @@ class IPv6Address(_BaseV6, _BaseAddress):
         return not self.is_private
 
     @property
-    def is_unspecified(self):
+    def is_unspecified(self) -> bool:
         """Test if the address is unspecified.
 
         Returns:
@@ -2198,7 +2216,7 @@ class IPv6Address(_BaseV6, _BaseAddress):
         return self._ip == 0
 
     @property
-    def is_loopback(self):
+    def is_loopback(self) -> bool:
         """Test if the address is a loopback address.
 
         Returns:
@@ -2212,7 +2230,7 @@ class IPv6Address(_BaseV6, _BaseAddress):
         return self._ip == 1
 
     @property
-    def ipv4_mapped(self):
+    def ipv4_mapped(self) -> typing.Optional['IPv4Address']:
         """Return the IPv4 mapped address.
 
         Returns:
@@ -2225,7 +2243,7 @@ class IPv6Address(_BaseV6, _BaseAddress):
         return IPv4Address(self._ip & 0xFFFFFFFF)
 
     @property
-    def teredo(self):
+    def teredo(self) -> typing.Optional[typing.Tuple['IPv4Address', 'IPv4Address']]:
         """Tuple of embedded teredo IPs.
 
         Returns:
@@ -2240,7 +2258,7 @@ class IPv6Address(_BaseV6, _BaseAddress):
                 IPv4Address(~self._ip & 0xFFFFFFFF))
 
     @property
-    def sixtofour(self):
+    def sixtofour(self) -> typing.Optional['IPv4Address']:
         """Return the IPv4 6to4 embedded address.
 
         Returns:
@@ -2254,6 +2272,7 @@ class IPv6Address(_BaseV6, _BaseAddress):
 
 
 class IPv6Interface(IPv6Address):
+    """IPv6 接口：表示绑定在特定网络上的 IPv6 地址。"""
 
     def __init__(self, address):
         addr, mask = self._split_addr_prefix(address)
@@ -2264,7 +2283,8 @@ class IPv6Interface(IPv6Address):
         self._prefixlen = self.network._prefixlen
 
     @property
-    def hostmask(self):
+    def hostmask(self) -> 'IPv6Address':
+        """返回该接口所属网络的主机掩码（hostmask）。"""
         return self.network.hostmask
 
     def __str__(self):
@@ -2301,30 +2321,36 @@ class IPv6Interface(IPv6Address):
     __reduce__ = _IPAddressBase.__reduce__
 
     @property
-    def ip(self):
+    def ip(self) -> 'IPv6Address':
+        """返回不带前缀长度的 IPv6 地址对象。"""
         return IPv6Address(self._ip)
 
     @property
-    def with_prefixlen(self):
+    def with_prefixlen(self) -> str:
+        """返回带前缀长度表示法的字符串，如 2001:db8::1/64。"""
         return '%s/%s' % (self._string_from_ip_int(self._ip),
                           self._prefixlen)
 
     @property
-    def with_netmask(self):
+    def with_netmask(self) -> str:
+        """返回带子网掩码表示法的字符串。"""
         return '%s/%s' % (self._string_from_ip_int(self._ip),
                           self.netmask)
 
     @property
-    def with_hostmask(self):
+    def with_hostmask(self) -> str:
+        """返回带主机掩码表示法的字符串。"""
         return '%s/%s' % (self._string_from_ip_int(self._ip),
                           self.hostmask)
 
     @property
-    def is_unspecified(self):
+    def is_unspecified(self) -> bool:
+        """判断该接口地址及其网络是否均为未指定地址。"""
         return self._ip == 0 and self.network.is_unspecified
 
     @property
-    def is_loopback(self):
+    def is_loopback(self) -> bool:
+        """判断该接口地址及其网络是否均为回环地址。"""
         return super().is_loopback and self.network.is_loopback
 
 
@@ -2392,7 +2418,7 @@ class IPv6Network(_BaseV6, _BaseNetwork):
         elif self._prefixlen == self.max_prefixlen:
             self.hosts = lambda: iter((IPv6Address(addr),))
 
-    def hosts(self):
+    def hosts(self) -> typing.Iterator['IPv6Address']:
         """Generate Iterator over usable hosts in a network.
 
           This is like __iter__ except it doesn't return the
@@ -2407,7 +2433,7 @@ class IPv6Network(_BaseV6, _BaseNetwork):
             x += 1
 
     @property
-    def is_site_local(self):
+    def is_site_local(self) -> bool:
         """Test if the address is reserved for site-local.
 
         Note that the site-local address space has been deprecated by RFC 3879.

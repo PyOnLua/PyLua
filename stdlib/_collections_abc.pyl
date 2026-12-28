@@ -115,6 +115,7 @@ def _check_methods(C, *methods):
     return True
 
 class Hashable(metaclass=ABCMeta):
+    """可哈希对象的抽象基类（要求实现 __hash__）。"""
 
     __slots__ = ()
 
@@ -130,6 +131,7 @@ class Hashable(metaclass=ABCMeta):
 
 
 class Awaitable(metaclass=ABCMeta):
+    """可被 await 的对象的抽象基类。"""
 
     __slots__ = ()
 
@@ -147,18 +149,19 @@ class Awaitable(metaclass=ABCMeta):
 
 
 class Coroutine(Awaitable):
+    """协程的抽象基类，提供 send/throw/close 操作。"""
 
     __slots__ = ()
 
     @abstractmethod
-    def send(self, value):
+    def send(self, value: object) -> object:
         """Send a value into the coroutine.
         Return next yielded value or raise StopIteration.
         """
         raise StopIteration
 
     @abstractmethod
-    def throw(self, typ, val=None, tb=None):
+    def throw(self, typ: object, val: object = None, tb: object = None) -> object:
         """Raise an exception in the coroutine.
         Return next yielded value or raise StopIteration.
         """
@@ -170,7 +173,7 @@ class Coroutine(Awaitable):
             val = val.with_traceback(tb)
         raise val
 
-    def close(self):
+    def close(self) -> None:
         """Raise GeneratorExit inside coroutine.
         """
         try:
@@ -191,6 +194,7 @@ Coroutine.register(coroutine)
 
 
 class AsyncIterable(metaclass=ABCMeta):
+    """异步可迭代对象的抽象基类。"""
 
     __slots__ = ()
 
@@ -208,6 +212,7 @@ class AsyncIterable(metaclass=ABCMeta):
 
 
 class AsyncIterator(AsyncIterable):
+    """异步迭代器的抽象基类。"""
 
     __slots__ = ()
 
@@ -227,6 +232,7 @@ class AsyncIterator(AsyncIterable):
 
 
 class AsyncGenerator(AsyncIterator):
+    """异步生成器的抽象基类。"""
 
     __slots__ = ()
 
@@ -237,14 +243,14 @@ class AsyncGenerator(AsyncIterator):
         return await self.asend(None)
 
     @abstractmethod
-    async def asend(self, value):
+    async def asend(self, value: object) -> object:
         """Send a value into the asynchronous generator.
         Return next yielded value or raise StopAsyncIteration.
         """
         raise StopAsyncIteration
 
     @abstractmethod
-    async def athrow(self, typ, val=None, tb=None):
+    async def athrow(self, typ: object, val: object = None, tb: object = None) -> object:
         """Raise an exception in the asynchronous generator.
         Return next yielded value or raise StopAsyncIteration.
         """
@@ -256,7 +262,7 @@ class AsyncGenerator(AsyncIterator):
             val = val.with_traceback(tb)
         raise val
 
-    async def aclose(self):
+    async def aclose(self) -> None:
         """Raise GeneratorExit inside coroutine.
         """
         try:
@@ -278,6 +284,7 @@ AsyncGenerator.register(async_generator)
 
 
 class Iterable(metaclass=ABCMeta):
+    """可迭代对象的抽象基类（要求实现 __iter__）。"""
 
     __slots__ = ()
 
@@ -296,6 +303,7 @@ class Iterable(metaclass=ABCMeta):
 
 
 class Iterator(Iterable):
+    """迭代器的抽象基类（要求实现 __next__）。"""
 
     __slots__ = ()
 
@@ -331,6 +339,7 @@ Iterator.register(zip_iterator)
 
 
 class Reversible(Iterable):
+    """可反向迭代对象的抽象基类。"""
 
     __slots__ = ()
 
@@ -347,6 +356,7 @@ class Reversible(Iterable):
 
 
 class Generator(Iterator):
+    """生成器的抽象基类。"""
 
     __slots__ = ()
 
@@ -357,14 +367,14 @@ class Generator(Iterator):
         return self.send(None)
 
     @abstractmethod
-    def send(self, value):
+    def send(self, value: object) -> object:
         """Send a value into the generator.
         Return next yielded value or raise StopIteration.
         """
         raise StopIteration
 
     @abstractmethod
-    def throw(self, typ, val=None, tb=None):
+    def throw(self, typ: object, val: object = None, tb: object = None) -> object:
         """Raise an exception in the generator.
         Return next yielded value or raise StopIteration.
         """
@@ -376,7 +386,7 @@ class Generator(Iterator):
             val = val.with_traceback(tb)
         raise val
 
-    def close(self):
+    def close(self) -> None:
         """Raise GeneratorExit inside generator.
         """
         try:
@@ -398,6 +408,7 @@ Generator.register(generator)
 
 
 class Sized(metaclass=ABCMeta):
+    """支持 len() 的对象的抽象基类。"""
 
     __slots__ = ()
 
@@ -413,6 +424,7 @@ class Sized(metaclass=ABCMeta):
 
 
 class Container(metaclass=ABCMeta):
+    """支持 in 成员检测的对象的抽象基类。"""
 
     __slots__ = ()
 
@@ -430,6 +442,7 @@ class Container(metaclass=ABCMeta):
 
 
 class Collection(Sized, Iterable, Container):
+    """可迭代、可求长度且支持成员检测的集合抽象基类。"""
 
     __slots__ = ()
 
@@ -441,6 +454,7 @@ class Collection(Sized, Iterable, Container):
 
 
 class Buffer(metaclass=ABCMeta):
+    """支持缓冲区协议的对象的抽象基类。"""
 
     __slots__ = ()
 
@@ -531,6 +545,7 @@ def _is_param_expr(obj):
 
 
 class Callable(metaclass=ABCMeta):
+    """可调用对象的抽象基类。"""
 
     __slots__ = ()
 
@@ -614,7 +629,7 @@ class Set(Collection):
 
     __rand__ = __and__
 
-    def isdisjoint(self, other):
+    def isdisjoint(self, other: Iterable) -> bool:
         'Return True if two sets have a null intersection.'
         for value in other:
             if value in self:
@@ -706,22 +721,22 @@ class MutableSet(Set):
     __slots__ = ()
 
     @abstractmethod
-    def add(self, value):
+    def add(self, value: object) -> None:
         """Add an element."""
         raise NotImplementedError
 
     @abstractmethod
-    def discard(self, value):
+    def discard(self, value: object) -> None:
         """Remove an element.  Do not raise an exception if absent."""
         raise NotImplementedError
 
-    def remove(self, value):
+    def remove(self, value: object) -> None:
         """Remove an element. If not a member, raise a KeyError."""
         if value not in self:
             raise KeyError(value)
         self.discard(value)
 
-    def pop(self):
+    def pop(self) -> object:
         """Return the popped value.  Raise KeyError if empty."""
         it = iter(self)
         try:
@@ -731,7 +746,7 @@ class MutableSet(Set):
         self.discard(value)
         return value
 
-    def clear(self):
+    def clear(self) -> None:
         """This is slow (creates N new iterators!) but effective."""
         try:
             while True:
@@ -793,7 +808,7 @@ class Mapping(Collection):
     def __getitem__(self, key):
         raise KeyError
 
-    def get(self, key, default=None):
+    def get(self, key: object, default: object = None) -> object:
         'D.get(k[,d]) -> D[k] if k in D, else d.  d defaults to None.'
         try:
             return self[key]
@@ -808,15 +823,15 @@ class Mapping(Collection):
         else:
             return True
 
-    def keys(self):
+    def keys(self) -> 'KeysView':
         "D.keys() -> a set-like object providing a view on D's keys"
         return KeysView(self)
 
-    def items(self):
+    def items(self) -> 'ItemsView':
         "D.items() -> a set-like object providing a view on D's items"
         return ItemsView(self)
 
-    def values(self):
+    def values(self) -> 'ValuesView':
         "D.values() -> an object providing a view on D's values"
         return ValuesView(self)
 
@@ -833,6 +848,7 @@ Mapping.register(mappingproxy)
 
 
 class MappingView(Sized):
+    """映射视图的基类，包装一个映射并提供长度。"""
 
     __slots__ = '_mapping',
 
@@ -849,6 +865,7 @@ class MappingView(Sized):
 
 
 class KeysView(MappingView, Set):
+    """映射键视图。"""
 
     __slots__ = ()
 
@@ -867,6 +884,7 @@ KeysView.register(dict_keys)
 
 
 class ItemsView(MappingView, Set):
+    """映射项视图（键值对视图）。"""
 
     __slots__ = ()
 
@@ -892,6 +910,7 @@ ItemsView.register(dict_items)
 
 
 class ValuesView(MappingView, Collection):
+    """映射值视图。"""
 
     __slots__ = ()
 
@@ -934,7 +953,7 @@ class MutableMapping(Mapping):
 
     __marker = object()
 
-    def pop(self, key, default=_POP_MISSING):
+    def pop(self, key: object, default: object = _POP_MISSING) -> object:
         '''D.pop(k[,d]) -> v, remove specified key and return the corresponding
         value.  If key is not found, d is returned if given, otherwise
         KeyError is raised.
@@ -949,7 +968,7 @@ class MutableMapping(Mapping):
             del self[key]
             return value
 
-    def popitem(self):
+    def popitem(self) -> tuple:
         '''D.popitem() -> (k, v), remove and return some (key, value) pair
            as a 2-tuple; but raise KeyError if D is empty.
         '''
@@ -961,7 +980,7 @@ class MutableMapping(Mapping):
         del self[key]
         return key, value
 
-    def clear(self):
+    def clear(self) -> None:
         'D.clear() -> None.  Remove all items from D.'
         try:
             while True:
@@ -969,7 +988,7 @@ class MutableMapping(Mapping):
         except KeyError:
             pass
 
-    def update(self, other=(), /, **kwds):
+    def update(self, other: object = (), /, **kwds: object) -> None:
         ''' D.update([E, ]**F) -> None.  Update D from mapping/iterable E and F.
             If E present and has a .keys() method, does:
                 for k in E.keys(): D[k] = E[k]
@@ -990,7 +1009,7 @@ class MutableMapping(Mapping):
         for key, value in kwds.items():
             self[key] = value
 
-    def setdefault(self, key, default=None):
+    def setdefault(self, key: object, default: object = None) -> object:
         'D.setdefault(k[,d]) -> D.get(k,d), also set D[k]=d if k not in D'
         try:
             return self[key]
@@ -1040,7 +1059,7 @@ class Sequence(Reversible, Collection):
         for i in reversed(range(len(self))):
             yield self[i]
 
-    def index(self, value, start=0, stop=None):
+    def index(self, value: object, start: int = 0, stop: int = None) -> int:
         '''S.index(value, [start, [stop]]) -> integer -- return first index of
            value.  Raises ValueError if the value is not present.
 
@@ -1063,7 +1082,7 @@ class Sequence(Reversible, Collection):
             i += 1
         raise ValueError
 
-    def count(self, value):
+    def count(self, value: object) -> int:
         'S.count(value) -> integer -- return number of occurrences of value'
         return sum(1 for v in self if v is value or v == value)
 
@@ -1121,15 +1140,15 @@ class MutableSequence(Sequence):
         raise IndexError
 
     @abstractmethod
-    def insert(self, index, value):
+    def insert(self, index: int, value: object) -> None:
         'S.insert(index, value) -- insert value before index'
         raise IndexError
 
-    def append(self, value):
+    def append(self, value: object) -> None:
         'S.append(value) -- append value to the end of the sequence'
         self.insert(len(self), value)
 
-    def clear(self):
+    def clear(self) -> None:
         'S.clear() -> None -- remove all items from S'
         try:
             while True:
@@ -1137,13 +1156,13 @@ class MutableSequence(Sequence):
         except IndexError:
             pass
 
-    def reverse(self):
+    def reverse(self) -> None:
         'S.reverse() -- reverse *IN PLACE*'
         n = len(self)
         for i in range(n//2):
             self[i], self[n-i-1] = self[n-i-1], self[i]
 
-    def extend(self, values):
+    def extend(self, values: Iterable) -> None:
         """S.extend(iterable) -- extend sequence by appending elements from the
         iterable"""
         if values is self:
@@ -1151,7 +1170,7 @@ class MutableSequence(Sequence):
         for v in values:
             self.append(v)
 
-    def pop(self, index=-1):
+    def pop(self, index: int = -1) -> object:
         '''S.pop([index]) -> item -- remove and return item at index (default
         last).  Raise IndexError if list is empty or index is out of range.
         '''
@@ -1159,7 +1178,7 @@ class MutableSequence(Sequence):
         del self[index]
         return v
 
-    def remove(self, value):
+    def remove(self, value: object) -> None:
         '''S.remove(value) -- remove first occurrence of value.
            Raise ValueError if the value is not present.
         '''
