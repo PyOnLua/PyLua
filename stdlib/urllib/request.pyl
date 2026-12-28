@@ -113,6 +113,17 @@ except ImportError:
 else:
     _have_ssl = True
 
+
+class _LazyTyping:
+    """按需加载 typing 模块的代理，避免导入本模块时立即加载 typing。"""
+    def __getattr__(self, name: str) -> object:
+        """首次访问属性时导入 typing 并转交属性读取。"""
+        import typing as _t
+        return getattr(_t, name)
+
+
+typing = _LazyTyping()
+
 __all__ = [
     # Classes
     'Request', 'OpenerDirector', 'BaseHandler', 'HTTPDefaultErrorHandler',
@@ -134,8 +145,8 @@ __all__ = [
 __version__ = '%d.%d' % sys.version_info[:2]
 
 _opener = None
-def urlopen(url, data=None, timeout=socket._GLOBAL_DEFAULT_TIMEOUT,
-            *, context=None):
+def urlopen(url: typing.Any, data: typing.Any=None, timeout: typing.Any=socket._GLOBAL_DEFAULT_TIMEOUT,
+            *, context: typing.Any=None) -> typing.Any:
     '''Open the URL url, which can be either a string or a Request object.
 
     *data* must be an object specifying additional data to be sent to
@@ -186,12 +197,13 @@ def urlopen(url, data=None, timeout=socket._GLOBAL_DEFAULT_TIMEOUT,
         opener = _opener
     return opener.open(url, data, timeout)
 
-def install_opener(opener):
+def install_opener(opener: typing.Any) -> None:
+    """将给定的 OpenerDirector 安装为全局默认开启器。"""
     global _opener
     _opener = opener
 
 _url_tempfiles = []
-def urlretrieve(url, filename=None, reporthook=None, data=None):
+def urlretrieve(url: typing.Any, filename: typing.Optional[str]=None, reporthook: typing.Any=None, data: typing.Any=None) -> typing.Tuple[str, typing.Any]:
     """
     Retrieve a URL into a temporary location on disk.
 
@@ -251,7 +263,7 @@ def urlretrieve(url, filename=None, reporthook=None, data=None):
 
     return result
 
-def urlcleanup():
+def urlcleanup() -> None:
     """Clean up temporary files from urlretrieve calls."""
     for temp_file in _url_tempfiles:
         try:
@@ -266,7 +278,7 @@ def urlcleanup():
 
 # copied from cookielib.py
 _cut_port_re = re.compile(r":\d+$", re.ASCII)
-def request_host(request):
+def request_host(request: typing.Any) -> str:
     """Return request-host, as defined by RFC 2965.
 
     Variation from RFC: returned value is lowercased, for convenient
@@ -284,6 +296,7 @@ def request_host(request):
 
 class Request:
 
+    """封装一次请求的状态，包括 URL、数据和请求头。"""
     def __init__(self, url, data=None, headers={},
                  origin_req_host=None, unverifiable=False,
                  method=None):
@@ -303,30 +316,35 @@ class Request:
             self.method = method
 
     @property
-    def full_url(self):
+    def full_url(self) -> str:
+        """获取完整的请求 URL。"""
         if self.fragment:
             return '{}#{}'.format(self._full_url, self.fragment)
         return self._full_url
 
     @full_url.setter
-    def full_url(self, url):
+    def full_url(self, url: str) -> None:
         # unwrap('<URL:type://host/path>') --> 'type://host/path'
+        """设置请求 URL 并解析其各个组成部分。"""
         self._full_url = unwrap(url)
         self._full_url, self.fragment = _splittag(self._full_url)
         self._parse()
 
     @full_url.deleter
-    def full_url(self):
+    def full_url(self) -> None:
+        """删除当前请求 URL。"""
         self._full_url = None
         self.fragment = None
         self.selector = ''
 
     @property
-    def data(self):
+    def data(self) -> typing.Any:
+        """获取随请求发送的数据。"""
         return self._data
 
     @data.setter
-    def data(self, data):
+    def data(self, data: typing.Any) -> None:
+        """设置请求数据，并在变更时移除旧的 Content-Length 头。"""
         if data != self._data:
             self._data = data
             # issue 16464
@@ -336,7 +354,8 @@ class Request:
                 self.remove_header("Content-length")
 
     @data.deleter
-    def data(self):
+    def data(self) -> None:
+        """清空请求数据。"""
         self.data = None
 
     def _parse(self):
@@ -347,15 +366,17 @@ class Request:
         if self.host:
             self.host = unquote(self.host)
 
-    def get_method(self):
+    def get_method(self) -> str:
         """Return a string indicating the HTTP request method."""
         default_method = "POST" if self.data is not None else "GET"
         return getattr(self, 'method', default_method)
 
-    def get_full_url(self):
+    def get_full_url(self) -> str:
+        """返回完整的请求 URL。"""
         return self.full_url
 
-    def set_proxy(self, host, type):
+    def set_proxy(self, host: str, type: str) -> None:
+        """设置请求使用的代理主机和协议类型。"""
         if self.type == 'https' and not self._tunnel_host:
             self._tunnel_host = self.host
         else:
@@ -363,31 +384,38 @@ class Request:
             self.selector = self.full_url
         self.host = host
 
-    def has_proxy(self):
+    def has_proxy(self) -> bool:
+        """判断请求是否经过代理。"""
         return self.selector == self.full_url
 
-    def add_header(self, key, val):
+    def add_header(self, key: str, val: str) -> None:
         # useful for something like authentication
+        """添加请求头，键名会被规范化。"""
         self.headers[key.capitalize()] = val
 
-    def add_unredirected_header(self, key, val):
+    def add_unredirected_header(self, key: str, val: str) -> None:
         # will not be added to a redirected request
+        """添加不会在重定向时复制的请求头。"""
         self.unredirected_hdrs[key.capitalize()] = val
 
-    def has_header(self, header_name):
+    def has_header(self, header_name: str) -> bool:
+        """判断请求是否包含指定请求头。"""
         return (header_name in self.headers or
                 header_name in self.unredirected_hdrs)
 
-    def get_header(self, header_name, default=None):
+    def get_header(self, header_name: str, default: typing.Any=None) -> typing.Any:
+        """获取指定请求头的值，不存在时返回默认值。"""
         return self.headers.get(
             header_name,
             self.unredirected_hdrs.get(header_name, default))
 
-    def remove_header(self, header_name):
+    def remove_header(self, header_name: str) -> None:
+        """移除普通头和未重定向头中的指定请求头。"""
         self.headers.pop(header_name, None)
         self.unredirected_hdrs.pop(header_name, None)
 
-    def header_items(self):
+    def header_items(self) -> typing.List[typing.Tuple[str, str]]:
+        """返回所有请求头键值对的列表。"""
         hdrs = {**self.unredirected_hdrs, **self.headers}
         return list(hdrs.items())
 
@@ -401,6 +429,7 @@ def _insort_handler(lst, handler):
 
 
 class OpenerDirector:
+    """管理一组处理器并按协议分派 URL 打开操作的开启器。"""
     def __init__(self):
         client_version = "Python-urllib/%s" % __version__
         self.addheaders = [('User-agent', client_version)]
@@ -412,7 +441,8 @@ class OpenerDirector:
         self.process_response = {}
         self.process_request = {}
 
-    def add_handler(self, handler):
+    def add_handler(self, handler: typing.Any) -> None:
+        """注册处理器并将其挂接到当前开启器。"""
         if not hasattr(handler, "add_parent"):
             raise TypeError("expected BaseHandler instance, got %r" %
                             type(handler))
@@ -461,8 +491,9 @@ class OpenerDirector:
             _insort_handler(self.handlers, handler)
             handler.add_parent(self)
 
-    def close(self):
+    def close(self) -> None:
         # Only exists for backwards compatibility.
+        """关闭开启器（保留用于向后兼容）。"""
         pass
 
     def _call_chain(self, chain, kind, meth_name, *args):
@@ -476,8 +507,9 @@ class OpenerDirector:
             if result is not None:
                 return result
 
-    def open(self, fullurl, data=None, timeout=socket._GLOBAL_DEFAULT_TIMEOUT):
+    def open(self, fullurl: typing.Any, data: typing.Any=None, timeout: typing.Any=socket._GLOBAL_DEFAULT_TIMEOUT) -> typing.Any:
         # accept a URL or a Request object
+        """打开给定的 URL 或请求对象并返回响应。"""
         if isinstance(fullurl, str):
             req = Request(fullurl, data)
         else:
@@ -520,7 +552,8 @@ class OpenerDirector:
         return self._call_chain(self.handle_open, 'unknown',
                                 'unknown_open', req)
 
-    def error(self, proto, *args):
+    def error(self, proto: str, *args: typing.Any) -> typing.Any:
+        """按协议和错误类型调用对应的错误处理器。"""
         if proto in ('http', 'https'):
             # XXX http[s] protocols are special-cased
             dict = self.handle_error['http'] # https is not different than http
@@ -545,7 +578,7 @@ class OpenerDirector:
 # sense to skip a superclass in favor of a subclass and when it might
 # make sense to include both
 
-def build_opener(*handlers):
+def build_opener(*handlers: typing.Any) -> OpenerDirector:
     """Create an opener object from a list of handlers.
 
     The opener will use several default handlers, including support
@@ -582,13 +615,16 @@ def build_opener(*handlers):
     return opener
 
 class BaseHandler:
+    """所有 URL 处理器的基类，提供处理器顺序和父子关联。"""
     handler_order = 500
 
-    def add_parent(self, parent):
+    def add_parent(self, parent: OpenerDirector) -> None:
+        """记录所属的开启器。"""
         self.parent = parent
 
-    def close(self):
+    def close(self) -> None:
         # Only exists for backwards compatibility
+        """关闭处理器（保留用于向后兼容）。"""
         pass
 
     def __lt__(self, other):
@@ -610,7 +646,8 @@ class HTTPErrorProcessor(BaseHandler):
     """Process HTTP error responses."""
     handler_order = 1000  # after all other processing
 
-    def http_response(self, request, response):
+    def http_response(self, request: Request, response: typing.Any) -> typing.Any:
+        """检查 HTTP 响应状态码，非 2xx 时交给错误处理链。"""
         code, msg, hdrs = response.code, response.msg, response.info()
 
         # According to RFC 2616, "2xx" code indicates that the client's
@@ -624,18 +661,21 @@ class HTTPErrorProcessor(BaseHandler):
     https_response = http_response
 
 class HTTPDefaultErrorHandler(BaseHandler):
-    def http_error_default(self, req, fp, code, msg, hdrs):
+    """默认的 HTTP 错误处理器，直接抛出 HTTPError。"""
+    def http_error_default(self, req: Request, fp: typing.Any, code: int, msg: str, hdrs: typing.Any) -> typing.NoReturn:
+        """抛出表示 HTTP 错误的异常。"""
         raise HTTPError(req.full_url, code, msg, hdrs, fp)
 
 class HTTPRedirectHandler(BaseHandler):
     # maximum number of redirections to any single URL
     # this is needed because of the state that cookies introduce
+    """处理 HTTP 3xx 重定向响应的处理器。"""
     max_repeats = 4
     # maximum total number of redirections (regardless of URL) before
     # assuming we're in a loop
     max_redirections = 10
 
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
+    def redirect_request(self, req: Request, fp: typing.Any, code: int, msg: str, headers: typing.Any, newurl: str) -> typing.Optional[Request]:
         """Return a Request or None in response to a redirect.
 
         This is called by the http_error_30x methods when a
@@ -682,9 +722,10 @@ class HTTPRedirectHandler(BaseHandler):
     # infinite loop, the request object needs to track what URLs we
     # have already seen.  Do this by adding a handler-specific
     # attribute to the Request object.
-    def http_error_302(self, req, fp, code, msg, headers):
+    def http_error_302(self, req: Request, fp: typing.Any, code: int, msg: str, headers: typing.Any) -> typing.Any:
         # Some servers (incorrectly) return multiple Location headers
         # (so probably same goes for URI).  Use first header.
+        """处理 HTTP 301/302/303/307/308 重定向响应。"""
         if "location" in headers:
             newurl = headers["location"]
         elif "uri" in headers:
@@ -785,6 +826,7 @@ def _parse_proxy(proxy):
 
 class ProxyHandler(BaseHandler):
     # Proxies must be in front
+    """处理代理设置的处理器。"""
     handler_order = 100
 
     def __init__(self, proxies=None):
@@ -802,7 +844,8 @@ class ProxyHandler(BaseHandler):
             type = type.lower()
             setattr(self, '%s_open' % type, _mk_opener(url, type, self.proxy_open))
 
-    def proxy_open(self, req, proxy, type):
+    def proxy_open(self, req: Request, proxy: str, type: str) -> typing.Any:
+        """根据代理配置改写请求并将其转交给代理处理器。"""
         orig_type = req.type
         proxy_type, user, password, hostport = _parse_proxy(proxy)
         if proxy_type is None:
@@ -832,11 +875,13 @@ class ProxyHandler(BaseHandler):
 
 class HTTPPasswordMgr:
 
+    """管理 HTTP 认证所需的 realm 与凭据映射。"""
     def __init__(self):
         self.passwd = {}
 
-    def add_password(self, realm, uri, user, passwd):
+    def add_password(self, realm: str, uri: typing.Union[str, typing.Sequence[str]], user: str, passwd: str) -> None:
         # uri could be a single URI or a sequence
+        """登记指定 realm 下 URI 的用户名和密码。"""
         if isinstance(uri, str):
             uri = [uri]
         if realm not in self.passwd:
@@ -846,7 +891,8 @@ class HTTPPasswordMgr:
                 self._reduce_uri_with_scheme(u, default_port) for u in uri)
             self.passwd[realm][reduced_uri] = (user, passwd)
 
-    def find_user_password(self, realm, authuri):
+    def find_user_password(self, realm: str, authuri: str) -> typing.Tuple[typing.Optional[str], typing.Optional[str]]:
+        """查找匹配 URI 的用户名和密码，未找到时返回 (None, None)。"""
         domains = self.passwd.get(realm, {})
         for default_port in (True, False):
             reduced_authuri = self._reduce_uri_with_scheme(
@@ -857,7 +903,7 @@ class HTTPPasswordMgr:
                         return authinfo
         return None, None
 
-    def reduce_uri(self, uri, default_port=True):
+    def reduce_uri(self, uri: str, default_port: bool=True) -> typing.Tuple[str, str]:
         """Accept authority or URI and extract only the authority and path."""
         # note HTTP URLs do not have a userinfo component
         parts = urlsplit(uri)
@@ -891,7 +937,7 @@ class HTTPPasswordMgr:
             return False
         return self.is_suburi(base[1:], test[1:])
 
-    def is_suburi(self, base, test):
+    def is_suburi(self, base: typing.Tuple[str, str], test: typing.Tuple[str, str]) -> bool:
         """Check if test is below base in a URI tree
 
         Both args must be URIs in reduced form.
@@ -908,7 +954,9 @@ class HTTPPasswordMgr:
 
 class HTTPPasswordMgrWithDefaultRealm(HTTPPasswordMgr):
 
-    def find_user_password(self, realm, authuri):
+    """支持默认 realm 的密码管理器。"""
+    def find_user_password(self, realm: str, authuri: str) -> typing.Tuple[typing.Optional[str], typing.Optional[str]]:
+        """先按指定 realm 查找凭据，失败则回退到默认 realm。"""
         user, password = HTTPPasswordMgr.find_user_password(self, realm,
                                                             authuri)
         if user is not None:
@@ -918,19 +966,22 @@ class HTTPPasswordMgrWithDefaultRealm(HTTPPasswordMgr):
 
 class HTTPPasswordMgrWithPriorAuth(HTTPPasswordMgrWithDefaultRealm):
 
+    """支持预认证状态记录的密码管理器。"""
     def __init__(self):
         self.authenticated = {}
         super().__init__()
 
-    def add_password(self, realm, uri, user, passwd, is_authenticated=False):
+    def add_password(self, realm: typing.Optional[str], uri: typing.Union[str, typing.Sequence[str]], user: str, passwd: str, is_authenticated: bool=False) -> None:
+        """添加凭据并记录对应的预认证状态。"""
         self.update_authenticated(uri, is_authenticated)
         # Add a default for prior auth requests
         if realm is not None:
             super().add_password(None, uri, user, passwd)
         super().add_password(realm, uri, user, passwd)
 
-    def update_authenticated(self, uri, is_authenticated=False):
+    def update_authenticated(self, uri: typing.Union[str, typing.Sequence[str]], is_authenticated: bool=False) -> None:
         # uri could be a single URI or a sequence
+        """更新指定 URI 的预认证状态。"""
         if isinstance(uri, str):
             uri = [uri]
 
@@ -939,7 +990,8 @@ class HTTPPasswordMgrWithPriorAuth(HTTPPasswordMgrWithDefaultRealm):
                 reduced_uri = self._reduce_uri_with_scheme(u, default_port)
                 self.authenticated[reduced_uri] = is_authenticated
 
-    def is_authenticated(self, authuri):
+    def is_authenticated(self, authuri: str) -> typing.Optional[bool]:
+        """查询指定 URI 是否已通过预认证。"""
         for default_port in (True, False):
             reduced_authuri = self._reduce_uri_with_scheme(
                 authuri, default_port)
@@ -955,6 +1007,7 @@ class AbstractBasicAuthHandler:
 
     # allow for double- and single-quoted realm values
     # (single quotes are a violation of the RFC, but appear in the wild)
+    """HTTP Basic 认证处理器的抽象基类。"""
     rx = re.compile('(?:^|,)'   # start of the string or ','
                     '[ \t]*'    # optional whitespaces
                     '([^ \t,]+)' # scheme like "Basic"
@@ -996,9 +1049,10 @@ class AbstractBasicAuthHandler:
                 scheme = ''
             yield (scheme, None)
 
-    def http_error_auth_reqed(self, authreq, host, req, headers):
+    def http_error_auth_reqed(self, authreq: str, host: str, req: Request, headers: typing.Any) -> typing.Any:
         # host may be an authority (without userinfo) or a URL with an
         # authority
+        """处理认证请求，解析 Basic 认证挑战并重试请求。"""
         headers = headers.get_all(authreq)
         if not headers:
             # no header found
@@ -1022,7 +1076,8 @@ class AbstractBasicAuthHandler:
                              "support the following scheme: %r"
                              % (scheme,))
 
-    def retry_http_basic_auth(self, host, req, realm):
+    def retry_http_basic_auth(self, host: str, req: Request, realm: str) -> typing.Any:
+        """使用 Basic 认证凭据重新发送请求。"""
         user, pw = self.passwd.find_user_password(realm, host)
         if pw is not None:
             raw = "%s:%s" % (user, pw)
@@ -1034,7 +1089,8 @@ class AbstractBasicAuthHandler:
         else:
             return None
 
-    def http_request(self, req):
+    def http_request(self, req: Request) -> Request:
+        """为新请求附加预认证的 Authorization 头。"""
         if (not hasattr(self.passwd, 'is_authenticated') or
            not self.passwd.is_authenticated(req.full_url)):
             return req
@@ -1047,7 +1103,8 @@ class AbstractBasicAuthHandler:
                                         'Basic {}'.format(auth_str.strip()))
         return req
 
-    def http_response(self, req, response):
+    def http_response(self, req: Request, response: typing.Any) -> typing.Any:
+        """根据响应状态更新预认证状态并返回响应。"""
         if hasattr(self.passwd, 'is_authenticated'):
             if 200 <= response.code < 300:
                 self.passwd.update_authenticated(req.full_url, True)
@@ -1062,9 +1119,11 @@ class AbstractBasicAuthHandler:
 
 class HTTPBasicAuthHandler(AbstractBasicAuthHandler, BaseHandler):
 
+    """处理 HTTP 401 Basic 认证挑战的处理器。"""
     auth_header = 'Authorization'
 
-    def http_error_401(self, req, fp, code, msg, headers):
+    def http_error_401(self, req: Request, fp: typing.Any, code: int, msg: str, headers: typing.Any) -> typing.Any:
+        """响应 HTTP 401 错误并尝试进行 Basic 认证。"""
         url = req.full_url
         response = self.http_error_auth_reqed('www-authenticate',
                                           url, req, headers)
@@ -1073,13 +1132,15 @@ class HTTPBasicAuthHandler(AbstractBasicAuthHandler, BaseHandler):
 
 class ProxyBasicAuthHandler(AbstractBasicAuthHandler, BaseHandler):
 
+    """处理代理 407 Basic 认证挑战的处理器。"""
     auth_header = 'Proxy-authorization'
 
-    def http_error_407(self, req, fp, code, msg, headers):
+    def http_error_407(self, req: Request, fp: typing.Any, code: int, msg: str, headers: typing.Any) -> typing.Any:
         # http_error_auth_reqed requires that there is no userinfo component in
         # authority.  Assume there isn't one, since urllib.request does not (and
         # should not, RFC 3986 s. 3.2.1) support requests for URLs containing
         # userinfo.
+        """响应 HTTP 407 错误并尝试进行代理 Basic 认证。"""
         authority = req.host
         response = self.http_error_auth_reqed('proxy-authenticate',
                                           authority, req, headers)
@@ -1101,6 +1162,7 @@ class AbstractDigestAuthHandler:
 
     # XXX qop="auth-int" supports is shaky
 
+    """HTTP Digest 认证处理器的抽象基类。"""
     def __init__(self, passwd=None):
         if passwd is None:
             passwd = HTTPPasswordMgr()
@@ -1110,10 +1172,12 @@ class AbstractDigestAuthHandler:
         self.nonce_count = 0
         self.last_nonce = None
 
-    def reset_retry_count(self):
+    def reset_retry_count(self) -> None:
+        """重置 Digest 认证的重试计数。"""
         self.retried = 0
 
-    def http_error_auth_reqed(self, auth_header, host, req, headers):
+    def http_error_auth_reqed(self, auth_header: str, host: str, req: Request, headers: typing.Any) -> typing.Any:
+        """读取认证响应头并在需要时发起 Digest 认证重试。"""
         authreq = headers.get(auth_header, None)
         if self.retried > 5:
             # Don't fail endlessly - if we failed once, we'll probably
@@ -1133,7 +1197,8 @@ class AbstractDigestAuthHandler:
                 raise ValueError("AbstractDigestAuthHandler does not support"
                                  " the following scheme: '%s'" % scheme)
 
-    def retry_http_digest_auth(self, req, auth):
+    def retry_http_digest_auth(self, req: Request, auth: str) -> typing.Any:
+        """解析 Digest 认证挑战并携带认证信息重试请求。"""
         token, challenge = auth.split(' ', 1)
         chal = parse_keqv_list(filter(None, parse_http_list(challenge)))
         auth = self.get_authorization(req, chal)
@@ -1145,18 +1210,20 @@ class AbstractDigestAuthHandler:
             resp = self.parent.open(req, timeout=req.timeout)
             return resp
 
-    def get_cnonce(self, nonce):
+    def get_cnonce(self, nonce: str) -> str:
         # The cnonce-value is an opaque
         # quoted string value provided by the client and used by both client
         # and server to avoid chosen plaintext attacks, to provide mutual
         # authentication, and to provide some message integrity protection.
         # This isn't a fabulous effort, but it's probably Good Enough.
+        """为给定 nonce 生成客户端随机数 cnonce。"""
         s = "%s:%s:%s:" % (self.nonce_count, nonce, time.ctime())
         b = s.encode("ascii") + _randombytes(8)
         dig = hashlib.sha1(b).hexdigest()
         return dig[:16]
 
-    def get_authorization(self, req, chal):
+    def get_authorization(self, req: Request, chal: typing.Dict[str, str]) -> typing.Optional[str]:
+        """根据挑战参数生成 Digest Authorization 头的值。"""
         try:
             realm = chal['realm']
             nonce = chal['nonce']
@@ -1218,9 +1285,10 @@ class AbstractDigestAuthHandler:
             base += ', qop=auth, nc=%s, cnonce="%s"' % (ncvalue, cnonce)
         return base
 
-    def get_algorithm_impls(self, algorithm):
+    def get_algorithm_impls(self, algorithm: str) -> typing.Tuple[typing.Callable[[str], str], typing.Callable[[str, str], str]]:
         # algorithm names taken from RFC 7616 Section 6.1
         # lambdas assume digest modules are imported at the top level
+        """返回指定摘要算法对应的哈希函数和键派生函数。"""
         if algorithm == 'MD5':
             H = lambda x: hashlib.md5(x.encode("ascii")).hexdigest()
         elif algorithm == 'SHA':  # non-standard, retained for compatibility.
@@ -1234,8 +1302,9 @@ class AbstractDigestAuthHandler:
         KD = lambda s, d: H("%s:%s" % (s, d))
         return H, KD
 
-    def get_entity_digest(self, data, chal):
+    def get_entity_digest(self, data: typing.Any, chal: typing.Dict[str, str]) -> typing.Optional[str]:
         # XXX not implemented yet
+        """计算请求实体的摘要（当前实现返回 None）。"""
         return None
 
 
@@ -1249,7 +1318,8 @@ class HTTPDigestAuthHandler(BaseHandler, AbstractDigestAuthHandler):
     auth_header = 'Authorization'
     handler_order = 490  # before Basic auth
 
-    def http_error_401(self, req, fp, code, msg, headers):
+    def http_error_401(self, req: Request, fp: typing.Any, code: int, msg: str, headers: typing.Any) -> typing.Any:
+        """响应 HTTP 401 错误并尝试进行 Digest 认证。"""
         host = urlparse(req.full_url)[1]
         retry = self.http_error_auth_reqed('www-authenticate',
                                            host, req, headers)
@@ -1259,10 +1329,12 @@ class HTTPDigestAuthHandler(BaseHandler, AbstractDigestAuthHandler):
 
 class ProxyDigestAuthHandler(BaseHandler, AbstractDigestAuthHandler):
 
+    """处理代理 407 Digest 认证挑战的处理器。"""
     auth_header = 'Proxy-Authorization'
     handler_order = 490  # before Basic auth
 
-    def http_error_407(self, req, fp, code, msg, headers):
+    def http_error_407(self, req: Request, fp: typing.Any, code: int, msg: str, headers: typing.Any) -> typing.Any:
+        """响应 HTTP 407 错误并尝试进行代理 Digest 认证。"""
         host = req.host
         retry = self.http_error_auth_reqed('proxy-authenticate',
                                            host, req, headers)
@@ -1271,10 +1343,12 @@ class ProxyDigestAuthHandler(BaseHandler, AbstractDigestAuthHandler):
 
 class AbstractHTTPHandler(BaseHandler):
 
+    """HTTP 处理器的抽象基类，负责构造并发送 HTTP 请求。"""
     def __init__(self, debuglevel=None):
         self._debuglevel = debuglevel if debuglevel is not None else http.client.HTTPConnection.debuglevel
 
-    def set_http_debuglevel(self, level):
+    def set_http_debuglevel(self, level: int) -> None:
+        """设置 HTTP 调试级别。"""
         self._debuglevel = level
 
     def _get_content_length(self, request):
@@ -1282,7 +1356,8 @@ class AbstractHTTPHandler(BaseHandler):
             request.data,
             request.get_method())
 
-    def do_request_(self, request):
+    def do_request_(self, request: Request) -> Request:
+        """为 HTTP 请求填充主机、内容长度等标准请求头。"""
         host = request.host
         if not host:
             raise URLError('no host given')
@@ -1320,7 +1395,7 @@ class AbstractHTTPHandler(BaseHandler):
 
         return request
 
-    def do_open(self, http_class, req, **http_conn_args):
+    def do_open(self, http_class: typing.Any, req: Request, **http_conn_args: typing.Any) -> typing.Any:
         """Return an HTTPResponse object for the request, using http_class.
 
         http_class must implement the HTTPConnection API from http.client.
@@ -1388,7 +1463,9 @@ class AbstractHTTPHandler(BaseHandler):
 
 class HTTPHandler(AbstractHTTPHandler):
 
-    def http_open(self, req):
+    """使用 HTTPConnection 打开 HTTP URL 的处理器。"""
+    def http_open(self, req: Request) -> typing.Any:
+        """打开 HTTP 请求并返回响应对象。"""
         return self.do_open(http.client.HTTPConnection, req)
 
     http_request = AbstractHTTPHandler.do_request_
@@ -1397,6 +1474,7 @@ if hasattr(http.client, 'HTTPSConnection'):
 
     class HTTPSHandler(AbstractHTTPHandler):
 
+        """使用 HTTPSConnection 打开 HTTPS URL 的处理器。"""
         def __init__(self, debuglevel=None, context=None, check_hostname=None):
             debuglevel = debuglevel if debuglevel is not None else http.client.HTTPSConnection.debuglevel
             AbstractHTTPHandler.__init__(self, debuglevel)
@@ -1407,7 +1485,8 @@ if hasattr(http.client, 'HTTPSConnection'):
                 context.check_hostname = check_hostname
             self._context = context
 
-        def https_open(self, req):
+        def https_open(self, req: Request) -> typing.Any:
+            """打开 HTTPS 请求并返回响应对象。"""
             return self.do_open(http.client.HTTPSConnection, req,
                                 context=self._context)
 
@@ -1416,17 +1495,20 @@ if hasattr(http.client, 'HTTPSConnection'):
     __all__.append('HTTPSHandler')
 
 class HTTPCookieProcessor(BaseHandler):
+    """为请求自动附加和提取 Cookie 的处理器。"""
     def __init__(self, cookiejar=None):
         import http.cookiejar
         if cookiejar is None:
             cookiejar = http.cookiejar.CookieJar()
         self.cookiejar = cookiejar
 
-    def http_request(self, request):
+    def http_request(self, request: Request) -> Request:
+        """根据 CookieJar 为请求添加 Cookie 头。"""
         self.cookiejar.add_cookie_header(request)
         return request
 
-    def http_response(self, request, response):
+    def http_response(self, request: Request, response: typing.Any) -> typing.Any:
+        """从响应中提取 Cookie 并返回响应。"""
         self.cookiejar.extract_cookies(response, request)
         return response
 
@@ -1434,11 +1516,13 @@ class HTTPCookieProcessor(BaseHandler):
     https_response = http_response
 
 class UnknownHandler(BaseHandler):
-    def unknown_open(self, req):
+    """处理未知 URL 协议的处理器。"""
+    def unknown_open(self, req: Request) -> typing.NoReturn:
+        """抛出未知 URL 类型错误。"""
         type = req.type
         raise URLError('unknown url type: %s' % type)
 
-def parse_keqv_list(l):
+def parse_keqv_list(l: typing.Sequence[str]) -> typing.Dict[str, str]:
     """Parse list of key=value strings where keys are not duplicated."""
     parsed = {}
     for elt in l:
@@ -1448,7 +1532,7 @@ def parse_keqv_list(l):
         parsed[k] = v
     return parsed
 
-def parse_http_list(s):
+def parse_http_list(s: str) -> typing.List[str]:
     """Parse lists as described by RFC 2068 Section 2.
 
     In particular, parse comma-separated lists where the elements of
@@ -1493,8 +1577,10 @@ def parse_http_list(s):
 
 class FileHandler(BaseHandler):
     # names for the localhost
+    """处理 file: URL 的处理器。"""
     names = None
-    def get_names(self):
+    def get_names(self) -> typing.Tuple[str, ...]:
+        """返回本机 localhost 对应的地址名元组并缓存。"""
         if FileHandler.names is None:
             try:
                 FileHandler.names = tuple(
@@ -1511,7 +1597,8 @@ class FileHandler(BaseHandler):
         return FileHandler.names
 
     # not entirely sure what the rules are here
-    def open_local_file(self, req):
+    def open_local_file(self, req: Request) -> typing.Any:
+        """打开本地文件并返回带响应头的文件对象。"""
         import email.utils
         import mimetypes
         localfile = url2pathname(req.full_url, require_scheme=True, resolve_host=True)
@@ -1551,7 +1638,9 @@ def _is_local_authority(authority, resolve):
     return address in FileHandler().get_names()
 
 class FTPHandler(BaseHandler):
-    def ftp_open(self, req):
+    """处理 ftp: URL 的处理器。"""
+    def ftp_open(self, req: Request) -> typing.Any:
+        """打开 FTP URL 并返回可读取的文件对象。"""
         import ftplib
         import mimetypes
         host = req.host
@@ -1608,13 +1697,15 @@ class FTPHandler(BaseHandler):
                 raise URLError(f"ftp error: {exp}") from exp
             raise
 
-    def connect_ftp(self, user, passwd, host, port, dirs, timeout):
+    def connect_ftp(self, user: str, passwd: str, host: str, port: int, dirs: typing.Sequence[str], timeout: typing.Any) -> typing.Any:
+        """创建并连接 FTP 包装对象。"""
         return ftpwrapper(user, passwd, host, port, dirs, timeout,
                           persistent=False)
 
 class CacheFTPHandler(FTPHandler):
     # XXX would be nice to have pluggable cache strategies
     # XXX this stuff is definitely not thread safe
+    """带连接缓存的 FTP 处理器。"""
     def __init__(self):
         self.cache = {}
         self.timeout = {}
@@ -1622,13 +1713,16 @@ class CacheFTPHandler(FTPHandler):
         self.delay = 60
         self.max_conns = 16
 
-    def setTimeout(self, t):
+    def setTimeout(self, t: typing.Any) -> None:
+        """设置 FTP 连接缓存的超时时间（秒）。"""
         self.delay = t
 
-    def setMaxConns(self, m):
+    def setMaxConns(self, m: int) -> None:
+        """设置缓存中允许的最大 FTP 连接数。"""
         self.max_conns = m
 
-    def connect_ftp(self, user, passwd, host, port, dirs, timeout):
+    def connect_ftp(self, user: str, passwd: str, host: str, port: int, dirs: typing.Sequence[str], timeout: typing.Any) -> typing.Any:
+        """获取或创建缓存的 FTP 连接。"""
         key = user, host, port, '/'.join(dirs), timeout
         conn = self.cache.get(key)
         if conn is None or not conn.keepalive:
@@ -1640,8 +1734,9 @@ class CacheFTPHandler(FTPHandler):
         self.check_cache()
         return conn
 
-    def check_cache(self):
+    def check_cache(self) -> None:
         # first check for old ones
+        """清理过期或超量的 FTP 缓存连接。"""
         t = time.time()
         if self.soonest <= t:
             for k, v in list(self.timeout.items()):
@@ -1660,14 +1755,16 @@ class CacheFTPHandler(FTPHandler):
                     break
             self.soonest = min(list(self.timeout.values()))
 
-    def clear_cache(self):
+    def clear_cache(self) -> None:
+        """关闭并清空所有缓存的 FTP 连接。"""
         for conn in self.cache.values():
             conn.close()
         self.cache.clear()
         self.timeout.clear()
 
 class DataHandler(BaseHandler):
-    def data_open(self, req):
+    """处理 data: URL 的处理器。"""
+    def data_open(self, req: Request) -> typing.Any:
         # data URLs as specified in RFC 2397.
         #
         # ignores POSTed data
@@ -1677,6 +1774,7 @@ class DataHandler(BaseHandler):
         # mediatype := [ type "/" subtype ] *( ";" parameter )
         # data      := *urlchar
         # parameter := attribute "=" value
+        """解析 data URL 并返回包含其内容的响应对象。"""
         url = req.full_url
 
         scheme, data = url.split(":",1)
@@ -1704,7 +1802,7 @@ class DataHandler(BaseHandler):
 
 # Code moved from the old urllib module
 
-def url2pathname(url, *, require_scheme=False, resolve_host=False):
+def url2pathname(url: str, *, require_scheme: bool=False, resolve_host: bool=False) -> str:
     """Convert the given file URL to a local file system path.
 
     The 'file:' scheme prefix must be omitted unless *require_scheme*
@@ -1743,7 +1841,7 @@ def url2pathname(url, *, require_scheme=False, resolve_host=False):
     return unquote(url, encoding=encoding, errors=errors)
 
 
-def pathname2url(pathname, *, add_scheme=False):
+def pathname2url(pathname: str, *, add_scheme: bool=False) -> str:
     """Convert the given local file system path to a file URL.
 
     The 'file:' scheme prefix is omitted unless *add_scheme*
@@ -1781,7 +1879,7 @@ def pathname2url(pathname, *, add_scheme=False):
 # Utility functions
 
 _localhost = None
-def localhost():
+def localhost() -> str:
     """Return the IP address of the magic hostname 'localhost'."""
     global _localhost
     if _localhost is None:
@@ -1789,7 +1887,7 @@ def localhost():
     return _localhost
 
 _thishost = None
-def thishost():
+def thishost() -> typing.Tuple[str, ...]:
     """Return the IP addresses of the current host."""
     global _thishost
     if _thishost is None:
@@ -1809,7 +1907,7 @@ def thishost():
     return _thishost
 
 _ftperrors = None
-def ftperrors():
+def ftperrors() -> typing.Any:
     """Return the set of errors raised by the FTP class."""
     global _ftperrors
     if _ftperrors is None:
@@ -1818,7 +1916,7 @@ def ftperrors():
     return _ftperrors
 
 _noheaders = None
-def noheaders():
+def noheaders() -> typing.Any:
     """Return an empty email Message object."""
     global _noheaders
     if _noheaders is None:
@@ -1847,7 +1945,8 @@ class ftpwrapper:
             self.close()
             raise
 
-    def init(self):
+    def init(self) -> None:
+        """建立 FTP 连接并切换到目标目录。"""
         import ftplib
         self.busy = 0
         self.ftp = ftplib.FTP()
@@ -1856,7 +1955,8 @@ class ftpwrapper:
         _target = '/'.join(self.dirs)
         self.ftp.cwd(_target)
 
-    def retrfile(self, file, type):
+    def retrfile(self, file: str, type: str) -> typing.Tuple[typing.Any, typing.Optional[int]]:
+        """获取远程文件或目录列表并返回文件对象与长度。"""
         import ftplib
         self.endtransfer()
         if type in ('d', 'D'): cmd = 'TYPE A'; isdir = 1
@@ -1900,7 +2000,8 @@ class ftpwrapper:
         # Pass back both a suitably decorated object and a retrieval length
         return (ftpobj, retrlen)
 
-    def endtransfer(self):
+    def endtransfer(self) -> None:
+        """结束当前 FTP 传输并读取响应。"""
         if not self.busy:
             return
         self.busy = 0
@@ -1909,18 +2010,21 @@ class ftpwrapper:
         except ftperrors():
             pass
 
-    def close(self):
+    def close(self) -> None:
+        """关闭 FTP 包装对象（若引用计数允许）。"""
         self.keepalive = False
         if self.refcount <= 0:
             self.real_close()
 
-    def file_close(self):
+    def file_close(self) -> None:
+        """在文件对象关闭时结束传输并减少引用计数。"""
         self.endtransfer()
         self.refcount -= 1
         if self.refcount <= 0 and not self.keepalive:
             self.real_close()
 
-    def real_close(self):
+    def real_close(self) -> None:
+        """实际关闭底层 FTP 连接。"""
         self.endtransfer()
         try:
             self.ftp.close()
@@ -1928,7 +2032,7 @@ class ftpwrapper:
             pass
 
 # Proxy handling
-def getproxies_environment():
+def getproxies_environment() -> typing.Dict[str, str]:
     """Return a dictionary of scheme -> proxy server URL mappings.
 
     Scan the environment for variables named <scheme>_proxy;
@@ -1963,7 +2067,7 @@ def getproxies_environment():
                 proxies.pop(proxy_name, None)
     return proxies
 
-def proxy_bypass_environment(host, proxies=None):
+def proxy_bypass_environment(host: str, proxies: typing.Optional[typing.Dict[str, str]]=None) -> bool:
     """Test if proxies should not be used for a particular host.
 
     Checks the proxy dict for the value of no_proxy, which should
@@ -2091,11 +2195,12 @@ def _proxy_bypass_winreg_override(host, override):
 if sys.platform == 'darwin':
     from _scproxy import _get_proxy_settings, _get_proxies
 
-    def proxy_bypass_macosx_sysconf(host):
+    def proxy_bypass_macosx_sysconf(host: str) -> bool:
+        """使用 macOS 系统配置判断是否应绕过指定主机的代理。"""
         proxy_settings = _get_proxy_settings()
         return _proxy_bypass_macosx_sysconf(host, proxy_settings)
 
-    def getproxies_macosx_sysconf():
+    def getproxies_macosx_sysconf() -> typing.Dict[str, str]:
         """Return a dictionary of scheme -> proxy server URL mappings.
 
         This function uses the MacOSX framework SystemConfiguration
@@ -2105,7 +2210,7 @@ if sys.platform == 'darwin':
 
 
 
-    def proxy_bypass(host):
+    def proxy_bypass(host: str) -> bool:
         """Return True, if host should be bypassed.
 
         Checks proxy settings gathered from the environment, if specified,
@@ -2118,12 +2223,13 @@ if sys.platform == 'darwin':
         else:
             return proxy_bypass_macosx_sysconf(host)
 
-    def getproxies():
+    def getproxies() -> typing.Dict[str, str]:
+        """获取 macOS 下的代理配置映射。"""
         return getproxies_environment() or getproxies_macosx_sysconf()
 
 
 elif os.name == 'nt':
-    def getproxies_registry():
+    def getproxies_registry() -> typing.Dict[str, str]:
         """Return a dictionary of scheme -> proxy server URL mappings.
 
         Win32 uses the registry to store proxies.
@@ -2172,7 +2278,7 @@ elif os.name == 'nt':
             pass
         return proxies
 
-    def getproxies():
+    def getproxies() -> typing.Dict[str, str]:
         """Return a dictionary of scheme -> proxy server URL mappings.
 
         Returns settings gathered from the environment, if specified,
@@ -2181,7 +2287,8 @@ elif os.name == 'nt':
         """
         return getproxies_environment() or getproxies_registry()
 
-    def proxy_bypass_registry(host):
+    def proxy_bypass_registry(host: str) -> bool:
+        """根据 Windows 注册表中的代理设置判断是否绕过代理。"""
         try:
             import winreg
         except ImportError:
@@ -2201,7 +2308,7 @@ elif os.name == 'nt':
             return False
         return _proxy_bypass_winreg_override(host, proxyOverride)
 
-    def proxy_bypass(host):
+    def proxy_bypass(host: str) -> bool:
         """Return True, if host should be bypassed.
 
         Checks proxy settings gathered from the environment, if specified,

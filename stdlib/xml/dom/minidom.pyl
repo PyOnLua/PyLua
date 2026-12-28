@@ -22,6 +22,17 @@ from xml.dom import EMPTY_NAMESPACE, EMPTY_PREFIX, XMLNS_NAMESPACE, domreg
 from xml.dom.minicompat import *
 from xml.dom.xmlbuilder import DOMImplementationLS, DocumentLS
 
+
+class _LazyTyping:
+    """按需加载 typing 模块的代理，避免导入本模块时立即加载 typing。"""
+    def __getattr__(self, name: str) -> object:
+        """首次访问属性时导入 typing 并转交属性读取。"""
+        import typing as _t
+        return getattr(_t, name)
+
+
+typing = _LazyTyping()
+
 # This is used by the ID-cache invalidation checks; the list isn't
 # actually complete, since the nodes being checked will never be the
 # DOCUMENT_NODE or DOCUMENT_FRAGMENT_NODE.  (The node being checked is
@@ -35,6 +46,7 @@ _XML_WHITESPACE = " \t\r\n"
 
 
 class Node(xml.dom.Node):
+    """minidom 中所有 DOM 节点的基类。"""
     namespaceURI = None # this is non-null only for elements and attributes
     parentNode = None
     ownerDocument = None
@@ -46,11 +58,13 @@ class Node(xml.dom.Node):
     def __bool__(self):
         return True
 
-    def toxml(self, encoding=None, standalone=None):
+    def toxml(self, encoding: typing.Optional[str]=None, standalone: typing.Optional[bool]=None) -> typing.Any:
+        """将节点序列化为 XML 字符串。"""
         return self.toprettyxml("", "", encoding, standalone)
 
-    def toprettyxml(self, indent="\t", newl="\n", encoding=None,
-                    standalone=None):
+    def toprettyxml(self, indent: str="\t", newl: str="\n", encoding: typing.Optional[str]=None,
+                    standalone: typing.Optional[bool]=None) -> typing.Any:
+        """将节点序列化为带缩进和换行的 XML 字符串。"""
         if encoding is None:
             writer = io.StringIO()
         else:
@@ -68,7 +82,8 @@ class Node(xml.dom.Node):
         else:
             return writer.detach().getvalue()
 
-    def hasChildNodes(self):
+    def hasChildNodes(self) -> bool:
+        """判断节点是否有子节点。"""
         return bool(self.childNodes)
 
     def _get_childNodes(self):
@@ -82,7 +97,8 @@ class Node(xml.dom.Node):
         if self.childNodes:
             return self.childNodes[-1]
 
-    def insertBefore(self, newChild, refChild):
+    def insertBefore(self, newChild: 'Node', refChild: typing.Optional['Node']) -> 'Node':
+        """在指定子节点之前插入新子节点。"""
         if newChild.nodeType == self.DOCUMENT_FRAGMENT_NODE:
             for c in tuple(newChild.childNodes):
                 self.insertBefore(c, refChild)
@@ -114,7 +130,8 @@ class Node(xml.dom.Node):
             newChild.parentNode = self
         return newChild
 
-    def appendChild(self, node):
+    def appendChild(self, node: 'Node') -> 'Node':
+        """将节点追加为当前节点的最后一个子节点。"""
         if node.nodeType == self.DOCUMENT_FRAGMENT_NODE:
             for c in tuple(node.childNodes):
                 self.appendChild(c)
@@ -131,7 +148,8 @@ class Node(xml.dom.Node):
         node.nextSibling = None
         return node
 
-    def replaceChild(self, newChild, oldChild):
+    def replaceChild(self, newChild: 'Node', oldChild: 'Node') -> 'Node':
+        """用新子节点替换指定的旧子节点。"""
         if newChild.nodeType == self.DOCUMENT_FRAGMENT_NODE:
             refChild = oldChild.nextSibling
             self.removeChild(oldChild)
@@ -163,7 +181,8 @@ class Node(xml.dom.Node):
             newChild.nextSibling.previousSibling = newChild
         return oldChild
 
-    def removeChild(self, oldChild):
+    def removeChild(self, oldChild: 'Node') -> 'Node':
+        """移除指定的子节点并返回它。"""
         try:
             self.childNodes.remove(oldChild)
         except ValueError:
@@ -179,7 +198,8 @@ class Node(xml.dom.Node):
         oldChild.parentNode = None
         return oldChild
 
-    def normalize(self):
+    def normalize(self) -> None:
+        """合并相邻文本节点并移除空文本节点。"""
         L = []
         for child in self.childNodes:
             if child.nodeType == Node.TEXT_NODE:
@@ -206,10 +226,12 @@ class Node(xml.dom.Node):
                     child.normalize()
         self.childNodes[:] = L
 
-    def cloneNode(self, deep):
+    def cloneNode(self, deep: bool) -> 'Node':
+        """深拷贝或浅拷贝当前节点。"""
         return _clone_node(self, deep, self.ownerDocument or self)
 
-    def isSupported(self, feature, version):
+    def isSupported(self, feature: str, version: typing.Optional[str]) -> bool:
+        """判断实现是否支持指定的 DOM 特性及版本。"""
         return self.ownerDocument.implementation.hasFeature(feature, version)
 
     def _get_localName(self):
@@ -218,10 +240,12 @@ class Node(xml.dom.Node):
 
     # Node interfaces from Level 3 (WD 9 April 2002)
 
-    def isSameNode(self, other):
+    def isSameNode(self, other: typing.Any) -> bool:
+        """判断当前节点是否与另一个节点为同一对象。"""
         return self is other
 
-    def getInterface(self, feature):
+    def getInterface(self, feature: str) -> typing.Optional['Node']:
+        """按特性名称获取实现该接口的节点对象。"""
         if self.isSupported(feature, None):
             return self
         else:
@@ -231,13 +255,15 @@ class Node(xml.dom.Node):
     # if some user data has been set, so be careful not to assume it
     # exists.
 
-    def getUserData(self, key):
+    def getUserData(self, key: str) -> typing.Any:
+        """获取绑定在节点上的用户数据。"""
         try:
             return self._user_data[key][0]
         except (AttributeError, KeyError):
             return None
 
-    def setUserData(self, key, data, handler):
+    def setUserData(self, key: str, data: typing.Any, handler: typing.Any) -> typing.Any:
+        """设置节点上的用户数据并返回旧值。"""
         old = None
         try:
             d = self._user_data
@@ -263,7 +289,8 @@ class Node(xml.dom.Node):
 
     # minidom-specific API:
 
-    def unlink(self):
+    def unlink(self) -> None:
+        """递归解除节点对父子及兄弟节点的引用以辅助回收。"""
         self.parentNode = self.ownerDocument = None
         if self.childNodes:
             for child in self.childNodes:
@@ -337,6 +364,7 @@ def _get_elements_by_tagName_ns_helper(parent, nsURI, localName, rc):
     return rc
 
 class DocumentFragment(Node):
+    """表示文档片段的节点类。"""
     nodeType = Node.DOCUMENT_FRAGMENT_NODE
     nodeName = "#document-fragment"
     nodeValue = None
@@ -355,6 +383,7 @@ class DocumentFragment(Node):
 
 
 class Attr(Node):
+    """表示元素属性的节点类。"""
     __slots__=('_name', '_value', 'namespaceURI',
                '_prefix', 'childNodes', '_localName', 'ownerDocument', 'ownerElement')
     nodeType = Node.ATTRIBUTE_NODE
@@ -431,11 +460,12 @@ class Attr(Node):
 
     prefix = property(_get_prefix, _set_prefix)
 
-    def unlink(self):
+    def unlink(self) -> None:
         # This implementation does not call the base implementation
         # since most of that is not needed, and the expense of the
         # method call is not warranted.  We duplicate the removal of
         # children, but that's all we needed from the base class.
+        """解除属性节点与所属元素及子节点的关联。"""
         elem = self.ownerElement
         if elem is not None:
             del elem._attrs[self.nodeName]
@@ -502,19 +532,22 @@ class NamedNodeMap(object):
     def _get_length(self):
         return len(self._attrs)
 
-    def item(self, index):
+    def item(self, index: int) -> typing.Optional[Node]:
+        """按序号返回映射中的属性节点。"""
         try:
             return self[list(self._attrs.keys())[index]]
         except IndexError:
             return None
 
-    def items(self):
+    def items(self) -> typing.List[typing.Tuple[str, str]]:
+        """返回由属性名和值组成的列表。"""
         L = []
         for node in self._attrs.values():
             L.append((node.nodeName, node.value))
         return L
 
-    def itemsNS(self):
+    def itemsNS(self) -> typing.List[typing.Tuple[typing.Tuple[typing.Optional[str], str], str]]:
+        """返回由命名空间名称对和值组成的列表。"""
         L = []
         for node in self._attrs.values():
             L.append(((node.namespaceURI, node.localName), node.value))
@@ -526,16 +559,20 @@ class NamedNodeMap(object):
         else:
             return key in self._attrsNS
 
-    def keys(self):
+    def keys(self) -> typing.Iterable[str]:
+        """返回属性名视图。"""
         return self._attrs.keys()
 
-    def keysNS(self):
+    def keysNS(self) -> typing.Iterable[typing.Tuple[str, str]]:
+        """返回 (命名空间, 本地名) 键视图。"""
         return self._attrsNS.keys()
 
-    def values(self):
+    def values(self) -> typing.Iterable[Attr]:
+        """返回属性节点视图。"""
         return self._attrs.values()
 
-    def get(self, name, value=None):
+    def get(self, name: str, value: typing.Any=None) -> typing.Any:
+        """按名称获取属性节点，不存在时返回默认值。"""
         return self._attrs.get(name, value)
 
     __len__ = _get_length
@@ -583,19 +620,22 @@ class NamedNodeMap(object):
             node = value
             self.setNamedItem(node)
 
-    def getNamedItem(self, name):
+    def getNamedItem(self, name: str) -> typing.Optional[Attr]:
+        """按名称获取属性节点。"""
         try:
             return self._attrs[name]
         except KeyError:
             return None
 
-    def getNamedItemNS(self, namespaceURI, localName):
+    def getNamedItemNS(self, namespaceURI: str, localName: str) -> typing.Optional[Attr]:
+        """按命名空间和本地名获取属性节点。"""
         try:
             return self._attrsNS[(namespaceURI, localName)]
         except KeyError:
             return None
 
-    def removeNamedItem(self, name):
+    def removeNamedItem(self, name: str) -> Attr:
+        """移除并返回指定名称的属性节点。"""
         n = self.getNamedItem(name)
         if n is not None:
             _clear_id_cache(self._ownerElement)
@@ -607,7 +647,8 @@ class NamedNodeMap(object):
         else:
             raise xml.dom.NotFoundErr()
 
-    def removeNamedItemNS(self, namespaceURI, localName):
+    def removeNamedItemNS(self, namespaceURI: str, localName: str) -> Attr:
+        """按命名空间和本地名移除并返回属性节点。"""
         n = self.getNamedItemNS(namespaceURI, localName)
         if n is not None:
             _clear_id_cache(self._ownerElement)
@@ -619,7 +660,8 @@ class NamedNodeMap(object):
         else:
             raise xml.dom.NotFoundErr()
 
-    def setNamedItem(self, node):
+    def setNamedItem(self, node: Attr) -> typing.Optional[Attr]:
+        """添加或替换属性节点并返回被替换的旧节点。"""
         if not isinstance(node, Attr):
             raise xml.dom.HierarchyRequestErr(
                 "%s cannot be child of %s" % (repr(node), repr(self)))
@@ -632,7 +674,8 @@ class NamedNodeMap(object):
         _clear_id_cache(node.ownerElement)
         return old
 
-    def setNamedItemNS(self, node):
+    def setNamedItemNS(self, node: Attr) -> typing.Optional[Attr]:
+        """按命名空间添加或替换属性节点。"""
         return self.setNamedItem(node)
 
     def __delitem__(self, attname_or_tuple):
@@ -653,6 +696,7 @@ AttributeList = NamedNodeMap
 
 
 class TypeInfo(object):
+    """表示属性或元素数据类型信息的辅助类。"""
     __slots__ = 'namespace', 'name'
 
     def __init__(self, namespace, name):
@@ -675,6 +719,7 @@ class TypeInfo(object):
 _no_type = TypeInfo(None, None)
 
 class Element(Node):
+    """表示 XML 文档元素的节点类。"""
     __slots__=('ownerDocument', 'parentNode', 'tagName', 'nodeName', 'prefix',
                'namespaceURI', '_localName', 'childNodes', '_attrs', '_attrsNS',
                'nextSibling', 'previousSibling')
@@ -726,7 +771,8 @@ class Element(Node):
     def _get_tagName(self):
         return self.tagName
 
-    def unlink(self):
+    def unlink(self) -> None:
+        """解除元素节点及其属性与其他对象的关联。"""
         if self._attrs is not None:
             for attr in list(self._attrs.values()):
                 attr.unlink()
@@ -734,7 +780,7 @@ class Element(Node):
         self._attrsNS = None
         Node.unlink(self)
 
-    def getAttribute(self, attname):
+    def getAttribute(self, attname: str) -> str:
         """Returns the value of the specified attribute.
 
         Returns the value of the element's attribute named attname as
@@ -750,7 +796,8 @@ class Element(Node):
         except KeyError:
             return ""
 
-    def getAttributeNS(self, namespaceURI, localName):
+    def getAttributeNS(self, namespaceURI: str, localName: str) -> str:
+        """按命名空间和本地名获取属性值，不存在时返回空字符串。"""
         if self._attrsNS is None:
             return ""
         try:
@@ -758,7 +805,8 @@ class Element(Node):
         except KeyError:
             return ""
 
-    def setAttribute(self, attname, value):
+    def setAttribute(self, attname: str, value: str) -> None:
+        """设置指定名称的属性值，必要时创建属性节点。"""
         attr = self.getAttributeNode(attname)
         if attr is None:
             attr = Attr(attname)
@@ -770,7 +818,8 @@ class Element(Node):
             if attr.isId:
                 _clear_id_cache(self)
 
-    def setAttributeNS(self, namespaceURI, qualifiedName, value):
+    def setAttributeNS(self, namespaceURI: str, qualifiedName: str, value: str) -> None:
+        """按命名空间和限定名设置属性值。"""
         prefix, localname = _nssplit(qualifiedName)
         attr = self.getAttributeNodeNS(namespaceURI, localname)
         if attr is None:
@@ -787,17 +836,20 @@ class Element(Node):
                 attr.prefix = prefix
                 attr.nodeName = qualifiedName
 
-    def getAttributeNode(self, attrname):
+    def getAttributeNode(self, attrname: str) -> typing.Optional[Attr]:
+        """按名称获取属性节点，不存在时返回 None。"""
         if self._attrs is None:
             return None
         return self._attrs.get(attrname)
 
-    def getAttributeNodeNS(self, namespaceURI, localName):
+    def getAttributeNodeNS(self, namespaceURI: str, localName: str) -> typing.Optional[Attr]:
+        """按命名空间和本地名获取属性节点。"""
         if self._attrsNS is None:
             return None
         return self._attrsNS.get((namespaceURI, localName))
 
-    def setAttributeNode(self, attr):
+    def setAttributeNode(self, attr: Attr) -> typing.Optional[Attr]:
+        """添加属性节点并返回被替换的旧属性节点。"""
         if attr.ownerElement not in (None, self):
             raise xml.dom.InuseAttributeErr("attribute node already owned")
         self._ensure_attributes()
@@ -818,7 +870,8 @@ class Element(Node):
 
     setAttributeNodeNS = setAttributeNode
 
-    def removeAttribute(self, name):
+    def removeAttribute(self, name: str) -> None:
+        """移除指定名称的属性，不存在时抛出异常。"""
         if self._attrsNS is None:
             raise xml.dom.NotFoundErr()
         try:
@@ -827,7 +880,8 @@ class Element(Node):
             raise xml.dom.NotFoundErr()
         self.removeAttributeNode(attr)
 
-    def removeAttributeNS(self, namespaceURI, localName):
+    def removeAttributeNS(self, namespaceURI: str, localName: str) -> None:
+        """按命名空间和本地名移除属性。"""
         if self._attrsNS is None:
             raise xml.dom.NotFoundErr()
         try:
@@ -836,7 +890,8 @@ class Element(Node):
             raise xml.dom.NotFoundErr()
         self.removeAttributeNode(attr)
 
-    def removeAttributeNode(self, node):
+    def removeAttributeNode(self, node: Attr) -> Attr:
+        """移除并返回指定的属性节点。"""
         if node is None:
             raise xml.dom.NotFoundErr()
         try:
@@ -852,7 +907,7 @@ class Element(Node):
 
     removeAttributeNodeNS = removeAttributeNode
 
-    def hasAttribute(self, name):
+    def hasAttribute(self, name: str) -> bool:
         """Checks whether the element has an attribute with the specified name.
 
         Returns True if the element has an attribute with the specified name.
@@ -862,12 +917,13 @@ class Element(Node):
             return False
         return name in self._attrs
 
-    def hasAttributeNS(self, namespaceURI, localName):
+    def hasAttributeNS(self, namespaceURI: str, localName: str) -> bool:
+        """判断元素是否包含指定的命名空间属性。"""
         if self._attrsNS is None:
             return False
         return (namespaceURI, localName) in self._attrsNS
 
-    def getElementsByTagName(self, name):
+    def getElementsByTagName(self, name: str) -> typing.Any:
         """Returns all descendant elements with the given tag name.
 
         Returns the list of all descendant elements (not direct children
@@ -875,14 +931,15 @@ class Element(Node):
         """
         return _get_elements_by_tagName_helper(self, name, NodeList())
 
-    def getElementsByTagNameNS(self, namespaceURI, localName):
+    def getElementsByTagNameNS(self, namespaceURI: str, localName: str) -> typing.Any:
+        """按命名空间和本地名返回所有后代元素。"""
         return _get_elements_by_tagName_ns_helper(
             self, namespaceURI, localName, NodeList())
 
     def __repr__(self):
         return "<DOM Element: %s at 0x%x>" % (self.tagName, id(self))
 
-    def writexml(self, writer, indent="", addindent="", newl=""):
+    def writexml(self, writer: typing.Any, indent: str="", addindent: str="", newl: str="") -> None:
         """Write an XML element to a file-like object
 
         Write the element to the writer object that must provide
@@ -918,7 +975,8 @@ class Element(Node):
         self._ensure_attributes()
         return NamedNodeMap(self._attrs, self._attrsNS, self)
 
-    def hasAttributes(self):
+    def hasAttributes(self) -> bool:
+        """判断元素是否包含属性。"""
         if self._attrs:
             return True
         else:
@@ -926,15 +984,18 @@ class Element(Node):
 
     # DOM Level 3 attributes, based on the 22 Oct 2002 draft
 
-    def setIdAttribute(self, name):
+    def setIdAttribute(self, name: str) -> None:
+        """将指定名称的属性标记为 ID 属性。"""
         idAttr = self.getAttributeNode(name)
         self.setIdAttributeNode(idAttr)
 
-    def setIdAttributeNS(self, namespaceURI, localName):
+    def setIdAttributeNS(self, namespaceURI: str, localName: str) -> None:
+        """将指定命名空间属性标记为 ID 属性。"""
         idAttr = self.getAttributeNodeNS(namespaceURI, localName)
         self.setIdAttributeNode(idAttr)
 
-    def setIdAttributeNode(self, idAttr):
+    def setIdAttributeNode(self, idAttr: Attr) -> None:
+        """将指定的属性节点标记为 ID 属性。"""
         if idAttr is None or not self.isSameNode(idAttr.ownerElement):
             raise xml.dom.NotFoundErr()
         if _get_containing_entref(self) is not None:
@@ -979,31 +1040,38 @@ class Childless:
     def _get_lastChild(self):
         return None
 
-    def appendChild(self, node):
+    def appendChild(self, node: typing.Any) -> typing.NoReturn:
+        """子节点类型不支持添加子节点，抛出异常。"""
         raise xml.dom.HierarchyRequestErr(
             self.nodeName + " nodes cannot have children")
 
-    def hasChildNodes(self):
+    def hasChildNodes(self) -> bool:
+        """始终返回 False，因为此类节点没有子节点。"""
         return False
 
-    def insertBefore(self, newChild, refChild):
+    def insertBefore(self, newChild: typing.Any, refChild: typing.Any) -> typing.NoReturn:
+        """子节点类型不支持插入子节点，抛出异常。"""
         raise xml.dom.HierarchyRequestErr(
             self.nodeName + " nodes do not have children")
 
-    def removeChild(self, oldChild):
+    def removeChild(self, oldChild: typing.Any) -> typing.NoReturn:
+        """子节点类型不支持移除子节点，抛出异常。"""
         raise xml.dom.NotFoundErr(
             self.nodeName + " nodes do not have children")
 
-    def normalize(self):
+    def normalize(self) -> None:
         # For childless nodes, normalize() has nothing to do.
+        """无子节点时的规范化操作为空操作。"""
         pass
 
-    def replaceChild(self, newChild, oldChild):
+    def replaceChild(self, newChild: typing.Any, oldChild: typing.Any) -> typing.NoReturn:
+        """子节点类型不支持替换子节点，抛出异常。"""
         raise xml.dom.HierarchyRequestErr(
             self.nodeName + " nodes do not have children")
 
 
 class ProcessingInstruction(Childless, Node):
+    """表示 XML 处理指令的节点类。"""
     nodeType = Node.PROCESSING_INSTRUCTION_NODE
     __slots__ = ('target', 'data')
 
@@ -1025,11 +1093,13 @@ class ProcessingInstruction(Childless, Node):
         self.target = value
     nodeName = property(_get_nodeName, _set_nodeName)
 
-    def writexml(self, writer, indent="", addindent="", newl=""):
+    def writexml(self, writer: typing.Any, indent: str="", addindent: str="", newl: str="") -> None:
+        """将处理指令写入指定的输出流。"""
         writer.write("%s<?%s %s?>%s" % (indent,self.target, self.data, newl))
 
 
 class CharacterData(Childless, Node):
+    """表示字符数据节点的基类。"""
     __slots__=('_data', 'ownerDocument','parentNode', 'previousSibling', 'nextSibling')
 
     def __init__(self):
@@ -1059,7 +1129,8 @@ class CharacterData(Childless, Node):
         return '<DOM %s node "%r%s">' % (
             self.__class__.__name__, data[0:10], dotdotdot)
 
-    def substringData(self, offset, count):
+    def substringData(self, offset: int, count: int) -> str:
+        """从字符数据中截取指定范围的子串。"""
         if offset < 0:
             raise xml.dom.IndexSizeErr("offset cannot be negative")
         if offset >= len(self.data):
@@ -1068,10 +1139,12 @@ class CharacterData(Childless, Node):
             raise xml.dom.IndexSizeErr("count cannot be negative")
         return self.data[offset:offset+count]
 
-    def appendData(self, arg):
+    def appendData(self, arg: str) -> None:
+        """在字符数据末尾追加字符串。"""
         self.data = self.data + arg
 
-    def insertData(self, offset, arg):
+    def insertData(self, offset: int, arg: str) -> None:
+        """在指定偏移位置插入字符串。"""
         if offset < 0:
             raise xml.dom.IndexSizeErr("offset cannot be negative")
         if offset >= len(self.data):
@@ -1080,7 +1153,8 @@ class CharacterData(Childless, Node):
             self.data = "%s%s%s" % (
                 self.data[:offset], arg, self.data[offset:])
 
-    def deleteData(self, offset, count):
+    def deleteData(self, offset: int, count: int) -> None:
+        """删除指定偏移和长度的字符。"""
         if offset < 0:
             raise xml.dom.IndexSizeErr("offset cannot be negative")
         if offset >= len(self.data):
@@ -1090,7 +1164,8 @@ class CharacterData(Childless, Node):
         if count:
             self.data = self.data[:offset] + self.data[offset+count:]
 
-    def replaceData(self, offset, count, arg):
+    def replaceData(self, offset: int, count: int, arg: str) -> None:
+        """用新字符串替换指定范围的字符。"""
         if offset < 0:
             raise xml.dom.IndexSizeErr("offset cannot be negative")
         if offset >= len(self.data):
@@ -1105,13 +1180,15 @@ defproperty(CharacterData, "length", doc="Length of the string data.")
 
 
 class Text(CharacterData):
+    """表示文本节点的类。"""
     __slots__ = ()
 
     nodeType = Node.TEXT_NODE
     nodeName = "#text"
     attributes = None
 
-    def splitText(self, offset):
+    def splitText(self, offset: int) -> 'Text':
+        """在指定偏移位置拆分文本节点并返回新节点。"""
         if offset < 0 or offset > len(self.data):
             raise xml.dom.IndexSizeErr("illegal offset value")
         newText = self.__class__()
@@ -1126,7 +1203,8 @@ class Text(CharacterData):
         self.data = self.data[:offset]
         return newText
 
-    def writexml(self, writer, indent="", addindent="", newl=""):
+    def writexml(self, writer: typing.Any, indent: str="", addindent: str="", newl: str="") -> None:
+        """将文本节点内容写入指定的输出流。"""
         _write_data(writer, "%s%s%s" % (indent, self.data, newl), False)
 
     # DOM Level 3 (WD 9 April 2002)
@@ -1149,9 +1227,10 @@ class Text(CharacterData):
                 break
         return ''.join(L)
 
-    def replaceWholeText(self, content):
+    def replaceWholeText(self, content: str) -> typing.Optional['Text']:
         # XXX This needs to be seriously changed if minidom ever
         # supports EntityReference nodes.
+        """用给定文本替换当前节点及相邻文本节点。"""
         parent = self.parentNode
         n = self.previousSibling
         while n is not None:
@@ -1214,6 +1293,7 @@ def _get_containing_entref(node):
 
 
 class Comment(CharacterData):
+    """表示注释节点的类。"""
     nodeType = Node.COMMENT_NODE
     nodeName = "#comment"
 
@@ -1221,25 +1301,29 @@ class Comment(CharacterData):
         CharacterData.__init__(self)
         self._data = data
 
-    def writexml(self, writer, indent="", addindent="", newl=""):
+    def writexml(self, writer: typing.Any, indent: str="", addindent: str="", newl: str="") -> None:
+        """将注释内容写入指定的输出流。"""
         if "--" in self.data:
             raise ValueError("'--' is not allowed in a comment node")
         writer.write("%s<!--%s-->%s" % (indent, self.data, newl))
 
 
 class CDATASection(Text):
+    """表示 CDATA 段的节点类。"""
     __slots__ = ()
 
     nodeType = Node.CDATA_SECTION_NODE
     nodeName = "#cdata-section"
 
-    def writexml(self, writer, indent="", addindent="", newl=""):
+    def writexml(self, writer: typing.Any, indent: str="", addindent: str="", newl: str="") -> None:
+        """将 CDATA 段内容写入指定的输出流。"""
         if self.data.find("]]>") >= 0:
             raise ValueError("']]>' not allowed in a CDATA section")
         writer.write("<![CDATA[%s]]>" % self.data)
 
 
 class ReadOnlySequentialNamedNodeMap(object):
+    """按顺序存储且只读的节点映射。"""
     __slots__ = '_seq',
 
     def __init__(self, seq=()):
@@ -1252,12 +1336,14 @@ class ReadOnlySequentialNamedNodeMap(object):
     def _get_length(self):
         return len(self._seq)
 
-    def getNamedItem(self, name):
+    def getNamedItem(self, name: str) -> typing.Optional[Node]:
+        """按节点名称查找并返回节点。"""
         for n in self._seq:
             if n.nodeName == name:
                 return n
 
-    def getNamedItemNS(self, namespaceURI, localName):
+    def getNamedItemNS(self, namespaceURI: str, localName: str) -> typing.Optional[Node]:
+        """按命名空间和本地名查找并返回节点。"""
         for n in self._seq:
             if n.namespaceURI == namespaceURI and n.localName == localName:
                 return n
@@ -1271,7 +1357,8 @@ class ReadOnlySequentialNamedNodeMap(object):
             raise KeyError(name_or_tuple)
         return node
 
-    def item(self, index):
+    def item(self, index: int) -> typing.Optional[Node]:
+        """按序号返回节点，越界时返回 None。"""
         if index < 0:
             return None
         try:
@@ -1279,19 +1366,23 @@ class ReadOnlySequentialNamedNodeMap(object):
         except IndexError:
             return None
 
-    def removeNamedItem(self, name):
+    def removeNamedItem(self, name: str) -> typing.NoReturn:
+        """只读映射不允许移除节点，抛出异常。"""
         raise xml.dom.NoModificationAllowedErr(
             "NamedNodeMap instance is read-only")
 
-    def removeNamedItemNS(self, namespaceURI, localName):
+    def removeNamedItemNS(self, namespaceURI: str, localName: str) -> typing.NoReturn:
+        """只读映射不允许移除节点，抛出异常。"""
         raise xml.dom.NoModificationAllowedErr(
             "NamedNodeMap instance is read-only")
 
-    def setNamedItem(self, node):
+    def setNamedItem(self, node: Node) -> typing.NoReturn:
+        """只读映射不允许设置节点，抛出异常。"""
         raise xml.dom.NoModificationAllowedErr(
             "NamedNodeMap instance is read-only")
 
-    def setNamedItemNS(self, node):
+    def setNamedItemNS(self, node: Node) -> typing.NoReturn:
+        """只读映射不允许设置节点，抛出异常。"""
         raise xml.dom.NoModificationAllowedErr(
             "NamedNodeMap instance is read-only")
 
@@ -1321,6 +1412,7 @@ class Identified:
         return self.systemId
 
 class DocumentType(Identified, Childless, Node):
+    """表示文档类型声明的节点类。"""
     nodeType = Node.DOCUMENT_TYPE_NODE
     nodeValue = None
     name = None
@@ -1339,7 +1431,8 @@ class DocumentType(Identified, Childless, Node):
     def _get_internalSubset(self):
         return self.internalSubset
 
-    def cloneNode(self, deep):
+    def cloneNode(self, deep: bool) -> typing.Optional['DocumentType']:
+        """克隆文档类型声明节点，已属于文档时返回 None。"""
         if self.ownerDocument is None:
             # it's ok
             clone = DocumentType(None)
@@ -1366,7 +1459,8 @@ class DocumentType(Identified, Childless, Node):
         else:
             return None
 
-    def writexml(self, writer, indent="", addindent="", newl=""):
+    def writexml(self, writer: typing.Any, indent: str="", addindent: str="", newl: str="") -> None:
+        """将文档类型声明写入指定的输出流。"""
         writer.write("<!DOCTYPE ")
         writer.write(self.name)
         if self.publicId:
@@ -1381,6 +1475,7 @@ class DocumentType(Identified, Childless, Node):
         writer.write(">"+newl)
 
 class Entity(Identified, Node):
+    """表示实体声明的节点类。"""
     attributes = None
     nodeType = Node.ENTITY_NODE
     nodeValue = None
@@ -1404,23 +1499,28 @@ class Entity(Identified, Node):
     def _get_version(self):
         return self.version
 
-    def appendChild(self, newChild):
+    def appendChild(self, newChild: typing.Any) -> typing.NoReturn:
+        """实体节点不允许添加子节点，抛出异常。"""
         raise xml.dom.HierarchyRequestErr(
             "cannot append children to an entity node")
 
-    def insertBefore(self, newChild, refChild):
+    def insertBefore(self, newChild: typing.Any, refChild: typing.Any) -> typing.NoReturn:
+        """实体节点不允许插入子节点，抛出异常。"""
         raise xml.dom.HierarchyRequestErr(
             "cannot insert children below an entity node")
 
-    def removeChild(self, oldChild):
+    def removeChild(self, oldChild: typing.Any) -> typing.NoReturn:
+        """实体节点不允许移除子节点，抛出异常。"""
         raise xml.dom.HierarchyRequestErr(
             "cannot remove children from an entity node")
 
-    def replaceChild(self, newChild, oldChild):
+    def replaceChild(self, newChild: typing.Any, oldChild: typing.Any) -> typing.NoReturn:
+        """实体节点不允许替换子节点，抛出异常。"""
         raise xml.dom.HierarchyRequestErr(
             "cannot replace children of an entity node")
 
 class Notation(Identified, Childless, Node):
+    """表示记法声明的节点类。"""
     nodeType = Node.NOTATION_NODE
     nodeValue = None
 
@@ -1430,6 +1530,7 @@ class Notation(Identified, Childless, Node):
 
 
 class DOMImplementation(DOMImplementationLS):
+    """提供创建和管理 DOM 文档的实现的类。"""
     _features = [("core", "1.0"),
                  ("core", "2.0"),
                  ("core", None),
@@ -1440,12 +1541,14 @@ class DOMImplementation(DOMImplementationLS):
                  ("ls-load", None),
                  ]
 
-    def hasFeature(self, feature, version):
+    def hasFeature(self, feature: str, version: typing.Optional[str]) -> bool:
+        """判断 DOM 实现是否支持指定的特性和版本。"""
         if version == "":
             version = None
         return (feature.lower(), version) in self._features
 
-    def createDocument(self, namespaceURI, qualifiedName, doctype):
+    def createDocument(self, namespaceURI: typing.Optional[str], qualifiedName: typing.Optional[str], doctype: typing.Optional[DocumentType]) -> typing.Any:
+        """创建并返回新的 DOM 文档。"""
         if doctype and doctype.parentNode is not None:
             raise xml.dom.WrongDocumentErr(
                 "doctype object owned by another DOM tree")
@@ -1490,7 +1593,8 @@ class DOMImplementation(DOMImplementationLS):
         doc.implementation = self
         return doc
 
-    def createDocumentType(self, qualifiedName, publicId, systemId):
+    def createDocumentType(self, qualifiedName: typing.Optional[str], publicId: typing.Optional[str], systemId: typing.Optional[str]) -> DocumentType:
+        """创建并返回新的文档类型声明节点。"""
         doctype = DocumentType(qualifiedName)
         doctype.publicId = publicId
         doctype.systemId = systemId
@@ -1498,7 +1602,8 @@ class DOMImplementation(DOMImplementationLS):
 
     # DOM Level 3 (WD 9 April 2002)
 
-    def getInterface(self, feature):
+    def getInterface(self, feature: str) -> typing.Any:
+        """按特性名称返回实现对象。"""
         if self.hasFeature(feature, None):
             return self
         else:
@@ -1522,25 +1627,28 @@ class ElementInfo(object):
     def __init__(self, name):
         self.tagName = name
 
-    def getAttributeType(self, aname):
+    def getAttributeType(self, aname: str) -> TypeInfo:
+        """返回指定名称属性的类型信息。"""
         return _no_type
 
-    def getAttributeTypeNS(self, namespaceURI, localName):
+    def getAttributeTypeNS(self, namespaceURI: str, localName: str) -> TypeInfo:
+        """返回指定命名空间属性的类型信息。"""
         return _no_type
 
-    def isElementContent(self):
+    def isElementContent(self) -> bool:
+        """判断元素内容是否为元素类型。"""
         return False
 
-    def isEmpty(self):
+    def isEmpty(self) -> bool:
         """Returns true iff this element is declared to have an EMPTY
         content model."""
         return False
 
-    def isId(self, aname):
+    def isId(self, aname: str) -> bool:
         """Returns true iff the named attribute is a DTD-style ID."""
         return False
 
-    def isIdNS(self, namespaceURI, localName):
+    def isIdNS(self, namespaceURI: str, localName: str) -> bool:
         """Returns true iff the identified attribute is a DTD-style ID."""
         return False
 
@@ -1559,6 +1667,7 @@ def _clear_id_cache(node):
         node.ownerDocument._id_search_stack= None
 
 class Document(Node, DocumentLS):
+    """表示整个 XML 文档的根节点类。"""
     __slots__ = ('_elem_info', 'doctype',
                  '_id_search_stack', 'childNodes', '_id_cache')
     _child_node_types = (Node.ELEMENT_NODE, Node.PROCESSING_INSTRUCTION_NODE,
@@ -1625,7 +1734,8 @@ class Document(Node, DocumentLS):
     def _get_version(self):
         return self.version
 
-    def appendChild(self, node):
+    def appendChild(self, node: Node) -> Node:
+        """向文档追加子节点并维护文档元素约束。"""
         if node.nodeType not in self._child_node_types:
             raise xml.dom.HierarchyRequestErr(
                 "%s cannot be child of %s" % (repr(node), repr(self)))
@@ -1641,7 +1751,8 @@ class Document(Node, DocumentLS):
                 "two document elements disallowed")
         return Node.appendChild(self, node)
 
-    def removeChild(self, oldChild):
+    def removeChild(self, oldChild: Node) -> Node:
+        """从文档移除子节点并清除文档元素引用。"""
         try:
             self.childNodes.remove(oldChild)
         except ValueError:
@@ -1658,13 +1769,15 @@ class Document(Node, DocumentLS):
             if node.nodeType == Node.ELEMENT_NODE:
                 return node
 
-    def unlink(self):
+    def unlink(self) -> None:
+        """解除文档节点与其子节点的引用。"""
         if self.doctype is not None:
             self.doctype.unlink()
             self.doctype = None
         Node.unlink(self)
 
-    def cloneNode(self, deep):
+    def cloneNode(self, deep: bool) -> typing.Optional['Document']:
+        """深拷贝文档，浅拷贝时返回 None。"""
         if not deep:
             return None
         clone = self.implementation.createDocument(None, None, None)
@@ -1685,17 +1798,20 @@ class Document(Node, DocumentLS):
                                      self, clone)
         return clone
 
-    def createDocumentFragment(self):
+    def createDocumentFragment(self) -> DocumentFragment:
+        """创建一个归属于当前文档的文档片段节点。"""
         d = DocumentFragment()
         d.ownerDocument = self
         return d
 
-    def createElement(self, tagName):
+    def createElement(self, tagName: str) -> Element:
+        """创建指定标签名的元素节点。"""
         e = Element(tagName)
         e.ownerDocument = self
         return e
 
-    def createTextNode(self, data):
+    def createTextNode(self, data: str) -> Text:
+        """创建包含指定文本的文本节点。"""
         if not isinstance(data, str):
             raise TypeError("node contents must be a string")
         t = Text()
@@ -1703,7 +1819,8 @@ class Document(Node, DocumentLS):
         t.ownerDocument = self
         return t
 
-    def createCDATASection(self, data):
+    def createCDATASection(self, data: str) -> CDATASection:
+        """创建包含指定数据的 CDATA 段节点。"""
         if not isinstance(data, str):
             raise TypeError("node contents must be a string")
         c = CDATASection()
@@ -1711,29 +1828,34 @@ class Document(Node, DocumentLS):
         c.ownerDocument = self
         return c
 
-    def createComment(self, data):
+    def createComment(self, data: str) -> Comment:
+        """创建包含指定文本的注释节点。"""
         c = Comment(data)
         c.ownerDocument = self
         return c
 
-    def createProcessingInstruction(self, target, data):
+    def createProcessingInstruction(self, target: str, data: str) -> ProcessingInstruction:
+        """创建处理指令节点。"""
         p = ProcessingInstruction(target, data)
         p.ownerDocument = self
         return p
 
-    def createAttribute(self, qName):
+    def createAttribute(self, qName: str) -> Attr:
+        """创建指定名称的属性节点。"""
         a = Attr(qName)
         a.ownerDocument = self
         a.value = ""
         return a
 
-    def createElementNS(self, namespaceURI, qualifiedName):
+    def createElementNS(self, namespaceURI: str, qualifiedName: str) -> Element:
+        """创建带命名空间的元素节点。"""
         prefix, localName = _nssplit(qualifiedName)
         e = Element(qualifiedName, namespaceURI, prefix)
         e.ownerDocument = self
         return e
 
-    def createAttributeNS(self, namespaceURI, qualifiedName):
+    def createAttributeNS(self, namespaceURI: str, qualifiedName: str) -> Attr:
+        """创建带命名空间的属性节点。"""
         prefix, localName = _nssplit(qualifiedName)
         a = Attr(qualifiedName, namespaceURI, localName, prefix)
         a.ownerDocument = self
@@ -1753,7 +1875,8 @@ class Document(Node, DocumentLS):
         n.ownerDocument = self
         return n
 
-    def getElementById(self, id):
+    def getElementById(self, id: str) -> typing.Optional[Element]:
+        """按 ID 查找并返回元素节点。"""
         if id in self._id_cache:
             return self._id_cache[id]
         if not (self._elem_info or self._magic_id_count):
@@ -1811,25 +1934,30 @@ class Document(Node, DocumentLS):
                 break
         return result
 
-    def getElementsByTagName(self, name):
+    def getElementsByTagName(self, name: str) -> typing.Any:
+        """返回文档中所有指定标签名的后代元素。"""
         return _get_elements_by_tagName_helper(self, name, NodeList())
 
-    def getElementsByTagNameNS(self, namespaceURI, localName):
+    def getElementsByTagNameNS(self, namespaceURI: str, localName: str) -> typing.Any:
+        """返回文档中所有指定命名空间及本地名的后代元素。"""
         return _get_elements_by_tagName_ns_helper(
             self, namespaceURI, localName, NodeList())
 
-    def isSupported(self, feature, version):
+    def isSupported(self, feature: str, version: typing.Optional[str]) -> bool:
+        """判断文档的实现是否支持指定特性。"""
         return self.implementation.hasFeature(feature, version)
 
-    def importNode(self, node, deep):
+    def importNode(self, node: Node, deep: bool) -> Node:
+        """将其他文档中的节点导入并克隆到当前文档。"""
         if node.nodeType == Node.DOCUMENT_NODE:
             raise xml.dom.NotSupportedErr("cannot import document nodes")
         elif node.nodeType == Node.DOCUMENT_TYPE_NODE:
             raise xml.dom.NotSupportedErr("cannot import document type nodes")
         return _clone_node(node, deep, self)
 
-    def writexml(self, writer, indent="", addindent="", newl="", encoding=None,
-                 standalone=None):
+    def writexml(self, writer: typing.Any, indent: str="", addindent: str="", newl: str="", encoding: typing.Optional[str]=None,
+                 standalone: typing.Optional[bool]=None) -> None:
+        """将整个文档序列化并写入指定输出流。"""
         declarations = []
 
         if encoding:
@@ -1844,7 +1972,8 @@ class Document(Node, DocumentLS):
 
     # DOM Level 3 (WD 9 April 2002)
 
-    def renameNode(self, n, namespaceURI, name):
+    def renameNode(self, n: Node, namespaceURI: str, name: str) -> Node:
+        """重命名元素或属性节点并更新其命名空间信息。"""
         if n.ownerDocument is not self:
             raise xml.dom.WrongDocumentErr(
                 "cannot rename nodes from other documents;\n"
@@ -1998,7 +2127,7 @@ def _do_pulldom_parse(func, args, kwargs):
     events.clear()
     return rootNode
 
-def parse(file, parser=None, bufsize=None):
+def parse(file: typing.Any, parser: typing.Any=None, bufsize: typing.Optional[int]=None) -> typing.Any:
     """Parse a file into a DOM by filename or file object."""
     if parser is None and not bufsize:
         from xml.dom import expatbuilder
@@ -2008,7 +2137,7 @@ def parse(file, parser=None, bufsize=None):
         return _do_pulldom_parse(pulldom.parse, (file,),
             {'parser': parser, 'bufsize': bufsize})
 
-def parseString(string, parser=None):
+def parseString(string: typing.Any, parser: typing.Any=None) -> typing.Any:
     """Parse a file into a DOM from a string."""
     if parser is None:
         from xml.dom import expatbuilder
@@ -2018,7 +2147,8 @@ def parseString(string, parser=None):
         return _do_pulldom_parse(pulldom.parseString, (string,),
                                  {'parser': parser})
 
-def getDOMImplementation(features=None):
+def getDOMImplementation(features: typing.Any=None) -> DOMImplementation:
+    """返回满足指定特性要求的 DOMImplementation 实例。"""
     if features:
         if isinstance(features, str):
             features = domreg._parse_feature_string(features)
