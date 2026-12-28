@@ -17,8 +17,8 @@
 | [math](math.md) | `math` | `src/runtime/stdlib_math.cpp` | 实数数学函数与常量 |
 | [sys](sys.md) | `sys` | `src/runtime/stdlib_sys.cpp` + `monitoring.cpp` | 解释器元信息、路径、模块表、递归/帧接口 |
 | [gc](gc.md) | `gc` | `src/core/gc.cpp` + `stdlib_sys.cpp` | 分代 GC 控制、统计与压力开关 |
-| [serialize](serialize.md) | `serialize` | `src/core/serialize.cpp` | v4 二进制对象序列化 |
-| [weakref](weakref.md) | `weakref` | `src/core/gc.cpp` + `stdlib_sys.cpp` | 弱引用、弱键/弱值字典与 finalize |
+| [serialize](serialize_序列化.md) | `serialize` | `src/core/serialize.cpp` | v4 二进制对象序列化 |
+| [weakref](weakref_弱引用.md) | `weakref` | `src/core/gc.cpp` + `stdlib_sys.cpp` | 弱引用、弱键/弱值字典与 finalize |
 | [zlib](zlib.md) | `zlib` | `src/runtime/zlib_mod.cpp` | miniz 压缩、解压与校验和 |
 | [array](array.md) | `array` | `src/runtime/array_mod.cpp` | 连续原生数值数组 |
 | [builtins](builtins.md) | `builtins` | `src/runtime/prelude.cpp` / `rt_lifecycle.cpp` | 内建命名空间模块（`vm.builtins` 的模块视图） |
@@ -32,7 +32,7 @@
 | [json](json.md) | `_json` | `json` | yyjson 编解码 + 流式/钩子前端 |
 | [os](os.md) | `_os` | `os` | 系统调用、环境变量、fd 与路径底座 |
 | [random](random.md) | `_random` | `random` | xorshift64* 内核 + 分布函数前端 |
-| [re](re.md) | `_re` | `re` | 回溯正则引擎 + 编译缓存前端 |
+| [re](re_正则表达式.md) | `_re` | `re` | 回溯正则引擎 + 编译缓存前端 |
 | [decimal](decimal.md) | `_decimal` | `decimal` | libmpdec 十进制运算 + 异常/格式前端 |
 | [base64](base64.md) | `_base64`（`.pil`） | `base64` | RFC 4648 / Ascii85 编解码 |
 | [csv](csv.md) | `_csv`（`.pil`） | `csv` | CSV 状态机 + 方言/字典读写前端 |
@@ -55,7 +55,7 @@
 
 | 文档 | 导入名 | 实现 | 说明 |
 |---|---|---|---|
-| [_cachestore](_cachestore.md) | `_cachestore` | `src/runtime/cachestore_mod.cpp` | `cache` 装饰器前端的 LRU/TTL 存储内核 |
+| [_cachestore](cachestore_内置缓存注解.md) | `_cachestore` | `src/runtime/cachestore_mod.cpp` | `cache` 装饰器前端的 LRU/TTL 存储内核 |
 | [fiber](fiber.md) | `fiber` | `src/runtime/fiber_mod.cpp` | 用户态 Fiber、调度器、等待队列与事件内核 |
 
 ## 2. 注册与加载架构
