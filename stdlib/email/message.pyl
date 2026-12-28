@@ -19,6 +19,16 @@ from email import charset as _charset
 from email._encoded_words import decode_b
 Charset = _charset.Charset
 
+
+class _LazyTyping:
+    """按需加载 typing 模块的代理，避免导入本模块时立即加载 typing。"""
+    def __getattr__(self, name: str) -> object:
+        """首次访问属性时导入 typing 并转交属性读取。"""
+        import typing as _t
+        return getattr(_t, name)
+
+typing = _LazyTyping()
+
 SEMISPACE = '; '
 
 # Regular expression that matches 'special' characters in parameters, the
@@ -186,7 +196,7 @@ class Message:
         """
         return self.as_string()
 
-    def as_string(self, unixfrom=False, maxheaderlen=0, policy=None):
+    def as_string(self, unixfrom: bool = False, maxheaderlen: int = 0, policy: typing.Any = None) -> str:
         """Return the entire formatted message as a string.
 
         Optional 'unixfrom', when true, means include the Unix From_ envelope
@@ -215,7 +225,7 @@ class Message:
         """
         return self.as_bytes()
 
-    def as_bytes(self, unixfrom=False, policy=None):
+    def as_bytes(self, unixfrom: bool = False, policy: typing.Any = None) -> bytes:
         """Return the entire formatted message as a bytes object.
 
         Optional 'unixfrom', when true, means include the Unix From_ envelope
@@ -230,23 +240,25 @@ class Message:
         g.flatten(self, unixfrom=unixfrom)
         return fp.getvalue()
 
-    def is_multipart(self):
+    def is_multipart(self) -> bool:
         """Return True if the message consists of multiple parts."""
         return isinstance(self._payload, list)
 
     #
     # Unix From_ line
     #
-    def set_unixfrom(self, unixfrom):
+    def set_unixfrom(self, unixfrom: typing.Optional[str]) -> None:
+        """设置 Unix From_ 信封行。"""
         self._unixfrom = unixfrom
 
-    def get_unixfrom(self):
+    def get_unixfrom(self) -> typing.Optional[str]:
+        """返回 Unix From_ 信封行，若未设置则为 None。"""
         return self._unixfrom
 
     #
     # Payload manipulation.
     #
-    def attach(self, payload):
+    def attach(self, payload: typing.Any) -> None:
         """Add the given payload to the current payload.
 
         The current payload will always be a list of objects after this method
@@ -262,7 +274,7 @@ class Message:
                 raise TypeError("Attach is not valid on a message with a"
                                 " non-multipart payload")
 
-    def get_payload(self, i=None, decode=False):
+    def get_payload(self, i: typing.Optional[int] = None, decode: bool = False) -> typing.Any:
         """Return a reference to the payload.
 
         The payload will either be a list object or a string.  If you mutate
@@ -356,7 +368,7 @@ class Message:
             return bpayload
         return payload
 
-    def set_payload(self, payload, charset=None):
+    def set_payload(self, payload: typing.Any, charset: typing.Any = None) -> None:
         """Set the payload to the given value.
 
         Optional charset sets the message's default character set.  See
@@ -383,7 +395,7 @@ class Message:
         if charset is not None:
             self.set_charset(charset)
 
-    def set_charset(self, charset):
+    def set_charset(self, charset: typing.Any) -> None:
         """Set the charset of the payload to a given character set.
 
         charset can be a Charset instance, a string naming a character set, or
@@ -433,7 +445,7 @@ class Message:
                     self._payload = charset.body_encode(payload)
                 self.add_header('Content-Transfer-Encoding', cte)
 
-    def get_charset(self):
+    def get_charset(self) -> typing.Any:
         """Return the Charset instance associated with the message's payload.
         """
         return self._charset
@@ -497,7 +509,7 @@ class Message:
         for field, value in self._headers:
             yield field
 
-    def keys(self):
+    def keys(self) -> typing.List[str]:
         """Return a list of all the message's header field names.
 
         These will be sorted in the order they appeared in the original
@@ -507,7 +519,7 @@ class Message:
         """
         return [k for k, v in self._headers]
 
-    def values(self):
+    def values(self) -> typing.List[typing.Any]:
         """Return a list of all the message's header values.
 
         These will be sorted in the order they appeared in the original
@@ -518,7 +530,7 @@ class Message:
         return [self.policy.header_fetch_parse(k, v)
                 for k, v in self._headers]
 
-    def items(self):
+    def items(self) -> typing.List[typing.Tuple[str, typing.Any]]:
         """Get all the message's header fields and values.
 
         These will be sorted in the order they appeared in the original
@@ -529,7 +541,7 @@ class Message:
         return [(k, self.policy.header_fetch_parse(k, v))
                 for k, v in self._headers]
 
-    def get(self, name, failobj=None):
+    def get(self, name: str, failobj: typing.Any = None) -> typing.Any:
         """Get a header value.
 
         Like __getitem__() but return failobj instead of None when the field
@@ -546,14 +558,14 @@ class Message:
     # or generator, not normal application code.
     #
 
-    def set_raw(self, name, value):
+    def set_raw(self, name: str, value: str) -> None:
         """Store name and value in the model without modification.
 
         This is an "internal" API, intended only for use by a parser.
         """
         self._headers.append((name, value))
 
-    def raw_items(self):
+    def raw_items(self) -> typing.Iterator[typing.Tuple[str, str]]:
         """Return the (name, value) header pairs without modification.
 
         This is an "internal" API, intended only for use by a generator.
@@ -564,7 +576,7 @@ class Message:
     # Additional useful stuff
     #
 
-    def get_all(self, name, failobj=None):
+    def get_all(self, name: str, failobj: typing.Any = None) -> typing.Any:
         """Return a list of all the values for the named field.
 
         These will be sorted in the order they appeared in the original
@@ -582,7 +594,7 @@ class Message:
             return failobj
         return values
 
-    def add_header(self, _name, _value, **_params):
+    def add_header(self, _name: str, _value: typing.Any, **_params: typing.Any) -> None:
         """Extended header setting.
 
         name is the header field to add.  keyword arguments can be used to set
@@ -612,7 +624,7 @@ class Message:
             parts.insert(0, _value)
         self[_name] = SEMISPACE.join(parts)
 
-    def replace_header(self, _name, _value):
+    def replace_header(self, _name: str, _value: str) -> None:
         """Replace a header.
 
         Replace the first matching header found in the message, retaining
@@ -631,7 +643,7 @@ class Message:
     # Use these three methods instead of the three above.
     #
 
-    def get_content_type(self):
+    def get_content_type(self) -> str:
         """Return the message's content type.
 
         The returned string is coerced to lower case of the form
@@ -655,7 +667,7 @@ class Message:
             return 'text/plain'
         return ctype
 
-    def get_content_maintype(self):
+    def get_content_maintype(self) -> str:
         """Return the message's main content type.
 
         This is the 'maintype' part of the string returned by
@@ -664,7 +676,7 @@ class Message:
         ctype = self.get_content_type()
         return ctype.split('/')[0]
 
-    def get_content_subtype(self):
+    def get_content_subtype(self) -> str:
         """Returns the message's sub-content type.
 
         This is the 'subtype' part of the string returned by
@@ -673,7 +685,7 @@ class Message:
         ctype = self.get_content_type()
         return ctype.split('/')[1]
 
-    def get_default_type(self):
+    def get_default_type(self) -> str:
         """Return the 'default' content type.
 
         Most messages have a default content type of text/plain, except for
@@ -682,7 +694,7 @@ class Message:
         """
         return self._default_type
 
-    def set_default_type(self, ctype):
+    def set_default_type(self, ctype: str) -> None:
         """Set the 'default' content type.
 
         ctype should be either "text/plain" or "message/rfc822", although this
@@ -712,7 +724,7 @@ class Message:
         params = utils.decode_params(params)
         return params
 
-    def get_params(self, failobj=None, header='content-type', unquote=True):
+    def get_params(self, failobj: typing.Any = None, header: str = 'content-type', unquote: bool = True) -> typing.Any:
         """Return the message's Content-Type parameters, as a list.
 
         The elements of the returned list are 2-tuples of key/value pairs, as
@@ -734,8 +746,8 @@ class Message:
         else:
             return params
 
-    def get_param(self, param, failobj=None, header='content-type',
-                  unquote=True):
+    def get_param(self, param: str, failobj: typing.Any = None, header: str = 'content-type',
+                  unquote: bool = True) -> typing.Any:
         """Return the parameter value if found in the Content-Type header.
 
         Optional failobj is the object to return if there is no Content-Type
@@ -768,8 +780,8 @@ class Message:
                     return v
         return failobj
 
-    def set_param(self, param, value, header='Content-Type', requote=True,
-                  charset=None, language='', replace=False):
+    def set_param(self, param: str, value: typing.Any, header: str = 'Content-Type', requote: bool = True,
+                  charset: typing.Optional[str] = None, language: str = '', replace: bool = False) -> None:
         """Set a parameter in the Content-Type header.
 
         If the parameter already exists in the header, its value will be
@@ -819,7 +831,7 @@ class Message:
                 del self[header]
                 self[header] = ctype
 
-    def del_param(self, param, header='content-type', requote=True):
+    def del_param(self, param: str, header: str = 'content-type', requote: bool = True) -> None:
         """Remove the given parameter completely from the Content-Type header.
 
         The header will be re-written in place without the parameter or its
@@ -841,7 +853,7 @@ class Message:
             del self[header]
             self[header] = new_ctype
 
-    def set_type(self, type, header='Content-Type', requote=True):
+    def set_type(self, type: str, header: str = 'Content-Type', requote: bool = True) -> None:
         """Set the main type and subtype for the Content-Type header.
 
         type must be a string in the form "maintype/subtype", otherwise a
@@ -873,7 +885,7 @@ class Message:
         for p, v in params[1:]:
             self.set_param(p, v, header, requote)
 
-    def get_filename(self, failobj=None):
+    def get_filename(self, failobj: typing.Any = None) -> typing.Any:
         """Return the filename associated with the payload if present.
 
         The filename is extracted from the Content-Disposition header's
@@ -889,7 +901,7 @@ class Message:
             return failobj
         return utils.collapse_rfc2231_value(filename).strip()
 
-    def get_boundary(self, failobj=None):
+    def get_boundary(self, failobj: typing.Any = None) -> typing.Any:
         """Return the boundary associated with the payload if present.
 
         The boundary is extracted from the Content-Type header's 'boundary'
@@ -902,7 +914,7 @@ class Message:
         # RFC 2046 says that boundaries may begin but not end in w/s
         return utils.collapse_rfc2231_value(boundary).rstrip()
 
-    def set_boundary(self, boundary):
+    def set_boundary(self, boundary: str) -> None:
         """Set the boundary parameter in Content-Type to 'boundary'.
 
         This is subtly different than deleting the Content-Type header and
@@ -948,7 +960,7 @@ class Message:
                 newheaders.append((h, v))
         self._headers = newheaders
 
-    def get_content_charset(self, failobj=None):
+    def get_content_charset(self, failobj: typing.Any = None) -> typing.Any:
         """Return the charset parameter of the Content-Type header.
 
         The returned string is always coerced to lower case.  If there is no
@@ -978,7 +990,7 @@ class Message:
         # RFC 2046, $4.1.2 says charsets are not case sensitive
         return charset.lower()
 
-    def get_charsets(self, failobj=None):
+    def get_charsets(self, failobj: typing.Any = None) -> typing.List[typing.Any]:
         """Return a list containing the charset(s) used in this message.
 
         The returned list of items describes the Content-Type headers'
@@ -996,7 +1008,7 @@ class Message:
         """
         return [part.get_content_charset(failobj) for part in self.walk()]
 
-    def get_content_disposition(self):
+    def get_content_disposition(self) -> typing.Optional[str]:
         """Return the message's content-disposition if it exists, or None.
 
         The return values can be either 'inline', 'attachment' or None
@@ -1013,6 +1025,7 @@ class Message:
 
 
 class MIMEPart(Message):
+    """MIME 部件，提供内容管理辅助方法的邮件消息。"""
 
     def __init__(self, policy=None):
         if policy is None:
@@ -1021,7 +1034,7 @@ class MIMEPart(Message):
         super().__init__(policy)
 
 
-    def as_string(self, unixfrom=False, maxheaderlen=None, policy=None):
+    def as_string(self, unixfrom: bool = False, maxheaderlen: typing.Optional[int] = None, policy: typing.Any = None) -> str:
         """Return the entire formatted message as a string.
 
         Optional 'unixfrom', when true, means include the Unix From_ envelope
@@ -1040,7 +1053,8 @@ class MIMEPart(Message):
     def __str__(self):
         return self.as_string(policy=self.policy.clone(utf8=True))
 
-    def is_attachment(self):
+    def is_attachment(self) -> bool:
+        """判断该部件是否带有 attachment 的 Content-Disposition。"""
         c_d = self.get('content-disposition')
         # policy.default 精简层返回 str（非 header 对象）：按参数串解析首段。
         return False if c_d is None else _splitparam(c_d)[0].lower() == 'attachment'
@@ -1074,7 +1088,7 @@ class MIMEPart(Message):
         if candidate is not None:
             yield from self._find_body(candidate, preferencelist)
 
-    def get_body(self, preferencelist=('related', 'html', 'plain')):
+    def get_body(self, preferencelist: typing.Any = ('related', 'html', 'plain')) -> typing.Optional[Message]:
         """Return best candidate mime part for display as 'body' of message.
 
         Do a depth first search, starting with self, looking for the first part
@@ -1098,7 +1112,7 @@ class MIMEPart(Message):
                    ('text', 'html'),
                    ('multipart', 'related'),
                    ('multipart', 'alternative')}
-    def iter_attachments(self):
+    def iter_attachments(self) -> typing.Iterator[typing.Any]:
         """Return an iterator over the non-main parts of a multipart.
 
         Skip the first of each occurrence of text/plain, text/html,
@@ -1153,7 +1167,7 @@ class MIMEPart(Message):
                 continue
             yield part
 
-    def iter_parts(self):
+    def iter_parts(self) -> typing.Iterator[typing.Any]:
         """Return an iterator over all immediate subparts of a multipart.
 
         Return an empty iterator for a non-multipart.
@@ -1161,12 +1175,14 @@ class MIMEPart(Message):
         if self.is_multipart():
             yield from self.get_payload()
 
-    def get_content(self, *args, content_manager=None, **kw):
+    def get_content(self, *args: typing.Any, content_manager: typing.Any = None, **kw: typing.Any) -> typing.Any:
+        """使用指定的内容管理器解析并返回该部件的内容。"""
         if content_manager is None:
             content_manager = self.policy.content_manager
         return content_manager.get_content(self, *args, **kw)
 
-    def set_content(self, *args, content_manager=None, **kw):
+    def set_content(self, *args: typing.Any, content_manager: typing.Any = None, **kw: typing.Any) -> None:
+        """使用指定的内容管理器设置该部件的内容及相应 MIME 头。"""
         if content_manager is None:
             content_manager = self.policy.content_manager
         content_manager.set_content(self, *args, **kw)
@@ -1198,13 +1214,16 @@ class MIMEPart(Message):
         if boundary is not None:
             self.set_param('boundary', boundary)
 
-    def make_related(self, boundary=None):
+    def make_related(self, boundary: typing.Optional[str] = None) -> None:
+        """将当前部件转换为 multipart/related 容器。"""
         self._make_multipart('related', ('alternative', 'mixed'), boundary)
 
-    def make_alternative(self, boundary=None):
+    def make_alternative(self, boundary: typing.Optional[str] = None) -> None:
+        """将当前部件转换为 multipart/alternative 容器。"""
         self._make_multipart('alternative', ('mixed',), boundary)
 
-    def make_mixed(self, boundary=None):
+    def make_mixed(self, boundary: typing.Optional[str] = None) -> None:
+        """将当前部件转换为 multipart/mixed 容器。"""
         self._make_multipart('mixed', (), boundary)
 
     def _add_multipart(self, _subtype, *args, _disp=None, **kw):
@@ -1217,28 +1236,35 @@ class MIMEPart(Message):
             part['Content-Disposition'] = _disp
         self.attach(part)
 
-    def add_related(self, *args, **kw):
+    def add_related(self, *args: typing.Any, **kw: typing.Any) -> None:
+        """向当前部件添加一个 related 子部件。"""
         self._add_multipart('related', *args, _disp='inline', **kw)
 
-    def add_alternative(self, *args, **kw):
+    def add_alternative(self, *args: typing.Any, **kw: typing.Any) -> None:
+        """向当前部件添加一个 alternative 子部件。"""
         self._add_multipart('alternative', *args, **kw)
 
-    def add_attachment(self, *args, **kw):
+    def add_attachment(self, *args: typing.Any, **kw: typing.Any) -> None:
+        """向当前部件添加一个 attachment 子部件。"""
         self._add_multipart('mixed', *args, _disp='attachment', **kw)
 
-    def clear(self):
+    def clear(self) -> None:
+        """清空所有头部与负载内容。"""
         self._headers = []
         self._payload = None
 
-    def clear_content(self):
+    def clear_content(self) -> None:
+        """移除所有 Content-* 头部并清空负载内容。"""
         self._headers = [(n, v) for n, v in self._headers
                          if not n.lower().startswith('content-')]
         self._payload = None
 
 
 class EmailMessage(MIMEPart):
+    """带内容管理便捷接口的邮件消息类。"""
 
-    def set_content(self, *args, **kw):
+    def set_content(self, *args: typing.Any, **kw: typing.Any) -> None:
+        """设置消息内容，并在需要时补充 MIME-Version 头。"""
         super().set_content(*args, **kw)
         if 'MIME-Version' not in self:
             self['MIME-Version'] = '1.0'

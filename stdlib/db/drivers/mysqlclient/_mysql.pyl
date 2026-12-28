@@ -26,6 +26,16 @@ from ._exceptions import (
 from .constants import FIELD_TYPE, FLAG
 from ._compat import bytes_format
 
+
+class _LazyTyping:
+    """按需加载 typing 模块的代理，避免导入本模块时立即加载 typing。"""
+    def __getattr__(self, name: str) -> object:
+        """首次访问属性时导入 typing 并转交属性读取。"""
+        import typing as _t
+        return getattr(_t, name)
+
+typing = _LazyTyping()
+
 __version__ = "2.3.2"
 version_info = (2, 3, 2, "final", 0)
 
@@ -162,11 +172,13 @@ class result:
         self._keys2 = tuple(keys2)
 
     @property
-    def converter(self):
+    def converter(self) -> typing.Tuple[typing.Any, ...]:
+        """返回各列使用的值转换器元组。"""
         return self._col_converters
 
     @property
-    def has_next(self):
+    def has_next(self) -> bool:
+        """返回结果集是否还有可读取的行。"""
         if self._res is None:
             return False
         return self._res.has_next
@@ -193,7 +205,8 @@ class result:
             return cv(v.decode(self._encoding, "strict"))
         return cv(v)
 
-    def fetch_row(self, maxrows=1, how=0):
+    def fetch_row(self, maxrows: int = 1, how: int = 0) -> typing.Tuple[typing.Any, ...]:
+        """最多取出 maxrows 行；how 控制行格式（0 为元组，1/2 为字典）。"""
         if how not in (0, 1, 2):
             raise ValueError("how out of range")
         if self._res is None:
@@ -219,7 +232,8 @@ class result:
                 out.append(row)
         return tuple(out)
 
-    def describe(self):
+    def describe(self) -> typing.Tuple[typing.Any, ...]:
+        """返回结果集各列的 7 元组描述。"""
         out = []
         for i in range(len(self._fields)):
             f = self._fields[i]
@@ -227,25 +241,30 @@ class result:
             out.append((self._names[i], f[2], f[6], f[5], f[5], f[7], not_null))
         return tuple(out)
 
-    def field_flags(self):
+    def field_flags(self) -> typing.Tuple[int, ...]:
+        """返回结果集各列的标志位元组。"""
         out = []
         for f in self._fields:
             out.append(f[3])
         return tuple(out)
 
-    def num_fields(self):
+    def num_fields(self) -> int:
+        """返回结果集的字段数。"""
         return len(self._fields)
 
-    def num_rows(self):
+    def num_rows(self) -> int:
+        """返回结果集的行数。"""
         if self._res is None:
             return 0
         return self._res.num_rows()
 
-    def data_seek(self, n):
+    def data_seek(self, n: int) -> None:
+        """将结果集游标定位到第 n 行。"""
         if self._res is not None:
             self._res.data_seek(n)
 
-    def discard(self):
+    def discard(self) -> None:
+        """丢弃结果集中尚未读取的行。"""
         if self._res is not None:
             self._res.discard()
 
@@ -393,23 +412,28 @@ class connection:
 
     # ---- 状态属性（与上游 C member 对应） ----
     @property
-    def open(self):
+    def open(self) -> bool:
+        """连接是否处于打开状态。"""
         return self._h.open
 
     @property
-    def closed(self):
+    def closed(self) -> bool:
+        """连接是否已关闭。"""
         return self._h.closed
 
     @property
-    def server_capabilities(self):
+    def server_capabilities(self) -> int:
+        """服务端能力标志位。"""
         return self._h.server_capabilities
 
     @property
-    def client_flag(self):
+    def client_flag(self) -> int:
+        """连接的客户端标志位。"""
         return self._h.client_flag
 
     @property
-    def port(self):
+    def port(self) -> int:
+        """连接使用的端口号。"""
         return self._h.port
 
     def __repr__(self):
@@ -418,133 +442,173 @@ class connection:
         return f"<_mysql.connection closed at {hex(id(self))}>"
 
     # ---- 查询与结果 ----
-    def query(self, query):
+    def query(self, query: str) -> None:
+        """执行一条 SQL 查询语句。"""
         self._h.query(query)
 
-    def send_query(self, query):
+    def send_query(self, query: str) -> None:
+        """发送查询但不立即读取结果。"""
         self._h.send_query(query)
 
-    def read_query_result(self):
+    def read_query_result(self) -> None:
+        """读取已发送查询的结果。"""
         self._h.read_query_result()
 
-    def store_result(self):
+    def store_result(self) -> typing.Optional[result]:
+        """将查询结果完整取回内存并返回结果对象。"""
         r = result(self, 0, self.converter)
         if r._res is None:
             return None
         return r
 
-    def use_result(self):
+    def use_result(self) -> typing.Optional[result]:
+        """返回逐行读取的流式结果对象。"""
         r = result(self, 1, self.converter)
         if r._res is None:
             return None
         return r
 
-    def discard_result(self):
+    def discard_result(self) -> None:
+        """丢弃当前结果集。"""
         self._h.discard_result()
 
-    def more_results(self):
+    def more_results(self) -> bool:
+        """是否还有后续结果集。"""
         return self._h.more_results()
 
-    def next_result(self):
+    def next_result(self) -> typing.Any:
+        """切换到下一个结果集。"""
         return self._h.next_result()
 
     # ---- 状态与信息 ----
-    def affected_rows(self):
+    def affected_rows(self) -> int:
+        """返回上一条语句影响的行数。"""
         return self._h.affected_rows()
 
-    def insert_id(self):
+    def insert_id(self) -> int:
+        """返回最近插入操作生成的自增 ID。"""
         return self._h.insert_id()
 
-    def warning_count(self):
+    def warning_count(self) -> int:
+        """返回上一条语句产生的警告数量。"""
         return self._h.warning_count()
 
-    def field_count(self):
+    def field_count(self) -> int:
+        """返回当前结果集的字段数。"""
         return self._h.field_count()
 
-    def errno(self):
+    def errno(self) -> int:
+        """返回最近一次错误的错误码。"""
         return self._h.errno()
 
-    def error(self):
+    def error(self) -> str:
+        """返回最近一次错误的错误信息。"""
         return self._h.error()
 
-    def sqlstate(self):
+    def sqlstate(self) -> typing.Optional[str]:
+        """返回最近一次错误的 SQLSTATE。"""
         return self._h.sqlstate()
 
-    def info(self):
+    def info(self) -> typing.Optional[str]:
+        """返回上一条语句的附加信息。"""
         return self._h.info()
 
-    def thread_id(self):
+    def thread_id(self) -> int:
+        """返回服务端连接线程 ID。"""
         return self._h.thread_id()
 
-    def get_server_info(self):
+    def get_server_info(self) -> str:
+        """返回服务端版本字符串。"""
         return self._h.get_server_info()
 
-    def get_host_info(self):
+    def get_host_info(self) -> str:
+        """返回服务端主机信息。"""
         return self._h.get_host_info()
 
-    def get_proto_info(self):
+    def get_proto_info(self) -> int:
+        """返回连接使用的协议版本号。"""
         return self._h.get_proto_info()
 
-    def character_set_name(self):
+    def character_set_name(self) -> str:
+        """返回当前连接使用的字符集名。"""
         return self._h.character_set_name()
 
-    def set_character_set(self, charset):
+    def set_character_set(self, charset: str) -> None:
+        """设置当前连接的字符集。"""
         self._h.set_character_set(charset)
 
-    def get_character_set_info(self):
+    def get_character_set_info(self) -> typing.Dict[str, typing.Any]:
+        """返回当前连接字符集的详细信息。"""
         return self._h.get_character_set_info()
 
     # ---- 会话命令 ----
-    def select_db(self, db):
+    def select_db(self, db: str) -> None:
+        """选择当前连接使用的数据库。"""
         self._h.select_db(db)
 
-    def change_user(self, user=None, passwd=None, db=None):
+    def change_user(self, user: typing.Optional[str] = None, passwd: typing.Optional[str] = None, db: typing.Optional[str] = None) -> None:
+        """切换连接使用的用户、密码和数据库。"""
         self._h.change_user(user, passwd, db)
 
-    def ping(self, *args):
+    def ping(self, *args: typing.Any) -> typing.Any:
+        """向服务端发送 ping 检测连接是否可用。"""
         return self._h.ping(*args)
 
-    def kill(self, pid):
+    def kill(self, pid: int) -> None:
+        """终止指定线程 ID 的服务端连接。"""
         self._h.kill(pid)
 
-    def shutdown(self):
+    def shutdown(self) -> None:
+        """关闭服务端进程。"""
         self._h.shutdown()
 
-    def stat(self):
+    def stat(self) -> str:
+        """返回服务端状态字符串。"""
         return self._h.stat()
 
-    def dump_debug_info(self):
+    def dump_debug_info(self) -> None:
+        """请求服务端输出调试信息。"""
         self._h.dump_debug_info()
 
-    def set_server_option(self, option):
+    def set_server_option(self, option: typing.Any) -> None:
+        """设置服务端选项。"""
         self._h.set_server_option(option)
 
-    def commit(self):
+    def commit(self) -> None:
+        """提交当前事务。"""
         self._h.commit()
 
-    def rollback(self):
+    def rollback(self) -> None:
+        """回滚当前事务。"""
         self._h.rollback()
 
-    def autocommit(self, on):
+    def autocommit(self, on: bool) -> None:
+        """启用或禁用自动提交。"""
         self._h.autocommit(on)
 
-    def get_autocommit(self):
+    def get_autocommit(self) -> bool:
+        """返回当前是否启用自动提交。"""
         return self._h.get_autocommit()
 
-    def close(self):
+    def close(self) -> None:
+        """关闭连接。"""
         self._h.close()
 
-    def fileno(self):
+    def fileno(self) -> int:
+        """返回底层连接的套接字文件描述符。"""
         return self._h.fileno()
 
     # ---- 转义与字面量 ----
-    def escape_string(self, s):
+    def escape_string(self, s: typing.Any) -> bytes:
+        """按当前连接字符集转义字符串中的特殊字符。"""
         return _escape_string(self, s)
 
-    def string_literal(self, o):
+    def string_literal(self, o: typing.Any) -> bytes:
+        """将对象转换为带引号的 SQL 字符串字面量。"""
         return _string_literal(self, o)
 
-    def escape(self, *args):
+    def escape(self, *args: typing.Any) -> bytes:
+        """按内置或给定转换表转义对象，返回 SQL 字面量。"""
         if len(args) == 2:
             o = args[0]
             d = args[1]
@@ -558,27 +622,33 @@ class connection:
         raise TypeError("escape() takes 1 or 2 arguments")
 
 
-def connect(*args, **kwargs):
+def connect(*args: typing.Any, **kwargs: typing.Any) -> connection:
+    """创建一个新的数据库连接。"""
     return connection(*args, **kwargs)
 
 
-def escape(o, d=None):
+def escape(o: typing.Any, d: typing.Optional[typing.Dict[typing.Any, typing.Any]] = None) -> bytes:
+    """使用给定类型转换映射转义对象。"""
     if not isinstance(d, dict):
         raise TypeError("argument 2 must be a mapping")
     return _escape_item(None, o, d)
 
 
-def escape_string(s):
+def escape_string(s: typing.Any) -> bytes:
+    """转义字符串中的特殊字符（无连接版）。"""
     return _escape_string(None, s)
 
 
-def string_literal(o):
+def string_literal(o: typing.Any) -> bytes:
+    """将对象转换为带引号的 SQL 字符串字面量（无连接版）。"""
     return _string_literal(None, o)
 
 
-def debug(s):
+def debug(s: typing.Any) -> None:
+    """输出原生层调试信息。"""
     _native.debug(s)
 
 
-def get_client_info():
+def get_client_info() -> str:
+    """返回客户端库版本字符串。"""
     return _native.client_info()
