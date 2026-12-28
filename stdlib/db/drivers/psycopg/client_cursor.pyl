@@ -1,5 +1,6 @@
 # client_cursor — 客户端绑定游标（上游 client_cursor.py）
 from functools import partial
+from typing import Any
 
 from . import adapt
 from . import errors as e
@@ -15,9 +16,11 @@ BINARY = pq.Format.BINARY
 
 
 class ClientCursorMixin(BaseCursor):
+    """客户端参数合并游标混入：在客户端把查询与参数合并后再发送。"""
+
     _query_cls = PostgresClientQuery
 
-    def mogrify(self, query, params=None):
+    def mogrify(self, query: Any, params: Any = None) -> str:
         """Return the query and parameters merged (client-side)."""
         self._tx = adapt.Transformer(self)
         pgq = self._convert_query(query, params)

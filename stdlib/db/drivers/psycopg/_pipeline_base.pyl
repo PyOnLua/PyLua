@@ -18,6 +18,8 @@ logger = logging.getLogger("psycopg")
 
 
 class BasePipeline:
+    """命令流水线基类，管理流水线模式下命令的排队、同步与结果分发。"""
+
     def __init__(self, conn):
         self._conn = conn
         self.pgconn = conn.pgconn
@@ -31,11 +33,12 @@ class BasePipeline:
         return f"<{cls} {info} at 0x{id(self):x}>"
 
     @property
-    def status(self):
+    def status(self) -> pq.PipelineStatus:
+        """返回当前流水线的状态。"""
         return pq.PipelineStatus(self.pgconn.pipeline_status)
 
     @classmethod
-    def is_supported(cls):
+    def is_supported(cls) -> bool:
         """Return True if the libpq wrapper supports pipeline mode."""
         return capabilities.has_pipeline()
 

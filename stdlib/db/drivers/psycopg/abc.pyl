@@ -7,24 +7,30 @@ NoneType = type(None)
 
 
 class AdaptContext:
+    """适配上下文协议的占位类。"""
     pass
 
 
 class Dumper:
+    """值转储器（Dumper）协议的占位类。"""
     pass
 
 
 class Loader:
+    """值加载器（Loader）协议的占位类。"""
     pass
 
 
 class Transformer:
+    """参数与结果转换器协议的占位类。"""
     pass
 
 
 class WaitFunc:
+    """等待 I/O 事件函数协议的占位类。"""
     pass
 
 
 class ReadyFunc:
+    """轮询连接就绪状态函数协议的占位类。"""
     pass

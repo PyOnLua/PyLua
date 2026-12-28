@@ -1,5 +1,6 @@
 # conninfo — conninfo 连接串工具（上游 conninfo.py）
 import re
+from typing import Any
 
 from . import _conninfo_attempts, _conninfo_attempts_async, _conninfo_utils
 from . import errors as e
@@ -13,7 +14,7 @@ conninfo_attempts_async = _conninfo_attempts_async.conninfo_attempts_async
 _DEFAULT_CONNECT_TIMEOUT = 130
 
 
-def make_conninfo(conninfo="", **kwargs):
+def make_conninfo(conninfo: str = "", **kwargs: Any) -> str:
     """Merge a string and keyword params into a single conninfo string."""
     if not conninfo and not kwargs:
         return ""
@@ -38,7 +39,7 @@ def make_conninfo(conninfo="", **kwargs):
     return conninfo
 
 
-def conninfo_to_dict(conninfo="", **kwargs):
+def conninfo_to_dict(conninfo: str = "", **kwargs: Any) -> dict[str, Any]:
     """Convert the conninfo string into a dictionary of parameters."""
     opts = _parse_conninfo(conninfo)
     rv = {opt.keyword.decode(): opt.val.decode() for opt in opts if opt.val is not None}
@@ -74,7 +75,7 @@ def _param_escape(s):
     return s
 
 
-def timeout_from_conninfo(params):
+def timeout_from_conninfo(params: dict[str, Any]) -> int:
     """Return the timeout in seconds from the connection parameters."""
     value = _conninfo_utils.get_param(params, "connect_timeout")
     if value is None:

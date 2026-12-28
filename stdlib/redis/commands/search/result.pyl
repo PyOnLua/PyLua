@@ -19,6 +19,7 @@ def _make_document(doc_id, fields, score, with_scores, payload, has_payload):
 
 
 class Result:
+    """RediSearch 查询结果：解析原始回复为文档列表，保存总数、耗时与警告。"""
     def __init__(self, res, hascontent, duration=0, has_payload=False,
                  with_scores=False, field_encodings=None, warnings=None):
         self.total = res[0]

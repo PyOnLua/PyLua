@@ -2,9 +2,11 @@
 from redis.utils import str_if_bytes
 from redis._parsers.helpers import nativestr
 from redis.commands.timeseries.utils import list_to_dict
+from typing import Any
 
 
 class TSInfo:
+    """RedisTimeSeries TS.INFO 结果包装，提供规则、标签与统计字段读取。"""
     def __init__(self, args, unified=False):
         if isinstance(args, dict):
             response = {nativestr(k): v for k, v in args.items()}
@@ -39,12 +41,14 @@ class TSInfo:
             dp = bytes(dp).decode('utf-8', 'replace')
         self.duplicate_policy = dp
 
-    def get(self, item):
+    def get(self, item: Any) -> Any:
+        """按属性名读取 TSInfo 字段，不存在时返回 None。"""
         return getattr(self, item, None)
 
     def __getitem__(self, item):
         return getattr(self, item)
 
 
-def parse_info_unified(response, **kwargs):
+def parse_info_unified(response: Any, **kwargs: Any) -> TSInfo:
+    """解析 unified 风格的 TS.INFO 回复并返回 TSInfo 对象。"""
     return TSInfo(response, unified=True)

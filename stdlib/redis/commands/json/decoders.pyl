@@ -1,8 +1,10 @@
 # redis.commands.json.decoders — JSON 回复解码辅助（对齐 redis-py）
 from redis._parsers.helpers import nativestr
+from typing import Any
 
 
-def bulk_of_jsons(d):
+def bulk_of_jsons(d: Any) -> Any:
+    """返回一个解码函数，用解码器 d 逐个转换列表中的 JSON 元素。"""
     def _f(b):
         if b is None:
             return b
@@ -15,7 +17,8 @@ def bulk_of_jsons(d):
     return _f
 
 
-def decode_dict_keys(obj):
+def decode_dict_keys(obj: Any) -> Any:
+    """把字典 obj 中的 bytes 键解码为 UTF-8 str，返回新字典。"""
     newobj = {}
     for k in obj:
         if isinstance(k, bytes):
@@ -25,7 +28,8 @@ def decode_dict_keys(obj):
     return newobj
 
 
-def unstring(obj):
+def unstring(obj: Any) -> Any:
+    """若 obj 是纯数字字符串则转换为 int/float，否则原样返回。"""
     if not isinstance(obj, str):
         return obj
     s = obj
@@ -45,7 +49,8 @@ def unstring(obj):
     return obj
 
 
-def decode_list(b):
+def decode_list(b: Any) -> Any:
+    """解码 RedisJSON 列表/标量回复：列表逐项转 str，bytes/str 尝试还原数字。"""
     if isinstance(b, list):
         return [nativestr(obj) for obj in b]
     if isinstance(b, bytes):

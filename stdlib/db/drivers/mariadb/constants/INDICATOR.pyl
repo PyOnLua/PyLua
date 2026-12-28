@@ -9,6 +9,7 @@
 
 
 class MrdbIndicator:
+    """executemany() 特殊参数指示对象：区分 NULL/DEFAULT/IGNORE/IGNORE_ROW。"""
     indicator = 0
 
     def __init__(self, indicator):

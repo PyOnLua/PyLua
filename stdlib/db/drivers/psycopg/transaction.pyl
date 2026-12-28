@@ -1,6 +1,7 @@
 # transaction — 事务上下文管理器（上游 transaction.py 的同步部分）
 import enum
 import logging
+from typing import Any
 
 from . import errors as e
 from . import pq, sql
@@ -27,8 +28,11 @@ class OutOfOrderTransactionNesting(e.ProgrammingError):
 
 
 class BaseTransaction:
+    """事务上下文基类，管理事务的进入、提交、回滚与保存点嵌套。"""
+
     # 上游是 (str, Enum) mixin；本仓 Enum 不支持 str 混入 → 用普通 Enum（值仍为字符串）
     class Status(enum.Enum):
+        """事务生命周期状态枚举。"""
         NOT_STARTED = "not_started"
         ACTIVE = "active"
         COMMITTED = "committed"
@@ -46,7 +50,8 @@ class BaseTransaction:
         self._stack_index = -1
 
     @property
-    def savepoint_name(self):
+    def savepoint_name(self) -> str:
+        """当前事务使用的保存点名称。"""
         return self._savepoint_name
 
     def __repr__(self):
@@ -175,7 +180,8 @@ class Transaction(BaseTransaction):
     """Returned by Connection.transaction() to handle a transaction block."""
 
     @property
-    def connection(self):
+    def connection(self) -> Any:
+        """该事务所属的连接。"""
         return self._conn
 
     def __enter__(self):
@@ -206,7 +212,8 @@ class AsyncTransaction(BaseTransaction):
     """Returned by AsyncConnection.transaction() to handle an async transaction block."""
 
     @property
-    def connection(self):
+    def connection(self) -> Any:
+        """该事务所属的异步连接。"""
         return self._conn
 
     async def __aenter__(self):

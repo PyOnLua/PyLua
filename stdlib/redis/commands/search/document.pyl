@@ -1,4 +1,5 @@
 class Document:
+    """RediSearch 结果文档：保存文档 id、payload 及动态字段属性。"""
     def __init__(self, id, payload=None, **fields):
         self.id = id
         self.payload = payload

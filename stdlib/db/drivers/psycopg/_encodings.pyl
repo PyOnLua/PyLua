@@ -3,6 +3,7 @@ import re
 import codecs
 import string
 from functools import cache
+from typing import Any
 
 from .errors import NotSupportedError
 
@@ -65,12 +66,12 @@ for _aliases, _codec in _py_codecs:
 del _aliases, _codec, _a, _key
 
 
-def conn_encoding(conn):
+def conn_encoding(conn: Any) -> str:
     """Return the Python encoding name of a psycopg connection (default utf-8)."""
     return conn.pgconn._encoding if conn else "utf-8"
 
 
-def conninfo_encoding(conninfo):
+def conninfo_encoding(conninfo: str) -> str:
     """Return the Python encoding name passed in a conninfo string (default utf-8)."""
     from .conninfo import conninfo_to_dict
 
@@ -85,7 +86,7 @@ def conninfo_encoding(conninfo):
 
 
 @cache
-def py2pgenc(name):
+def py2pgenc(name: str) -> bytes:
     """Convert a Python encoding name to PostgreSQL encoding name."""
     # 本仓 codecs.lookup().name 可能保留别名（如 latin-1），不完全规范化：
     # 先按规范化名查，再按去分隔符大写名查（_py2pg 覆盖别名与 codec 名）。
@@ -101,7 +102,7 @@ def py2pgenc(name):
 
 
 @cache
-def pg2pyenc(name):
+def pg2pyenc(name: bytes) -> str:
     """Convert a PostgreSQL encoding name to Python encoding name."""
     try:
         return py_codecs[name.replace(b"-", b"").replace(b"_", b"").upper()]

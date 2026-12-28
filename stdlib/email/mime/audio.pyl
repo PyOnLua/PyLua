@@ -8,6 +8,7 @@ __all__ = ['MIMEAudio']
 
 from email import encoders
 from email.mime.nonmultipart import MIMENonMultipart
+from typing import Any
 
 
 class MIMEAudio(MIMENonMultipart):
@@ -65,7 +66,8 @@ def _what(data):
         return None
 
 
-def rule(rulefunc):
+def rule(rulefunc: Any) -> Any:
+    """装饰器：把音频类型探测函数 rulefunc 注册到检测规则表并返回原函数。"""
     _rules.append(rulefunc)
     return rulefunc
 

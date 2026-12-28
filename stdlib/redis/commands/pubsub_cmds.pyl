@@ -1,15 +1,21 @@
 # redis.commands.pubsub_cmds — PubSub 发布/查询命令（对象 API 见 redis.pubsub）
+from typing import Any
 
 
 class PubSubCommands:
-    def publish(self, channel, message):
+    """Redis PubSub 命令 mixin（PUBLISH/PUBSUB CHANNELS/NUMSUB/NUMPAT）。"""
+    def publish(self, channel: Any, message: Any) -> Any:
+        """向 channel 发布 message，返回收到消息的订阅者数量。"""
         return self.execute_command('PUBLISH', channel, message)
 
-    def pubsub_channels(self, pattern='*'):
+    def pubsub_channels(self, pattern: str = '*') -> Any:
+        """返回匹配 pattern 的活跃频道列表。"""
         return self.execute_command('PUBSUB CHANNELS', pattern)
 
-    def pubsub_numsub(self, *channels):
+    def pubsub_numsub(self, *channels: Any) -> Any:
+        """返回给定频道的订阅者数量列表。"""
         return self.execute_command('PUBSUB NUMSUB', *channels)
 
-    def pubsub_numpat(self):
+    def pubsub_numpat(self) -> Any:
+        """返回当前被订阅的模式总数。"""
         return self.execute_command('PUBSUB NUMPAT')

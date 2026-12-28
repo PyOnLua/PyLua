@@ -1,4 +1,6 @@
 # redis._parsers.encoders — 命令参数编码与响应解码（对齐 redis-py Encoder）
+from typing import Any
+
 from redis.exceptions import DataError
 
 
@@ -10,7 +12,7 @@ class Encoder:
         self.encoding_errors = encoding_errors
         self.decode_responses = decode_responses
 
-    def encode(self, value):
+    def encode(self, value: Any) -> bytes:
         'Return a bytes-like representation of the value'
         if isinstance(value, bytes):
             return value
@@ -34,7 +36,7 @@ class Encoder:
             value = value.encode(self.encoding, self.encoding_errors)
         return value
 
-    def decode(self, value, force=False):
+    def decode(self, value: Any, force: bool = False) -> Any:
         'Return a unicode string from the bytes-like representation'
         if self.decode_responses or force:
             if isinstance(value, memoryview):
@@ -44,7 +46,7 @@ class Encoder:
         return value
 
 
-def decode_recursive(enc, value):
+def decode_recursive(enc: Encoder, value: Any) -> Any:
     '递归解码响应树里的 bytes（dict 键值/list 元素；int/float/bool/None 不动）'
     if isinstance(value, (bytes, bytearray, memoryview)):
         return enc.decode(value, force=True)

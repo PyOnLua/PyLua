@@ -7,6 +7,7 @@ headers and a geturl() method that returns the url.
 """
 
 import tempfile
+from typing import Any
 
 __all__ = ['addbase', 'addclosehook', 'addinfo', 'addinfourl']
 
@@ -42,7 +43,8 @@ class addclosehook(addbase):
         self.closehook = closehook
         self.hookargs = hookargs
 
-    def close(self):
+    def close(self) -> None:
+        """关闭底层文件，并在关闭前调用一次已注册的 closehook。"""
         try:
             closehook = self.closehook
             hookargs = self.hookargs
@@ -61,7 +63,8 @@ class addinfo(addbase):
         super(addinfo, self).__init__(fp)
         self.headers = headers
 
-    def info(self):
+    def info(self) -> Any:
+        """返回响应头对象。"""
         return self.headers
 
 
@@ -74,11 +77,14 @@ class addinfourl(addinfo):
         self.code = code
 
     @property
-    def status(self):
+    def status(self) -> Any:
+        """返回 HTTP 状态码（等价于 code 属性）。"""
         return self.code
 
-    def getcode(self):
+    def getcode(self) -> Any:
+        """返回 HTTP 状态码。"""
         return self.code
 
-    def geturl(self):
+    def geturl(self) -> Any:
+        """返回响应对应的 URL。"""
         return self.url

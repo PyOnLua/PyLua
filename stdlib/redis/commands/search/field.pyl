@@ -1,7 +1,9 @@
 from redis.exceptions import DataError
+from typing import Any
 
 
 class Field:
+    """RediSearch 索引字段定义基类，维护字段名、参数与选项后缀。"""
     NUMERIC = 'NUMERIC'
     TEXT = 'TEXT'
     WEIGHT = 'WEIGHT'
@@ -34,10 +36,12 @@ class Field:
         if no_index and not sortable:
             raise ValueError('Non-Sortable non-Indexable fields are ignored')
 
-    def append_arg(self, value):
+    def append_arg(self, value: Any) -> None:
+        """向字段参数列表追加一个参数 value。"""
         self.args.append(value)
 
-    def redis_args(self):
+    def redis_args(self) -> list[Any]:
+        """返回构造 RediSearch 命令所需的字段参数列表。"""
         args = [self.name]
         if self.as_name:
             args += [self.AS, self.as_name]
@@ -47,6 +51,7 @@ class Field:
 
 
 class TextField(Field):
+    """RediSearch 文本字段（支持权重、词干与语音匹配等选项）。"""
     NOSTEM = 'NOSTEM'
     PHONETIC = 'PHONETIC'
 
@@ -63,11 +68,13 @@ class TextField(Field):
 
 
 class NumericField(Field):
+    """RediSearch 数值字段。"""
     def __init__(self, name, **kwargs):
         Field.__init__(self, name, args=[Field.NUMERIC], **kwargs)
 
 
 class GeoShapeField(Field):
+    """RediSearch 地理形状字段（可选球面或平面坐标系）。"""
     SPHERICAL = 'SPHERICAL'
     FLAT = 'FLAT'
 
@@ -79,11 +86,13 @@ class GeoShapeField(Field):
 
 
 class GeoField(Field):
+    """RediSearch 地理坐标点字段。"""
     def __init__(self, name, **kwargs):
         Field.__init__(self, name, args=[Field.GEO], **kwargs)
 
 
 class TagField(Field):
+    """RediSearch 标签字段（支持分隔符与大小写敏感选项）。"""
     SEPARATOR = 'SEPARATOR'
     CASESENSITIVE = 'CASESENSITIVE'
 
@@ -98,6 +107,7 @@ class TagField(Field):
 
 
 class VectorField(Field):
+    """RediSearch 向量字段（支持 FLAT/HNSW/SVS-VAMANA 索引算法）。"""
     def __init__(self, name, algorithm, attributes, **kwargs):
         sort = kwargs.get('sortable', False)
         noindex = kwargs.get('no_index', False)

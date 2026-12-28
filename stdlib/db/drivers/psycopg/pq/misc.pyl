@@ -2,6 +2,7 @@
 # ----------------------------------------------------------------------------
 import re
 from collections import namedtuple
+from typing import Any
 
 from ._enums import ConnStatus, PipelineStatus, TransactionStatus
 
@@ -17,12 +18,12 @@ PGresAttDesc = namedtuple(
     "PGresAttDesc", ["name", "tableid", "columnid", "format", "typid", "typlen", "atttypmod"])
 
 
-def find_libpq_full_path():
+def find_libpq_full_path() -> None:
     """上游用来定位 libpq 库文件；本仓由原生 _psycopg.pil 自己加载，这里恒返回 None。"""
     return None
 
 
-def error_message(obj, encoding=""):
+def error_message(obj: Any, encoding: str = "") -> str:
     """按对象自己的默认编码（或显式传入的 encoding）返回清洗后的错误文案。"""
     return obj.get_error_message(encoding) if encoding else obj.get_error_message()
 
@@ -43,7 +44,7 @@ PREFIXES = re.compile(
 )
 
 
-def strip_severity(msg):
+def strip_severity(msg: str) -> str:
     """Strip severity and whitespaces from error message."""
     m = PREFIXES.match(msg)
     if m:
@@ -58,7 +59,7 @@ def _clean_error_message(msg, encoding):
     return "no error details available"
 
 
-def connection_summary(pgconn):
+def connection_summary(pgconn: Any) -> str:
     """Return summary information on a connection (used by __repr__)."""
     parts = []
     if pgconn.status == ConnStatus.OK:
@@ -84,7 +85,7 @@ def connection_summary(pgconn):
     return f"[{status}]{sparts}"
 
 
-def version_pretty(version):
+def version_pretty(version: int) -> str:
     """Return a pretty representation of a PostgreSQL version.
 
     For instance: 140002 -> 14.2, 90610 -> 9.6.10
@@ -96,7 +97,7 @@ def version_pretty(version):
     return f"{major}.{minor}.{patch}"
 
 
-def get_compiled_port():
+def get_compiled_port() -> str:
     """Return the default port compiled with the libpq."""
     from .._conninfo_utils import get_param_def
     info = get_param_def("port")

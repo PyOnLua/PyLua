@@ -8,6 +8,7 @@ from ._cursor_base import BaseCursor
 
 
 class RawCursorMixin(BaseCursor):
+    """Raw 游标混入：指定原始查询类 PostgresRawQuery。"""
     _query_cls = PostgresRawQuery
 
 

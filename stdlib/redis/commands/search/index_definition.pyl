@@ -2,11 +2,13 @@ from enum import Enum
 
 
 class IndexType(Enum):
+    """RediSearch 索引类型枚举（HASH / JSON）。"""
     HASH = 1
     JSON = 2
 
 
 class IndexDefinition:
+    """RediSearch 索引定义参数构造器，把前缀/过滤/语言/评分/载荷等转换为命令参数列表。"""
     def __init__(self, prefix=[], filter=None, language_field=None, language=None,
                  score_field=None, score=1.0, payload_field=None, index_type=None):
         self.args = []

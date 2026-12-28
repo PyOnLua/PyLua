@@ -1,12 +1,17 @@
 # redis.commands.hyperloglog — HyperLogLog 命令
+from typing import Any
 
 
 class HyperLogLogCommands:
-    def pfadd(self, name, *values):
+    """Redis HyperLogLog 命令 mixin（PFADD/PFCOUNT/PFMERGE）。"""
+    def pfadd(self, name: Any, *values: Any) -> Any:
+        """向 HyperLogLog 键 name 添加元素 values，返回底层的 PFADD 回复。"""
         return self.execute_command('PFADD', name, *values)
 
-    def pfcount(self, *sources):
+    def pfcount(self, *sources: Any) -> Any:
+        """返回一个或多个 HyperLogLog 键合并后的近似基数。"""
         return self.execute_command('PFCOUNT', *sources)
 
-    def pfmerge(self, dest, *sources):
+    def pfmerge(self, dest: Any, *sources: Any) -> Any:
+        """把一个或多个 HyperLogLog 源合并到目标键 dest。"""
         return self.execute_command('PFMERGE', dest, *sources)

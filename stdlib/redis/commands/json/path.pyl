@@ -1,9 +1,11 @@
 # redis.commands.json.path — JSON path 包装（对齐 redis-py Path）
 class Path:
+    """RedisJSON 路径包装类，支持字符串表示与根路径常量。"""
     strPath = ''
 
     @staticmethod
-    def root_path():
+    def root_path() -> str:
+        """返回 RedisJSON 根路径 '.'。"""
         return '.'
 
     def __init__(self, path):

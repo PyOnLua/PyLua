@@ -1,4 +1,5 @@
 class Suggestion:
+    """RediSearch 自动补全建议条目，保存字符串、权重与附加载荷。"""
     def __init__(self, string=None, score=None, payload=None):
         self.string = string
         self.score = score
@@ -11,6 +12,7 @@ class Suggestion:
 
 
 class SuggestionParser:
+    """解析 RediSearch 建议结果列表，迭代产出 Suggestion 对象。"""
     def __init__(self, with_scores, with_payloads, res):
         self.with_scores = with_scores
         self.with_payloads = with_payloads

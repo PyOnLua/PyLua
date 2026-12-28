@@ -1,4 +1,6 @@
 # redis.asyncio — 异步 Redis 客户端包（基于 VM 原生 aio 事件桥 + hiredis 异步上下文）
+from typing import Any
+
 import redis.exceptions as exceptions
 from redis.exceptions import (
     AuthenticationError,
@@ -32,9 +34,11 @@ from redis.asyncio.sentinel import (
 )
 
 
-def from_url(url, **kwargs):
+def from_url(url: str, **kwargs: Any) -> Redis:
+    """根据 Redis URL 创建异步客户端实例。"""
     return Redis.from_url(url, **kwargs)
 
 
-async def create_redis(url, **kwargs):
+async def create_redis(url: str, **kwargs: Any) -> Redis:
+    """异步根据 Redis URL 创建客户端实例。"""
     return Redis.from_url(url, **kwargs)

@@ -1,6 +1,7 @@
 # _tpc — 两阶段提交事务标识 Xid（上游 _tpc.py）
 # base64 延迟导入（其脚本前端依赖外置 _base64.pil；仅 Xid 字符串编解码时用）
 import re
+from typing import Any, Optional
 
 _re_xid = re.compile(r"^(\d+)_([^_]*)_([^_]*)$")
 
@@ -39,7 +40,7 @@ class Xid:
         return hash((self.format_id, self.gtrid, self.bqual))
 
     @classmethod
-    def from_string(cls, s):
+    def from_string(cls, s: str) -> Any:
         """Try to parse an XA triple from the string; return an unparsed Xid on failure."""
         try:
             return cls._parse_string(s)
@@ -68,7 +69,9 @@ class Xid:
         return cls.from_parts(format_id, gtrid, bqual)
 
     @classmethod
-    def from_parts(cls, format_id, gtrid, bqual):
+    def from_parts(cls, format_id: Optional[int], gtrid: str,
+                   bqual: Optional[str]) -> Any:
+        """由格式号、全局事务标识和分支限定符构造 Xid。"""
         if format_id is not None:
             if bqual is None:
                 raise TypeError("if format_id is specified, bqual must be too")

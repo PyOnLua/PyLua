@@ -2,12 +2,14 @@ from redis.commands.search.aggregation import Asc, Desc, Reducer, SortDirection
 
 
 class FieldOnlyReducer(Reducer):
+    """仅指定单个字段的 RediSearch 聚合规约器基类。"""
     def __init__(self, field):
         Reducer.__init__(self, field)
         self._field = field
 
 
 class count(Reducer):
+    """RediSearch COUNT 聚合规约器。"""
     NAME = 'COUNT'
 
     def __init__(self):
@@ -15,34 +17,42 @@ class count(Reducer):
 
 
 class sum(FieldOnlyReducer):
+    """RediSearch SUM 聚合规约器。"""
     NAME = 'SUM'
 
 
 class min(FieldOnlyReducer):
+    """RediSearch MIN 聚合规约器。"""
     NAME = 'MIN'
 
 
 class max(FieldOnlyReducer):
+    """RediSearch MAX 聚合规约器。"""
     NAME = 'MAX'
 
 
 class avg(FieldOnlyReducer):
+    """RediSearch AVG 聚合规约器。"""
     NAME = 'AVG'
 
 
 class tolist(FieldOnlyReducer):
+    """RediSearch TOLIST 聚合规约器（收集字段值到列表）。"""
     NAME = 'TOLIST'
 
 
 class count_distinct(FieldOnlyReducer):
+    """RediSearch COUNT_DISTINCT 聚合规约器（统计去重值数量）。"""
     NAME = 'COUNT_DISTINCT'
 
 
 class count_distinctish(FieldOnlyReducer):
+    """RediSearch COUNT_DISTINCTISH 聚合规约器（近似去重计数）。"""
     NAME = 'COUNT_DISTINCTISH'
 
 
 class quantile(Reducer):
+    """RediSearch QUANTILE 聚合规约器（按分位点 pct 计算分位数）。"""
     NAME = 'QUANTILE'
 
     def __init__(self, field, pct):
@@ -51,10 +61,12 @@ class quantile(Reducer):
 
 
 class stddev(FieldOnlyReducer):
+    """RediSearch STDDEV 聚合规约器（计算标准差）。"""
     NAME = 'STDDEV'
 
 
 class first_value(Reducer):
+    """RediSearch FIRST_VALUE 聚合规约器（按可选排序取首值）。"""
     NAME = 'FIRST_VALUE'
 
     def __init__(self, field, *byfields):
@@ -72,6 +84,7 @@ class first_value(Reducer):
 
 
 class random_sample(Reducer):
+    """RediSearch RANDOM_SAMPLE 聚合规约器（随机抽样 size 个值）。"""
     NAME = 'RANDOM_SAMPLE'
 
     def __init__(self, field, size):

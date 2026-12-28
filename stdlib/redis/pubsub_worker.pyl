@@ -9,6 +9,7 @@ import serialize
 import thread_shared
 from redis.connection import Connection, UnixDomainSocketConnection, SSLConnection
 from redis.exceptions import ResponseError
+from typing import Any
 
 HEALTH_CHECK_MESSAGE = 'redis-py-health-check'
 
@@ -64,7 +65,8 @@ def _handle_control(conn, ctrl, flags, inbox):
     return True
 
 
-def run(arg):
+def run(arg: Any) -> int:
+    """子线程 PubSub 工作循环：连接 Redis、转发订阅帧并处理控制命令，返回 0。"""
     inbox_id, ctrl_id, flags_id, cls_name, conn_kwargs, chans, pats, shards, poll = arg
     inbox = thread_shared.attach(inbox_id)
     ctrl = thread_shared.attach(ctrl_id)

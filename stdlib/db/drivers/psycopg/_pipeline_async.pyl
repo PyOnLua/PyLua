@@ -22,7 +22,7 @@ class AsyncPipeline(BasePipeline):
         super().__init__(conn)
         self._lock = _DummyLock() if _no_lock else conn.lock
 
-    async def sync(self):
+    async def sync(self) -> None:
         """Sync the pipeline, send any pending command and process all results."""
         try:
             async with self._lock:

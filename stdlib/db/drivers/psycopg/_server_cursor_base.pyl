@@ -1,5 +1,6 @@
 # _server_cursor_base — 服务端游标公共混入（上游 _server_cursor_base.py）
 import warnings
+from typing import Optional
 
 from . import errors as e
 from . import pq, sql
@@ -53,22 +54,22 @@ class ServerCursorMixin(BaseCursor):
         return " ".join(parts)
 
     @property
-    def name(self):
+    def name(self) -> str:
         """The name of the cursor."""
         return self._name
 
     @property
-    def scrollable(self):
+    def scrollable(self) -> Optional[bool]:
         """Whether the cursor is scrollable or not."""
         return self._scrollable
 
     @property
-    def withhold(self):
+    def withhold(self) -> bool:
         """If the cursor can be used after the creating transaction has committed."""
         return self._withhold
 
     @property
-    def rownumber(self):
+    def rownumber(self) -> Optional[int]:
         """Index of the next row to fetch in the current result."""
         res = self.pgresult
         # command_status is empty if the result comes from describe_portal

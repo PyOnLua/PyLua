@@ -12,11 +12,13 @@ response.
 """
 import io
 import urllib.response
+from typing import Any
 
 __all__ = ['URLError', 'HTTPError', 'ContentTooShortError']
 
 
 class URLError(OSError):
+    """urllib 请求失败时抛出的基础异常，保存 reason 与可选 filename。"""
     # URLError is a sub-type of OSError, but it doesn't share any of
     # the implementation. It overrides __init__ and __str__.
     # It sets self.args for compatibility with other OSError
@@ -55,15 +57,18 @@ class HTTPError(URLError, urllib.response.addinfourl):
     # since URLError specifies a .reason attribute, HTTPError should also
     #  provide this attribute. See issue13211 for discussion.
     @property
-    def reason(self):
+    def reason(self) -> Any:
+        """返回 HTTP 错误原因消息（等价于 msg）。"""
         return self.msg
 
     @property
-    def headers(self):
+    def headers(self) -> Any:
+        """返回 HTTP 响应头对象。"""
         return self.hdrs
 
     @headers.setter
-    def headers(self, headers):
+    def headers(self, headers: Any) -> None:
+        """设置 HTTP 响应头对象。"""
         self.hdrs = headers
 
 
