@@ -1,6 +1,7 @@
 # redis.commands.json — RedisJSON 命名空间（JSON/AsyncJSON + 命令回调注册 + Pipeline）
 import os
 from json import JSONDecodeError, JSONDecoder, JSONEncoder, loads
+from typing import Any, Dict, Optional
 
 from redis._parsers.helpers import (
     apply_module_callbacks,
@@ -179,22 +180,25 @@ class _JSONBase(JSONCommands):
 
 
 class JSON(_JSONBase):
+    """同步 RedisJSON 命名空间，注册 JSON 命令回调并支持创建 Pipeline。"""
     _is_async_client = False
 
 
 class AsyncJSON(_JSONBase):
+    """异步 RedisJSON 命名空间，提供异步文件/目录导入等辅助方法。"""
     _is_async_client = True
 
     async def set_file(
         self,
-        name,
-        path,
-        file_name,
-        nx=False,
-        xx=False,
-        decode_keys=False,
-        fpha=None,
-    ):
+        name: Any,
+        path: Any,
+        file_name: str,
+        nx: bool = False,
+        xx: bool = False,
+        decode_keys: bool = False,
+        fpha: Optional[Any] = None,
+    ) -> Any:
+        """读取 JSON 文件 file_name，并将其内容写入键 name 的 path 路径。"""
         with open(file_name) as fp:
             file_content = loads(fp.read())
         return await self.set(
@@ -203,13 +207,14 @@ class AsyncJSON(_JSONBase):
 
     async def set_path(
         self,
-        json_path,
-        root_folder,
-        nx=False,
-        xx=False,
-        decode_keys=False,
-        fpha=None,
-    ):
+        json_path: Any,
+        root_folder: str,
+        nx: bool = False,
+        xx: bool = False,
+        decode_keys: bool = False,
+        fpha: Optional[Any] = None,
+    ) -> Dict[str, bool]:
+        """遍历目录 root_folder 下的 JSON 文件并逐个写入 json_path，返回各文件成功与否的映射。"""
         set_files_result = {}
         for root, dirs, files in os.walk(root_folder):
             for file in files:
@@ -238,16 +243,20 @@ import redis.asyncio.cluster as _async_cluster  # noqa: E402
 
 
 class Pipeline(JSONCommands, _sync_pipeline.Pipeline):
+    """同时支持 RedisJSON 命令的同步 Pipeline。"""
     pass
 
 
 class AsyncPipeline(JSONCommands, _async_pipeline.Pipeline):
+    """同时支持 RedisJSON 命令的异步 Pipeline。"""
     pass
 
 
 class ClusterPipeline(JSONCommands, _cluster.ClusterPipeline):
+    """同时支持 RedisJSON 命令的同步集群 Pipeline。"""
     pass
 
 
 class AsyncClusterPipeline(JSONCommands, _async_cluster.ClusterPipeline):
+    """同时支持 RedisJSON 命令的异步集群 Pipeline。"""
     pass

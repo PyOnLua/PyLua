@@ -4,6 +4,7 @@
 # 编码/解码、ErrorReply → 异常映射、超时/传输错误断连。
 # ============================================================================
 import time
+from typing import Any, List, Optional, Tuple
 import _redis as _native
 
 from redis.exceptions import (
@@ -29,10 +30,12 @@ def _error_text(rep):
 
 
 class AbstractConnection:
+    """连接抽象基类，供类型标注与后续具体连接实现继承。"""
     pass
 
 
 class Connection(AbstractConnection):
+    """RESP 连接实现：负责握手、认证、命令收发及回复解码。"""
     def __init__(
         self,
         host='localhost',
@@ -114,7 +117,8 @@ class Connection(AbstractConnection):
     # ---- 状态 ----
 
     @property
-    def is_connected(self):
+    def is_connected(self) -> bool:
+        """当前连接是否处于已连接状态。"""
         return self._native is not None and self._native.is_connected()
 
     def __repr__(self):
@@ -122,7 +126,8 @@ class Connection(AbstractConnection):
 
     # ---- 连接/握手 ----
 
-    def connect(self):
+    def connect(self) -> None:
+        """建立底层连接并完成 HELLO/AUTH/SELECT/CLIENT SETNAME 握手。"""
         if self.is_connected:
             return
         proto = self._user_protocol
@@ -237,7 +242,8 @@ class Connection(AbstractConnection):
                 return
         self._raw_command('AUTH', self.password)
 
-    def disconnect(self):
+    def disconnect(self) -> None:
+        """关闭底层连接并重置健康检查计时状态。"""
         if self._native is not None:
             try:
                 self._native.close()
@@ -247,10 +253,12 @@ class Connection(AbstractConnection):
         self._health_check_time = 0
         self.next_health_check = 0
 
-    def close(self):
+    def close(self) -> None:
+        """关闭并释放底层连接（disconnect 的别名）。"""
         self.disconnect()
 
-    def reset(self):
+    def reset(self) -> None:
+        """断开后重新建立连接，使连接回到初始可用状态。"""
         self.disconnect()
         self.connect()
 
@@ -288,7 +296,8 @@ class Connection(AbstractConnection):
 
     # ---- 命令收发 ----
 
-    def encode_command(self, *args):
+    def encode_command(self, *args: Any) -> List[Any]:
+        """把命令及其参数编码成待发送的字节串列表，支持含空格的复合命令名。"""
         # 首参命令名可含空格（复合命令如 'CONFIG GET'）→ 按空白拆成多参数
         # （对齐 redis-py package_command / _CommandPacker.pack）
         first = args[0]
@@ -303,7 +312,8 @@ class Connection(AbstractConnection):
             out.append(self.encoder.encode(a))
         return out
 
-    def send_command(self, *args, **options):
+    def send_command(self, *args: Any, **options: Any) -> None:
+        """编码并向服务器发送一条命令，发送失败时断开连接。"""
         if self._native is None:
             raise ConnectionError('Connection is closed')
         argv = self.encode_command(*args)
@@ -314,7 +324,7 @@ class Connection(AbstractConnection):
             self.disconnect()
             raise
 
-    def append_command(self, *args):
+    def append_command(self, *args: Any) -> None:
         '只写入原生 obuf（Pipeline 批量打包用，不 flush）'
         if self._native is None:
             raise ConnectionError('Connection is closed')
@@ -325,7 +335,8 @@ class Connection(AbstractConnection):
             self.disconnect()
             raise
 
-    def flush_buffered(self, timeout=None):
+    def flush_buffered(self, timeout: Optional[float] = None) -> None:
+        """把缓冲区中累积的命令一次性发送到服务器，可选超时时间。"""
         if self._native is None:
             raise ConnectionError('Connection is closed')
         try:
@@ -339,11 +350,12 @@ class Connection(AbstractConnection):
 
     def read_response(
         self,
-        disable_decoding=False,
-        timeout=None,
-        disconnect_on_error=True,
-        push_request=False,
-    ):
+        disable_decoding: bool = False,
+        timeout: Optional[float] = None,
+        disconnect_on_error: bool = True,
+        push_request: bool = False,
+    ) -> Any:
+        """读取并解码一条服务器回复，可按需处理推送消息与错误断连。"""
         if self._native is None:
             raise ConnectionError('Connection is closed')
         try:
@@ -366,11 +378,12 @@ class Connection(AbstractConnection):
             raise exc
         return self._convert_value(raw, disable_decoding)
 
-    def can_read(self, timeout=0):
+    def can_read(self, timeout: float = 0) -> bool:
         'V1 保守实现：无 peek 原语，返回 False（不影响常规命令/PubSub 读取）'
         return False
 
-    def health_check(self, timeout=None):
+    def health_check(self, timeout: Optional[float] = None) -> None:
+        """按 health_check_interval 对连接执行 PING 健康检查，失败时断连并抛出异常。"""
         if not self.health_check_interval:
             return
         now = time.time()
@@ -385,7 +398,8 @@ class Connection(AbstractConnection):
             self.disconnect()
             raise
 
-    def repr_pieces(self):
+    def repr_pieces(self) -> List[Tuple[str, Any]]:
+        """返回用于构造连接描述字符串的 (字段名, 值) 列表。"""
         pieces = [
             ('host', self.host),
             ('port', self.port),
@@ -397,6 +411,7 @@ class Connection(AbstractConnection):
 
 
 class UnixDomainSocketConnection(Connection):
+    """通过 Unix 域套接字连接的 Connection 子类。"""
     def __init__(self, path='', **kwargs):
         if path:
             kwargs['unix_socket_path'] = path
@@ -404,6 +419,7 @@ class UnixDomainSocketConnection(Connection):
 
 
 class SSLConnection(Connection):
+    """启用 TLS/SSL 加密传输的 Connection 子类。"""
     def __init__(self, **kwargs):
         kwargs['ssl'] = True
         Connection.__init__(self, **kwargs)

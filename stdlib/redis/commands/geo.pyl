@@ -1,8 +1,11 @@
 # redis.commands.geo — Geo 命令（V1 基础：geoadd/geodist/geopos/geohash/geosearch/georadius）
+from typing import Any, Optional
 
 
 class GeoCommands:
-    def geoadd(self, name, values, nx=False, xx=False, ch=False):
+    """Redis 地理空间命令 mixin（GEOADD/GEODIST/GEOPOS/GEOHASH/GEOSEARCH/GEORADIUS）。"""
+    def geoadd(self, name: Any, values: Any, nx: bool = False, xx: bool = False, ch: bool = False) -> Any:
+        """向有序集合 name 添加一个或多个经纬度-成员三元组，支持 NX/XX/CH 选项。"""
         pieces = [name]
         if nx:
             pieces.append('NX')
@@ -14,35 +17,39 @@ class GeoCommands:
             pieces.extend(item)
         return self.execute_command('GEOADD', *pieces)
 
-    def geopos(self, name, *values):
+    def geopos(self, name: Any, *values: Any) -> Any:
+        """获取键 name 中一个或多个成员的经纬度坐标。"""
         return self.execute_command('GEOPOS', name, *values)
 
-    def geodist(self, name, place1, place2, unit=None):
+    def geodist(self, name: Any, place1: Any, place2: Any, unit: Optional[str] = None) -> Any:
+        """返回键 name 中两个成员 place1 与 place2 之间的距离，unit 指定单位。"""
         pieces = [name, place1, place2]
         if unit is not None:
             pieces.append(unit)
         return self.execute_command('GEODIST', *pieces)
 
-    def geohash(self, name, *values):
+    def geohash(self, name: Any, *values: Any) -> Any:
+        """返回键 name 中一个或多个成员对应的 Geohash 字符串。"""
         return self.execute_command('GEOHASH', name, *values)
 
     def geosearch(
         self,
-        name,
-        member=None,
-        longitude=None,
-        latitude=None,
-        unit='m',
-        radius=None,
-        width=None,
-        height=None,
-        sort=None,
-        count=None,
-        withcoord=False,
-        withdist=False,
-        withhash=False,
-        **kwargs
-    ):
+        name: Any,
+        member: Optional[Any] = None,
+        longitude: Optional[float] = None,
+        latitude: Optional[float] = None,
+        unit: str = 'm',
+        radius: Optional[float] = None,
+        width: Optional[float] = None,
+        height: Optional[float] = None,
+        sort: Optional[str] = None,
+        count: Optional[int] = None,
+        withcoord: bool = False,
+        withdist: bool = False,
+        withhash: bool = False,
+        **kwargs: Any
+    ) -> Any:
+        """在键 name 中按成员或中心经纬度执行 GEOSEARCH，支持半径/矩形范围及排序、计数和附加信息。"""
         pieces = [name]
         if member is not None:
             pieces.extend(['FROMMEMBER', member])
@@ -67,20 +74,21 @@ class GeoCommands:
 
     def georadius(
         self,
-        name,
-        longitude,
-        latitude,
-        radius,
-        unit='m',
-        withdist=False,
-        withcoord=False,
-        withhash=False,
-        count=None,
-        sort=None,
-        store=None,
-        store_dist=None,
-        any=False,
-    ):
+        name: Any,
+        longitude: float,
+        latitude: float,
+        radius: float,
+        unit: str = 'm',
+        withdist: bool = False,
+        withcoord: bool = False,
+        withhash: bool = False,
+        count: Optional[int] = None,
+        sort: Optional[str] = None,
+        store: Optional[Any] = None,
+        store_dist: Optional[Any] = None,
+        any: bool = False,
+    ) -> Any:
+        """以给定经纬度为中心查找键 name 中半径 radius 内的成员，支持 WITH*/COUNT/STORE 等选项。"""
         pieces = [name, longitude, latitude, radius, unit]
         if withdist:
             pieces.append('WITHDIST')

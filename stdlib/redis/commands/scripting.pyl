@@ -1,7 +1,9 @@
 # redis.commands.scripting — Lua 脚本命令（eval/evalsha/script_* / register_script）
+from typing import Any, Optional
 
 
 class Script:
+    """已注册的 Lua 脚本封装，可像函数一样调用并自动处理 SHA 缓存与重载。"""
     def __init__(self, registered_client, script):
         self.registered_client = registered_client
         self.script = script
@@ -24,25 +26,33 @@ class Script:
 
 
 class ScriptingCommands:
-    def eval(self, script, numkeys, *keys_and_args):
+    """Redis Lua 脚本命令 mixin（EVAL/EVALSHA/SCRIPT 系列/register_script）。"""
+    def eval(self, script: Any, numkeys: int, *keys_and_args: Any) -> Any:
+        """执行 Lua 脚本 script，numkeys 指定前多少个参数是键名。"""
         return self.execute_command('EVAL', script, numkeys, *keys_and_args)
 
-    def evalsha(self, sha, numkeys, *keys_and_args):
+    def evalsha(self, sha: Any, numkeys: int, *keys_and_args: Any) -> Any:
+        """按 SHA1 摘要执行已缓存的 Lua 脚本。"""
         return self.execute_command('EVALSHA', sha, numkeys, *keys_and_args)
 
-    def script_load(self, script):
+    def script_load(self, script: Any) -> Any:
+        """把 Lua 脚本载入服务器脚本缓存，返回其 SHA1 摘要。"""
         return self.execute_command('SCRIPT LOAD', script)
 
-    def script_exists(self, *scripts):
+    def script_exists(self, *scripts: Any) -> Any:
+        """检查给定 SHA1 摘要对应的脚本是否存在于缓存，返回布尔列表。"""
         return self.execute_command('SCRIPT EXISTS', *scripts)
 
-    def script_flush(self, mode=None):
+    def script_flush(self, mode: Optional[str] = None) -> Any:
+        """清空服务器脚本缓存，可选 mode（如 SYNC/ASYNC）控制刷新方式。"""
         if mode is None:
             return self.execute_command('SCRIPT FLUSH')
         return self.execute_command('SCRIPT FLUSH', mode)
 
-    def script_kill(self):
+    def script_kill(self) -> Any:
+        """终止当前正在执行的 Lua 脚本。"""
         return self.execute_command('SCRIPT KILL')
 
-    def register_script(self, script):
+    def register_script(self, script: Any) -> Script:
+        """注册 Lua 脚本并返回可调用对象 Script（延迟加载 SHA）。"""
         return Script(self, script)

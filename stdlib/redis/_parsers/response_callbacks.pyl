@@ -9,6 +9,7 @@
 #   _RedisCallbacksRESP3toRESP2Legacy  默认（protocol=None）legacy 模式表
 # 选择规则见 get_response_callbacks / _get_response_callback。
 # ============================================================================
+from typing import Any, Dict, Iterable
 from redis.utils import str_if_bytes
 from redis._parsers.helpers import (
     string_keys_to_dict,
@@ -97,13 +98,16 @@ class CaseInsensitiveDict:
     def __len__(self):
         return len(self._d)
 
-    def get(self, key, default=None):
+    def get(self, key: Any, default: Any = None) -> Any:
+        """按键名（大小写不敏感）获取回调，不存在时返回 default。"""
         return self._d.get(self._norm(key), default)
 
-    def pop(self, key, default=None):
+    def pop(self, key: Any, default: Any = None) -> Any:
+        """按键名移除并返回对应回调，不存在时返回 default。"""
         return self._d.pop(self._norm(key), default)
 
-    def update(self, other):
+    def update(self, other: Any) -> None:
+        """把另一个映射（或 CaseInsensitiveDict）中的回调合并进当前字典。"""
         if isinstance(other, CaseInsensitiveDict):
             for k in other._d:
                 self._d[k] = other._d[k]
@@ -111,10 +115,12 @@ class CaseInsensitiveDict:
             for k in other:
                 self[k] = other[k]
 
-    def copy(self):
+    def copy(self) -> 'CaseInsensitiveDict':
+        """返回当前命令名映射的浅拷贝。"""
         return CaseInsensitiveDict(self._d)
 
-    def keys(self):
+    def keys(self) -> Iterable[str]:
+        """返回已注册命令名（大写 str）的迭代器。"""
         return self._d.keys()
 
 
@@ -371,7 +377,7 @@ _RedisCallbacksRESP3toRESP2Legacy = {
 }
 
 
-def get_response_callbacks(user_protocol, legacy_responses):
+def get_response_callbacks(user_protocol: Any, legacy_responses: bool) -> Dict[str, Any]:
     '返回给定 (user_protocol, legacy_responses) 组合的合并回调表'
     callbacks = dict(_RedisCallbacks)
     if legacy_responses:
