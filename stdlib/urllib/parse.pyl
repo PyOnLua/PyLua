@@ -40,6 +40,17 @@ import warnings
 import ipaddress
 
 
+class _LazyTyping:
+    """按需加载 typing 模块的代理，避免导入本模块时立即加载 typing。"""
+    def __getattr__(self, name: str) -> object:
+        """首次访问属性时导入 typing 并转交属性读取。"""
+        import typing as _t
+        return getattr(_t, name)
+
+
+typing = _LazyTyping()
+
+
 def _is_ascii(s):
     if isinstance(s, str):
         return s.isascii()
@@ -103,7 +114,7 @@ _WHATWG_C0_CONTROL_OR_SPACE = '\x00\x01\x02\x03\x04\x05\x06\x07\x08\t\n\x0b\x0c\
 # Unsafe bytes to be removed per WHATWG spec
 _UNSAFE_URL_BYTES_TO_REMOVE = ['\t', '\r', '\n']
 
-def clear_cache():
+def clear_cache() -> None:
     """Clear internal performance caches. Undocumented; some tests want this."""
     urlsplit.cache_clear()
     _byte_quoter_factory.cache_clear()
@@ -396,24 +407,30 @@ ResultBase = _NetlocResultMixinStr
 
 # Structured result objects for string data
 class DefragResult(_DefragResultBase, _ResultMixinStr):
+    """URL 去片段解析结果，包含 url 和 fragment 两个字段。"""
     __slots__ = ()
     _HASH = '#'
 
 class SplitResult(_SplitResultBase, _NetlocResultMixinStr):
+    """URL 拆分解析结果（字符串），包含 scheme、netloc、path、query、fragment 字段。"""
     __slots__ = ()
 
 class ParseResult(_ParseResultBase, _NetlocResultMixinStr):
+    """URL 解析结果（字符串），包含 scheme、netloc、path、params、query、fragment 字段。"""
     __slots__ = ()
 
 # Structured result objects for bytes data
 class DefragResultBytes(_DefragResultBase, _ResultMixinBytes):
+    """URL 去片段解析结果（字节串），包含 url 和 fragment 两个字段。"""
     __slots__ = ()
     _HASH = b'#'
 
 class SplitResultBytes(_SplitResultBase, _NetlocResultMixinBytes):
+    """URL 拆分解析结果（字节串），包含 scheme、netloc、path、query、fragment 字段。"""
     __slots__ = ()
 
 class ParseResultBytes(_ParseResultBase, _NetlocResultMixinBytes):
+    """URL 解析结果（字节串），包含 scheme、netloc、path、params、query、fragment 字段。"""
     __slots__ = ()
 
 
@@ -447,7 +464,9 @@ def _fix_result_transcoding():
 _fix_result_transcoding()
 del _fix_result_transcoding
 
-def urlparse(url, scheme=None, allow_fragments=True, *, missing_as_none=_MISSING_AS_NONE_DEFAULT):
+def urlparse(url: typing.Any, scheme: typing.Optional[typing.Any] = None,
+             allow_fragments: bool = True, *,
+             missing_as_none: bool = _MISSING_AS_NONE_DEFAULT) -> typing.Any:
     """Parse a URL into 6 components:
     <scheme>://<netloc>/<path>;<params>?<query>#<fragment>
 
@@ -584,7 +603,9 @@ def _check_bracketed_host(hostname):
 # typed=True avoids BytesWarnings being emitted during cache key
 # comparison since this API supports both bytes and str input.
 @functools.lru_cache(typed=True)
-def urlsplit(url, scheme=None, allow_fragments=True, *, missing_as_none=_MISSING_AS_NONE_DEFAULT):
+def urlsplit(url: typing.Any, scheme: typing.Optional[typing.Any] = None,
+             allow_fragments: bool = True, *,
+             missing_as_none: bool = _MISSING_AS_NONE_DEFAULT) -> typing.Any:
     """Parse a URL into 5 components:
     <scheme>://<netloc>/<path>?<query>#<fragment>
 
@@ -659,7 +680,8 @@ def _urlsplit(url, scheme=None, allow_fragments=True):
         _checknetloc(netloc)
     return (scheme, netloc, url, query, fragment)
 
-def urlunparse(components, *, keep_empty=_UNSPECIFIED):
+def urlunparse(components: typing.Any, *,
+               keep_empty: typing.Any = _UNSPECIFIED) -> typing.Any:
     """Put a parsed URL back together again.  This may result in a
     slightly different, but equivalent URL, if the URL that was parsed
     originally had redundant delimiters, e.g. a ? with an empty query
@@ -688,7 +710,8 @@ def urlunparse(components, *, keep_empty=_UNSPECIFIED):
         url = "%s;%s" % (url, params)
     return _coerce_result(_urlunsplit(scheme, netloc, url, query, fragment))
 
-def urlunsplit(components, *, keep_empty=_UNSPECIFIED):
+def urlunsplit(components: typing.Any, *,
+               keep_empty: typing.Any = _UNSPECIFIED) -> typing.Any:
     """Combine the elements of a tuple as returned by urlsplit() into a
     complete URL as a string. The data argument can be any five-item iterable.
     This may result in a slightly different, but equivalent URL, if the URL that
@@ -729,7 +752,7 @@ def _urlunsplit(scheme, netloc, url, query, fragment):
         url = url + '#' + fragment
     return url
 
-def urljoin(base, url, allow_fragments=True):
+def urljoin(base: typing.Any, url: typing.Any, allow_fragments: bool = True) -> typing.Any:
     """Join a base URL and a possibly relative URL to form an absolute
     interpretation of the latter."""
     if not base:
@@ -801,7 +824,8 @@ def urljoin(base, url, allow_fragments=True):
         resolved_path) or '/', query, fragment))
 
 
-def urldefrag(url, *, missing_as_none=_MISSING_AS_NONE_DEFAULT):
+def urldefrag(url: typing.Any, *,
+              missing_as_none: bool = _MISSING_AS_NONE_DEFAULT) -> typing.Any:
     """Removes any existing fragment from URL.
 
     Returns a tuple of the defragmented URL and the fragment.  If
@@ -823,7 +847,7 @@ def urldefrag(url, *, missing_as_none=_MISSING_AS_NONE_DEFAULT):
 _hexdig = '0123456789ABCDEFabcdef'
 _hextobyte = None
 
-def unquote_to_bytes(string):
+def unquote_to_bytes(string: typing.Any) -> bytes:
     """unquote_to_bytes('abc%20def') -> b'abc def'."""
     return bytes(_unquote_impl(string))
 
@@ -868,7 +892,8 @@ def _generate_unquoted_parts(string, encoding, errors):
         previous_match_end = end
     yield string[previous_match_end:]  # Non-ASCII tail
 
-def unquote(string, encoding='utf-8', errors='replace'):
+def unquote(string: typing.Any, encoding: typing.Optional[str] = 'utf-8',
+            errors: typing.Optional[str] = 'replace') -> typing.Any:
     """Replace %xx escapes by their single-character equivalent. The optional
     encoding and errors parameters specify how to decode percent-encoded
     sequences into Unicode characters, as accepted by the bytes.decode()
@@ -895,8 +920,10 @@ def unquote(string, encoding='utf-8', errors='replace'):
     return ''.join(_generate_unquoted_parts(string, encoding, errors))
 
 
-def parse_qs(qs, keep_blank_values=False, strict_parsing=False,
-             encoding='utf-8', errors='replace', max_num_fields=None, separator='&'):
+def parse_qs(qs: typing.Any, keep_blank_values: bool = False, strict_parsing: bool = False,
+             encoding: str = 'utf-8', errors: str = 'replace',
+             max_num_fields: typing.Optional[int] = None,
+             separator: typing.Any = '&') -> typing.Dict[typing.Any, typing.List[typing.Any]]:
     """Parse a query given as a string argument.
 
         Arguments:
@@ -938,8 +965,11 @@ def parse_qs(qs, keep_blank_values=False, strict_parsing=False,
     return parsed_result
 
 
-def parse_qsl(qs, keep_blank_values=False, strict_parsing=False,
-              encoding='utf-8', errors='replace', max_num_fields=None, separator='&', *, _stacklevel=1):
+def parse_qsl(qs: typing.Any, keep_blank_values: bool = False, strict_parsing: bool = False,
+              encoding: str = 'utf-8', errors: str = 'replace',
+              max_num_fields: typing.Optional[int] = None,
+              separator: typing.Any = '&', *,
+              _stacklevel: int = 1) -> typing.List[typing.Tuple[typing.Any, typing.Any]]:
     """Parse a query given as a string argument.
 
         Arguments:
@@ -1019,7 +1049,8 @@ def parse_qsl(qs, keep_blank_values=False, strict_parsing=False,
                 r.append((name, value))
     return r
 
-def unquote_plus(string, encoding='utf-8', errors='replace'):
+def unquote_plus(string: typing.Any, encoding: typing.Optional[str] = 'utf-8',
+                 errors: typing.Optional[str] = 'replace') -> typing.Any:
     """Like unquote(), but also replace plus signs by spaces, as required for
     unquoting HTML form values.
 
@@ -1059,7 +1090,9 @@ class _Quoter(dict):
         self[b] = res
         return res
 
-def quote(string, safe='/', encoding=None, errors=None):
+def quote(string: typing.Any, safe: typing.Any = '/',
+          encoding: typing.Optional[str] = None,
+          errors: typing.Optional[str] = None) -> typing.Any:
     """quote('abc def') -> 'abc%20def'
 
     Each part of a URL, e.g. the path info, the query, etc., has a
@@ -1121,7 +1154,9 @@ def quote(string, safe='/', encoding=None, errors=None):
             raise TypeError("quote() doesn't support 'errors' for bytes")
     return quote_from_bytes(string, safe)
 
-def quote_plus(string, safe='', encoding=None, errors=None):
+def quote_plus(string: typing.Any, safe: typing.Any = '',
+               encoding: typing.Optional[str] = None,
+               errors: typing.Optional[str] = None) -> typing.Any:
     """Like quote(), but also replace ' ' with '+', as required for quoting
     HTML form values. Plus signs in the original string are escaped unless
     they are included in safe. It also does not have safe default to '/'.
@@ -1169,7 +1204,7 @@ def _quote_table(safe):
     _quote_tables[safe] = t
     return t
 
-def quote_from_bytes(bs, safe='/'):
+def quote_from_bytes(bs: typing.Any, safe: typing.Any = '/') -> str:
     """Like quote(), but accepts a bytes object rather than a str, and does
     not perform string-to-bytes encoding.  It always returns an ASCII string.
     quote_from_bytes(b'abc def\x3f') -> 'abc%20def%3f'
@@ -1193,8 +1228,10 @@ def quote_from_bytes(bs, safe='/'):
                        for i in range(0, len(bs), step))
     return bs.decode('latin-1').translate(_quote_table(safe))
 
-def urlencode(query, doseq=False, safe='', encoding=None, errors=None,
-              quote_via=quote_plus):
+def urlencode(query: typing.Any, doseq: bool = False, safe: typing.Any = '',
+              encoding: typing.Optional[str] = None,
+              errors: typing.Optional[str] = None,
+              quote_via: typing.Callable[..., typing.Any] = quote_plus) -> str:
     """Encode a dict or sequence of two-element tuples into a URL query string.
 
     If any values in the query arg are sequences and doseq is true, each
@@ -1278,7 +1315,8 @@ def urlencode(query, doseq=False, safe='', encoding=None, errors=None,
     return '&'.join(l)
 
 
-def to_bytes(url):
+def to_bytes(url: typing.Any) -> typing.Any:
+    """将 URL 转换为仅含 ASCII 字符的字符串（已弃用）。"""
     warnings.warn("urllib.parse.to_bytes() is deprecated as of 3.8",
                   DeprecationWarning, stacklevel=2)
     return _to_bytes(url)
@@ -1298,7 +1336,7 @@ def _to_bytes(url):
     return url
 
 
-def unwrap(url):
+def unwrap(url: typing.Any) -> str:
     """Transform a string like '<URL:scheme://host/path>' into 'scheme://host/path'.
 
     The string is returned unchanged if it's not a wrapped URL.
@@ -1311,7 +1349,8 @@ def unwrap(url):
     return url
 
 
-def splittype(url):
+def splittype(url: str) -> typing.Tuple[typing.Optional[str], str]:
+    """将 URL 拆分为 scheme 与其余部分（已弃用）。"""
     warnings.warn("urllib.parse.splittype() is deprecated as of 3.8, "
                   "use urllib.parse.urlsplit() instead",
                   DeprecationWarning, stacklevel=2)
@@ -1332,7 +1371,8 @@ def _splittype(url):
     return None, url
 
 
-def splithost(url):
+def splithost(url: str) -> typing.Tuple[typing.Optional[str], str]:
+    """将 URL 拆分为 host[:port] 与路径部分（已弃用）。"""
     warnings.warn("urllib.parse.splithost() is deprecated as of 3.8, "
                   "use urllib.parse.urlsplit() instead",
                   DeprecationWarning, stacklevel=2)
@@ -1355,7 +1395,8 @@ def _splithost(url):
     return None, url
 
 
-def splituser(host):
+def splituser(host: str) -> typing.Tuple[typing.Optional[str], str]:
+    """将 host 中的 user[:passwd] 与主机部分拆分（已弃用）。"""
     warnings.warn("urllib.parse.splituser() is deprecated as of 3.8, "
                   "use urllib.parse.urlsplit() instead",
                   DeprecationWarning, stacklevel=2)
@@ -1368,7 +1409,8 @@ def _splituser(host):
     return (user if delim else None), host
 
 
-def splitpasswd(user):
+def splitpasswd(user: str) -> typing.Tuple[str, typing.Optional[str]]:
+    """将 user:passwd 拆分为用户名与密码（已弃用）。"""
     warnings.warn("urllib.parse.splitpasswd() is deprecated as of 3.8, "
                   "use urllib.parse.urlsplit() instead",
                   DeprecationWarning, stacklevel=2)
@@ -1381,7 +1423,8 @@ def _splitpasswd(user):
     return user, (passwd if delim else None)
 
 
-def splitport(host):
+def splitport(host: str) -> typing.Tuple[str, typing.Optional[str]]:
+    """将 host:port 拆分为主机名与端口字符串（已弃用）。"""
     warnings.warn("urllib.parse.splitport() is deprecated as of 3.8, "
                   "use urllib.parse.urlsplit() instead",
                   DeprecationWarning, stacklevel=2)
@@ -1404,7 +1447,8 @@ def _splitport(host):
     return host, None
 
 
-def splitnport(host, defport=-1):
+def splitnport(host: str, defport: int = -1) -> typing.Tuple[str, typing.Optional[int]]:
+    """将 host:port 拆分并返回数值端口，缺省时返回 defport（已弃用）。"""
     warnings.warn("urllib.parse.splitnport() is deprecated as of 3.8, "
                   "use urllib.parse.urlsplit() instead",
                   DeprecationWarning, stacklevel=2)
@@ -1428,7 +1472,8 @@ def _splitnport(host, defport=-1):
     return host, defport
 
 
-def splitquery(url):
+def splitquery(url: str) -> typing.Tuple[str, typing.Optional[str]]:
+    """将 URL 拆分为路径与查询字符串（已弃用）。"""
     warnings.warn("urllib.parse.splitquery() is deprecated as of 3.8, "
                   "use urllib.parse.urlsplit() instead",
                   DeprecationWarning, stacklevel=2)
@@ -1443,7 +1488,8 @@ def _splitquery(url):
     return url, None
 
 
-def splittag(url):
+def splittag(url: str) -> typing.Tuple[str, typing.Optional[str]]:
+    """将 URL 拆分为路径与片段标识（已弃用）。"""
     warnings.warn("urllib.parse.splittag() is deprecated as of 3.8, "
                   "use urllib.parse.urlsplit() instead",
                   DeprecationWarning, stacklevel=2)
@@ -1458,7 +1504,8 @@ def _splittag(url):
     return url, None
 
 
-def splitattr(url):
+def splitattr(url: str) -> typing.Tuple[str, typing.List[str]]:
+    """将带分号参数的 URL 拆分为路径与属性列表（已弃用）。"""
     warnings.warn("urllib.parse.splitattr() is deprecated as of 3.8, "
                   "use urllib.parse.urlsplit() instead",
                   DeprecationWarning, stacklevel=2)
@@ -1472,7 +1519,8 @@ def _splitattr(url):
     return words[0], words[1:]
 
 
-def splitvalue(attr):
+def splitvalue(attr: str) -> typing.Tuple[str, typing.Optional[str]]:
+    """将 attr=value 拆分为属性名与值（已弃用）。"""
     warnings.warn("urllib.parse.splitvalue() is deprecated as of 3.8, "
                   "use urllib.parse.parse_qsl() instead",
                   DeprecationWarning, stacklevel=2)

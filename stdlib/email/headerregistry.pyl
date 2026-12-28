@@ -7,6 +7,18 @@ from email import utils
 from email import errors
 from email import _header_value_parser as parser
 
+
+class _LazyTyping:
+    """按需加载 typing 模块的代理，避免导入本模块时立即加载 typing。"""
+    def __getattr__(self, name: str) -> object:
+        """首次访问属性时导入 typing 并转交属性读取。"""
+        import typing as _t
+        return getattr(_t, name)
+
+
+typing = _LazyTyping()
+
+
 try:
     frozendict
 except NameError:
@@ -22,13 +34,17 @@ except NameError:
             return len(self._d)
         def __contains__(self, k):
             return k in self._d
-        def get(self, k, default=None):
+        def get(self, k: typing.Any, default: typing.Any = None) -> typing.Any:
+            """获取键 k 对应的值，不存在时返回 default。"""
             return self._d.get(k, default)
-        def keys(self):
+        def keys(self) -> typing.Any:
+            """返回所有键的视图。"""
             return self._d.keys()
-        def values(self):
+        def values(self) -> typing.Any:
+            """返回所有值的视图。"""
             return self._d.values()
-        def items(self):
+        def items(self) -> typing.Any:
+            """返回所有键值对的视图。"""
             return self._d.items()
         def __eq__(self, other):
             if isinstance(other, frozendict):
@@ -42,6 +58,7 @@ except NameError:
             return 'frozendict(%r)' % (self._d,)
 
 class Address:
+    """表示一个完整电子邮件地址的对象（包含显示名、用户名和域名）。"""
 
     def __init__(self, display_name='', username='', domain='', addr_spec=None):
         """Create an object representing a full email address.
@@ -86,19 +103,22 @@ class Address:
         self._domain = domain
 
     @property
-    def display_name(self):
+    def display_name(self) -> str:
+        """返回地址的显示名。"""
         return self._display_name
 
     @property
-    def username(self):
+    def username(self) -> str:
+        """返回地址的用户名（local-part）。"""
         return self._username
 
     @property
-    def domain(self):
+    def domain(self) -> str:
+        """返回地址的域名部分。"""
         return self._domain
 
     @property
-    def addr_spec(self):
+    def addr_spec(self) -> str:
         """The addr_spec (username@domain) portion of the address, quoted
         according to RFC 5322 rules, but with no Content Transfer Encoding.
         """
@@ -134,6 +154,7 @@ class Address:
 
 
 class Group:
+    """表示一个电子邮件地址组，包含显示名和地址列表。"""
 
     def __init__(self, display_name=None, addresses=None):
         """Create an object representing an address group.
@@ -154,11 +175,13 @@ class Group:
         self._addresses = tuple(addresses) if addresses else tuple()
 
     @property
-    def display_name(self):
+    def display_name(self) -> typing.Optional[str]:
+        """返回组的显示名。"""
         return self._display_name
 
     @property
-    def addresses(self):
+    def addresses(self) -> typing.Tuple[Address, ...]:
+        """返回组内地址的元组。"""
         return self._addresses
 
     def __repr__(self):
@@ -229,17 +252,21 @@ class BaseHeader(str):
         self.init(name, **kwds)
         return self
 
-    def init(self, name, *, parse_tree, defects):
+    def init(self, name: str, *, parse_tree: typing.Any,
+             defects: typing.List[typing.Any]) -> None:
+        """用头部名称、解析树和缺陷列表初始化头部对象。"""
         self._name = name
         self._parse_tree = parse_tree
         self._defects = defects
 
     @property
-    def name(self):
+    def name(self) -> str:
+        """返回头部字段名。"""
         return self._name
 
     @property
-    def defects(self):
+    def defects(self) -> typing.Tuple[typing.Any, ...]:
+        """返回解析该头部时发现的缺陷元组。"""
         return tuple(self._defects)
 
     def __reduce__(self):
@@ -256,7 +283,7 @@ class BaseHeader(str):
     def _reconstruct(cls, value):
         return str.__new__(cls, value)
 
-    def fold(self, *, policy):
+    def fold(self, *, policy: typing.Any) -> str:
         """Fold header according to policy.
 
         The parsed representation of the header is folded according to
@@ -290,18 +317,20 @@ def _reconstruct_header(cls_name, bases, value):
 
 
 class UnstructuredHeader:
+    """非结构化邮件头部的解析与表示。"""
 
     max_count = None
     value_parser = staticmethod(parser.get_unstructured)
 
     @classmethod
-    def parse(cls, value, kwds):
+    def parse(cls, value: typing.Any, kwds: typing.Dict[str, typing.Any]) -> None:
+        """解析非结构化头部值并写入 kwds。"""
         kwds['parse_tree'] = cls.value_parser(value)
         kwds['decoded'] = str(kwds['parse_tree'])
 
 
 class UniqueUnstructuredHeader(UnstructuredHeader):
-
+    """至多出现一次的非结构化邮件头部。"""
     max_count = 1
 
 
@@ -322,7 +351,8 @@ class DateHeader:
     value_parser = staticmethod(parser.get_unstructured)
 
     @classmethod
-    def parse(cls, value, kwds):
+    def parse(cls, value: typing.Any, kwds: typing.Dict[str, typing.Any]) -> None:
+        """解析日期头部值并写入 kwds。"""
         if not value:
             kwds['defects'].append(errors.HeaderMissingRequiredValue())
             kwds['datetime'] = None
@@ -342,32 +372,38 @@ class DateHeader:
         kwds['decoded'] = utils.format_datetime(kwds['datetime'])
         kwds['parse_tree'] = cls.value_parser(kwds['decoded'])
 
-    def init(self, *args, **kw):
+    def init(self, *args: typing.Any, **kw: typing.Any) -> None:
+        """初始化日期头部并保留 datetime 属性。"""
         self._datetime = kw.pop('datetime')
         super().init(*args, **kw)
 
     @property
-    def datetime(self):
+    def datetime(self) -> typing.Any:
+        """返回解析得到的 datetime 对象（或 None）。"""
         return self._datetime
 
 
 class UniqueDateHeader(DateHeader):
+    """至多出现一次的日期邮件头部。"""
 
     max_count = 1
 
 
 class AddressHeader:
+    """包含地址列表（Group/Address）的邮件头部。"""
 
     max_count = None
 
     @staticmethod
-    def value_parser(value):
+    def value_parser(value: typing.Any) -> typing.Any:
+        """解析地址列表值并返回其语法树。"""
         address_list, value = parser.get_address_list(value)
         assert not value, 'this should not happen'
         return address_list
 
     @classmethod
-    def parse(cls, value, kwds):
+    def parse(cls, value: typing.Any, kwds: typing.Dict[str, typing.Any]) -> None:
+        """解析地址头部值并写入 kwds。"""
         if isinstance(value, str):
             # We are translating here from the RFC language (address/mailbox)
             # to our API language (group/address).
@@ -394,17 +430,20 @@ class AddressHeader:
         if 'parse_tree' not in kwds:
             kwds['parse_tree'] = cls.value_parser(kwds['decoded'])
 
-    def init(self, *args, **kw):
+    def init(self, *args: typing.Any, **kw: typing.Any) -> None:
+        """初始化地址头部并构建地址组。"""
         self._groups = tuple(kw.pop('groups'))
         self._addresses = None
         super().init(*args, **kw)
 
     @property
-    def groups(self):
+    def groups(self) -> typing.Tuple[Group, ...]:
+        """返回头部包含的地址组元组。"""
         return self._groups
 
     @property
-    def addresses(self):
+    def addresses(self) -> typing.Tuple[Address, ...]:
+        """返回头部包含的所有地址元组。"""
         if self._addresses is None:
             self._addresses = tuple(address for group in self._groups
                                             for address in group.addresses)
@@ -412,14 +451,17 @@ class AddressHeader:
 
 
 class UniqueAddressHeader(AddressHeader):
+    """至多出现一次的地址邮件头部。"""
 
     max_count = 1
 
 
 class SingleAddressHeader(AddressHeader):
+    """仅允许包含单个地址的邮件头部。"""
 
     @property
-    def address(self):
+    def address(self) -> Address:
+        """返回头部中的唯一地址。"""
         if len(self.addresses)!=1:
             raise ValueError(("value of single address header {} is not "
                 "a single address").format(self.name))
@@ -427,18 +469,21 @@ class SingleAddressHeader(AddressHeader):
 
 
 class UniqueSingleAddressHeader(SingleAddressHeader):
+    """至多出现一次且仅含单个地址的邮件头部。"""
 
     max_count = 1
 
 
 class MIMEVersionHeader:
+    """表示 MIME 版本（major.minor）的邮件头部。"""
 
     max_count = 1
 
     value_parser = staticmethod(parser.parse_mime_version)
 
     @classmethod
-    def parse(cls, value, kwds):
+    def parse(cls, value: typing.Any, kwds: typing.Dict[str, typing.Any]) -> None:
+        """解析 MIME 版本头部值并写入 kwds。"""
         kwds['parse_tree'] = parse_tree = cls.value_parser(value)
         kwds['decoded'] = str(parse_tree)
         kwds['defects'].extend(parse_tree.all_defects)
@@ -449,26 +494,31 @@ class MIMEVersionHeader:
         else:
             kwds['version'] = None
 
-    def init(self, *args, **kw):
+    def init(self, *args: typing.Any, **kw: typing.Any) -> None:
+        """初始化 MIME 版本头部并保存版本号信息。"""
         self._version = kw.pop('version')
         self._major = kw.pop('major')
         self._minor = kw.pop('minor')
         super().init(*args, **kw)
 
     @property
-    def major(self):
+    def major(self) -> typing.Optional[int]:
+        """返回主版本号。"""
         return self._major
 
     @property
-    def minor(self):
+    def minor(self) -> typing.Optional[int]:
+        """返回次版本号。"""
         return self._minor
 
     @property
-    def version(self):
+    def version(self) -> typing.Optional[str]:
+        """返回 'major.minor' 形式的版本字符串。"""
         return self._version
 
 
 class ParameterizedMIMEHeader:
+    """带参数的 MIME 头部解析混入类。"""
 
     # Mixin that handles the params dict.  Must be subclassed and
     # a property value_parser for the specific header provided.
@@ -476,7 +526,8 @@ class ParameterizedMIMEHeader:
     max_count = 1
 
     @classmethod
-    def parse(cls, value, kwds):
+    def parse(cls, value: typing.Any, kwds: typing.Dict[str, typing.Any]) -> None:
+        """解析带参数的 MIME 头部值并写入 kwds。"""
         kwds['parse_tree'] = parse_tree = cls.value_parser(value)
         kwds['decoded'] = str(parse_tree)
         kwds['defects'].extend(parse_tree.all_defects)
@@ -488,91 +539,109 @@ class ParameterizedMIMEHeader:
                                     utils._sanitize(value)
                                for name, value in parse_tree.params}
 
-    def init(self, *args, **kw):
+    def init(self, *args: typing.Any, **kw: typing.Any) -> None:
+        """初始化带参数头部并保存参数字典。"""
         self._params = kw.pop('params')
         super().init(*args, **kw)
 
     @property
-    def params(self):
+    def params(self) -> typing.Any:
+        """返回不可变的头部参数字典。"""
         return frozendict(self._params)
 
 
 class ContentTypeHeader(ParameterizedMIMEHeader):
+    """表示 Content-Type 邮件头部。"""
 
     value_parser = staticmethod(parser.parse_content_type_header)
 
-    def init(self, *args, **kw):
+    def init(self, *args: typing.Any, **kw: typing.Any) -> None:
+        """初始化 Content-Type 头部并提取主类型与子类型。"""
         super().init(*args, **kw)
         self._maintype = utils._sanitize(self._parse_tree.maintype)
         self._subtype = utils._sanitize(self._parse_tree.subtype)
 
     @property
-    def maintype(self):
+    def maintype(self) -> str:
+        """返回主 MIME 类型。"""
         return self._maintype
 
     @property
-    def subtype(self):
+    def subtype(self) -> str:
+        """返回子 MIME 类型。"""
         return self._subtype
 
     @property
-    def content_type(self):
+    def content_type(self) -> str:
+        """返回 'maintype/subtype' 形式的内容类型字符串。"""
         return self.maintype + '/' + self.subtype
 
 
 class ContentDispositionHeader(ParameterizedMIMEHeader):
+    """表示 Content-Disposition 邮件头部。"""
 
     value_parser = staticmethod(parser.parse_content_disposition_header)
 
-    def init(self, *args, **kw):
+    def init(self, *args: typing.Any, **kw: typing.Any) -> None:
+        """初始化 Content-Disposition 头部并提取处置方式。"""
         super().init(*args, **kw)
         cd = self._parse_tree.content_disposition
         self._content_disposition = cd if cd is None else utils._sanitize(cd)
 
     @property
-    def content_disposition(self):
+    def content_disposition(self) -> typing.Optional[str]:
+        """返回内容处置方式（如 attachment、inline）。"""
         return self._content_disposition
 
 
 class ContentTransferEncodingHeader:
+    """表示 Content-Transfer-Encoding 邮件头部。"""
 
     max_count = 1
 
     value_parser = staticmethod(parser.parse_content_transfer_encoding_header)
 
     @classmethod
-    def parse(cls, value, kwds):
+    def parse(cls, value: typing.Any, kwds: typing.Dict[str, typing.Any]) -> None:
+        """解析内容传输编码头部值并写入 kwds。"""
         kwds['parse_tree'] = parse_tree = cls.value_parser(value)
         kwds['decoded'] = str(parse_tree)
         kwds['defects'].extend(parse_tree.all_defects)
 
-    def init(self, *args, **kw):
+    def init(self, *args: typing.Any, **kw: typing.Any) -> None:
+        """初始化内容传输编码头部并保存编码标识。"""
         super().init(*args, **kw)
         self._cte = utils._sanitize(self._parse_tree.cte)
 
     @property
-    def cte(self):
+    def cte(self) -> str:
+        """返回内容传输编码名称。"""
         return self._cte
 
 
 class MessageIDHeader:
+    """表示 Message-ID 邮件头部。"""
 
     max_count = 1
     value_parser = staticmethod(parser.parse_message_id)
 
     @classmethod
-    def parse(cls, value, kwds):
+    def parse(cls, value: typing.Any, kwds: typing.Dict[str, typing.Any]) -> None:
+        """解析 Message-ID 头部值并写入 kwds。"""
         kwds['parse_tree'] = parse_tree = cls.value_parser(value)
         kwds['decoded'] = str(parse_tree)
         kwds['defects'].extend(parse_tree.all_defects)
 
 
 class ReferencesHeader:
+    """表示 References/In-Reply-To 等消息 ID 列表头部。"""
 
     max_count = 1
     value_parser = staticmethod(parser.parse_message_ids)
 
     @classmethod
-    def parse(cls, value, kwds):
+    def parse(cls, value: typing.Any, kwds: typing.Dict[str, typing.Any]) -> None:
+        """解析消息 ID 列表头部值并写入 kwds。"""
         kwds['parse_tree'] = parse_tree = cls.value_parser(value)
         kwds['decoded'] = str(parse_tree)
         kwds['defects'].extend(parse_tree.all_defects)
@@ -627,17 +696,15 @@ class HeaderRegistry:
         if use_default_map:
             self.registry.update(_default_header_map)
 
-    def map_to_type(self, name, cls):
-        """Register cls as the specialized class for handling "name" headers.
-
-        """
+    def map_to_type(self, name: str, cls: typing.Any) -> None:
+        """将 cls 注册为处理 name 头部的专用类。"""
         self.registry[name.lower()] = cls
 
     def __getitem__(self, name):
         cls = self.registry.get(name.lower(), self.default_class)
         return type('_'+cls.__name__, (cls, self.base_class), {})
 
-    def __call__(self, name, value):
+    def __call__(self, name: str, value: typing.Any) -> typing.Any:
         """Create a header instance for header 'name' from 'value'.
 
         Creates a header instance by creating a specialized class for parsing
