@@ -3,7 +3,7 @@
 > 模块名：`time`（脚本前端 `stdlib/time.pyl`）+ `_time`（内置原生内核 `src/runtime/stdlib_time.cpp`）
 > 分层：原生系统调用底座 + 脚本 `struct_time` / `strptime` / `asctime` / `ctime`
 > 回归用例：`tests/suite/509_time_struct.pyl`、`794_audit_stdlib_time_roll.pyl`、`776_audit_datetime_cmath_complex.pyl`（时间部分）
-> 相关：[datetime](datetime.md)、[标准库说明](../标准库说明.md)、[已知问题](../已知问题.md)、[asyncio 使用说明](../asyncio使用说明与示例.md)
+> 相关：[datetime](datetime.md)、[标准库说明](../标准库说明.md)、[已知问题](../已知问题.md)、[asyncio 使用说明](asyncio使用说明与示例.md)
 
 ---
 
@@ -351,6 +351,6 @@ print(time.strptime('2023-11-14 22:13:20', '%Y-%m-%d %H:%M:%S').tm_wday)
 - [datetime 模块](datetime.md)：`date`/`time`/`datetime`/`timedelta`/`timezone`、ISO 解析、`%f`/`%z` 格式化与解析
 - [标准库说明](../标准库说明.md)：`_time` 与 `time` 的分层与模块清单
 - [已知问题](../已知问题.md)：`time`/`datetime` 偏差清单
-- [asyncio 使用说明](../asyncio使用说明与示例.md)：`asyncio.sleep` 与阻塞睡眠的区别
+- [asyncio 使用说明](asyncio使用说明与示例.md)：`asyncio.sleep` 与阻塞睡眠的区别
 - [Fiber 用户态纤程使用示例](../Fiber_用户态纤程_使用示例.md)：`greenthread.sleep` 协作让出
 - 源码：`stdlib/time.pyl`、`src/runtime/stdlib_time.cpp`

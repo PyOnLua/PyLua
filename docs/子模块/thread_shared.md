@@ -103,6 +103,6 @@ True True
 
 - [多线程使用说明与示例](../多线程使用说明与示例.md)
 - [线程共享数据结构](../线程共享数据结构.md)
-- [executor 使用说明与示例](../executor使用说明与示例.md)
-- [asyncio 使用说明与示例](../asyncio使用说明与示例.md)
+- [executor 使用说明与示例](executor使用说明与示例.md)
+- [asyncio 使用说明与示例](asyncio使用说明与示例.md)
 - [标准库说明](../标准库说明.md)

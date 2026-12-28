@@ -5,7 +5,7 @@
 > 仓内适配：`src/ext/mimalloc_override.cpp`、`src/ext/mimalloc_force_include.h`、`src/ext/mimalloc_force_include_c.h`
 > 构建产物：`build/libmimalloc.a`（`MIMALLOC=1` 时）；`build/embed-kit/lib/libmimalloc.a`（随包）
 > 回归用例：`tests/test_all.cpp` 的 `allocator_backend`
-> 相关：[GC内存管理机制](GC内存管理机制.md) §2.1、[已知问题](已知问题.md)、[嵌入指南](嵌入指南.md)、[`third_party/mimalloc/README.md`](../third_party/mimalloc/README.md)
+> 相关：[GC内存管理机制](../GC内存管理机制.md) §2.1、[已知问题](../已知问题.md)、[嵌入指南](../嵌入指南.md)、[`third_party/mimalloc/README.md`](../../third_party/mimalloc/README.md)
 
 ---
 
@@ -247,7 +247,7 @@ build\pylua.exe -c "print(1)"
 - **OOM**：
   - C 分配入口（`malloc/calloc/realloc` 等）遵循 C 语义返回 `NULL`；
   - C++ `operator new` 遵循 `std::get_new_handler()` / `std::bad_alloc` 契约（不会因 `mi_new` 的 C 版 OOM 行为直接 `abort()`）；
-  - 引擎侧分配失败仍按既有 GC/VM 路径转为 `MemoryError` 或 fail-stop（详见[GC内存管理机制](GC内存管理机制.md) §2.1）。
+  - 引擎侧分配失败仍按既有 GC/VM 路径转为 `MemoryError` 或 fail-stop（详见[GC内存管理机制](../GC内存管理机制.md) §2.1）。
 - **调试版**：仓内构建始终以 `-DNDEBUG` 编译上游 `static.c`；不要把上游 debug 断言版直接替换进生产构建。
 
 ---
@@ -304,7 +304,7 @@ build\tests.exe allocator_backend
 ## 5. 限制与已知问题
 
 1. **上游静态覆盖在 MinGW 不可用**：`alloc-override.c` 以 `!defined(_DLL)` 门控，MinGW 恒定义 `_DLL`；仓内用适配 TU + 强制 include 头解决，不要改用上游 `MI_MALLOC_OVERRIDE` 直接编 `static.c`。
-2. **Windows 多 CRT 混用**：进程若同时加载 `msvcrt.dll` 与 `ucrtbase.dll`，单 CRT 缓存不足以可靠判断外来指针归属；`crt_alloc` 按编译期 CRT 型号顺序取首个模块，跨 CRT 释放仍可能损坏堆。这是 Windows 链接/CRT 策略边界，已记入[已知问题](已知问题.md)。
+2. **Windows 多 CRT 混用**：进程若同时加载 `msvcrt.dll` 与 `ucrtbase.dll`，单 CRT 缓存不足以可靠判断外来指针归属；`crt_alloc` 按编译期 CRT 型号顺序取首个模块，跨 CRT 释放仍可能损坏堆。这是 Windows 链接/CRT 策略边界，已记入[已知问题](../已知问题.md)。
 3. **POSIX 回落分支未在本机实际编译运行**：当前主要验证环境为 Windows/MinGW；glibc 外来指针回落走 `__libc_free`/`__libc_realloc`，非 glibc 平台没有安全回落入口时选择泄漏而非跨堆释放。部署到 POSIX 前应重新构建并验证。
 4. **系统共享库与插件边界**：系统 DLL/共享库内部堆自洽；`.pil` 插件独立编译、不继承覆盖，与核心交换的缓冲需经 pyl API 管理。
 5. **`libpylua.a` 不内嵌 mimalloc**：`MIMALLOC=1` 构建出的 `libpylua.a` 与普通构建的静态库相同；宿主需自行追加 `libmimalloc.a`（embed-kit 随包提供）。动态库 `pylua.dll`/`libpylua.so` 的覆盖只作用于库内部。
@@ -318,10 +318,10 @@ build\tests.exe allocator_backend
 
 ## 6. 相关文档与源码
 
-- [GC内存管理机制](GC内存管理机制.md) §1.5/§2.1：GC 分配器后端、`vm.alloc_fn` 与同源覆盖关系
-- [已知问题](已知问题.md)：mimalloc 回落边界条目
-- [嵌入指南](嵌入指南.md)：`libpylua.a` / `pylua.dll` 与 embed-kit 分发
-- [`third_party/mimalloc/README.md`](../third_party/mimalloc/README.md)：vendored 来源、构建形态、生效边界与实证记录
+- [GC内存管理机制](../GC内存管理机制.md) §1.5/§2.1：GC 分配器后端、`vm.alloc_fn` 与同源覆盖关系
+- [已知问题](../已知问题.md)：mimalloc 回落边界条目
+- [嵌入指南](../嵌入指南.md)：`libpylua.a` / `pylua.dll` 与 embed-kit 分发
+- [`third_party/mimalloc/README.md`](../../third_party/mimalloc/README.md)：vendored 来源、构建形态、生效边界与实证记录
 - 源码：`third_party/mimalloc/`、`src/ext/mimalloc_override.cpp`、`src/ext/mimalloc_force_include.h`、`src/ext/mimalloc_force_include_c.h`
 - 构建：`build.sh` 的 mimalloc 段、`CMakeLists.txt` 的 `PYL_USE_MIMALLOC`
 - 回归：`tests/test_all.cpp` 的 `test_allocator_backend`

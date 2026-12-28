@@ -4,7 +4,7 @@
 > 口径：**纯脚本、主要接口兼容**；不实现 CPython `logging` 的全部扩展（filters、LoggerAdapter、配置字典、异步/网络 handler 等），偏差见 §5。
 > 主要源码：`stdlib/logging.pyl`（全部实现；`logging.handlers` 为同文件内构造的 `types.ModuleType('logging.handlers')` 别名）。
 > 回归用例：`tests/suite/256_logging.pyl`、`501_remaining_audit_fixes.pyl`、`544_logging.pyl`、`574_logging_handlers.pyl`、`633_stdlib_io_log_argparse.pyl`、`699_stdlib_p1_fixes.pyl`、`761_audit_stdlib_io.pyl`、`791_audit_stdlib_more.pyl`、`794_audit_stdlib_time_roll.pyl`。
-> 相关：[contextlib 模块](子模块/contextlib.md)、[functools 模块](子模块/functools.md)、[标准库说明](标准库说明.md)、[已知问题](已知问题.md)、[嵌入指南](嵌入指南.md)、[使用说明](使用说明.md)。
+> 相关：[contextlib 模块](contextlib.md)、[functools 模块](functools.md)、[标准库说明](../标准库说明.md)、[已知问题](../已知问题.md)、[嵌入指南](../嵌入指南.md)、[使用说明](../使用说明.md)。
 
 ---
 
@@ -378,9 +378,9 @@ build\pylua.exe tests\suite\794_audit_stdlib_time_roll.pyl
 
 ## 6. 相关文档
 
-- [contextlib 模块](子模块/contextlib.md)
-- [functools 模块](子模块/functools.md)
-- [标准库说明](标准库说明.md)
-- [已知问题](已知问题.md)
-- [嵌入指南](嵌入指南.md)
-- [使用说明](使用说明.md)
+- [contextlib 模块](contextlib.md)
+- [functools 模块](functools.md)
+- [标准库说明](../标准库说明.md)
+- [已知问题](../已知问题.md)
+- [嵌入指南](../嵌入指南.md)
+- [使用说明](../使用说明.md)

@@ -4,7 +4,7 @@
 
 > **重要定位**：`src/simd` 是 **C++ 内部库**（`namespace pyl::simd`），**不是 Python 模块**——没有 `import simd`，也不暴露脚本 API。Python 脚本通过内建/标准库操作（`str`/`bytes` 查找、大小写、比较、编码、`dict` 查找、`sum(list[int])`、`base64` 等）**间接**享受 SIMD 加速；引擎 C++ 代码（`src/core`、`src/runtime`、`src/mm`、`src/compiler` 等）直接包含 `simd/simd.h` 调用统一接口。新增 SIMD 快路径需要修改 C++ 代码并按本文第 6 节补充测试。
 
-适用实现：`fiber` 分支，`src/simd/simd.h`、`simd_internal.h`、`simd_dispatch.cpp`、`simd_scalar.cpp`、`simd_x86.cpp`、`simd_arm64.cpp`。相关文档：[技术方案 §4.5](file:///D:/RSocket/PyOnLua/技术方案.md)、[性能对比报告（2026-12-28）](性能对比_CPython3.15.2_2026-12-28.md)。
+适用实现：`fiber` 分支，`src/simd/simd.h`、`simd_internal.h`、`simd_dispatch.cpp`、`simd_scalar.cpp`、`simd_x86.cpp`、`simd_arm64.cpp`。相关文档：[技术方案 §4.5](file:///D:/RSocket/PyOnLua/技术方案.md)、[性能对比报告（2026-12-28）](../性能对比_CPython3.15.2_2026-12-28.md)。
 
 ---
 
@@ -288,7 +288,7 @@ bool utf8_info(const char *s, size_t n, size_t *out_cp) {
 
 ### 3.6 参考实测（方向性数据）
 
-以下取自 [性能对比_CPython3.15.2_2026-12-28.md](性能对比_CPython3.15.2_2026-12-28.md)（i5-12500 / Windows / release `-O2` / mimalloc，单机单次报告，仅作方向参考，实际以本机测量为准）：
+以下取自 [性能对比_CPython3.15.2_2026-12-28.md](../性能对比_CPython3.15.2_2026-12-28.md)（i5-12500 / Windows / release `-O2` / mimalloc，单机单次报告，仅作方向参考，实际以本机测量为准）：
 
 | 用例 | CPython 3.15.2 | PyOnLua | PyOnLua 相对速度 | 相关 SIMD/快路径 |
 | --- | ---: | ---: | ---: | --- |
@@ -581,7 +581,7 @@ print('str ==', bench(lambda: s == s))
 
 - 使用 `time.monotonic`、多次取最小、固定输入长度（例如 100k 与 100 对比），避免首次 JIT/缓存/GC 抖动。
 - Python 端测量包含对象分配、方法分派、GC；想看纯 SIMD 后端差异，用 C++ 微基准 + `set_forced_backend`（第 4.1 节）或运行 `build/tests.exe simd_backends` 验证正确性与 active 后端。
-- 全量对比可运行 `benchmarks/vs_cpython/run_compare.py`（见 [性能对比报告](性能对比_CPython3.15.2_2026-12-28.md) 头部说明）。
+- 全量对比可运行 `benchmarks/vs_cpython/run_compare.py`（见 [性能对比报告](../性能对比_CPython3.15.2_2026-12-28.md) 头部说明）。
 
 ---
 
@@ -644,5 +644,5 @@ print('str ==', bench(lambda: s == s))
   - `src/mm/gc.cpp`、`src/mm/immix.cpp`、`src/compiler/lexer.cpp`、`src/vm/vm_exec.cpp`、`src/vm/fiber_ctx.cpp`。
 - 测试与报告：
   - `tests/test_all.cpp::test_simd_backends`（`build/tests.exe simd_backends`）。
-  - [性能对比_CPython3.15.2_2026-12-28.md](性能对比_CPython3.15.2_2026-12-28.md)（SIMD 相关用例见报告分组明细）。
+  - [性能对比_CPython3.15.2_2026-12-28.md](../性能对比_CPython3.15.2_2026-12-28.md)（SIMD 相关用例见报告分组明细）。
   - [技术方案 §4.5](file:///D:/RSocket/PyOnLua/技术方案.md)。

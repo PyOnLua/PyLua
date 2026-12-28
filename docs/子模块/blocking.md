@@ -2,7 +2,7 @@
 
 > 原生内核：`_blocking`，源码 `src/runtime/blocking_mod.cpp`，惰性注册
 > 脚本前端：`stdlib/blocking.pyl`
-> 使用文档：[executor 使用说明与示例](../executor使用说明与示例.md)、[asyncio 使用说明](../asyncio使用说明与示例.md)
+> 使用文档：[executor 使用说明与示例](executor使用说明与示例.md)、[asyncio 使用说明](asyncio使用说明与示例.md)
 
 ## 1. 定位与设计
 
@@ -89,8 +89,8 @@ gt.run_until_complete(main)
 
 ## 5. 相关文档
 
-- [executor 使用说明与示例](../executor使用说明与示例.md)
-- [asyncio 使用说明与示例](../asyncio使用说明与示例.md)
+- [executor 使用说明与示例](executor使用说明与示例.md)
+- [asyncio 使用说明与示例](asyncio使用说明与示例.md)
 - [Fiber 用户态纤程使用示例](../Fiber_用户态纤程_使用示例.md)
 - [thread_shared 模块](thread_shared.md)
 - [标准库说明](../标准库说明.md)

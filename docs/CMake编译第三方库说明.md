@@ -2,7 +2,7 @@
 
 > 文件：仓库根 `CMakeLists.txt`（`cmake_minimum_required(VERSION 3.20)`，`project(pylua CXX C ASM)`，C++20）
 > 范围：CMake 如何把 `third_party/` 的 vendored 第三方库编成静态库或 `.pil` 插件，以及如何配置/构建这些目标
-> 相关：[build.sh 编译环境依赖、命令参数和使用说明](build.sh编译环境依赖、命令参数和使用说明.md)、[mimalloc 使用说明](mimalloc使用说明.md)、[embed 全内置打包使用说明](embed全内置打包使用说明.md)、[嵌入指南](嵌入指南.md)、[插件开发](插件开发.md)、[已知问题](已知问题.md)
+> 相关：[build.sh 编译环境依赖、命令参数和使用说明](build.sh编译环境依赖、命令参数和使用说明.md)、[mimalloc 使用说明](子模块/mimalloc使用说明.md)、[embed 全内置打包使用说明](embed全内置打包使用说明.md)、[嵌入指南](嵌入指南.md)、[插件开发](插件开发.md)、[已知问题](已知问题.md)
 
 ---
 
@@ -304,7 +304,7 @@ endif()
 - `yyjson`/`miniz`/`libmpdec` 启用时加 `-I third_party/mimalloc/include -include src/ext/mimalloc_force_include_c.h`（仅非 MSVC；避免宏改写结构体成员名）。
 - `mimalloc_override` 链接到 `pylua`、`pyluac`、`pyltests`、`pylua_shared` 与示例；**`pylua_core`（静态库）本身不链接它**，`embed_kit` 也不复制 `libmimalloc_override.a`（与 `build.sh` 的 `embed-kit/lib/libmimalloc.a` 不同）。
 - 目标产物名：`libmimalloc_override.a`（CMake 目标名），而 `build.sh` 产物是 `build/libmimalloc.a`。
-- 完整行为/CRT 回落边界见 [mimalloc 使用说明](mimalloc使用说明.md)。
+- 完整行为/CRT 回落边界见 [mimalloc 使用说明](子模块/mimalloc使用说明.md)。
 
 ---
 
@@ -398,7 +398,7 @@ target_link_libraries(pylua_shared PRIVATE foo)
 ## 8. 相关文档与源码
 
 - [build.sh 编译环境依赖、命令参数和使用说明](build.sh编译环境依赖、命令参数和使用说明.md)：正式构建入口、`PIL`/`MIMALLOC`/`embed` 行为
-- [mimalloc 使用说明](mimalloc使用说明.md)：`mimalloc_override` 适配、CRT 回落与宿主链接
+- [mimalloc 使用说明](子模块/mimalloc使用说明.md)：`mimalloc_override` 适配、CRT 回落与宿主链接
 - [embed 全内置打包使用说明](embed全内置打包使用说明.md)：`embed` 内嵌标准库（CMake 不自动支持）
 - [嵌入指南](嵌入指南.md)：`embed-kit` 与宿主 API
 - [插件开发](插件开发.md)：`.pil` ABI 与插件编译

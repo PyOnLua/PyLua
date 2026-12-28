@@ -3,7 +3,7 @@
 > 模块名：`functools`（脚本前端 `stdlib/functools.pyl` + 原生内核 `_functools`：`reduce` / `partial` / `cmp_to_key` / `lru_cache`，`src/runtime/lru_mod.cpp` 等）
 > 接口基线：CPython 3.15.2 `functools` 常用接口子集；口径为**主要接口兼容**，偏差见 §5
 > 回归用例：`tests/suite/100_lang_v03.pyl`、`294_prelude_fixes.pyl`、`307_contextlib_functools.pyl`、`477_stdlib_residuals.pyl`、`493_audit_p0_p1_p2.pyl`、`699_stdlib_p1_fixes.pyl`、`701_stdlib_round4.pyl`、`711_audit11_batch2.pyl`、`733_descriptor_protocol.pyl`、`757_audit_p2_stdlib.pyl`、`763_audit_low_misc.pyl`、`891_p1_4_fixes.pyl`、`895_native_types.pyl`、`905_lru_key_fastpath.pyl`、`906_perf_round_20261225.pyl`
-> 相关：[collections 模块](collections.md)、[itertools 模块](itertools.md)、[typing 类型化系统设计及使用说明](../typing类型化系统设计及使用说明.md)、[标准库说明](../标准库说明.md)、[已知问题](../已知问题.md)、[嵌入指南](../嵌入指南.md)
+> 相关：[collections 模块](collections.md)、[itertools 模块](itertools.md)、[typing 类型化系统设计及使用说明](typing类型化系统设计及使用说明.md)、[标准库说明](../标准库说明.md)、[已知问题](../已知问题.md)、[嵌入指南](../嵌入指南.md)
 
 ---
 
@@ -413,7 +413,7 @@ build\pylua.exe tests\suite\906_perf_round_20261225.pyl
 
 - [collections 模块](collections.md)
 - [itertools 模块](itertools.md)
-- [typing 类型化系统设计及使用说明](../typing类型化系统设计及使用说明.md)
+- [typing 类型化系统设计及使用说明](typing类型化系统设计及使用说明.md)
 - [标准库说明](../标准库说明.md)
 - [已知问题](../已知问题.md)
 - [嵌入指南](../嵌入指南.md)

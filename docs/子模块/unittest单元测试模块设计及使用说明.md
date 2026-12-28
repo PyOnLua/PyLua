@@ -3,7 +3,7 @@
 > 模块名：`unittest`（纯脚本单文件 `stdlib/unittest.pyl`，同文件末尾注册 `unittest.mock` 子模块）
 > 接口基线：CPython 3.15.2 `unittest` / `unittest.mock` 常用接口子集；口径为**主要接口兼容**，偏差见 §5
 > 回归用例：`tests/suite/547_unittest.pyl`、`573_unittest_mock_discover.pyl`、`647_stdlib_longtail.pyl`、`703_stdlib_round6.pyl`、`773_audit_unittest_email.pyl`
-> 相关：[标准库说明](标准库说明.md)、[已知问题](已知问题.md)、[使用说明](使用说明.md)、[子模块文档索引](子模块/README.md)
+> 相关：[标准库说明](../标准库说明.md)、[已知问题](../已知问题.md)、[使用说明](../使用说明.md)、[子模块文档索引](README.md)
 
 ---
 
@@ -514,7 +514,7 @@ build\pylua.exe tests\suite\773_audit_unittest_email.pyl
 
 ## 6. 相关文档
 
-- [标准库说明](标准库说明.md)
-- [已知问题](已知问题.md)
-- [使用说明](使用说明.md)
-- [子模块文档索引](子模块/README.md)
+- [标准库说明](../标准库说明.md)
+- [已知问题](../已知问题.md)
+- [使用说明](../使用说明.md)
+- [子模块文档索引](README.md)

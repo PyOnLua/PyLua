@@ -3,7 +3,7 @@
 > 模块名：`collections`（脚本前端 `stdlib/collections.pyl` + 原生内核 `_collections`：`src/runtime/collections_native.cpp` + `stdlib_sys.cpp` 注册）
 > 接口基线：CPython 3.15.2 `collections` 常用接口子集；口径为**主要接口兼容**，偏差见 §5
 > 回归用例：`tests/suite/100_lang_v03.pyl`、`294_prelude_fixes.pyl`、`468_deque_ops.pyl`、`493_audit_p0_p1_p2.pyl`、`701_stdlib_round4.pyl`、`756_audit_p1_regress.pyl`、`764_audit_collections_more.pyl`、`766_audit_more_script.pyl`、`892_collections_fastpath.pyl`、`895_native_types.pyl`、`921_counter_count_elements_fastpath.pyl`、`922_defaultdict_hit_fastpath.pyl`、`951_collections_fastpaths.pyl`
-> 相关：[标准库说明](../标准库说明.md)、[已知问题](../已知问题.md)、[嵌入指南](../嵌入指南.md)、[使用说明](../使用说明.md)、[typing 类型化系统设计及使用说明](../typing类型化系统设计及使用说明.md)、[多线程使用说明与示例](../多线程使用说明与示例.md)
+> 相关：[标准库说明](../标准库说明.md)、[已知问题](../已知问题.md)、[嵌入指南](../嵌入指南.md)、[使用说明](../使用说明.md)、[typing 类型化系统设计及使用说明](typing类型化系统设计及使用说明.md)、[多线程使用说明与示例](../多线程使用说明与示例.md)
 
 ---
 
@@ -483,6 +483,6 @@ build\pylua.exe tests\suite\951_collections_fastpaths.pyl
 - [已知问题](../已知问题.md)
 - [嵌入指南](../嵌入指南.md)
 - [使用说明](../使用说明.md)
-- [typing 类型化系统设计及使用说明](../typing类型化系统设计及使用说明.md)
+- [typing 类型化系统设计及使用说明](typing类型化系统设计及使用说明.md)
 - [多线程使用说明与示例](../多线程使用说明与示例.md)
 - [子模块文档索引](README.md)

@@ -206,7 +206,7 @@ PEP 249 公共层 `stdlib/db/dbapi/__init__.pyl`（异常层级/类型对象/`Co
 `Row` 与 `Connection.transaction()`。设计见 [DB-API设计](DB-API设计.md)；偏差见[已知问题](已知问题.md) §3.3。
 顶层 `stdlib/dbapi.pyl` / `stdlib/sqlite3.pyl` 为兼容 shim（`import dbapi/sqlite3` 不变）。
 语义基线上调 CPython 3.15.2（2026-12-04）：口径为主要接口兼容，未对齐的接口缺口与行为差异见[已知问题](已知问题.md) §3.3。
-后续：可插的 vendored SQLite 后端、类型转换器与 `backup`/`blobopen`/`serialize` 等 P2 面。PostgreSQL 已落地**原生低层** `_psycopg.pil`（`src/ext/psycopg/`，对齐上游 `psycopg.pq` 层，离线用例 604）与**完整 psycopg 3.3.9 兼容脚本驱动**（`stdlib/db/drivers/psycopg/` + 顶层 shim `psycopg`：同步/异步核心、pipeline、服务端游标、COPY、client/raw 游标、range/multirange/composite/enum/hstore 适配；离线用例 603/604，联机 605–609；使用与设计见 [PostgreSQL数据库驱动_psycopg3兼容使用说明及示例](PostgreSQL数据库驱动_psycopg3兼容使用说明及示例.md)）。
+后续：可插的 vendored SQLite 后端、类型转换器与 `backup`/`blobopen`/`serialize` 等 P2 面。PostgreSQL 已落地**原生低层** `_psycopg.pil`（`src/ext/psycopg/`，对齐上游 `psycopg.pq` 层，离线用例 604）与**完整 psycopg 3.3.9 兼容脚本驱动**（`stdlib/db/drivers/psycopg/` + 顶层 shim `psycopg`：同步/异步核心、pipeline、服务端游标、COPY、client/raw 游标、range/multirange/composite/enum/hstore 适配；离线用例 603/604，联机 605–609；使用与设计见 [PostgreSQL数据库驱动_psycopg3兼容使用说明及示例](子模块/PostgreSQL数据库驱动_psycopg3兼容使用说明及示例.md)）。
 
 ### Phase G — MariaDB 驱动（原生层与脚本层已落地 2026-12-04，离线用例 596；联机用例待测试库）
 
@@ -215,7 +215,7 @@ PEP 249 公共层 `stdlib/db/dbapi/__init__.pyl`（异常层级/类型对象/`Co
 `Cursor`/`ConnectionPool`、`constants`、`dbapi20`、`fieldinfo`，qmark 与 `%s`/`%(name)s` 占位符、
 XA 两阶段提交；2.0 的异步接口为可等待门面）+ 外置原生低层 `_mariadb.pil`
 （`src/ext/mariadb/`，**运行期动态加载 MariaDB Connector/C 3.4**，手写最小 ABI 并有开发机校验程序）。
-使用与设计见 [MariaDB数据库驱动使用说明及示例.md](MariaDB数据库驱动使用说明及示例.md)；差异见[已知问题](已知问题.md) §3.3。
+使用与设计见 [MariaDB数据库驱动使用说明及示例.md](子模块/MariaDB数据库驱动使用说明及示例.md)；差异见[已知问题](已知问题.md) §3.3。
 顶层 `stdlib/mariadb.pyl` 为兼容 shim。
 待办：在真实服务器上执行 `tests/db/597–601` 并录制基线（需 `PYLUA_TEST_MARIADB`）；真正的
 异步 I/O 卸载、批量协议 `executemany` 另行立项。
@@ -229,7 +229,7 @@ multirange）/`sql`/`rows`/`Column`/`Transformer`/`generators`/`waiting`/`Connec
 `Cursor`/`AsyncCursor`/`Transaction`/`AsyncTransaction`/`Pipeline`/`AsyncPipeline`/`ServerCursor`/
 `AsyncServerCursor`/`Copy`/`AsyncCopy`/`ClientCursor`/`RawCursor` 等）+ 顶层 shim `stdlib/psycopg.pyl`
 （`psycopg.*` 子模块别名，`__all__` 53 项）；异常类同时继承 `db.dbapi` 与 `psycopg.errors`；异步基于
-asyncio `add_reader/add_writer`。使用与设计见 [PostgreSQL数据库驱动_psycopg3兼容使用说明及示例.md](PostgreSQL数据库驱动_psycopg3兼容使用说明及示例.md)，差异见
+asyncio `add_reader/add_writer`。使用与设计见 [PostgreSQL数据库驱动_psycopg3兼容使用说明及示例.md](子模块/PostgreSQL数据库驱动_psycopg3兼容使用说明及示例.md)，差异见
 [已知问题](已知问题.md) §3.3。待办：在真实服务器上执行 `tests/db/605–609` 并录制基线（需
 `PYLUA_TEST_POSTGRES`）。
 

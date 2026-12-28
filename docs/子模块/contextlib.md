@@ -3,7 +3,7 @@
 > 模块名：`contextlib`（纯脚本标准库模块 `stdlib/contextlib.pyl`）
 > 接口基线：CPython 3.15.2 `contextlib` 常用接口子集；口径为**主要接口兼容**，偏差见 §5
 > 回归用例：`tests/suite/307_contextlib_functools.pyl`、`477_stdlib_residuals.pyl`、`493_audit_p0_p1_p2.pyl`、`499_audit_followup.pyl`、`503_remaining_fixes_batch3.pyl`、`643_stdlib_semantics2.pyl`、`701_stdlib_round4.pyl`、`762_audit_core_types.pyl`、`949_contextlib_fastpath.pyl`
-> 相关：[functools 模块](functools.md)、[typing 类型化系统设计及使用说明](../typing类型化系统设计及使用说明.md)、[标准库说明](../标准库说明.md)、[已知问题](../已知问题.md)、[嵌入指南](../嵌入指南.md)、[使用说明](../使用说明.md)
+> 相关：[functools 模块](functools.md)、[typing 类型化系统设计及使用说明](typing类型化系统设计及使用说明.md)、[标准库说明](../标准库说明.md)、[已知问题](../已知问题.md)、[嵌入指南](../嵌入指南.md)、[使用说明](../使用说明.md)
 
 ---
 
@@ -425,7 +425,7 @@ build\pylua.exe tests\suite\949_contextlib_fastpath.pyl
 ## 6. 相关文档
 
 - [functools 模块](functools.md)
-- [typing 类型化系统设计及使用说明](../typing类型化系统设计及使用说明.md)
+- [typing 类型化系统设计及使用说明](typing类型化系统设计及使用说明.md)
 - [标准库说明](../标准库说明.md)
 - [已知问题](../已知问题.md)
 - [嵌入指南](../嵌入指南.md)

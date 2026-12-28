@@ -4,7 +4,7 @@
 > 原生底座：`_psycopg.pil`（外置插件）+ 运行期动态加载的 **libpq**
 > 接口基线：**psycopg 3.3.9**（同步核心、异步核心、pipeline、服务端游标、COPY、类型适配）
 > 口径：主要接口兼容——模块/类/方法/属性名称与调用形状、返回值结构、异常类型一致；错误文案与细节行为不逐字对齐。
-> 差异清单：[已知问题.md](已知问题.md) §3.3；公共 DB-API 层：[DB-API设计.md](DB-API设计.md)；原生层/脚本包装实现说明见 §10.4。
+> 差异清单：[已知问题.md](../已知问题.md) §3.3；公共 DB-API 层：[DB-API设计.md](../DB-API设计.md)；原生层/脚本包装实现说明见 §10.4。
 > 回归用例：离线 `tests/suite/603_psycopg_offline.pyl`、`604_psycopg_pq.pyl`；联机 `tests/db/605–609`（需 `PYLUA_TEST_POSTGRES`，尚未在真实服务器录制基线）。
 
 ---
@@ -1187,9 +1187,9 @@ build\pylua.exe --test-suite tests\db
 ## 12. 参考与相关文档
 
 - 架构、原生层/脚本包装与实现维护：本文 §10.4、§10.2
-- [已知问题.md](已知问题.md) §3.3（差异与验证状态）
+- [已知问题.md](../已知问题.md) §3.3（差异与验证状态）
 - [MariaDB数据库驱动使用说明及示例.md](MariaDB数据库驱动使用说明及示例.md)（另一套驱动，便于对比同步/异步风格）
-- [DB-API设计.md](DB-API设计.md)（公共 DB-API 约定）
+- [DB-API设计.md](../DB-API设计.md)（公共 DB-API 约定）
 - [asyncio使用说明与示例.md](asyncio使用说明与示例.md)（本仓 asyncio 事件循环与协程语义）
 - 源码：`stdlib/psycopg.pyl`、`stdlib/db/drivers/psycopg/`、`src/ext/psycopg/`
 - 用例：`tests/suite/603_psycopg_offline.pyl`、`604_psycopg_pq.pyl`、`tests/db/605–609_psycopg_*.pyl`、`tests/db/psycopg_compliance.py`

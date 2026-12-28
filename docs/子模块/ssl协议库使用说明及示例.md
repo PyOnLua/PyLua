@@ -2,7 +2,7 @@
 
 > 模块名：`ssl`（`stdlib/ssl.pyl`）+ 原生 `_ssl.pil`（外置插件，运行期动态加载 **OpenSSL 3.x**）
 > 口径：CPython `ssl` 接口级子集——`SSLContext` / `SSLSocket`、证书与私钥加载、证书校验、主机名校验、ALPN、客户端/服务端握手、PEM/DER 转换、`RAND_bytes`
-> 差异清单：[已知问题.md](已知问题.md)（`ssl` 条目）；底层 socket：[socket网络基础库使用说明及示例.md](socket网络基础库使用说明及示例.md)；上层 HTTPS：[标准库说明.md](标准库说明.md)；异步网络：[asyncio使用说明与示例.md](asyncio使用说明与示例.md)。
+> 差异清单：[已知问题.md](../已知问题.md)（`ssl` 条目）；底层 socket：[socket网络基础库使用说明及示例.md](socket网络基础库使用说明及示例.md)；上层 HTTPS：[标准库说明.md](../标准库说明.md)；异步网络：[asyncio使用说明与示例.md](asyncio使用说明与示例.md)。
 > 回归用例：`tests/suite/557_ssl.pyl`、`622_ssl_verify.pyl`、`694_ssl_audit08.pyl`、`558_https.pyl`（本地环回 TLS，证书在 `tests/data/ssl/`）。
 
 ---
@@ -681,10 +681,10 @@ build\pylua.exe tests\suite\558_https.pyl
 
 ## 12. 参考与相关文档
 
-- [已知问题.md](已知问题.md)（`ssl` 条目：动态 OpenSSL、缺失功能、证书字典与限制）
+- [已知问题.md](../已知问题.md)（`ssl` 条目：动态 OpenSSL、缺失功能、证书字典与限制）
 - [socket网络基础库使用说明及示例.md](socket网络基础库使用说明及示例.md)（`socket`、`select`、`socketserver` 基础）
-- [标准库说明.md](标准库说明.md)（`ssl` 与 `http.client`/`http.server`/`urllib` 的关系）
+- [标准库说明.md](../标准库说明.md)（`ssl` 与 `http.client`/`http.server`/`urllib` 的关系）
 - [asyncio使用说明与示例.md](asyncio使用说明与示例.md)（异步网络与事件循环）
-- [使用说明.md](使用说明.md)（模块总览与 `_ssl` 外置插件说明）
+- [使用说明.md](../使用说明.md)（模块总览与 `_ssl` 外置插件说明）
 - 源码：`stdlib/ssl.pyl`、`src/ext/ssl/ssl_core.cpp`
 - 用例：`tests/suite/557_ssl.pyl`、`622_ssl_verify.pyl`、`694_ssl_audit08.pyl`、`558_https.pyl`、`tests/suite/pyl_557_ssl_srv.py`、`pyl_558_https_srv.py`；测试证书：`tests/data/ssl/`

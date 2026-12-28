@@ -3,7 +3,7 @@
 > 模块名：`socket`（`stdlib/socket.pyl`）+ 原生 `_socket.pil`（外置插件）
 > 相关模块：`select`、`selectors`、`socketserver`；TLS 由 `ssl` 提供；异步网络由 `asyncio` 提供
 > 口径：CPython `socket` 接口级子集——IPv4/IPv6、TCP/UDP、阻塞/超时/非阻塞、`getaddrinfo`、`makefile`、`select`、基础选项与错误映射
-> 差异清单：[已知问题.md](已知问题.md)（`socket`/`select`/`socketserver` 条目）；标准库总览：[标准库说明.md](标准库说明.md)；异步网络：[asyncio使用说明与示例.md](asyncio使用说明与示例.md)；多 VM 线程：[多线程使用说明与示例.md](多线程使用说明与示例.md)。
+> 差异清单：[已知问题.md](../已知问题.md)（`socket`/`select`/`socketserver` 条目）；标准库总览：[标准库说明.md](../标准库说明.md)；异步网络：[asyncio使用说明与示例.md](asyncio使用说明与示例.md)；多 VM 线程：[多线程使用说明与示例.md](../多线程使用说明与示例.md)。
 > 回归用例：`tests/suite/258_socket.pyl`、`549_socket_ext.pyl`、`626_socket_init.pyl`、`555_http_server.pyl`（均为本地环回/fake 测试，不依赖外部网络）。
 
 ---
@@ -641,10 +641,10 @@ build\pylua.exe tests\suite\555_http_server.pyl
 
 ## 13. 参考与相关文档
 
-- [标准库说明.md](标准库说明.md)（`socket`/`select`/`selectors`/`socketserver` 在标准库中的位置与能力摘要）
-- [已知问题.md](已知问题.md)（`os`/`pathlib`/`subprocess`/`socket`、网络与 Web 标准库条目）
+- [标准库说明.md](../标准库说明.md)（`socket`/`select`/`selectors`/`socketserver` 在标准库中的位置与能力摘要）
+- [已知问题.md](../已知问题.md)（`os`/`pathlib`/`subprocess`/`socket`、网络与 Web 标准库条目）
 - [asyncio使用说明与示例.md](asyncio使用说明与示例.md)（异步 TCP/UDP、流、事件循环、原生就绪表）
-- [多线程使用说明与示例.md](多线程使用说明与示例.md)（`threads`/`thread_shared`，跨 VM 服务端/客户端协作）
-- [使用说明.md](使用说明.md)（模块总览、`_socket` 外置插件说明）
+- [多线程使用说明与示例.md](../多线程使用说明与示例.md)（`threads`/`thread_shared`，跨 VM 服务端/客户端协作）
+- [使用说明.md](../使用说明.md)（模块总览、`_socket` 外置插件说明）
 - 源码：`stdlib/socket.pyl`、`stdlib/select.pyl`、`stdlib/selectors.pyl`、`stdlib/socketserver.pyl`、`src/ext/socket/socket_core.cpp`
 - 用例：`tests/suite/258_socket.pyl`、`549_socket_ext.pyl`、`626_socket_init.pyl`、`555_http_server.pyl`、`tests/suite/pyl_555_http_srv.py`

@@ -280,7 +280,7 @@ EMBED_GEN_FLAGS=--plc-only ./build.sh release embed
 
 - 宿主用 `pylua::Engine` 或 `vm_create` 启动后，内嵌模块可直接 `import`；无需把 `embed-kit/stdlib/*.pyl` 放到宿主可执行旁。
 - 需要外置 `.pil`（如 `_ctypes.pil`）或未内嵌包时，按[嵌入指南](嵌入指南.md)把 `Lib/` 或自定义目录加入 `sys.path`，并调用 `pyl_load_stdlib(vm)`（幂等）补装。
-- `embed-kit/lib/pylua.dll`（或 `libpylua.so`）同样带内嵌表，但覆盖范围仅限该动态库内部；宿主全量 mimalloc 覆盖等其它选项与普通构建一致（见[嵌入指南](嵌入指南.md)、[mimalloc 使用说明](mimalloc使用说明.md)）。
+- `embed-kit/lib/pylua.dll`（或 `libpylua.so`）同样带内嵌表，但覆盖范围仅限该动态库内部；宿主全量 mimalloc 覆盖等其它选项与普通构建一致（见[嵌入指南](嵌入指南.md)、[mimalloc 使用说明](子模块/mimalloc使用说明.md)）。
 
 ### 4.5 快速排查
 

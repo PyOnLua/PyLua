@@ -1,6 +1,6 @@
 # VM 整体架构与程序流程
 
-本文从整体视角说明 PyOnLua 虚拟机（VM）的架构、核心数据结构、编译与执行流程、内存/GC 协议、重入限制与性能优化方向。具体模块细节分别见 [技术方案](../技术方案.md)、[GC内存管理机制](GC内存管理机制.md)、[字节码规范](字节码规范.md)、[Fiber_用户态纤程_使用示例](Fiber_用户态纤程_使用示例.md)、[asyncio使用说明与示例](asyncio使用说明与示例.md)、[jit实时编译性能优化使用说明与参考示例](jit实时编译性能优化使用说明与参考示例.md)、[simd向量库性能优化使用说明与示例](simd向量库性能优化使用说明与示例.md)。
+本文从整体视角说明 PyOnLua 虚拟机（VM）的架构、核心数据结构、编译与执行流程、内存/GC 协议、重入限制与性能优化方向。具体模块细节分别见 [技术方案](../技术方案.md)、[GC内存管理机制](GC内存管理机制.md)、[字节码规范](字节码规范.md)、[Fiber_用户态纤程_使用示例](Fiber_用户态纤程_使用示例.md)、[asyncio使用说明与示例](子模块/asyncio使用说明与示例.md)、[jit实时编译性能优化使用说明与参考示例](jit实时编译性能优化使用说明与参考示例.md)、[simd向量库性能优化使用说明与示例](子模块/simd向量库性能优化使用说明与示例.md)。
 
 > 基线说明：`fiber` 分支当前实现；`OP_COUNT == 111`、`PYL_PLC_VER_PLAIN == 28` / `PYL_PLC_VER_CRYPT == 29`、`PYL_ABI_VERSION == 12`。部分设计文档中的旧数字（如 110 op / ABI v9 / PLC v25）为历史快照，以源码 `src/pyl.h` 为准。
 
@@ -596,7 +596,7 @@ CLI/宿主启动
 
 - **编译期**：窥孔/常量折叠/死代码、quickening 特化、`.plc` 缓存与懒模块注册（减少子 VM/启动 bootstrap 成本）；embed 预编译 `prelude_src.inc`。
 - **原生内核**：热点方法用 `NativeFastId` 零帧分派；`dict_get_str`/`dict_set_str` 等非重入变体；容器/字符串/迭代器专用内核（`_bisect`/`_heapq`/`_itertools`/`_datetime` 等）；减少 Python 回调次数，批量 C++ 循环。
-- **SIMD 层**：`src/simd` 运行时分派（x86 SSE2/AVX2/AVX-512、ARM NEON/SVE/SVE2、Scalar）；用于 UTF-8 校验/计数、ASCII 大小写/字符类、字节/子串查找/计数、`bytes_equal`、`hash_bytes`、GC 批量扫描、Immix 位图、int48 求和、SwissTable 16B 匹配、词法 4 字符扫描；新增快路径按长度阈值/回退标量并覆盖全后端测试（见 [SIMD 文档](simd向量库性能优化使用说明与示例.md)）。
+- **SIMD 层**：`src/simd` 运行时分派（x86 SSE2/AVX2/AVX-512、ARM NEON/SVE/SVE2、Scalar）；用于 UTF-8 校验/计数、ASCII 大小写/字符类、字节/子串查找/计数、`bytes_equal`、`hash_bytes`、GC 批量扫描、Immix 位图、int48 求和、SwissTable 16B 匹配、词法 4 字符扫描；新增快路径按长度阈值/回退标量并覆盖全后端测试（见 [SIMD 文档](子模块/simd向量库性能优化使用说明与示例.md)）。
 - **专项库快路径**：JSON（yyjson）、regex、base64（独立 AVX2）、zlib/CRC32、serialize v4、SQLite/DB 驱动、`hashlib` OpenSSL/SHA-NI；尽量把算法级多遍扫描/逐字符 `StrBuf` 改为单遍收集+定长直填。
 
 ### 8.4 JIT
@@ -641,7 +641,7 @@ CLI/宿主启动
   - `src/simd/*`：跨架构 SIMD 基础层。
 - 文档：
   - [技术方案](../技术方案.md) · [GC内存管理机制](GC内存管理机制.md) · [字节码规范](字节码规范.md) · [语言规范](语言规范.md) · [GC配置](GC配置.md)
-  - [Fiber_用户态纤程_使用示例](Fiber_用户态纤程_使用示例.md) · [asyncio使用说明与示例](asyncio使用说明与示例.md) · [多线程使用说明与示例](多线程使用说明与示例.md) · [executor使用说明与示例](executor使用说明与示例.md)
-  - [jit实时编译性能优化使用说明与参考示例](jit实时编译性能优化使用说明与参考示例.md) · [simd向量库性能优化使用说明与示例](simd向量库性能优化使用说明与示例.md)
+  - [Fiber_用户态纤程_使用示例](Fiber_用户态纤程_使用示例.md) · [asyncio使用说明与示例](子模块/asyncio使用说明与示例.md) · [多线程使用说明与示例](多线程使用说明与示例.md) · [executor使用说明与示例](子模块/executor使用说明与示例.md)
+  - [jit实时编译性能优化使用说明与参考示例](jit实时编译性能优化使用说明与参考示例.md) · [simd向量库性能优化使用说明与示例](子模块/simd向量库性能优化使用说明与示例.md)
   - [插件开发](插件开发.md) · [嵌入指南](嵌入指南.md) · [已知问题](已知问题.md)
 - 测试：`tests/test_all.cpp`、`tests/suite/`（语言/标准库/GC/Fiber/asyncio/JIT/SIMD/thread_shared 等）、`benchmarks/`。

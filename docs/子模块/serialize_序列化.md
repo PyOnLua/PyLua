@@ -2,7 +2,7 @@
 
 > 模块名：`serialize`（公开原生模块，启动期注册）
 > 源码：`src/core/serialize.cpp`、`src/runtime/stdlib_sys.cpp`
-> 协议细节：[serialize v4 二进制协议设计](../serialize序列化协议设计.md)
+> 协议细节：[serialize v4 二进制协议设计](serialize序列化协议设计.md)
 > 相关：[json](json.md)、[weakref](weakref_弱引用.md)、`threads`/`executor`（跨线程参数/结果）
 
 ## 1. 定位与设计
@@ -107,8 +107,8 @@ Point 3 4
 
 ## 5. 相关文档
 
-- [serialize v4 二进制协议设计](../serialize序列化协议设计.md)
+- [serialize v4 二进制协议设计](serialize序列化协议设计.md)
 - [json 模块](json.md)
 - [多线程使用说明与示例](../多线程使用说明与示例.md)
-- [executor 使用说明与示例](../executor使用说明与示例.md)
+- [executor 使用说明与示例](executor使用说明与示例.md)
 - [标准库说明](../标准库说明.md)

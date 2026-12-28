@@ -4,7 +4,7 @@
 > 原生底座：`_mariadb.pil`（外置插件）+ 运行期动态加载的 **MariaDB Connector/C**（`libmariadb`）
 > 接口基线：**MariaDB Connector/Python 1.1.16 同步接口 + 2.0 新增项**（URI、`asyncConnect`、`AsyncConnection`/`AsyncCursor`、`create_pool`/`create_async_pool`）
 > 口径：主要接口兼容（模块/类/方法/属性名称与调用形状、返回值结构、异常类型一致；错误文案与细节行为不逐字对齐）。
-> 差异清单：[已知问题.md](已知问题.md) §3.3；公共 DB-API 层：[DB-API设计.md](DB-API设计.md)；架构与实现说明见 §8.4–§8.5。
+> 差异清单：[已知问题.md](../已知问题.md) §3.3；公共 DB-API 层：[DB-API设计.md](../DB-API设计.md)；架构与实现说明见 §8.4–§8.5。
 > 回归用例：离线 `tests/suite/596_mariadb_offline.pyl`；联机 `tests/db/597–601`（需 `PYLUA_TEST_MARIADB`）。
 
 ---
@@ -386,7 +386,7 @@ Error
 
 - `mariadb.Error is db.dbapi.Error`；各异常类按 MariaDB 错误码表选择（见下表）；
 - 异常实例带 `errno`、`sqlstate`、`msg`，`args == (errno, msg)`；
-- **偏差**：本仓 `issubclass(mariadb.InterfaceError, mariadb.DatabaseError)` 为 `False`（上游为 `True`）；依赖该祖先关系的 `except` 写法需注意，见[已知问题](已知问题.md) §3.3。
+- **偏差**：本仓 `issubclass(mariadb.InterfaceError, mariadb.DatabaseError)` 为 `False`（上游为 `True`）；依赖该祖先关系的 `except` 写法需注意，见[已知问题](../已知问题.md) §3.3。
 
 | 错误码 | 异常类 |
 |---|---|
@@ -564,12 +564,12 @@ asyncio.run(main())
 ### 8.3 验证状态
 
 - 离线回归 `tests/suite/596_mariadb_offline.pyl`：模块导入、接口清单、常量、`DbApiType`、URI 解析、非法连接参数，以及用假连接覆盖游标层的参数校验、文本替换、协议选择、缓冲/非缓冲、行形状、`scroll`、`executemany`、两种连接池与异步门面。
-- 联机回归 `tests/db/597–601`：需环境变量 `PYLUA_TEST_MARIADB`（URI 形式），运行 `pylua --test-suite tests/db`；当前**尚未在真实服务器上执行/录制基线**（见[已知问题](已知问题.md) §3.3）。
+- 联机回归 `tests/db/597–601`：需环境变量 `PYLUA_TEST_MARIADB`（URI 形式），运行 `pylua --test-suite tests/db`；当前**尚未在真实服务器上执行/录制基线**（见[已知问题](../已知问题.md) §3.3）。
 - ABI 校验：更换 Connector/C 大版本后重跑 `tests/ext/mariadb_abi_check.c`、`mariadb_abi_proto.c`（开发机 GCC，命令见文件头）。
 
 ### 8.4 架构、分层与实现说明
 
-- **目标与分层**：兼容目标是 PyPI 包 `mariadb`（官方 Connector/Python），便于把 CPython 上的 MariaDB/MySQL 代码原样移植到 PyOnLua；沿用 [DB-API 设计](DB-API设计.md) 的分层——原生插件只提供“句柄 + 原语”、运行期动态加载 `libmariadb`，协议/认证/TLS/类型编解码交给 Connector/C，接口形状放在 `.pyl` 脚本层；不修改内核 C++、不需要提升 ABI 版本。
+- **目标与分层**：兼容目标是 PyPI 包 `mariadb`（官方 Connector/Python），便于把 CPython 上的 MariaDB/MySQL 代码原样移植到 PyOnLua；沿用 [DB-API 设计](../DB-API设计.md) 的分层——原生插件只提供“句柄 + 原语”、运行期动态加载 `libmariadb`，协议/认证/TLS/类型编解码交给 Connector/C，接口形状放在 `.pyl` 脚本层；不修改内核 C++、不需要提升 ABI 版本。
 - **不继承公共基类**：`mariadb` 自带 `Connection`/`Cursor` 类，只复用 `db.dbapi` 的异常身份，不继承 `ConnectionBase`/`CursorBase`——公共基类的 `execute()` 返回 self、`__exit__` 正常时提交，而 `mariadb` 是 `execute()` 返回 `None`、`with connect()` 退出即关闭；硬套会改变默认行为。
 - **文件布局（与上游 `mariadb/` 包同构）**：
 
@@ -635,8 +635,8 @@ libmariadb（Windows: .pil 同目录 libmariadb.dll；macOS: libmariadb.3.dylib�
 ## 10. 参考
 
 - 架构、分层、ABI 与实现说明：本文 §8.4–§8.5
-- [已知问题.md](已知问题.md) §3.3：MariaDB 驱动的详细偏差与验证状态
-- [DB-API设计.md](DB-API设计.md)：公共 `db.dbapi` 层与驱动分层
+- [已知问题.md](../已知问题.md) §3.3：MariaDB 驱动的详细偏差与验证状态
+- [DB-API设计.md](../DB-API设计.md)：公共 `db.dbapi` 层与驱动分层
 - 源码：`stdlib/mariadb.pyl`、`stdlib/db/drivers/mariadb/`、`src/ext/mariadb/`
 - 用例：`tests/suite/596_mariadb_offline.pyl`、`tests/suite/754_audit_p0_mariadb_http.pyl`、`tests/db/597–601`
 - ABI 核对：`tests/ext/mariadb_abi_check.c`、`tests/ext/mariadb_abi_proto.c`；错误码再生成：`python -I tools/gen_mariadb_err.py tools/mariadb-win/x64/include`

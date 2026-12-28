@@ -2,7 +2,7 @@
 
 > 脚本：仓库根目录 `build.sh`（Bash 脚本，`set -e` / `set -o pipefail`）
 > 职责：构建 `pylua` / `pyluac` / `tests`、`libpylua.a` / `pylua.dll`（POSIX `libpylua.so`）、`embed-kit`、标准库 `.pil` 插件与嵌入示例门禁
-> 相关：[使用说明](使用说明.md)、[embed 全内置打包使用说明](embed全内置打包使用说明.md)、[mimalloc 使用说明](mimalloc使用说明.md)、[嵌入指南](嵌入指南.md)、[插件开发](插件开发.md)、[已知问题](已知问题.md)
+> 相关：[使用说明](使用说明.md)、[embed 全内置打包使用说明](embed全内置打包使用说明.md)、[mimalloc 使用说明](子模块/mimalloc使用说明.md)、[嵌入指南](嵌入指南.md)、[插件开发](插件开发.md)、[已知问题](已知问题.md)
 
 ---
 
@@ -241,7 +241,7 @@ tests/mm_smoke.cpp + src/mm/*.cpp + src/simd/*.cpp
 - `release` 默认 `MIMALLOC=1`；`debug`/`apicheck`/`trace`/`check`/`mm`/`mm-apicheck` 默认 `0`；
 - `MIMALLOC=1` 时编译 `third_party/mimalloc/src/static.c`（`-DNDEBUG`）与 `src/ext/mimalloc_override.cpp` 为 `build/libmimalloc.a`，并链接到 `pylua`/`pyluac`/`tests`/`pylua.dll`/示例；**不并入 `libpylua.a`**，`embed-kit` 随包提供 `libmimalloc.a`；
 - 对仓内核心/内置 C 库（yyjson/miniz/libmpdec）使用 `-include mimalloc_force_include*.h`；`.pil` 插件不链接 mimalloc；
-- 详情、CRT 回落与边界见 [mimalloc 使用说明](mimalloc使用说明.md)。
+- 详情、CRT 回落与边界见 [mimalloc 使用说明](子模块/mimalloc使用说明.md)。
 
 ---
 
@@ -361,7 +361,7 @@ PIL=all ./build.sh release embed
 
 - [使用说明](使用说明.md)：构建档位、产物、外置 `.pil` 增量与日常运行
 - [embed 全内置打包使用说明](embed全内置打包使用说明.md)：`embed` 内嵌表、`--plc-only`、名单登记与部署验证
-- [mimalloc 使用说明](mimalloc使用说明.md)：`MIMALLOC` 全进程分配器覆盖与宿主链接
+- [mimalloc 使用说明](子模块/mimalloc使用说明.md)：`MIMALLOC` 全进程分配器覆盖与宿主链接
 - [嵌入指南](嵌入指南.md)：`embed-kit`、宿主 `Engine` API 与部署
 - [插件开发](插件开发.md)：ABI v12、`.pil` 插件编译/加载
 - [setuptools](子模块/setuptools.md)：脚本化的 `.pil` 编译工具

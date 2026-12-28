@@ -4,7 +4,7 @@
 > 原生底座：`_mysqlclient.pil`（外置插件）+ 运行期动态加载的 **MariaDB Connector/C**（`libmariadb`）
 > 接口基线：**mysqlclient 2.3.2 / MySQLdb API**（PEP-249 DB-API 2.0 风格）
 > 口径：主要接口兼容——模块/类/方法/属性名称与调用形状、返回值结构、异常类型一致；错误文案与细节行为不逐字对齐。
-> 差异清单：[已知问题.md](已知问题.md) §3.3；同类驱动：[MariaDB数据库驱动使用说明及示例.md](MariaDB数据库驱动使用说明及示例.md)。
+> 差异清单：[已知问题.md](../已知问题.md) §3.3；同类驱动：[MariaDB数据库驱动使用说明及示例.md](MariaDB数据库驱动使用说明及示例.md)。
 > 回归用例：离线 `tests/suite/879_mysqlclient_offline.pyl`；联机 `tests/db/610–613`（需 `PYLUA_TEST_MYSQL`，尚未在真实服务器录制基线）。
 
 ---
@@ -739,9 +739,9 @@ build\pylua.exe --test-suite tests\db
 
 ## 10. 参考与相关文档
 
-- [已知问题.md](已知问题.md) §3.3（差异与验证状态）
+- [已知问题.md](../已知问题.md) §3.3（差异与验证状态）
 - [MariaDB数据库驱动使用说明及示例.md](MariaDB数据库驱动使用说明及示例.md)（共享 libmariadb、对比同步/异步与 URI 用法）
-- [DB-API设计.md](DB-API设计.md)（公共 DB-API 约定）
-- [子模块/README.md](子模块/README.md)（内置模块文档索引）
+- [DB-API设计.md](../DB-API设计.md)（公共 DB-API 约定）
+- [子模块/README.md](README.md)（内置模块文档索引）
 - 源码：`stdlib/MySQLdb/`、`stdlib/db/drivers/mysqlclient/`、`src/ext/mysqlclient/`
 - 用例：`tests/suite/879_mysqlclient_offline.pyl`、`tests/db/610–613_mysqlclient_*.pyl`、`tests/db/mysqlclient_compliance.pyl`

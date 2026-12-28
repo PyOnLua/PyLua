@@ -4,7 +4,7 @@
 > 网络底座：`http.client`（经 `http` 包）+ 外置 `_socket.pil`；HTTPS 另需 `ssl` / 外置 `_ssl.pil` 与 OpenSSL 3.x
 > 接口基线：CPython 3.15.2 `urllib` 常用接口子集；口径为**主要接口兼容**，偏差见 §5
 > 回归用例：`tests/suite/556_urllib.pyl`、`558_https.pyl`、`699_stdlib_p1_fixes.pyl`、`701_stdlib_round4.pyl`、`754_audit_p0_mariadb_http.pyl`、`775_audit_net_json_sql.pyl`、`906_perf_round_20261225.pyl`、`958_uuid_urlencode_fastpath.pyl`
-> 相关：[http 模块](http.md)、[email 模块](email.md)、[socket 网络基础库使用说明及示例](../socket网络基础库使用说明及示例.md)、[ssl 协议库使用说明及示例](../ssl协议库使用说明及示例.md)、[标准库说明](../标准库说明.md)、[已知问题](../已知问题.md)、[嵌入指南](../嵌入指南.md)
+> 相关：[http 模块](http.md)、[email 模块](email.md)、[socket 网络基础库使用说明及示例](socket网络基础库使用说明及示例.md)、[ssl 协议库使用说明及示例](ssl协议库使用说明及示例.md)、[标准库说明](../标准库说明.md)、[已知问题](../已知问题.md)、[嵌入指南](../嵌入指南.md)
 
 ---
 
@@ -426,8 +426,8 @@ build\pylua.exe tests\suite\958_uuid_urlencode_fastpath.pyl
 
 - [http 模块](http.md)
 - [email 模块](email.md)
-- [socket 网络基础库使用说明及示例](../socket网络基础库使用说明及示例.md)
-- [ssl 协议库使用说明及示例](../ssl协议库使用说明及示例.md)
+- [socket 网络基础库使用说明及示例](socket网络基础库使用说明及示例.md)
+- [ssl 协议库使用说明及示例](ssl协议库使用说明及示例.md)
 - [标准库说明](../标准库说明.md)
 - [已知问题](../已知问题.md)
 - [嵌入指南](../嵌入指南.md)

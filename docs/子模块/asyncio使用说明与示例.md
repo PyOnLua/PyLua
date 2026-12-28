@@ -2,7 +2,7 @@
 
 本文面向使用 `asyncio` 模块的脚本作者，详细介绍 PyOnLua 的异步处理架构（无栈协程 → 事件循环 → 原生 aio 后端 → 跨模块事件源）、常用 API、完整示例、取消/超时/异常语义，以及与 CPython `asyncio` 的差异和限制。
 
-适用实现：`fiber` 分支，`stdlib/asyncio.pyl`、`src/core/aio.cpp`、`src/runtime/rt_async_match.cpp`。相关文档：[使用说明](使用说明.md)、[多线程使用说明与示例](多线程使用说明与示例.md)、[executor使用说明与示例](executor使用说明与示例.md)、[Fiber_用户态纤程_使用示例](Fiber_用户态纤程_使用示例.md)、[插件开发](插件开发.md)。
+适用实现：`fiber` 分支，`stdlib/asyncio.pyl`、`src/core/aio.cpp`、`src/runtime/rt_async_match.cpp`。相关文档：[使用说明](../使用说明.md)、[多线程使用说明与示例](../多线程使用说明与示例.md)、[executor使用说明与示例](executor使用说明与示例.md)、[Fiber_用户态纤程_使用示例](../Fiber_用户态纤程_使用示例.md)、[插件开发](../插件开发.md)。
 
 > 一句话理解：
 >
@@ -19,7 +19,7 @@
 | 单线程异步网络/定时/并发任务 | `asyncio` | 无栈协程 + 事件循环；单线程协作 |
 | 同线程可任意深度挂起（栈式协程/纤程） | `fiber` / `greenthread` | 独立 C 栈；与 `asyncio` 不同模型 |
 | 把阻塞/CPU 任务放其他线程 | `executor` / `blocking` / `threads` | `await` 其 Future，或 `await threads.arecv/ajoin` |
-| 跨 VM 线程通信 | `threads` + `channel`；`thread_shared` | 见 [多线程使用说明与示例](多线程使用说明与示例.md) |
+| 跨 VM 线程通信 | `threads` + `channel`；`thread_shared` | 见 [多线程使用说明与示例](../多线程使用说明与示例.md) |
 | 异步 TCP 客户端/服务端 | `open_connection`/`start_server`/`sock_*`/`open_stream` | 仅 TCP/IPv4；服务端默认仅 127.0.0.1 环回 |
 | 等待外部 fd（如数据库 socket）可读/可写 | `loop.add_reader/add_writer` | 只登记就绪，不读不写不关闭 |
 | 插件/原生线程向事件循环投递回调 | ABI `aio_post` + `aio_wake`（或 `aio_watch_cb`） | 普通脚本用 `threads`/`executor` 即可 |
@@ -192,9 +192,9 @@ _run_once()
 
 ### 1.6 跨模块异步集成
 
-- **`threads.arecv/ajoin`**：`threads` 模块在 `asyncio` 上挂 `_threads_drain/_waiting`；`_run_once` 顶部调用 `_drain` 收割已就绪的 channel 消息/线程结果，空闲 poll 时 `_threads_waiting()` 为真会把 poll 纳入阻塞条件；子线程 send/结束/关闭 channel 时通过 `pyl_aio_wake` 唤醒 poll。详见 [多线程使用说明与示例](多线程使用说明与示例.md)。
+- **`threads.arecv/ajoin`**：`threads` 模块在 `asyncio` 上挂 `_threads_drain/_waiting`；`_run_once` 顶部调用 `_drain` 收割已就绪的 channel 消息/线程结果，空闲 poll 时 `_threads_waiting()` 为真会把 poll 纳入阻塞条件；子线程 send/结束/关闭 channel 时通过 `pyl_aio_wake` 唤醒 poll。详见 [多线程使用说明与示例](../多线程使用说明与示例.md)。
 - **`greenthread.Future`（executor/blocking）**：`greenthread.Future.__await__` 创建 asyncio Future 并注册完成回调；`greenthread.register_future_source(key, drain, waiting)` 注册完成源，`asyncio._fiber_future_drain/_waiting` 在 `_run_once` 中调用；executor/blocking worker 完成时 `pyl_aio_wake` 唤醒 poll。`asyncio.wait_for` 超时只取消桥接 Future，不会取消底层 worker 任务。
-- **插件/原生事件桥**：ABI v6 起提供 `aio_watch/aio_watch_cb/aio_unwatch/aio_warm/aio_wake/aio_wake_ref/aio_wake_unref/aio_post/aio_running`（当前 ABI 更高版本保持兼容）；插件可在任意线程 `aio_post` 回调到循环线程，或用 `aio_watch(_cb)` 登记 fd 就绪；详见 [插件开发](插件开发.md) §2.5/§2.6。
+- **插件/原生事件桥**：ABI v6 起提供 `aio_watch/aio_watch_cb/aio_unwatch/aio_warm/aio_wake/aio_wake_ref/aio_wake_unref/aio_post/aio_running`（当前 ABI 更高版本保持兼容）；插件可在任意线程 `aio_post` 回调到循环线程，或用 `aio_watch(_cb)` 登记 fd 就绪；详见 [插件开发](../插件开发.md) §2.5/§2.6。
 
 ---
 
@@ -684,7 +684,7 @@ print(asyncio.run(main()))              # True
 
 ### 3.11 与 `threads` / `executor` 集成
 
-**`threads.arecv/ajoin`**（`mt_worker` 等辅助模块示例见 [多线程使用说明与示例](多线程使用说明与示例.md)）：
+**`threads.arecv/ajoin`**（`mt_worker` 等辅助模块示例见 [多线程使用说明与示例](../多线程使用说明与示例.md)）：
 
 ```python
 import asyncio
@@ -790,8 +790,8 @@ async def bad():
   - `src/runtime/rt_async_match.cpp`：`__net_*`/`__aio_*` 内建桥接、`__aio_watch/__aio_unwatch/__aio_drain_posts/__aio_set_running`。
   - `stdlib/threads.pyl`、`stdlib/greenthread.pyl`：`_threads_drain/_waiting`、`_fiber_future_drain/_waiting` 完成源。
 - 文档：
-  - [插件开发.md](插件开发.md)（aio 事件桥与通用 8 槽契约）
-  - [使用说明.md](使用说明.md)、[多线程使用说明与示例.md](多线程使用说明与示例.md)、[executor使用说明与示例.md](executor使用说明与示例.md)、[插件开发.md](插件开发.md)
+  - [插件开发.md](../插件开发.md)（aio 事件桥与通用 8 槽契约）
+  - [使用说明.md](../使用说明.md)、[多线程使用说明与示例.md](../多线程使用说明与示例.md)、[executor使用说明与示例.md](executor使用说明与示例.md)、[插件开发.md](../插件开发.md)
 - 回归测试（`tests/suite/`）：
   - `230_asyncio.pyl`：核心协程/调度顺序/`sleep`/`gather`/异常/`run`。
   - `235_asyncnet.pyl`：异步 TCP 监听/连接/收发/EOF/并发/大块发送。

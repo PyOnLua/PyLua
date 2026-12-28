@@ -637,5 +637,5 @@ C++ 单测（`tests/test_all.cpp`，`build/tests.exe jit_` 可过滤）：
   - [VM 整体架构与程序流程](VM整体架构与程序流程.md)（JIT 在整体架构中的位置与设计取舍）
   - [性能对比_CPython3.15.2_2026-12-28.md](性能对比_CPython3.15.2_2026-12-28.md)
   - [技术方案.md §4.5](file:///D:/RSocket/PyOnLua/技术方案.md)
-  - [SIMD 向量库性能优化使用说明与参考示例](simd向量库性能优化使用说明与示例.md)
+  - [SIMD 向量库性能优化使用说明与参考示例](子模块/simd向量库性能优化使用说明与示例.md)
 - 测试：`tests/suite/933`–`941`、`tests/test_all.cpp::test_jit_*`（`build/tests.exe jit_`）。

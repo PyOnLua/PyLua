@@ -4,7 +4,7 @@
 
 > **历史机制说明**：早期文档中的 `setjmp/longjmp`、`JmpCleanup`、`CxxGuard` 清理链、`KeepTable`/keep 表、独立 `OP_SAFEPOINT` 以及旧 `pin/unpin`/`roots_*` ABI 均已从当前内核移除；当前异常通道是 C++ `PylThrown` + 标准 RAII，根模型是「`Coroutine::stack` + `Coroutine::roots` 精确根 + 显式 safepoint」，C 栈永不扫描。`src/host/pylua_ext.hpp` 中的 `CxxGuard` 只是**插件侧 placement-new 析构守卫**，与宿主内部清理链无关。
 
-适用实现：`fiber` 分支，`src/mm/*`、`src/core/gc.cpp`、`src/pyl.h`、`src/vm/*`、`src/runtime/*`、`src/host/*`。相关文档：[GC配置](GC配置.md)、[VM整体架构与程序流程](VM整体架构与程序流程.md)、[编码规范](编码规范.md)、[c++与pyl的互操作规范](c++与pyl的互操作规范.md)、[str 字符串系统设计和使用说明](str字符串系统设计和使用说明.md)、[mimalloc 使用说明](mimalloc使用说明.md)、[悬垂指针，契约层约束](悬垂指针，契约层约束.md)、[插件开发](插件开发.md)。
+适用实现：`fiber` 分支，`src/mm/*`、`src/core/gc.cpp`、`src/pyl.h`、`src/vm/*`、`src/runtime/*`、`src/host/*`。相关文档：[GC配置](GC配置.md)、[VM整体架构与程序流程](VM整体架构与程序流程.md)、[编码规范](编码规范.md)、[c++与pyl的互操作规范](c++与pyl的互操作规范.md)、[str 字符串系统设计和使用说明](str字符串系统设计和使用说明.md)、[mimalloc 使用说明](子模块/mimalloc使用说明.md)、[悬垂指针，契约层约束](悬垂指针，契约层约束.md)、[插件开发](插件开发.md)。
 
 ---
 
@@ -128,7 +128,7 @@ mm::Heap
 分配器：
 
 - `VM::alloc_fn/alloc_ud` 统一承担 malloc/realloc/free；缺省 `realloc/free`；release 默认 mimalloc 3.7.2 全进程覆盖（`MIMALLOC=0` 关闭）；自定义 `vm_create(alloc_fn, ud)` 优先。
-- **mimalloc 覆盖细节**（见 [mimalloc 使用说明](mimalloc使用说明.md)）：release 以独立静态库 `build/libmimalloc.a` 链接 vendored mimalloc 3.7.2（`MIMALLOC=0 ./build.sh release` 关闭；其它档与 CMake 默认关，`MIMALLOC=1`/`-DPYL_USE_MIMALLOC=ON` 开启）；链接该库的模块内 `malloc/calloc/realloc/free/strdup` 与 C++ `operator new/delete`（含 aligned 版本）全部转 mimalloc；GC 对象/容器载荷走 `vm.alloc_fn`（默认即 mimalloc），宿主自定义 `vm_create(alloc_fn, ud)` 仍优先。系统 DLL 内部堆自洽；CRT 产出的内存（`_getcwd(NULL)`/`_fullpath(NULL)`/`_strdup` 等）经全局 `free` 时按 `mi_is_in_heap_region` 回落 CRT 释放；插件 `.pil` 为独立 DLL，不继承覆盖。回归用例 `allocator_backend` 仅在链接覆盖库时执行，验证 `malloc`/`new[]`/`std::vector`/`std::string`/`strdup` 与 VM 初栈指针位于 mi heap，并覆盖 `std::filesystem::current_path` 的 CRT 回落路径。
+- **mimalloc 覆盖细节**（见 [mimalloc 使用说明](子模块/mimalloc使用说明.md)）：release 以独立静态库 `build/libmimalloc.a` 链接 vendored mimalloc 3.7.2（`MIMALLOC=0 ./build.sh release` 关闭；其它档与 CMake 默认关，`MIMALLOC=1`/`-DPYL_USE_MIMALLOC=ON` 开启）；链接该库的模块内 `malloc/calloc/realloc/free/strdup` 与 C++ `operator new/delete`（含 aligned 版本）全部转 mimalloc；GC 对象/容器载荷走 `vm.alloc_fn`（默认即 mimalloc），宿主自定义 `vm_create(alloc_fn, ud)` 仍优先。系统 DLL 内部堆自洽；CRT 产出的内存（`_getcwd(NULL)`/`_fullpath(NULL)`/`_strdup` 等）经全局 `free` 时按 `mi_is_in_heap_region` 回落 CRT 释放；插件 `.pil` 为独立 DLL，不继承覆盖。回归用例 `allocator_backend` 仅在链接覆盖库时执行，验证 `malloc`/`new[]`/`std::vector`/`std::string`/`strdup` 与 VM 初栈指针位于 mi heap，并覆盖 `std::filesystem::current_path` 的 CRT 回落路径。
 - `gc_block_alloc/free/grow`（checked 版）管理裸块：≤512 B 走 OldSpace 原始块页（尺寸类复用、页空闲链），>512 B 回落 `alloc_fn`；`pool_off`（自定义分配器/故障注入/`PYLUA_NO_POOL`）禁用池并通常关闭年轻代；`gc_block_usable_size` 返回槽位实际可用字节。原始块页/内联容量/`StrBuf`/VM 临时缓冲细节见 §1.5。
 - **分配清零**：分配入口按对齐后的 `size` 整体清零（`ImmixSpace::allocate_in`/`OldSpace::allocate` 默认 `zero=true`；搬迁路径 `zero=false` 后紧跟 `memcpy` 覆写），`T_STR` 尾部码点槽与对齐填充恒为 0。构造函数仍须在下一次可失败分配前写好所有引用字段（规则 R11），不得依赖清零契约省略。
 - **GC 内部队列 OOM**：`Heap` 的灰栈/记忆集/弱槽/终结队列使用 `std::vector` + `push_or_abort`/`reserve_or_abort`，OOM 为 fail-stop（`abort`）；引擎侧 `uids`/`weak_pending`/`co_roots`/`strtab`/`str_pos` 扩容失败按路径安全降级或抛 `MemoryError`（`weak_pending` 扩容失败丢弃本轮弱回调，避免陈旧 callback 与白保活）。
@@ -544,7 +544,7 @@ bo.p = nullptr;                // 正常出口：先释放再置空，析构不�
 4. **减少写屏障成本**：批量填充后 `gc_barrier_holder` 一次标脏；避免大量老→幼边；容器/实例结构尽量不可变或批量构建后发布；`gc_fill_barrier_needed` 正确判定 marking/old；JIT 写屏障桩按块。
 5. **减少搬迁/碎片**：不要全局 `MoveFreeze`；长寿命且需稳定裸指针的对象考虑 `gc_alloc_old`/非移动类型（仍需根）；短命小对象留在 Immix；避免大量大对象反复分配（大页复用池）；major 收尾回收空 Arena。
 6. **减少根操作**：`RootScope` 水位批量管理优于逐个 `gc_pin`/`gc_unpin`；`Root<Value>` 地址锚态直接写回局部变量；避免长循环逐轮泄漏临时句柄（插件 `IterGuard` 每轮 `temp_release`）。
-7. **字符串/容器快路径**：`Str` ASCII 标志 + 码点长度槽 + 可选侧表；`Dict` 字符串键 `_str` 变体/IC/SwissTable；`List` 同质策略；`StrBuf` 块分配；`bytes`/`memoryview` 导出计数；`SIMD` 批量扫描（见 [SIMD 文档](simd向量库性能优化使用说明与示例.md)）。
+7. **字符串/容器快路径**：`Str` ASCII 标志 + 码点长度槽 + 可选侧表；`Dict` 字符串键 `_str` 变体/IC/SwissTable；`List` 同质策略；`StrBuf` 块分配；`bytes`/`memoryview` 导出计数；`SIMD` 批量扫描（见 [SIMD 文档](子模块/simd向量库性能优化使用说明与示例.md)）。
 8. **分配器**：release 默认 mimalloc；自定义 `alloc_fn` 场景注意 `pool_off`/年轻代硬禁用；避免跨堆释放（CRT/插件 DLL 边界）。
 9. **验证优先**：任何内存/GC 优化必须通过 `APICHECK`、`PYLUA_GC_STRESS`（含 `PYLUA_GC_STRESS_MINOR`）、`PYLUA_GC_MOVE_CHECK`/`FORCE_MOVE`、`PYLUA_GC_VERIFY_BARRIERS`、`tests`/`suite` 与 `build.sh check`；性能收益用 `gc.stats()`/benchmark 量化，不能以削弱根纪律换速度。
 
@@ -561,5 +561,5 @@ bo.p = nullptr;                // 正常出口：先释放再置空，析构不�
   - `src/host/pylua_ext.hpp`、`pylua_ext.h`、`pylua_api.h`：插件句柄/辅助守卫/宿主 API。
 - 文档：
   - [GC配置](GC配置.md) · [VM整体架构与程序流程](VM整体架构与程序流程.md) · [编码规范](编码规范.md) · [c++与pyl的互操作规范](c++与pyl的互操作规范.md) · [插件开发](插件开发.md)
-  - [str 字符串系统设计和使用说明](str字符串系统设计和使用说明.md) · [mimalloc 使用说明](mimalloc使用说明.md) · [悬垂指针，契约层约束](悬垂指针，契约层约束.md)
+  - [str 字符串系统设计和使用说明](str字符串系统设计和使用说明.md) · [mimalloc 使用说明](子模块/mimalloc使用说明.md) · [悬垂指针，契约层约束](悬垂指针，契约层约束.md)
 - 测试/门禁：`build/tests`、`tests/suite/`（GC/根/Fiber/thread_shared/JIT/SIMD 等）、`./build.sh apicheck`、`./build.sh check`、`PYLUA_GC_STRESS=1`、`PYLUA_GC_STRESS_MINOR=1`、`PYLUA_GC_MOVE_CHECK=1`、`PYLUA_GC_VERIFY_BARRIERS=1`、`PYLUA_ALLOC_FAIL_NTH`。

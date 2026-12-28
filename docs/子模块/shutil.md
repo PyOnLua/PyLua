@@ -3,7 +3,7 @@
 > 模块名：`shutil`（纯脚本标准库模块 `stdlib/shutil.pyl`）
 > 接口基线：CPython 3.15.2 `shutil` 常用接口子集；口径为**主要接口兼容**，偏差见 §5
 > 回归用例：`tests/suite/527_shutil.pyl`、`624_file_data_loss.pyl`、`698_stdlib_p0_fixes.pyl`、`699_stdlib_p1_fixes.pyl`、`752_audit_p0_stdlib.pyl`、`791_audit_stdlib_more.pyl`、`794_audit_stdlib_time_roll.pyl`
-> 相关：[标准库说明](../标准库说明.md)、[已知问题](../已知问题.md)、[嵌入指南](../嵌入指南.md)、[使用说明](../使用说明.md)、[logging 日志模块设计及使用说明](../logging日志模块设计及使用说明.md)
+> 相关：[标准库说明](../标准库说明.md)、[已知问题](../已知问题.md)、[嵌入指南](../嵌入指南.md)、[使用说明](../使用说明.md)、[logging 日志模块设计及使用说明](logging日志模块设计及使用说明.md)
 
 ---
 
@@ -335,5 +335,5 @@ build\pylua.exe tests\suite\794_audit_stdlib_time_roll.pyl
 - [已知问题](../已知问题.md)
 - [嵌入指南](../嵌入指南.md)
 - [使用说明](../使用说明.md)
-- [logging 日志模块设计及使用说明](../logging日志模块设计及使用说明.md)
+- [logging 日志模块设计及使用说明](logging日志模块设计及使用说明.md)
 - [子模块文档索引](README.md)

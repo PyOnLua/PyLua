@@ -4,7 +4,7 @@
 > 网络底座：`_socket.pil`（经 `socket` 脚本前端）+ `_ssl.pil`（经 `ssl` 脚本前端，仅 HTTPS 路径需要）
 > 接口基线：CPython 3.15.2 `http` 常用接口子集；口径为**主要接口兼容**，偏差见 §5
 > 回归用例：`tests/suite/554_http_client.pyl`、`555_http_server.pyl`、`558_https.pyl`、`698_stdlib_p0_fixes.pyl`、`754_audit_p0_mariadb_http.pyl`
-> 相关：[socket 网络基础库使用说明及示例](../socket网络基础库使用说明及示例.md)、[ssl 协议库使用说明及示例](../ssl协议库使用说明及示例.md)、[标准库说明](../标准库说明.md)、[已知问题](../已知问题.md)、[嵌入指南](../嵌入指南.md)、[使用说明](../使用说明.md)
+> 相关：[socket 网络基础库使用说明及示例](socket网络基础库使用说明及示例.md)、[ssl 协议库使用说明及示例](ssl协议库使用说明及示例.md)、[标准库说明](../标准库说明.md)、[已知问题](../已知问题.md)、[嵌入指南](../嵌入指南.md)、[使用说明](../使用说明.md)
 
 ---
 
@@ -556,8 +556,8 @@ build\pylua.exe tests\suite\754_audit_p0_mariadb_http.pyl
 
 ## 6. 相关文档
 
-- [socket 网络基础库使用说明及示例](../socket网络基础库使用说明及示例.md)
-- [ssl 协议库使用说明及示例](../ssl协议库使用说明及示例.md)
+- [socket 网络基础库使用说明及示例](socket网络基础库使用说明及示例.md)
+- [ssl 协议库使用说明及示例](ssl协议库使用说明及示例.md)
 - [标准库说明](../标准库说明.md)
 - [已知问题](../已知问题.md)
 - [嵌入指南](../嵌入指南.md)

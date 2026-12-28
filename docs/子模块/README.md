@@ -1,11 +1,11 @@
-# 内置模块设计、使用说明与示例（索引）
+# 内置模块与标准库子模块文档索引
 
-本目录按“一个内置模块（或一组内核 + 前端）一个文档”组织，说明 PyOnLua 内置原生模块的**设计定位、注册方式、接口、使用示例与限制**。
+本目录按“一个模块/主题一个文档”组织，收录 PyOnLua 内置原生模块、原生内核 + 脚本前端、外置 `.pil` 前端，以及纯脚本标准库工具、数据库驱动、并发/异步/测试/调试等专题文档的**设计定位、接口、使用示例与限制**。
 
 > 口径说明：
-> - 这里的“内置模块”指由 VM 原生注册（`vm_bootstrap` / `rt_lazy_register_native_module`）的 C++ 模块与内核，以及由它们提供底座的同名脚本前端。
-> - 纯脚本标准库（如 `pathlib`、`urllib`、`typing`）不在本目录逐个展开，统一见[标准库说明](../标准库说明.md)。
-> - 外置 `.pil` 插件（`ctypes`、`_socket`、`_sqlite3`、`_redis` 等）属于扩展层；`_base64`、`_csv` 虽以 `.pil` 形式随构建产出，但属于内置标准库的原生内核，故一并收录；`ctypes`、`hashlib`、`aes_gcm_siv`、`complex`/`cmath`、`expat`、`sqlite3` 作为外置 `.pil` 前端按子模块文档组织，收录于 §1.4。
+> - 原生模块指由 VM 原生注册（`vm_bootstrap` / `rt_lazy_register_native_module`）的 C++ 模块与内核，以及由它们提供底座的同名脚本前端。
+> - 纯脚本标准库工具与专题（如 `asyncio`、`executor`、`logging`、`unittest`、`typing`、`socket`/`ssl`、数据库驱动等）的独立文档也收录于本目录 §1.5；未单独展开的纯脚本标准库统一见[标准库说明](../标准库说明.md)与[文档总索引](../README.md)。
+> - 外置 `.pil` 插件（`ctypes`、`_socket`、`_sqlite3`、`_redis` 等）属于扩展层；`_base64`、`_csv` 虽以 `.pil` 形式随构建产出，但属于内置标准库的原生内核，故一并收录；`ctypes`、`hashlib`、`aes_gcm_siv`、`complex`/`cmath`、`expat`、`sqlite3` 作为外置 `.pil` 前端按子模块文档组织，收录于 §1.4；数据库驱动使用说明收录于 §1.5。
 > - 示例在 `build/pylua.exe` 上实跑验证；不同构建配置（如缺 `.pil`、裸 VM、`PYLUA_NO_PRELUDE=1`）可能导致个别模块不可用，见各文档“限制”一节。
 
 ## 1. 模块清单
@@ -82,6 +82,25 @@
 | [complex / cmath](complex.md) | `_complex`（`.pil`） | `complex` / `cmath` | 复数类型（脚本类）与复数数学函数 |
 | [sqlite3](sqlite3.md) | `_sqlite3`（`.pil`，动态加载系统 SQLite） | `sqlite3`（`db.drivers.sqlite3`） | DB-API 2.0 SQLite 驱动（qmark/命名占位符、事务、Row、转换器、UDF） |
 
+### 1.5 使用说明、专题与数据库驱动文档
+
+| 文档 | 所属/导入名 | 说明 |
+|---|---|---|
+| [asyncio使用说明与示例](asyncio使用说明与示例.md) | `asyncio` | 无栈事件循环、Task/Future、超时/取消、流、同步原语与并发示例 |
+| [executor使用说明与示例](executor使用说明与示例.md) | `executor` | `Executor` 本线程/跨线程模式、`greenthread.Future`、`FiberEvent` 与完整使用示例（与 §1.2 `executor` 核文档互补） |
+| [logging日志模块设计及使用说明](logging日志模块设计及使用说明.md) | `logging` | 层级 Logger、Handler/Formatter/Filter、格式化与限制 |
+| [mimalloc使用说明](mimalloc使用说明.md) | 分配器覆盖库 | mimalloc 3.7.2 全进程覆盖、构建开关、同源覆盖/回落边界与验证 |
+| [serialize序列化协议设计](serialize序列化协议设计.md) | `serialize` | v4 二进制线格式、tag/encoding、容器/memo、校验与性能口径（与 §1.1 `serialize` 接口说明互补） |
+| [simd向量库性能优化使用说明与示例](simd向量库性能优化使用说明与示例.md) | `pyl::simd`（C++ 内部库） | 跨架构 SIMD 基础层、后端分发、性能优化与扩展示例 |
+| [socket网络基础库使用说明及示例](socket网络基础库使用说明及示例.md) | `socket` | 同步阻塞 TCP/UDP、地址解析、socket 选项、`select`/`selectors`、`socketserver` |
+| [ssl协议库使用说明及示例](ssl协议库使用说明及示例.md) | `ssl` | TLS 上下文/连接、证书校验、非阻塞/超时与 OpenSSL 动态加载边界 |
+| [typing类型化系统设计及使用说明](typing类型化系统设计及使用说明.md) | `typing` | 类型对象/泛型/Annotated/PEP 649 注解、`@typed` 与兼容边界 |
+| [unittest单元测试模块设计及使用说明](unittest单元测试模块设计及使用说明.md) | `unittest` | TestCase/Suite/Loader/Runner、mock/patch/mock_open 与限制 |
+| [MariaDB数据库驱动使用说明及示例](MariaDB数据库驱动使用说明及示例.md) | `mariadb` | MariaDB Connector/Python 1.1.16+2.0 兼容驱动、连接池/XA/异步门面 |
+| [mysqlclient数据库驱动使用说明及示例](mysqlclient数据库驱动使用说明及示例.md) | `MySQLdb` | mysqlclient 2.3.2 / MySQLdb 兼容驱动、libmariadb 动态加载与游标/类型映射 |
+| [PostgreSQL数据库驱动_psycopg3兼容使用说明及示例](PostgreSQL数据库驱动_psycopg3兼容使用说明及示例.md) | `psycopg` | psycopg 3.3.9 兼容驱动、同步/异步、Pipeline/COPY/类型适配与事件桥 |
+| [Redis数据库驱动使用说明及示例](Redis数据库驱动使用说明及示例.md) | `redis` | redis-py 8.2.1 兼容客户端、连接池/Pipeline/PubSub/asyncio/Sentinel/Cluster/模块命令 |
+
 ## 2. 注册与加载架构
 
 ### 2.1 启动期（eager）与惰性（lazy）
@@ -152,11 +171,12 @@ _os / _json / _time / math / _random
 
 ## 4. 相关文档
 
+- [文档总索引](../README.md)：跨模块架构、规范、专题与构建文档总入口
 - [标准库说明](../标准库说明.md)：三层架构与全量模块清单
 - [使用说明](../使用说明.md)：安装、CLI、标准库速查
 - [VM整体架构与程序流程](../VM整体架构与程序流程.md)：执行流程、重入限制
 - [GC内存管理机制](../GC内存管理机制.md)：分配、回收与 C++ RAII
 - [多线程使用说明与示例](../多线程使用说明与示例.md)：`threads` / `thread_shared` / 锁
-- [executor使用说明与示例](../executor使用说明与示例.md)：Fiber / 跨线程任务执行
-- [asyncio使用说明与示例](../asyncio使用说明与示例.md)：无栈协程与事件循环
+- [executor使用说明与示例](executor使用说明与示例.md)：Fiber / 跨线程任务执行
+- [asyncio使用说明与示例](asyncio使用说明与示例.md)：无栈协程与事件循环
 - [缓存注解使用说明](../缓存注解使用说明.md)：`cache` 前端与 `_cachestore`

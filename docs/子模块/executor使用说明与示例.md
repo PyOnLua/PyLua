@@ -2,7 +2,7 @@
 
 本文面向使用 `executor` 模块的脚本作者，详细说明 **本线程同一 VM 内调用**、**跨线程独立 VM 调用**、以及 **FiberEvent 事件** 三条主线，并给出可直接运行的示例、边界条件和排错清单。
 
-适用实现：`fiber` 分支，脚本前端 `stdlib/executor.pyl` + 原生模块 `src/runtime/executor_mod.cpp`（`_fiber_executor`）+ 通用 `greenthread.Future`（`stdlib/greenthread.pyl`）。Fiber/GreenThread 基础见 [Fiber_用户态纤程_使用示例.md](Fiber_用户态纤程_使用示例.md)。
+适用实现：`fiber` 分支，脚本前端 `stdlib/executor.pyl` + 原生模块 `src/runtime/executor_mod.cpp`（`_fiber_executor`）+ 通用 `greenthread.Future`（`stdlib/greenthread.pyl`）。Fiber/GreenThread 基础见 [Fiber_用户态纤程_使用示例.md](../Fiber_用户态纤程_使用示例.md)。
 
 > 一句话理解：
 >
@@ -472,7 +472,7 @@ with executor.Executor(workers=2, max_pending=8) as ex:
         print('too-large', str(e))                             # executor task payload exceeds slot_size
 ```
 
-> 说明：`memoryview` 赋值/切片在共享区上的具体行为与限制见 [线程共享数据结构](线程共享数据结构.md)。共享区释放时机由引用计数/`unlink` 决定，worker 使用期间源 VM 不要提前释放/解除名字。
+> 说明：`memoryview` 赋值/切片在共享区上的具体行为与限制见 [线程共享数据结构](../线程共享数据结构.md)。共享区释放时机由引用计数/`unlink` 决定，worker 使用期间源 VM 不要提前释放/解除名字。
 
 ### 4.6 跨线程 VM 里的 Fiber 函数调用
 
@@ -938,9 +938,9 @@ fiber._wq_set_active(pump_wq, False)
   - `src/runtime/fiber_mod.cpp`、`src/core/fiber_event.h/.cpp`：事件队列、FiberEvent 派发、external WaitQueue、TimerService。
   - `stdlib/blocking.pyl`、`stdlib/thread_shared.pyl`：同类桥接与跨 VM 共享区。
 - 设计/说明文档：
-  - [Fiber_用户态纤程_使用示例.md](Fiber_用户态纤程_使用示例.md)
-  - [Fiber_用户态纤程_使用示例.md](Fiber_用户态纤程_使用示例.md)
-  - [线程共享数据结构.md](线程共享数据结构.md)
+  - [Fiber_用户态纤程_使用示例.md](../Fiber_用户态纤程_使用示例.md)
+  - [Fiber_用户态纤程_使用示例.md](../Fiber_用户态纤程_使用示例.md)
+  - [线程共享数据结构.md](../线程共享数据结构.md)
 - 回归测试（`tests/suite/`）：
   - `852_executor_local.pyl`：`workers=0` 内联/GreenThread 协作、回调、异常、Future 基础语义。
   - `853_executor_workers.pyl`：worker 线程池、序列化传参、并发、错误、回调、`thread_shared`、大小限制、Fiber 协作等待、关闭语义。

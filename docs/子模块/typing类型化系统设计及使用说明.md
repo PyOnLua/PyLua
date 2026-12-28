@@ -4,7 +4,7 @@
 > 口径：**运行时类型对象 + 惰性注解 + 轻量运行时校验**，不是静态类型检查器；静态检查由外部工具（mypy/pyright 等）负责，本仓不内置。
 > 主要源码：`stdlib/typing.pyl`、`stdlib/_typing.pyl`、`stdlib/annotationlib.pyl`、`stdlib/types.pyl`、`stdlib/_prelude.pyl`、`src/compiler/cg_func_class.cpp`、`src/compiler/cg_expr.cpp`、`src/core/obj_attr.cpp`。
 > 回归用例：`tests/suite/273_typed.pyl`、`438_annotations.pyl`、`439_posonly_typeparams.pyl`、`440_type_alias.pyl`、`441_typing.pyl`、`493_audit_p0_p1_p2.pyl`、`501_remaining_audit_fixes.pyl`、`706_stdlib_round9.pyl`、`733_descriptor_protocol.pyl`、`756_audit_p1_regress.pyl`、`762_audit_core_types.pyl`、`789_audit_compiler_format.pyl`。
-> 相关文档：[框架元编程设计及使用说明](框架元编程设计及使用说明.md)、[语言规范](语言规范.md)、[标准库说明](标准库说明.md)、[已知问题](已知问题.md)、[ORM兼容架构设计](ORM兼容架构设计.md)、[VM整体架构与程序流程](VM整体架构与程序流程.md)。
+> 相关文档：[框架元编程设计及使用说明](../框架元编程设计及使用说明.md)、[语言规范](../语言规范.md)、[标准库说明](../标准库说明.md)、[已知问题](../已知问题.md)、[ORM兼容架构设计](../ORM兼容架构设计.md)、[VM整体架构与程序流程](../VM整体架构与程序流程.md)。
 
 ---
 
@@ -263,7 +263,7 @@ PyOnLua 的 `typing` 目标不是复刻 CPython 的全部静态语义，而是�
 ### 2.7 与 `dataclasses`、描述符、ORM 的协作
 
 - **`dataclasses`**：`@dataclass` 通过 `__annotations__` / `annotationlib.get_annotations` 读取字段声明（包括延迟注解/字符串注解），生成 `__init__`、`__repr__`、比较等；`@typed` 可叠加在方法上做参数检查，但 `dataclass` 生成的方法不会自动被 `@typed` 校验。
-- **描述符协议**：类体注解是普通注解语句，不改变描述符 `__set_name__`/`__get__` 行为；ORM 描述符可在 `__set_name__` 中读取 owner 类的注解（`typing.get_type_hints` 可解析继承注解与 `Annotated` 元数据）。框架元编程协议详见[框架元编程设计及使用说明](框架元编程设计及使用说明.md)。
+- **描述符协议**：类体注解是普通注解语句，不改变描述符 `__set_name__`/`__get__` 行为；ORM 描述符可在 `__set_name__` 中读取 owner 类的注解（`typing.get_type_hints` 可解析继承注解与 `Annotated` 元数据）。框架元编程协议详见[框架元编程设计及使用说明](../框架元编程设计及使用说明.md)。
 - **ORM/数据建模**：常见模式是用 `Annotated[int, Column(...)]` 或 `typing.List[int]` 作为字段注解，框架用 `get_type_hints(cls, include_extras=True)` 读取基础类型与元数据；`get_type_hints` 对类会沿 MRO 汇总父类注解，并注入 `__type_params__` 供泛型模型解析。`733_descriptor_protocol.pyl` 覆盖了 `get_type_hints(Typed)`、`get_origin`/`get_args` 与 `Annotated` 的 ORM 声明式用法。
 - **注解惰性**：在类创建阶段访问 `__annotations__` 会触发 thunk 求值；若注解引用尚未定义的名字，可能在类创建/首次内省时抛 `NameError`。需要延迟解析时使用字符串注解/`ForwardRef` 或 `from __future__ import annotations`，并在名字可用后通过 `get_type_hints` 解析。
 
@@ -598,9 +598,9 @@ build\pylua.exe tests\suite\789_audit_compiler_format.pyl
 
 ## 6. 相关文档
 
-- [框架元编程设计及使用说明](框架元编程设计及使用说明.md)
-- [语言规范](语言规范.md)
-- [标准库说明](标准库说明.md)
-- [已知问题](已知问题.md)
-- [ORM兼容架构设计](ORM兼容架构设计.md)
-- [VM整体架构与程序流程](VM整体架构与程序流程.md)
+- [框架元编程设计及使用说明](../框架元编程设计及使用说明.md)
+- [语言规范](../语言规范.md)
+- [标准库说明](../标准库说明.md)
+- [已知问题](../已知问题.md)
+- [ORM兼容架构设计](../ORM兼容架构设计.md)
+- [VM整体架构与程序流程](../VM整体架构与程序流程.md)

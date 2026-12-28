@@ -867,5 +867,5 @@ con.close()
 - [标准库说明](../标准库说明.md)：三层模块架构与模块清单
 - [多线程使用说明与示例](../多线程使用说明与示例.md)：单 VM 线程模型、跨线程共享约束
 - [嵌入指南](../嵌入指南.md)：`Lib/` 分发与外置 `.pil` 部署
-- [MariaDB 驱动](../MariaDB数据库驱动使用说明及示例.md)、[MySQLclient 驱动](../mysqlclient数据库驱动使用说明及示例.md)、[PostgreSQL（psycopg3 兼容）驱动](../PostgreSQL数据库驱动_psycopg3兼容使用说明及示例.md)、[Redis 驱动](../Redis数据库驱动使用说明及示例.md)
+- [MariaDB 驱动](MariaDB数据库驱动使用说明及示例.md)、[MySQLclient 驱动](mysqlclient数据库驱动使用说明及示例.md)、[PostgreSQL（psycopg3 兼容）驱动](PostgreSQL数据库驱动_psycopg3兼容使用说明及示例.md)、[Redis 驱动](Redis数据库驱动使用说明及示例.md)
 - 源码：`stdlib/sqlite3.pyl`、`stdlib/db/drivers/sqlite3.pyl`、`stdlib/db/dbapi/__init__.pyl`、`src/ext/sqlite3/sqlite_core.cpp`

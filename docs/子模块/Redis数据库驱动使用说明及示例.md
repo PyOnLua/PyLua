@@ -4,7 +4,7 @@
 > 原生底座：`_redis.pil`（外置插件）+ vendored **hiredis 1.5.1**
 > 接口基线：**redis-py 8.2.1**（主要接口兼容：常用同步客户端、连接池、Pipeline/事务、PubSub、`redis.asyncio`、TLS、Sentinel/Cluster 核心、Streams、Lua 脚本、RedisJSON/RediSearch/RedisBloom/TimeSeries/VectorSet 模块命令）
 > 口径：主要接口兼容——模块/类/方法/属性名称与调用形状、返回值结构、异常类型一致；错误文案与细节行为不逐字对齐。
-> 差异清单：[已知问题.md](已知问题.md)（Redis 客户端条目）；公共 DB-API 层：[DB-API设计.md](DB-API设计.md)；原生层/脚本包装实现说明见 §10.3。
+> 差异清单：[已知问题.md](../已知问题.md)（Redis 客户端条目）；公共 DB-API 层：[DB-API设计.md](../DB-API设计.md)；原生层/脚本包装实现说明见 §10.3。
 > 回归用例：离线 `tests/suite/803–823_redis_*.pyl`（基于 fake RESP/TLS server，无需真实 Redis）；真实 TLS 联调脚本 `tests/redis/redis_ssl_live.pyl`（需真实 `redis-server`）。
 
 ---
@@ -1189,7 +1189,7 @@ build\pylua.exe tests\suite\823_redis_modules_search.pyl
 1. **自动重试未实现**：`retry_on_timeout` 仅保存参数，不做自动重试/退避（超时按 `redis.exceptions.TimeoutError` 抛出并断开连接）。
 2. **同步 `BlockingConnectionPool` 单 VM 限制**：池满时同步实现只能 `sleep` 到 `timeout` 后抛 `ConnectionError("No connection available.")`；单 VM 同步执行期间没有其他执行流能归还连接，无法真正被唤醒；`timeout=None` 会一直等待。异步池（`ConnectionPool`/`BlockingConnectionPool`）用 Future 实现真实排队等待。
 3. **`socket_keepalive_options` 不生效**：参数仅接收保存；`socket_keepalive` 透传到底层。
-4. **`single_connection_client`**：兼容参数已接收，但当前实现仍通过连接池借用连接，不强制单一持久连接（见 §10.3 与[已知问题](已知问题.md)）。
+4. **`single_connection_client`**：兼容参数已接收，但当前实现仍通过连接池借用连接，不强制单一持久连接（见 §10.3 与[已知问题](../已知问题.md)）。
 5. **异步连接模型差异**：异步连接不复用同步的 `send_command/read_response` 分离形态，使用 `queue_command` + `finish_response`；`send_command` 为单条 await 便捷方法；任务取消/超时会断开整条连接并使在途 Future 以 `ConnectionError` 失败。
 6. **Windows 异步连接**：`WSAPoll` 对失败的非阻塞 connect 可能不报可写就绪，异步连接在 connect 期同时关注读/写就绪并在 `start()` 立即探测一次；本机回环未监听端口可能表现为 connect 超时（`TimeoutError("Timeout connecting to server")`）。
 7. **TLS 证书校验口径**：`ssl_cert_reqs='optional'` 与 `'required'` 同口径（仍校验证书链，对齐客户端 `CERT_OPTIONAL` 语义）；`'none'` 才跳过证书/主机名验证；TLS 依赖运行期 OpenSSL 3.x 动态加载。
@@ -1210,10 +1210,10 @@ build\pylua.exe tests\suite\823_redis_modules_search.pyl
 ## 12. 参考与相关文档
 
 - 架构、原生层与脚本包装实现：本文 §10.3、§10.1
-- [已知问题.md](已知问题.md)（Redis 客户端条目：已实现项、边界与未实现项）
+- [已知问题.md](../已知问题.md)（Redis 客户端条目：已实现项、边界与未实现项）
 - [asyncio使用说明与示例.md](asyncio使用说明与示例.md)（本仓 asyncio 事件循环与协程语义）
-- [多线程使用说明与示例.md](多线程使用说明与示例.md)（`threads`/`thread_shared`，PubSub 后台线程使用）
-- [DB-API设计.md](DB-API设计.md)（公共 DB-API 约定）
+- [多线程使用说明与示例.md](../多线程使用说明与示例.md)（`threads`/`thread_shared`，PubSub 后台线程使用）
+- [DB-API设计.md](../DB-API设计.md)（公共 DB-API 约定）
 - [PostgreSQL数据库驱动_psycopg3兼容使用说明及示例.md](PostgreSQL数据库驱动_psycopg3兼容使用说明及示例.md)、[MariaDB数据库驱动使用说明及示例.md](MariaDB数据库驱动使用说明及示例.md)（其他数据库驱动文档）
 - 源码：`stdlib/redis/`、`stdlib/redis/asyncio/`、`src/ext/redis/`、`third_party/hiredis/`
 - 用例：`tests/suite/803–823_redis_*.pyl`、`tests/suite/pyl_redis_fake_srv.pyl`、`pyl_redis_tls_srv.pyl`、`tests/redis/redis_ssl_live.pyl`
