@@ -4,6 +4,16 @@ from .cursor import Cursor
 from ._server_cursor_base import ServerCursorMixin
 
 
+class _LazyTyping:
+    """按需加载 typing 模块的代理，避免导入本模块时立即加载 typing。"""
+    def __getattr__(self, name: str) -> object:
+        """首次访问属性时导入 typing 并转交属性读取。"""
+        import typing as _t
+        return getattr(_t, name)
+
+typing = _LazyTyping()
+
+
 class ServerCursor(ServerCursorMixin, Cursor):
     """Server-side cursor (named, server-managed) for sync connections."""
 
@@ -14,7 +24,7 @@ class ServerCursor(ServerCursorMixin, Cursor):
         )
         ServerCursorMixin.__init__(self, name, scrollable, withhold)
 
-    def close(self):
+    def close(self) -> None:
         """Close the current cursor and free associated resources."""
         with self._conn.lock:
             if self.closed:
@@ -23,7 +33,9 @@ class ServerCursor(ServerCursorMixin, Cursor):
                 self._conn.wait(self._close_gen())
             Cursor.close(self)
 
-    def execute(self, query, params=None, *, binary=None, **kwargs):
+    def execute(self, query: typing.Any, params: typing.Any = None,
+                *, binary: typing.Optional[bool] = None,
+                **kwargs: typing.Any) -> typing.Any:
         """Open a cursor to execute a query to the database."""
         if kwargs:
             raise TypeError(f"keyword not supported: {list(kwargs)[0]}")
@@ -39,11 +51,13 @@ class ServerCursor(ServerCursorMixin, Cursor):
             raise ex
         return self
 
-    def executemany(self, query, params_seq, *, returning=True):
+    def executemany(self, query: typing.Any, params_seq: typing.Iterable[typing.Any],
+                    *, returning: bool = True) -> None:
         """Method not implemented for server-side cursors."""
         raise e.NotSupportedError("executemany not supported on server-side cursors")
 
-    def fetchone(self):
+    def fetchone(self) -> typing.Any:
+        """从服务端游标获取下一行记录，没有则返回 None。"""
         with self._conn.lock:
             recs = self._conn.wait(self._fetch_gen(1))
         if recs:
@@ -51,7 +65,8 @@ class ServerCursor(ServerCursorMixin, Cursor):
             return recs[0]
         return None
 
-    def fetchmany(self, size=0):
+    def fetchmany(self, size: int = 0) -> typing.List[typing.Any]:
+        """从服务端游标获取指定数量的行记录。"""
         if not size:
             size = self.arraysize
         with self._conn.lock:
@@ -59,7 +74,8 @@ class ServerCursor(ServerCursorMixin, Cursor):
         self._pos += len(recs)
         return recs
 
-    def fetchall(self):
+    def fetchall(self) -> typing.List[typing.Any]:
+        """从服务端游标获取所有剩余行记录。"""
         with self._conn.lock:
             recs = self._conn.wait(self._fetch_gen(None))
         self._pos += len(recs)
@@ -87,7 +103,8 @@ class ServerCursor(ServerCursorMixin, Cursor):
         self._pos += 1
         return rec
 
-    def scroll(self, value, mode="relative"):
+    def scroll(self, value: int, mode: str = "relative") -> None:
+        """滚动服务端游标到指定位置。"""
         with self._conn.lock:
             self._conn.wait(self._scroll_gen(value, mode))
         # Postgres doesn't have a reliable way to report a cursor out of bound

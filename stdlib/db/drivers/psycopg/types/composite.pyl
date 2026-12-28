@@ -19,6 +19,16 @@ from .._encodings import _as_python_identifier
 
 logger = logging.getLogger("psycopg")
 
+
+class _LazyTyping:
+    """按需加载 typing 模块的代理，避免导入本模块时立即加载 typing。"""
+    def __getattr__(self, name: str) -> object:
+        """首次访问属性时导入 typing 并转交属性读取。"""
+        import typing as _t
+        return getattr(_t, name)
+
+typing = _LazyTyping()
+
 _struct_oidlen = struct.Struct("!Ii")
 _pack_oidlen = _struct_oidlen.pack
 _unpack_oidlen = _struct_oidlen.unpack_from
@@ -68,7 +78,10 @@ WHERE t.oid = {regtype}
 
 
 class TupleDumper(RecursiveDumper):
-    def dump(self, obj):
+    """用于将元组转储为文本复合类型的转储器。"""
+
+    def dump(self, obj: typing.Any) -> bytes:
+        """将对象转储为文本格式的复合类型表示。"""
         return _dump_text_sequence(obj, self._tx)
 
 
@@ -115,7 +128,8 @@ class _SequenceBinaryDumper(Dumper):
 class RecordLoader(RecursiveLoader):
     """Load a record field from PostgreSQL (text mode: all fields as text)."""
 
-    def load(self, data):
+    def load(self, data: bytes) -> typing.Any:
+        """加载文本格式的记录字段并返回元组。"""
         if not isinstance(data, bytes):
             data = bytes(data)
         if data == b"()":
@@ -140,7 +154,8 @@ class RecordBinaryLoader(Loader):
         self._ctx = context
         self._txs = {}
 
-    def load(self, data):
+    def load(self, data: bytes) -> typing.Any:
+        """加载二进制格式的记录字段并返回元组。"""
         record, oids = _parse_binary_record(data)
         if not record:
             return ()
@@ -204,8 +219,10 @@ class _CompositeBinaryLoader(Loader):
         raise NotImplementedError
 
 
-def register_composite(info, context=None, factory=None, *, make_object=None,
-                       make_sequence=None):
+def register_composite(info: CompositeInfo, context: typing.Any = None,
+                       factory: typing.Any = None, *,
+                       make_object: typing.Any = None,
+                       make_sequence: typing.Any = None) -> None:
     """Register the adapters to load and dump a composite type."""
     if not info:
         raise TypeError("no info passed. Is the requested composite available?")
@@ -256,7 +273,8 @@ def register_composite(info, context=None, factory=None, *, make_object=None,
             )
 
 
-def register_default_adapters(context):
+def register_default_adapters(context: typing.Any) -> None:
+    """为复合类型注册默认适配器。"""
     adapters = context.adapters
     adapters.register_dumper(tuple, TupleDumper)
     adapters.register_loader("record", RecordLoader)

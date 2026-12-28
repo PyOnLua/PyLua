@@ -14,6 +14,16 @@ from .misc import (
     connection_summary, _clean_error_message,
 )
 
+class _LazyTyping:
+    """按需加载 typing 模块的代理，避免导入本模块时立即加载 typing。"""
+    def __getattr__(self, name: str) -> object:
+        """首次访问属性时导入 typing 并转交属性读取。"""
+        import typing as _t
+        return getattr(_t, name)
+
+typing = _LazyTyping()
+
+
 __impl__ = "pil"
 __build_version__ = _psycopg.libversion()
 version = _psycopg.libversion
@@ -102,11 +112,13 @@ class Conninfo:
     """Utility object to manipulate connection strings."""
 
     @classmethod
-    def get_defaults(cls):
+    def get_defaults(cls) -> typing.List[ConninfoOption]:
+        """返回 libpq 默认连接选项列表。"""
         return cls._options_from_array(_psycopg.conninfo_get_defaults())
 
     @classmethod
-    def parse(cls, conninfo):
+    def parse(cls, conninfo: bytes) -> typing.List[ConninfoOption]:
+        """解析连接字符串并返回选项列表。"""
         _check_bytes(conninfo)
         return cls._options_from_array(_psycopg.conninfo_parse(conninfo))
 
@@ -127,23 +139,28 @@ class Escaping:
             raise errors.OperationalError(f"{what} failed: no connection provided")
         return self.conn
 
-    def escape_literal(self, data):
+    def escape_literal(self, data: typing.Any) -> bytes:
+        """转义字面量以便安全地嵌入 SQL。"""
         return self._need_conn("escape_literal").escape_literal(data)
 
-    def escape_identifier(self, data):
+    def escape_identifier(self, data: typing.Any) -> bytes:
+        """转义标识符以便安全地嵌入 SQL。"""
         return self._need_conn("escape_identifier").escape_identifier(data)
 
-    def escape_string(self, data):
+    def escape_string(self, data: typing.Any) -> bytes:
+        """转义字符串以便安全地嵌入 SQL。"""
         if self.conn:
             return self.conn.escape_string(data)
         return _psycopg.escape_string(data)
 
-    def escape_bytea(self, data):
+    def escape_bytea(self, data: typing.Any) -> bytes:
+        """将字节串转义为 bytea 字面量。"""
         if self.conn:
             return self.conn.escape_bytea(data)
         return _psycopg.escape_bytea(data)
 
-    def unescape_bytea(self, data):
+    def unescape_bytea(self, data: typing.Any) -> bytes:
+        """将 bytea 字面量反转义为字节串。"""
         if self.conn:
             return self.conn.unescape_bytea(data)
         return _psycopg.unescape_bytea(data)

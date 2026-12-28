@@ -11,13 +11,27 @@ TUPLES_OK = pq.ExecStatus.TUPLES_OK
 _should_clear_re = re.compile(rb"^(?:DROP|ALTER|ROLLBACK|DISCARD ALL|DEALLOCATE ALL)\b")
 
 
+class _LazyTyping:
+    """按需加载 typing 模块的代理，避免导入本模块时立即加载 typing。"""
+    def __getattr__(self, name: str) -> object:
+        """首次访问属性时导入 typing 并转交属性读取。"""
+        import typing as _t
+        return getattr(_t, name)
+
+typing = _LazyTyping()
+
+
 class Prepare(enum.IntEnum):
+    """查询的预编译状态。"""
+
     NO = 1
     YES = 2
     SHOULD = 3
 
 
 class PrepareManager:
+    """管理连接上预编译语句的缓存与维护。"""
+
     # Number of times a query is executed before it is prepared.
     prepare_threshold = 5
     # Maximum number of prepared statements on the connection.
@@ -33,10 +47,11 @@ class PrepareManager:
         self._to_flush = deque()
 
     @staticmethod
-    def key(query):
+    def key(query: typing.Any) -> typing.Tuple[typing.Any, typing.Any]:
+        """返回查询的缓存键（查询文本与参数类型）。"""
         return (query.query, query.types)
 
-    def get(self, query, prepare=None):
+    def get(self, query: typing.Any, prepare: typing.Optional[bool] = None) -> typing.Tuple[Prepare, bytes]:
         """Check if a query is prepared, tell back whether to prepare it."""
         if prepare is False or self.prepare_threshold is None:
             # The user doesn't want this query to be prepared
@@ -87,7 +102,8 @@ class PrepareManager:
             name = self._names.popitem(last=False)[1]
             self._to_flush.append(name)
 
-    def maybe_add_to_cache(self, query, prep, name):
+    def maybe_add_to_cache(self, query: typing.Any, prep: Prepare,
+                           name: bytes) -> typing.Any:
         """Handle 'query' for possible addition to the cache."""
         if self.prepare_threshold is None:
             return None
@@ -111,7 +127,8 @@ class PrepareManager:
                 self._counts[key] = 1
             return key
 
-    def validate(self, key, prep, name, results):
+    def validate(self, key: typing.Any, prep: Prepare, name: bytes,
+                 results: typing.Any) -> None:
         """Validate cached entry with 'key' by checking query 'results'."""
         if self._should_discard(prep, results):
             return
@@ -121,7 +138,7 @@ class PrepareManager:
         else:
             self._rotate()
 
-    def clear(self):
+    def clear(self) -> bool:
         """Clear the cache of the maintenance commands."""
         self._counts.clear()
         if self._names:
@@ -131,7 +148,7 @@ class PrepareManager:
             return True
         return False
 
-    def maintain_gen(self, conn):
+    def maintain_gen(self, conn: typing.Any) -> typing.Iterator[typing.Any]:
         """Generator to send the commands to perform periodic maintenance."""
         while self._to_flush:
             name = self._to_flush.popleft()

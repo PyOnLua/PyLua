@@ -29,6 +29,16 @@ PIPELINE_ABORTED = pq.ExecStatus.PIPELINE_ABORTED
 ACTIVE = pq.TransactionStatus.ACTIVE
 
 
+class _LazyTyping:
+    """按需加载 typing 模块的代理，避免导入本模块时立即加载 typing。"""
+    def __getattr__(self, name: str) -> object:
+        """首次访问属性时导入 typing 并转交属性读取。"""
+        import typing as _t
+        return getattr(_t, name)
+
+typing = _LazyTyping()
+
+
 def _loaders_changed(wself, oid, loader):
     """Callback called when self.adapters.set_loaders is called."""
     self = wself()
@@ -43,6 +53,8 @@ def _loaders_changed(wself, oid, loader):
 
 
 class BaseCursor:
+    """游标公共基类，实现同步与异步游标共享的状态与查询逻辑。"""
+
     _query_cls = PostgresQuery
 
     def __init__(self, connection):
@@ -84,19 +96,22 @@ class BaseCursor:
         return f"<{cls} [{status}] {info} at 0x{id(self):x}>"
 
     @property
-    def connection(self):
+    def connection(self) -> typing.Any:
+        """返回游标所属的连接。"""
         return self._conn
 
     @property
-    def adapters(self):
+    def adapters(self) -> typing.Any:
+        """返回游标使用的适配器映射。"""
         return self._adapters
 
     @property
-    def closed(self):
+    def closed(self) -> bool:
+        """返回游标是否已关闭。"""
         return self._closed
 
     @property
-    def description(self):
+    def description(self) -> typing.Optional[typing.List[Column]]:
         """A list of Column objects describing the current resultset, or None."""
         res = self.pgresult
         if res and (
@@ -109,21 +124,25 @@ class BaseCursor:
         return None
 
     @property
-    def rowcount(self):
+    def rowcount(self) -> int:
+        """返回最近一次操作影响的行数。"""
         return self._rowcount
 
     @property
-    def rownumber(self):
+    def rownumber(self) -> typing.Optional[int]:
+        """返回当前结果集的行位置，不可用时返回 None。"""
         tuples = self.pgresult and self.pgresult.status == TUPLES_OK
         return self._pos if tuples else None
 
-    def setinputsizes(self, sizes):
+    def setinputsizes(self, sizes: typing.Any) -> None:
+        """DB-API 占位方法，不做任何操作。"""
         pass
 
-    def setoutputsize(self, size, column=None):
+    def setoutputsize(self, size: int, column: typing.Any = None) -> None:
+        """DB-API 占位方法，不做任何操作。"""
         pass
 
-    def nextset(self):
+    def nextset(self) -> typing.Optional[bool]:
         """Move to the result set of the next query; return True if a new result is available."""
         if self._iresult < len(self._results) - 1:
             self._select_current_result(self._iresult + 1)
@@ -131,7 +150,8 @@ class BaseCursor:
         return None
 
     @property
-    def statusmessage(self):
+    def statusmessage(self) -> typing.Optional[str]:
+        """返回最近一次命令的状态消息。"""
         return self._statusmessage.decode() if self._statusmessage else None
 
     def _make_row_maker(self):

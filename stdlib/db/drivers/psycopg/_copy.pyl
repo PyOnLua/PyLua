@@ -15,6 +15,16 @@ ACTIVE = pq.TransactionStatus.ACTIVE
 logger = logging.getLogger("psycopg")
 
 
+class _LazyTyping:
+    """按需加载 typing 模块的代理，避免导入本模块时立即加载 typing。"""
+    def __getattr__(self, name: str) -> object:
+        """首次访问属性时导入 typing 并转交属性读取。"""
+        import typing as _t
+        return getattr(_t, name)
+
+typing = _LazyTyping()
+
+
 class Copy(BaseCopy):
     """Manage a synchronous COPY operation."""
 
@@ -41,11 +51,11 @@ class Copy(BaseCopy):
                 break
             yield data
 
-    def read(self):
+    def read(self) -> memoryview:
         """Read an unparsed row after a COPY TO operation (empty when done)."""
         return self.connection.wait(self._read_gen())
 
-    def rows(self):
+    def rows(self) -> typing.Iterator[typing.Any]:
         """Iterate on the result of a COPY TO operation record by record."""
         while True:
             record = self.read_row()
@@ -53,23 +63,23 @@ class Copy(BaseCopy):
                 break
             yield record
 
-    def read_row(self):
+    def read_row(self) -> typing.Any:
         """Read a parsed row of data after a COPY TO operation (None when done)."""
         return self.connection.wait(self._read_row_gen())
 
-    def write(self, buffer):
+    def write(self, buffer: typing.Any) -> None:
         """Write a block of data after a COPY FROM operation."""
         data = self.formatter.write(buffer)
         if data:
             self._write(data)
 
-    def write_row(self, row):
+    def write_row(self, row: typing.Any) -> None:
         """Write a record after a COPY FROM operation."""
         data = self.formatter.write_row(row)
         if data:
             self._write(data)
 
-    def finish(self, exc):
+    def finish(self, exc: typing.Optional[BaseException]) -> None:
         """Terminate the copy operation and free the resources allocated."""
         try:
             if self._direction == COPY_IN:
@@ -99,11 +109,11 @@ class Copy(BaseCopy):
 class Writer:
     """A class to write copy data somewhere."""
 
-    def write(self, data):
+    def write(self, data: typing.Any) -> None:
         """Write some data to destination."""
         raise NotImplementedError
 
-    def finish(self, exc=None):
+    def finish(self, exc: typing.Optional[BaseException] = None) -> None:
         """Called when write operations are finished."""
         pass
 
@@ -118,7 +128,8 @@ class LibpqWriter(Writer):
         self._pgconn = self.connection.pgconn
         self._unflushed = 0
 
-    def write(self, data):
+    def write(self, data: typing.Any) -> None:
+        """将数据块写入 PostgreSQL 数据库。"""
         if len(data) <= MAX_BUFFER_SIZE:
             # Most used path: don't make a copy.
             self._put(data)
@@ -135,7 +146,8 @@ class LibpqWriter(Writer):
             self._unflushed = 0
         self.connection.wait(copy_to(self._pgconn, data, flush=flush))
 
-    def finish(self, exc=None):
+    def finish(self, exc: typing.Optional[BaseException] = None) -> None:
+        """结束 COPY 写入并提交结束消息（若出错则携带错误信息）。"""
         if exc:
             msg = f"error from Python: {type(exc).__qualname__} - {exc}"
             bmsg = msg.encode(self._pgconn._encoding, "replace")
