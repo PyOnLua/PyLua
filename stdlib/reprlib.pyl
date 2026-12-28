@@ -1,16 +1,21 @@
 # reprlib — 带尺寸限制的 repr（CPython 3.15 Lib/reprlib.py 接口级移植）
 # 偏差：不依赖 builtins 模块与 _thread（用模块级 _builtin_repr 与线程 0）；
 # 无 sys.int_max_str_digits 的超长整数特殊分支。
+from typing import Any, Callable
+
 __all__ = ["Repr", "repr", "recursive_repr"]
 
 _builtin_repr = repr
 
 
-def recursive_repr(fillvalue='...'):
-    def decorating_function(user_function):
+def recursive_repr(fillvalue: str = '...') -> Callable[[Callable[..., Any]], Callable[..., Any]]:
+    """装饰器：防止 repr 递归重入，重入时返回 fillvalue。"""
+    def decorating_function(user_function: Callable[..., Any]) -> Callable[..., Any]:
+        """为 user_function 套上递归重入检测并返回包装函数。"""
         repr_running = set()
 
-        def wrapper(self):
+        def wrapper(self: Any) -> Any:
+            """调用被装饰函数；若同一对象仍在 repr 中则返回 fillvalue。"""
             key = (id(self), 0)
             if key in repr_running:
                 return fillvalue
@@ -31,10 +36,14 @@ def recursive_repr(fillvalue='...'):
 
 
 class Repr:
-    def __init__(self, *, maxlevel=6, maxtuple=6, maxlist=6, maxarray=5,
-                 maxdict=4, maxset=6, maxfrozenset=6, maxdeque=6,
-                 maxstring=30, maxlong=40, maxother=30, fillvalue='...',
-                 indent=None):
+    """带长度与嵌套层级限制的 repr 生成器。"""
+
+    def __init__(self, *, maxlevel: int = 6, maxtuple: int = 6,
+                 maxlist: int = 6, maxarray: int = 5, maxdict: int = 4,
+                 maxset: int = 6, maxfrozenset: int = 6, maxdeque: int = 6,
+                 maxstring: int = 30, maxlong: int = 40, maxother: int = 30,
+                 fillvalue: str = '...', indent: int | str | None = None) -> None:
+        """初始化各类型与层级的 repr 长度上限及填充/缩进配置。"""
         self.maxlevel = maxlevel
         self.maxtuple = maxtuple
         self.maxlist = maxlist
@@ -49,10 +58,12 @@ class Repr:
         self.fillvalue = fillvalue
         self.indent = indent
 
-    def repr(self, x):
+    def repr(self, x: Any) -> str:
+        """返回对象 x 的受限长度 repr 字符串。"""
         return self.repr1(x, self.maxlevel)
 
-    def repr1(self, x, level):
+    def repr1(self, x: Any, level: int) -> str:
+        """按剩余嵌套层级 level 分派到对应类型的 repr_* 方法。"""
         typename = type(x).__name__
         if ' ' in typename:
             typename = '_'.join(typename.split())
@@ -61,7 +72,8 @@ class Repr:
             return method(x, level)
         return self.repr_instance(x, level)
 
-    def _join(self, pieces, level):
+    def _join(self, pieces: list[str], level: int) -> str:
+        """按缩进配置拼接多段 repr 文本。"""
         if self.indent is None:
             return ', '.join(pieces)
         if not pieces:
@@ -74,7 +86,9 @@ class Repr:
         sep = ',\n' + (self.maxlevel - level + 1) * indent
         return sep.join([''] + pieces + [''])[1:]
 
-    def _repr_iterable(self, x, level, left, right, maxiter, trail=''):
+    def _repr_iterable(self, x: Any, level: int, left: str, right: str,
+                       maxiter: int, trail: str = '') -> str:
+        """生成可迭代容器 x 的 repr 文本，最多展开 maxiter 个元素。"""
         n = len(x)
         if level <= 0 and n:
             s = self.fillvalue
@@ -94,34 +108,41 @@ class Repr:
                 right = trail + right
         return '%s%s%s' % (left, s, right)
 
-    def repr_tuple(self, x, level):
+    def repr_tuple(self, x: Any, level: int) -> str:
+        """返回元组 x 的受限 repr。"""
         return self._repr_iterable(x, level, '(', ')', self.maxtuple, ',')
 
-    def repr_list(self, x, level):
+    def repr_list(self, x: Any, level: int) -> str:
+        """返回列表 x 的受限 repr。"""
         return self._repr_iterable(x, level, '[', ']', self.maxlist)
 
-    def repr_array(self, x, level):
+    def repr_array(self, x: Any, level: int) -> str:
+        """返回 array.array 对象 x 的受限 repr。"""
         if not x:
             return "array('%s')" % (x.typecode,)
         header = "array('%s', [" % (x.typecode,)
         return self._repr_iterable(x, level, header, '])', self.maxarray)
 
-    def repr_set(self, x, level):
+    def repr_set(self, x: Any, level: int) -> str:
+        """返回集合 x 的受限 repr。"""
         if not x:
             return 'set()'
         return self._repr_iterable(_possibly_sorted(x), level, '{', '}',
                                    self.maxset)
 
-    def repr_frozenset(self, x, level):
+    def repr_frozenset(self, x: Any, level: int) -> str:
+        """返回 frozenset x 的受限 repr。"""
         if not x:
             return 'frozenset()'
         return self._repr_iterable(_possibly_sorted(x), level, 'frozenset({',
                                    '})', self.maxfrozenset)
 
-    def repr_deque(self, x, level):
+    def repr_deque(self, x: Any, level: int) -> str:
+        """返回 deque 对象 x 的受限 repr。"""
         return self._repr_iterable(x, level, 'deque([', '])', self.maxdeque)
 
-    def repr_dict(self, x, level):
+    def repr_dict(self, x: Any, level: int) -> str:
+        """返回字典 x 的受限 repr，最多展开 maxdict 个键值对。"""
         n = len(x)
         if n == 0:
             return '{}'
@@ -140,7 +161,8 @@ class Repr:
             pieces.append(self.fillvalue)
         return '{%s}' % (self._join(pieces, level),)
 
-    def repr_str(self, x, level):
+    def repr_str(self, x: str, level: int) -> str:
+        """返回字符串 x 的截断 repr。"""
         s = _builtin_repr(x[:self.maxstring])
         if len(s) > self.maxstring:
             i = max(0, (self.maxstring - 3) // 2)
@@ -149,7 +171,8 @@ class Repr:
             s = s[:i] + self.fillvalue + s[len(s) - j:]
         return s
 
-    def repr_int(self, x, level):
+    def repr_int(self, x: int, level: int) -> str:
+        """返回整数 x 的截断 repr。"""
         s = _builtin_repr(x)
         if len(s) > self.maxlong:
             i = max(0, (self.maxlong - 3) // 2)
@@ -157,7 +180,8 @@ class Repr:
             s = s[:i] + self.fillvalue + s[len(s) - j:]
         return s
 
-    def repr_instance(self, x, level):
+    def repr_instance(self, x: Any, level: int) -> str:
+        """返回普通实例 x 的截断 repr，失败时返回地址占位表示。"""
         try:
             s = _builtin_repr(x)
         except Exception:
@@ -169,7 +193,8 @@ class Repr:
         return s
 
 
-def _possibly_sorted(x):
+def _possibly_sorted(x: Any) -> list[Any]:
+    """尝试对 x 排序后返回列表；无法排序时返回原顺序列表。"""
     try:
         return sorted(x)
     except Exception:

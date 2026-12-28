@@ -4,6 +4,7 @@
 # PyFormat 用 Enum（值 "s"/"t"/"b"，上游是 str+Enum；本仓 Enum 不支持 str mixin），
 # 需要字符串时取 .value。PyFormat(x) 反查对字符串可用。
 import enum
+from typing import Any
 
 from . import pq
 
@@ -14,12 +15,14 @@ EVENT_WRITE = 2
 
 
 class Wait(enum.IntEnum):
+    """等待事件位枚举（读/写/读写）。"""
     R = EVENT_READ
     W = EVENT_WRITE
     RW = EVENT_READ | EVENT_WRITE
 
 
 class Ready(enum.IntEnum):
+    """就绪状态位枚举（无/读/写/读写）。"""
     NONE = 0
     R = EVENT_READ
     W = EVENT_WRITE
@@ -34,11 +37,13 @@ class PyFormat(enum.Enum):
 
     # 本仓 enum 把 classmethod 当成枚举成员；用 staticmethod（无需 cls）
     @staticmethod
-    def from_pq(fmt):
+    def from_pq(fmt: Any) -> PyFormat:
+        """把 libpq 格式值（pq.Format 或整数 0/1）转换为 PyFormat。"""
         return _pg2py[fmt]
 
     @staticmethod
-    def as_pq(fmt):
+    def as_pq(fmt: PyFormat) -> Any:
+        """把 PyFormat 转换为 libpq 的 pq.Format 值。"""
         return _py2pg[fmt]
 
 

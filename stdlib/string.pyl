@@ -4,6 +4,7 @@
 # 的 parse/get_field/format_field 按 CPython 形状实现，format_field 复用内建
 # format()。偏差记入 docs/已知问题.md。
 # ============================================================================
+from typing import Any, Mapping, Optional
 
 whitespace = ' \t\n\r\x0b\x0c'
 ascii_lowercase = 'abcdefghijklmnopqrstuvwxyz'
@@ -20,7 +21,8 @@ __all__ = ['ascii_letters', 'ascii_lowercase', 'ascii_uppercase', 'capwords',
            'whitespace', 'Formatter', 'Template']
 
 
-def capwords(s, sep=None):
+def capwords(s: str, sep: Optional[str] = None) -> str:
+    """将字符串 s 按 sep 分割，各单词首字母大写其余小写后用空格连接。"""
     words = s.split(sep)
     out = []
     for w in words:
@@ -30,26 +32,31 @@ def capwords(s, sep=None):
     return sep.join(out)
 
 
-def _is_id_start(ch):
+def _is_id_start(ch: str) -> bool:
+    """判断字符 ch 是否可作为占位符标识符的首字符。"""
     return ch == '_' or ('a' <= ch <= 'z') or ('A' <= ch <= 'Z')
 
 
-def _is_id_char(ch):
+def _is_id_char(ch: str) -> bool:
+    """判断字符 ch 是否可作为占位符标识符的后续字符。"""
     return _is_id_start(ch) or ('0' <= ch <= '9')
 
 
 class Template:
+    """以 $ 为定界符的字符串模板，支持占位符替换与查询。"""
     delimiter = '$'
     idpattern = r'(?a:[_a-z][_a-z0-9]*)'
     braceidpattern = None
     _DEFAULT_IDPATTERN = r'(?a:[_a-z][_a-z0-9]*)'
 
-    def __init__(self, template):
+    def __init__(self, template: str) -> None:
+        """用模板字符串 template 初始化 Template 对象。"""
         self.template = template
         self._scan_key = None
         self._scan_parts = None
 
-    def _scan_cached(self):
+    def _scan_cached(self) -> list[tuple[str, str, str]]:
+        """返回模板扫描结果（带缓存）：(类型, 值, 原始文本) 列表。"""
         key = (self.template, self.delimiter, self.idpattern, self.braceidpattern)
         if self._scan_key is not None and self._scan_key == key:
             return self._scan_parts
@@ -58,7 +65,8 @@ class Template:
         self._scan_parts = parts
         return parts
 
-    def _valid_name(self, name, brace=False):
+    def _valid_name(self, name: str, brace: bool = False) -> bool:
+        """判断占位符名称 name 是否符合当前标识符模式。"""
         pat = self.braceidpattern if (brace and self.braceidpattern is not None) else self.idpattern
         if pat == self._DEFAULT_IDPATTERN:
             if not name:
@@ -73,7 +81,8 @@ class Template:
         import re as _re
         return _re.fullmatch(pat, name) is not None and len(name) > 0
 
-    def _scan(self, s):
+    def _scan(self, s: str) -> list[tuple[str, str, str]]:
+        """扫描字符串 s，返回 [(kind, value, original)] 片段列表。"""
         # 返回 [(kind, value, original)]，kind: 'lit' / 'name'
         parts = []
         lit = []
@@ -157,7 +166,9 @@ class Template:
             parts.append(('lit', ''.join(lit), ''.join(lit)))
         return parts
 
-    def substitute(self, mapping=None, **kws):
+    def substitute(self, mapping: Optional[Mapping[str, Any]] = None,
+                   **kws: Any) -> str:
+        """替换模板中所有占位符；遇到非法占位符或缺失键时抛出异常。"""
         if mapping is None:
             mapping = kws
         out = []
@@ -168,7 +179,9 @@ class Template:
                 out.append(str(mapping[val]))
         return ''.join(out)
 
-    def safe_substitute(self, mapping=None, **kws):
+    def safe_substitute(self, mapping: Optional[Mapping[str, Any]] = None,
+                        **kws: Any) -> str:
+        """替换占位符；非法占位符或缺失键保持原样而不抛异常。"""
         if mapping is None:
             mapping = kws
         out = []
@@ -229,14 +242,16 @@ class Template:
                     out.append(orig)
         return ''.join(out)
 
-    def get_identifiers(self):
+    def get_identifiers(self) -> list[str]:
+        """返回模板中所有合法占位符名称的列表。"""
         out = []
         for kind, val, orig in self._scan_cached():
             if kind == 'name':
                 out.append(val)
         return out
 
-    def is_valid(self):
+    def is_valid(self) -> bool:
+        """判断模板字符串中的所有占位符是否合法。"""
         if not isinstance(self.template, str):
             return False
         try:
@@ -247,14 +262,21 @@ class Template:
 
 
 class Formatter:
-    def format(self, format_string, *args, **kwargs):
+    """与 str.format 兼容的格式化器，可子类化定制字段处理。"""
+
+    def format(self, format_string: str, *args: Any, **kwargs: Any) -> str:
+        """使用位置参数与关键字参数格式化 format_string。"""
         return self.vformat(format_string, args, kwargs)
 
-    def vformat(self, format_string, args, kwargs):
+    def vformat(self, format_string: str, args: tuple[Any, ...],
+                kwargs: Mapping[str, Any]) -> str:
+        """使用参数元组与映射格式化 format_string。"""
         state = [0, False]
         return self._vformat(format_string, args, kwargs, state)
 
-    def _vformat(self, format_string, args, kwargs, state):
+    def _vformat(self, format_string: str, args: tuple[Any, ...],
+                 kwargs: Mapping[str, Any], state: list[Any]) -> str:
+        """递归解析并格式化 format_string，维护自动/手动编号状态。"""
         result = []
         for literal, field, spec, conv in self.parse(format_string):
             result.append(literal)
@@ -268,12 +290,17 @@ class Formatter:
             result.append(self.format_field(obj, spec))
         return ''.join(result)
 
-    def get_value(self, key, args, kwargs):
+    def get_value(self, key: Any, args: tuple[Any, ...],
+                  kwargs: Mapping[str, Any]) -> Any:
+        """按整数位置键或字符串键从 args/kwargs 中取出字段值。"""
         if isinstance(key, int):
             return args[key]
         return kwargs[key]
 
-    def get_field(self, field_name, args, kwargs, state=None):
+    def get_field(self, field_name: str, args: tuple[Any, ...],
+                  kwargs: Mapping[str, Any],
+                  state: Optional[list[Any]] = None) -> tuple[Any, Any]:
+        """解析字段名及属性/下标访问链，返回 (字段值, 所用键)。"""
         first = field_name
         rest = ''
         for i in range(len(field_name)):
@@ -320,7 +347,8 @@ class Formatter:
                 i = i + 1
         return obj, key
 
-    def convert_field(self, value, conversion):
+    def convert_field(self, value: Any, conversion: str) -> str:
+        """按转换字符 conversion（s/r/a）转换字段值并返回字符串。"""
         if conversion == 's':
             return str(value)
         if conversion == 'r':
@@ -329,14 +357,18 @@ class Formatter:
             return ascii(value)
         raise ValueError('Unknown conversion specifier ' + conversion)
 
-    def format_field(self, value, format_spec):
+    def format_field(self, value: Any, format_spec: str) -> str:
+        """使用内建 format 按 format_spec 格式化 value。"""
         return format(value, format_spec)
 
-    def check_unused_args(self, used_args, args, kwargs):
+    def check_unused_args(self, used_args: Any, args: tuple[Any, ...],
+                          kwargs: Mapping[str, Any]) -> None:
+        """检查未使用参数的钩子；默认不执行任何操作。"""
         pass
 
     @classmethod
-    def parse(cls, fmt):
+    def parse(cls, fmt: str) -> list[tuple[str, Optional[str], Optional[str], Optional[str]]]:
+        """将格式字符串 fmt 解析为 (字面文本, 字段名, 格式规范, 转换符) 列表。"""
         if not isinstance(fmt, str):
             raise TypeError('expected str')
         out = []
@@ -384,7 +416,8 @@ class Formatter:
         return out
 
     @classmethod
-    def _parse_field(cls, fmt, i):
+    def _parse_field(cls, fmt: str, i: int) -> tuple[str, int]:
+        """从下标 i 开始解析字段名，直到遇到 }、! 或 :，返回 (字段名, 新下标)。"""
         n = len(fmt)
         start = i
         while i < n and fmt[i] != '}' and fmt[i] != '!' and fmt[i] != ':':
@@ -392,7 +425,8 @@ class Formatter:
         return fmt[start:i], i
 
     @classmethod
-    def _parse_spec(cls, fmt, i):
+    def _parse_spec(cls, fmt: str, i: int) -> tuple[str, int]:
+        """从下标 i 开始解析可能含嵌套花括号的格式规范，返回 (规范文本, 新下标)。"""
         n = len(fmt)
         start = i
         depth = 0

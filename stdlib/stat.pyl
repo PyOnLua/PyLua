@@ -46,43 +46,53 @@ ST_MTIME = 8
 ST_CTIME = 9
 
 
-def S_IFMT(mode):
+def S_IFMT(mode: int) -> int:
+    """返回 mode 中的文件类型位段。"""
     return mode & 0o170000
 
 
-def S_IMODE(mode):
+def S_IMODE(mode: int) -> int:
+    """返回 mode 中的权限与特殊标志位。"""
     return mode & 0o7777
 
 
-def S_ISDIR(mode):
+def S_ISDIR(mode: int) -> bool:
+    """判断 mode 是否表示目录。"""
     return S_IFMT(mode) == S_IFDIR
 
 
-def S_ISCHR(mode):
+def S_ISCHR(mode: int) -> bool:
+    """判断 mode 是否表示字符设备。"""
     return S_IFMT(mode) == S_IFCHR
 
 
-def S_ISBLK(mode):
+def S_ISBLK(mode: int) -> bool:
+    """判断 mode 是否表示块设备。"""
     return S_IFMT(mode) == S_IFBLK
 
 
-def S_ISREG(mode):
+def S_ISREG(mode: int) -> bool:
+    """判断 mode 是否表示普通文件。"""
     return S_IFMT(mode) == S_IFREG
 
 
-def S_ISFIFO(mode):
+def S_ISFIFO(mode: int) -> bool:
+    """判断 mode 是否表示 FIFO（命名管道）。"""
     return S_IFMT(mode) == S_IFIFO
 
 
-def S_ISLNK(mode):
+def S_ISLNK(mode: int) -> bool:
+    """判断 mode 是否表示符号链接。"""
     return S_IFMT(mode) == S_IFLNK
 
 
-def S_ISSOCK(mode):
+def S_ISSOCK(mode: int) -> bool:
+    """判断 mode 是否表示套接字。"""
     return S_IFMT(mode) == S_IFSOCK
 
 
-def filemode(mode):
+def filemode(mode: int) -> str:
+    """将 mode 转换为 ls 风格的十字符权限字符串。"""
     # CPython stat._filemode_table 同型：类型字符 + 九位权限（含 suid/sgid/sticky）
     m = S_IFMT(mode)
     if m == S_IFLNK:

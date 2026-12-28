@@ -8,12 +8,14 @@ __all__ = ['MIMEMessage']
 
 from email import message
 from email.mime.nonmultipart import MIMENonMultipart
+from typing import Any
 
 
 class MIMEMessage(MIMENonMultipart):
     """Class representing message/* MIME documents."""
 
-    def __init__(self, _msg, _subtype='rfc822', *, policy=None):
+    def __init__(self, _msg: Any, _subtype: str = 'rfc822', *,
+                 policy: Any = None) -> None:
         """Create a message/* type MIME document.
 
         _msg is a message object and must be an instance of Message, or a

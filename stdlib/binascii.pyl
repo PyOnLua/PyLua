@@ -15,14 +15,17 @@ __all__ = ['Error', 'Incomplete', 'hexlify', 'b2a_hex', 'unhexlify', 'a2b_hex',
 
 
 class Error(ValueError):
+    """binascii 转换错误。"""
     pass
 
 
 class Incomplete(Error):
+    """输入数据不完整时抛出的错误。"""
     pass
 
 
-def _as_bytes(data):
+def _as_bytes(data: bytes | bytearray) -> bytes:
+    """把 bytes 或 bytearray 归一化为 bytes；其他类型抛 TypeError。"""
     if isinstance(data, bytes):
         return data
     if isinstance(data, bytearray):
@@ -31,7 +34,8 @@ def _as_bytes(data):
                     (type(data).__name__,))
 
 
-def _decode_bytes(data):
+def _decode_bytes(data: bytes | bytearray | str) -> bytes:
+    """把 bytes/bytearray/ASCII str 归一化为 bytes；其他类型抛 TypeError。"""
     if isinstance(data, (bytes, bytearray)):
         return bytes(data)
     if isinstance(data, str):
@@ -40,7 +44,9 @@ def _decode_bytes(data):
                     (type(data).__name__,))
 
 
-def hexlify(data, sep=None, bytes_per_sep=1):
+def hexlify(data: bytes | bytearray, sep: str | bytes | bytearray | None = None,
+            bytes_per_sep: int = 1) -> bytes:
+    """返回 data 的十六进制表示（bytes），可用 sep 指定字节间分隔符。"""
     raw = _as_bytes(data)
     if sep is None:
         return _native.hexlify(raw)
@@ -58,7 +64,8 @@ def hexlify(data, sep=None, bytes_per_sep=1):
 b2a_hex = hexlify
 
 
-def unhexlify(data):
+def unhexlify(data: bytes | bytearray | str) -> bytes:
+    """把十六进制字节串/ASCII 字符串解码为 bytes；长度为奇数或含非法字符时抛 Error。"""
     s = _decode_bytes(data)
     if len(s) % 2 != 0:
         raise Error('Odd-length string')
@@ -71,7 +78,8 @@ def unhexlify(data):
 a2b_hex = unhexlify
 
 
-def a2b_base64(data, strict_mode=False):
+def a2b_base64(data: bytes | bytearray | str, strict_mode: bool = False) -> bytes:
+    """把 Base64 编码的字节串/ASCII 字符串解码为 bytes；非法输入抛 Error。"""
     s = _decode_bytes(data)
     try:
         from _base64 import b64_decode
@@ -84,7 +92,9 @@ def a2b_base64(data, strict_mode=False):
         raise Error(str(e))
 
 
-def b2a_base64(data, *, newline=True, wrapcol=0):
+def b2a_base64(data: bytes | bytearray, *, newline: bool = True,
+               wrapcol: int = 0) -> bytes:
+    """把 data 编码为 Base64 bytes；newline 为真时追加换行，wrapcol 控制换行宽度。"""
     out = _b64.b64encode(_as_bytes(data))
     if wrapcol:
         if wrapcol < 4:
@@ -101,11 +111,13 @@ def b2a_base64(data, *, newline=True, wrapcol=0):
     return out
 
 
-def crc32(data, crc=0):
+def crc32(data: bytes | bytearray, crc: int = 0) -> int:
+    """计算 data 的 CRC-32 校验和，可传入初始值 crc 继续计算。"""
     return _zlib.crc32(_as_bytes(data), crc)
 
 
-def crc_hqx(data, crc):
+def crc_hqx(data: bytes | bytearray, crc: int) -> int:
+    """计算 data 的 16 位 CRC-CCITT (0x1021) 校验和，crc 为初始值。"""
     v = crc & 0xffff
     for b in _as_bytes(data):
         v = v ^ (b << 8)
@@ -117,11 +129,14 @@ def crc_hqx(data, crc):
     return v
 
 
-def b2a_qp(data, quotetabs=False, istext=True, header=False):
+def b2a_qp(data: bytes | bytearray, quotetabs: bool = False,
+           istext: bool = True, header: bool = False) -> bytes:
+    """把二进制数据 data 编码为 quoted-printable 格式并返回 bytes。"""
     return _native.b2a_qp(_as_bytes(data), bool(quotetabs), bool(istext), bool(header))
 
 
-def a2b_qp(data, header=False):
+def a2b_qp(data: bytes | bytearray | str, header: bool = False) -> bytes:
+    """把 quoted-printable 数据 data 解码为 bytes；非法输入抛 Error。"""
     s = _decode_bytes(data)
     try:
         return _native.a2b_qp(s, bool(header))
@@ -129,7 +144,8 @@ def a2b_qp(data, header=False):
         raise Error(str(e))
 
 
-def b2a_uu(data, *, backtick=False):
+def b2a_uu(data: bytes | bytearray, *, backtick: bool = False) -> bytes:
+    """把至多 45 字节的数据编码为 uuencode 行（含尾部换行）并返回 bytes。"""
     src = _as_bytes(data)
     out = bytearray()
     i = 0
@@ -153,7 +169,8 @@ def b2a_uu(data, *, backtick=False):
     return bytes(out)
 
 
-def a2b_uu(data):
+def a2b_uu(data: bytes | bytearray | str) -> bytes:
+    """解码单行 uuencode 数据并返回 bytes；非法字符或数据不完整时抛 Error。"""
     src = _decode_bytes(data)
     if len(src) == 0:
         raise Error('Illegal char')

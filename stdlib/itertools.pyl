@@ -1,32 +1,40 @@
 import weakref
 
 import _itertools as _it
+from typing import Any, Callable, Iterable, Iterator, TypeVar
 
 from _itertools import (count, islice, repeat, accumulate, permutations,
                         combinations, combinations_with_replacement, product,
                         pairwise, starmap)
 
+_T = TypeVar('_T')
+
 
 class chain:
     """串联多个可迭代对象；chain.from_iterable(seq) 展平一层。"""
-    def __init__(self, *its):
+    def __init__(self, *its: Iterable[Any]) -> None:
+        """保存待串联的各个可迭代对象。"""
         self._its = its
         self._it = None
-    def _native(self):
+    def _native(self) -> Any:
+        """惰性创建并返回底层原生 chain 迭代器。"""
         if self._it is None:
             self._it = _it.chain_new(self._its)
         return self._it
-    def __iter__(self):
+    def __iter__(self) -> Any:
+        """返回底层 chain 迭代器。"""
         return self._native()
-    def __next__(self):
+    def __next__(self) -> Any:
+        """取出下一个元素。"""
         return next(self._native())
     @classmethod
-    def from_iterable(cls, it):
+    def from_iterable(cls, it: Iterable[Iterable[Any]]) -> chain:
+        """由包含多个可迭代对象的单个可迭代对象构造 chain。"""
         obj = cls()
         obj._it = _it.chain_from_iterable(it)
         return obj
 
-def cycle(it):
+def cycle(it: Iterable[_T]) -> Iterator[_T]:
     """无限循环迭代（首遍惰性收存元素）。"""
     saved = []  # C8：惰性收存（CPython 同型）——cycle(count()) 不再全量物化挂死
     for x in it:
@@ -35,13 +43,13 @@ def cycle(it):
     while saved:
         for x in saved:
             yield x
-def takewhile(pred, it):
+def takewhile(pred: Callable[[_T], Any], it: Iterable[_T]) -> Iterator[_T]:
     """pred 为真期间产出，首个假即止。"""
     for x in it:
         if not pred(x):
             return
         yield x
-def dropwhile(pred, it):
+def dropwhile(pred: Callable[[_T], Any], it: Iterable[_T]) -> Iterator[_T]:
     """跳过 pred 为真的前缀，其后全部产出。"""
     dropping = True
     for x in it:
@@ -49,14 +57,14 @@ def dropwhile(pred, it):
             continue
         dropping = False
         yield x
-def filterfalse(pred, it):
+def filterfalse(pred: Callable[[_T], Any] | None, it: Iterable[_T]) -> Iterator[_T]:
     """产出 pred(x) 为假的元素。"""
     if pred is None:
         pred = bool
     for x in it:
         if not pred(x):
             yield x
-def zip_longest(*its, fillvalue=None):
+def zip_longest(*its: Iterable[Any], fillvalue: Any = None) -> Iterator[tuple[Any, ...]]:
     """对齐拉链：短侧以 fillvalue 补齐，直到全部耗尽。"""
     iters = [iter(x) for x in its]
     _miss = ('__zl__',)  # C2：内部哨兵——真值恰等于 fillvalue 的元素不再被误判耗尽
@@ -75,7 +83,7 @@ def zip_longest(*its, fillvalue=None):
         yield tuple(vals)
 # starmap / pairwise 由 _itertools 原生内核提供（见顶部 from _itertools import）
 
-def groupby(it, key=None):
+def groupby(it: Iterable[_T], key: Callable[[_T], Any] | None = None) -> Iterator[tuple[Any, list[_T]]]:
     """分组（急切物化实现——与 CPython 惰性组的差异：组可重复访问、
     半组丢弃不再阻断底层迭代器；键连续语义同）。"""
     it = iter(it)
@@ -91,7 +99,7 @@ def groupby(it, key=None):
 
 _TEE_CHUNK = 57   # 缓冲截断粒度（CPython LINKCELLS 同值，itertoolsmodule.c:728）
 
-def _tee_trim(sh):
+def _tee_trim(sh: list[Any]) -> None:
     """把共享缓冲里所有分支都已看过的整块前段丢掉（CPython 块链表"走完即跳"的脚本等价）。
 
     本引擎无引用计数，改用"最小游标"判定：所有分支的绝对游标最小值为 m，则
@@ -118,12 +126,15 @@ class _Tee:
     """共享缓冲 + 绝对游标（_i）。缓冲前段按 _TEE_CHUNK 整块回收——原实现单个 list
     从不截断，只消费一个分支时全部元素永久驻留（10 万元素实测）。"""
     __slots__ = ('_sh', '_i')
-    def __init__(self, sh, idx):
+    def __init__(self, sh: list[Any], idx: int) -> None:
+        """绑定共享状态列表 sh 并设置本分支的绝对游标 idx。"""
         self._sh = sh
         self._i = idx
-    def __iter__(self):
+    def __iter__(self) -> _Tee:
+        """返回自身作为迭代器。"""
         return self
-    def __next__(self):
+    def __next__(self) -> Any:
+        """读取游标处元素；若缓冲耗尽则从源迭代器拉取下一个值并按块裁剪缓冲。"""
         sh = self._sh
         buf = sh[1]
         pos = self._i - sh[2]
@@ -137,7 +148,7 @@ class _Tee:
         self._i += 1
         return v
 
-def tee(it, n=2):
+def tee(it: Iterable[_T], n: int = 2) -> tuple[_Tee, ...]:
     """一分为 n 个独立迭代器（共享缓冲按各自游标回放；已消费前段按块回收）。"""
     if n < 0:
         raise ValueError("n cannot be negative")   # CPython 同文案（itertoolsmodule.c）
@@ -153,7 +164,7 @@ def tee(it, n=2):
 # pairwise 原生实现见 _itertools（顶部导入），保留 _PAIRWISE_SENTINEL 兼容旧引用
 _PAIRWISE_SENTINEL = []   # 私有哨兵（语言内建无 object 名）
 
-def batched(it, n, *, strict=False):
+def batched(it: Iterable[_T], n: int, *, strict: bool = False) -> Iterator[tuple[_T, ...]]:
     """CPython 3.12+：依次切 n 长批；strict 时末批不足报错。"""
     if n < 1:
         raise ValueError('n must be at least one')
@@ -169,7 +180,7 @@ def batched(it, n, *, strict=False):
         yield tuple(buf)
 
 
-def compress(data, selectors):
+def compress(data: Iterable[_T], selectors: Iterable[Any]) -> Iterator[_T]:
     """仅保留 selectors 为真的位置的 data 元素。"""
     for d, s in zip(data, selectors):
         if s:

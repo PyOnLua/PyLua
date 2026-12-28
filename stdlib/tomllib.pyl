@@ -5,12 +5,16 @@
 # 偏差：重复键/表的重定义检测较宽松；错误位置信息简化。
 # ============================================================================
 import datetime as _dt
+from typing import Any, Callable, NoReturn, Optional, TextIO, Union
 
 __all__ = ['loads', 'load', 'TOMLDecodeError']
 
 
 class TOMLDecodeError(ValueError):
-    def __init__(self, msg, doc='', pos=0):
+    """TOML 解码错误，记录原始文档与错误位置。"""
+
+    def __init__(self, msg: str, doc: str = '', pos: int = 0) -> None:
+        """初始化错误并生成带行列号的消息。"""
         self.msg = msg
         self.doc = doc
         self.pos = pos
@@ -19,46 +23,57 @@ class TOMLDecodeError(ValueError):
         ValueError.__init__(self, '%s (at line %d, column %d)' % (msg, lineno, col))
 
 
-def load(fp, *, parse_float=float):
+def load(fp: TextIO, *, parse_float: Callable[[str], Any] = float) -> dict[str, Any]:
+    """从文本文件 fp 读取并解析 TOML 文档。"""
     return loads(fp.read(), parse_float=parse_float)
 
 
-def loads(s, *, parse_float=float):
+def loads(s: str, *, parse_float: Callable[[str], Any] = float) -> dict[str, Any]:
+    """解析 TOML 字符串 s，返回顶层字典。"""
     if not isinstance(s, str):
         raise TypeError('Expected str')
     return _Parser(s, parse_float).parse()
 
 
 class _Parser:
-    def __init__(self, s, parse_float):
+    """TOML 递归下降解析器的内部状态对象。"""
+
+    def __init__(self, s: str, parse_float: Callable[[str], Any]) -> None:
+        """保存待解析文本与浮点解析回调。"""
         self.s = s
         self.n = len(s)
         self.pos = 0
         self.parse_float = parse_float
 
-    def error(self, msg):
+    def error(self, msg: str) -> NoReturn:
+        """在当前位置抛出 TOMLDecodeError。"""
         raise TOMLDecodeError(msg, self.s, self.pos)
 
-    def peek(self):
+    def peek(self) -> str:
+        """返回当前字符；到达末尾时返回空字符串。"""
         if self.pos < self.n:
             return self.s[self.pos]
         return ''
 
-    def expect(self, ch):
+    def expect(self, ch: str) -> None:
+        """断言当前位置为字符 ch 并前进一步。"""
         if self.pos >= self.n or self.s[self.pos] != ch:
             self.error("Expected '%s'" % (ch,))
         self.pos = self.pos + 1
 
-    def skip_ws(self):
+    def skip_ws(self) -> None:
+        """跳过空格与制表符。"""
         while self.pos < self.n and self.s[self.pos] in ' \t':
             self.pos = self.pos + 1
 
-    def skip_comment(self):
+    def skip_comment(self) -> None:
+        """若当前位置为注释则跳过至行尾。"""
         if self.peek() == '#':
             while self.pos < self.n and self.s[self.pos] != '\n':
                 self.pos = self.pos + 1
 
-    def skip_ws_nl(self):
+    def skip_ws_nl(self) -> None:
+        """跳过空白、换行与注释。"""
         while self.pos < self.n:
             c = self.s[self.pos]
             if c in ' \t\r\n':
@@ -69,7 +84,8 @@ class _Parser:
                 break
 
     # ---------------- 顶层 ----------------
-    def parse(self):
+    def parse(self) -> dict[str, Any]:
+        """解析完整 TOML 文档并返回根字典。"""
         root = {}
         current = root
         while True:
@@ -103,7 +119,8 @@ class _Parser:
                 self.error('Expected newline')
         return root
 
-    def parse_key_path(self):
+    def parse_key_path(self) -> list[str]:
+        """解析点分键路径并返回键名列表。"""
         keys = []
         self.skip_ws()
         keys.append(self.parse_key())
@@ -117,7 +134,8 @@ class _Parser:
                 break
         return keys
 
-    def parse_key(self):
+    def parse_key(self) -> str:
+        """解析单个裸键、基本字符串键或字面量字符串键。"""
         self.skip_ws()
         c = self.peek()
         if c == '"':
@@ -135,7 +153,8 @@ class _Parser:
             self.error('Expected a key')
         return self.s[start:self.pos]
 
-    def make_table(self, root, keys):
+    def make_table(self, root: dict[str, Any], keys: list[str]) -> dict[str, Any]:
+        """按 keys 查找或创建并返回标准表字典。"""
         d = root
         for key in keys:
             v = d.get(key)
@@ -147,7 +166,9 @@ class _Parser:
             d = v
         return d
 
-    def make_array_table(self, root, keys):
+    def make_array_table(self, root: dict[str, Any],
+                         keys: list[str]) -> dict[str, Any]:
+        """按 keys 在数组表中追加新表字典并返回。"""
         d = root
         for key in keys[:-1]:
             v = d.get(key)
@@ -167,7 +188,9 @@ class _Parser:
         arr.append({})
         return arr[-1]
 
-    def assign(self, target, keys, value):
+    def assign(self, target: dict[str, Any], keys: list[str],
+               value: Any) -> None:
+        """将 value 赋给 target 中由 keys 指定的叶子键。"""
         d = target
         for key in keys[:-1]:
             v = d.get(key)
@@ -182,7 +205,8 @@ class _Parser:
         d[keys[-1]] = value
 
     # ---------------- 值 ----------------
-    def parse_value(self):
+    def parse_value(self) -> Any:
+        """解析一个 TOML 值（字符串、数组、内联表、布尔、数值或日期时间）。"""
         self.skip_ws()
         c = self.peek()
         if c == '':
@@ -202,7 +226,8 @@ class _Parser:
             return False
         return self.parse_number_or_datetime(tok)
 
-    def read_token(self):
+    def read_token(self) -> str:
+        """读取直到空白或结构分隔符为止的原始值 token。"""
         start = self.pos
         while self.pos < self.n:
             c = self.s[self.pos]
@@ -213,7 +238,8 @@ class _Parser:
             self.error('Expected a value')
         return self.s[start:self.pos]
 
-    def parse_array(self):
+    def parse_array(self) -> list[Any]:
+        """解析 TOML 数组并返回值列表。"""
         self.expect('[')
         out = []
         while True:
@@ -232,7 +258,8 @@ class _Parser:
                 return out
             self.error("Expected ',' or ']'")
 
-    def parse_inline_table(self):
+    def parse_inline_table(self) -> dict[str, Any]:
+        """解析 TOML 内联表并返回字典。"""
         self.expect('{')
         d = {}
         while True:
@@ -262,7 +289,8 @@ class _Parser:
             self.error("Expected ',' or '}'")
 
     # ---------------- 字符串 ----------------
-    def parse_basic_string(self):
+    def parse_basic_string(self) -> str:
+        """解析基本字符串或多行基本字符串。"""
         if self.s[self.pos:self.pos + 3] == '"""':
             self.pos = self.pos + 3
             if self.peek() == '\n':
@@ -306,7 +334,8 @@ class _Parser:
                 out.append(c)
                 self.pos = self.pos + 1
 
-    def read_escape(self):
+    def read_escape(self) -> str:
+        """解析反斜杠转义序列并返回对应字符。"""
         self.expect('\\')
         c = self.peek()
         self.pos = self.pos + 1
@@ -327,7 +356,8 @@ class _Parser:
             return value
         self.error('Invalid escape')
 
-    def parse_literal_string(self):
+    def parse_literal_string(self) -> str:
+        """解析字面量字符串或多行字面量字符串。"""
         if self.s[self.pos:self.pos + 3] == "'''":
             self.pos = self.pos + 3
             if self.peek() == '\n':
@@ -349,7 +379,8 @@ class _Parser:
         return out
 
     # ---------------- 数字/日期 ----------------
-    def parse_number_or_datetime(self, tok):
+    def parse_number_or_datetime(self, tok: str) -> Any:
+        """将原始 token 解析为整数、浮点或日期时间对象。"""
         t = tok
         if t in ('inf', '+inf', '-inf', 'nan', '+nan', '-nan'):
             return self.parse_float(t)
@@ -369,7 +400,8 @@ class _Parser:
         except ValueError:
             self.error('Invalid value: %s' % (tok,))
 
-    def parse_datetime(self, t):
+    def parse_datetime(self, t: str) -> Union[_dt.datetime, _dt.time, _dt.date]:
+        """解析日期时间、纯时间或纯日期字符串。"""
         if 'T' in t or ' ' in t:
             sep = 'T' if 'T' in t else ' '
             date_part, rest = t.split(sep, 1)
@@ -396,13 +428,15 @@ class _Parser:
             return self.parse_time(t)
         return self.parse_date(t)
 
-    def parse_date(self, t):
+    def parse_date(self, t: str) -> _dt.date:
+        """解析 YYYY-MM-DD 日期字符串。"""
         try:
             return _dt.date(int(t[0:4]), int(t[5:7]), int(t[8:10]))
         except (ValueError, IndexError):
             self.error('Invalid date: %s' % (t,))
 
-    def parse_time(self, t):
+    def parse_time(self, t: str) -> _dt.time:
+        """解析 HH:MM[:SS[.ffffff]] 时间字符串。"""
         try:
             hh = int(t[0:2])
             mm = int(t[3:5])

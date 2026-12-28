@@ -6,6 +6,7 @@
 import os
 import stat
 from itertools import filterfalse
+from typing import Any, Iterable, Optional, Sequence
 
 __all__ = ['clear_cache', 'cmp', 'dircmp', 'cmpfiles', 'DEFAULT_IGNORES']
 
@@ -16,15 +17,18 @@ DEFAULT_IGNORES = [
     'RCS', 'CVS', 'tags', '.git', '.hg', '.bzr', '_darcs', '__pycache__']
 
 
-def clear_cache():
+def clear_cache() -> None:
+    """清空文件比较结果缓存。"""
     _cache.clear()
 
 
-def _sig(st):
+def _sig(st: Any) -> tuple[int, int, Any]:
+    """提取 stat_result 中用于快速比较的特征签名。"""
     return (stat.S_IFMT(st.st_mode), st.st_size, st.st_mtime)
 
 
-def _do_cmp(f1, f2):
+def _do_cmp(f1: str, f2: str) -> bool:
+    """逐块比较文件 f1 与 f2 的内容，相同返回 True。"""
     with open(f1, 'rb') as fp1:
         with open(f2, 'rb') as fp2:
             while True:
@@ -36,7 +40,8 @@ def _do_cmp(f1, f2):
                     return True
 
 
-def cmp(f1, f2, shallow=True):
+def cmp(f1: str, f2: str, shallow: bool = True) -> bool:
+    """比较两个文件是否相同；shallow 为真时仅比较 stat 签名。"""
     s1 = _sig(os.stat(f1))
     s2 = _sig(os.stat(f2))
     if s1[0] != stat.S_IFREG or s2[0] != stat.S_IFREG:
@@ -54,14 +59,17 @@ def cmp(f1, f2, shallow=True):
     return outcome
 
 
-def _cmp(a, b, sh):
+def _cmp(a: str, b: str, sh: bool) -> bool | int:
+    """比较两个文件：相同返回 True，不同返回 False，出错返回 2。"""
     try:
         return not cmp(a, b, sh)
     except (OSError, ValueError):
         return 2
 
 
-def cmpfiles(a, b, common, shallow=True):
+def cmpfiles(a: str, b: str, common: Iterable[str],
+             shallow: bool = True) -> tuple[list[str], list[str], list[str]]:
+    """比较目录 a、b 中文件名集合 common，返回 (相同, 不同, 出错) 三组文件名。"""
     res = ([], [], [])
     for x in common:
         ax = os.path.join(a, x)
@@ -71,12 +79,18 @@ def cmpfiles(a, b, common, shallow=True):
     return res
 
 
-def _filter(flist, skip):
+def _filter(flist: Iterable[str], skip: Any) -> list[str]:
+    """返回 flist 中不在 skip 容器内的元素列表。"""
     return list(filterfalse(skip.__contains__, flist))
 
 
 class dircmp:
-    def __init__(self, a, b, ignore=None, hide=None, *, shallow=True):
+    """比较两个目录 a 与 b，并按需延迟计算各类文件与子目录分类。"""
+
+    def __init__(self, a: str, b: str, ignore: Optional[Sequence[str]] = None,
+                 hide: Optional[Sequence[str]] = None, *,
+                 shallow: bool = True) -> None:
+        """初始化目录比较对象，可指定忽略与隐藏的文件名列表。"""
         self.left = a
         self.right = b
         if hide is None:
@@ -89,13 +103,15 @@ class dircmp:
             self.ignore = ignore
         self.shallow = shallow
 
-    def phase0(self):
+    def phase0(self) -> None:
+        """列出两侧目录内容并进行排序与过滤。"""
         self.left_list = _filter(os.listdir(self.left), self.hide + self.ignore)
         self.right_list = _filter(os.listdir(self.right), self.hide + self.ignore)
         self.left_list.sort()
         self.right_list.sort()
 
-    def phase1(self):
+    def phase1(self) -> None:
+        """计算两侧共有的文件以及仅存在于某一侧的文件列表。"""
         a = {}
         for n in self.left_list:
             a[os.path.normcase(n)] = n
@@ -117,7 +133,8 @@ class dircmp:
         self.left_only = left_only
         self.right_only = right_only
 
-    def phase2(self):
+    def phase2(self) -> None:
+        """将共有条目分类为普通文件、子目录与异常类型。"""
         self.common_dirs = []
         self.common_files = []
         self.common_funny = []
@@ -147,11 +164,13 @@ class dircmp:
             else:
                 self.common_funny.append(x)
 
-    def phase3(self):
+    def phase3(self) -> None:
+        """比较共有文件，计算相同、不同与无法比较的文件列表。"""
         xx = cmpfiles(self.left, self.right, self.common_files, self.shallow)
         self.same_files, self.diff_files, self.funny_files = xx
 
-    def phase4(self):
+    def phase4(self) -> None:
+        """为共有子目录创建对应的 dircmp 子对象。"""
         self.subdirs = {}
         for x in self.common_dirs:
             a_x = os.path.join(self.left, x)
@@ -159,12 +178,14 @@ class dircmp:
             self.subdirs[x] = self.__class__(a_x, b_x, self.ignore, self.hide,
                                              shallow=self.shallow)
 
-    def phase4_closure(self):
+    def phase4_closure(self) -> None:
+        """递归处理所有子目录的比较阶段。"""
         self.phase4()
         for sd in self.subdirs.values():
             sd.phase4_closure()
 
-    def report(self):
+    def report(self) -> None:
+        """打印当前目录比较结果的汇总报告。"""
         print('diff', self.left, self.right)
         if self.left_only:
             self.left_only.sort()
@@ -188,13 +209,15 @@ class dircmp:
             self.common_funny.sort()
             print('Common funny cases :', self.common_funny)
 
-    def report_partial_closure(self):
+    def report_partial_closure(self) -> None:
+        """打印当前目录及一级子目录的比较报告。"""
         self.report()
         for sd in self.subdirs.values():
             print()
             sd.report()
 
-    def report_full_closure(self):
+    def report_full_closure(self) -> None:
+        """递归打印当前目录及全部子目录的比较报告。"""
         self.report()
         for sd in self.subdirs.values():
             print()
@@ -206,7 +229,8 @@ class dircmp:
                      common=phase1, left_only=phase1, right_only=phase1,
                      left_list=phase0, right_list=phase0)
 
-    def __getattr__(self, attr):
+    def __getattr__(self, attr: str) -> Any:
+        """按需触发对应的比较阶段并返回属性值。"""
         if attr not in self.methodmap:
             raise AttributeError(attr)
         self.methodmap[attr](self)

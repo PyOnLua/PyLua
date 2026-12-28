@@ -1,30 +1,37 @@
 # getopt — 命令行选项解析（CPython 3.15 Lib/getopt.py 接口级移植）
 import os
+from typing import Any, Iterable, Sequence
 
 __all__ = ["GetoptError", "error", "getopt", "gnu_getopt"]
 
 
-def _(s):
+def _(s: str) -> str:
+    """返回原字符串（占位用的翻译函数）。"""
     return s
 
 
 class GetoptError(Exception):
+    """命令行选项解析错误，记录出错选项与错误信息。"""
     opt = ''
     msg = ''
 
-    def __init__(self, msg, opt=''):
+    def __init__(self, msg: str, opt: str = '') -> None:
+        """用错误信息 msg 与相关选项 opt 初始化异常。"""
         self.msg = msg
         self.opt = opt
         Exception.__init__(self, msg, opt)
 
-    def __str__(self):
+    def __str__(self) -> str:
+        """返回错误信息字符串。"""
         return self.msg
 
 
 error = GetoptError
 
 
-def getopt(args, shortopts, longopts=[]):
+def getopt(args: Sequence[str], shortopts: str,
+           longopts: Iterable[str] = []) -> tuple[list[tuple[str, str]], list[str]]:
+    """解析命令行参数，返回 (选项与参数对列表, 剩余非选项参数列表)。"""
     opts = []
     if isinstance(longopts, str):
         longopts = [longopts]
@@ -41,7 +48,9 @@ def getopt(args, shortopts, longopts=[]):
     return opts, args
 
 
-def gnu_getopt(args, shortopts, longopts=[]):
+def gnu_getopt(args: Sequence[str], shortopts: str,
+               longopts: Iterable[str] = []) -> tuple[list[tuple[Any, Any]], list[str]]:
+    """按 GNU 风格解析命令行参数，允许选项与位置参数交错。"""
     opts = []
     prog_args = []
     if isinstance(longopts, str):
@@ -84,7 +93,9 @@ def gnu_getopt(args, shortopts, longopts=[]):
     return opts, prog_args
 
 
-def do_longs(opts, opt, longopts, args):
+def do_longs(opts: list[tuple[str, str]], opt: str, longopts: Iterable[str],
+             args: Sequence[str]) -> tuple[list[tuple[str, str]], list[str]]:
+    """解析长选项 opt，将其追加到 opts 并返回 (opts, 剩余参数)。"""
     try:
         i = opt.index('=')
     except ValueError:
@@ -103,7 +114,8 @@ def do_longs(opts, opt, longopts, args):
     return opts, args
 
 
-def long_has_args(opt, longopts):
+def long_has_args(opt: str, longopts: Iterable[str]) -> tuple[Any, str]:
+    """判断长选项 opt 是否需要参数及是否可选，返回 (has_arg, 匹配选项名)。"""
     possibilities = [o for o in longopts if o.startswith(opt)]
     if not possibilities:
         raise GetoptError(_('option --%s not recognized') % opt, opt)
@@ -126,7 +138,9 @@ def long_has_args(opt, longopts):
     return has_arg, unique_match
 
 
-def do_shorts(opts, optstring, shortopts, args):
+def do_shorts(opts: list[tuple[str, str]], optstring: str, shortopts: str,
+              args: Sequence[str]) -> tuple[list[tuple[str, str]], list[str]]:
+    """解析短选项簇 optstring，将结果追加到 opts 并返回 (opts, 剩余参数)。"""
     while optstring != '':
         opt, optstring = optstring[0], optstring[1:]
         has_arg = short_has_arg(opt, shortopts)
@@ -142,7 +156,8 @@ def do_shorts(opts, optstring, shortopts, args):
     return opts, args
 
 
-def short_has_arg(opt, shortopts):
+def short_has_arg(opt: str, shortopts: str) -> Any:
+    """判断短选项 opt 是否需要参数：返回 False、True 或 '?'（可选参数）。"""
     for i in range(len(shortopts)):
         if opt == shortopts[i] != ':':
             if not shortopts.startswith(':', i + 1):

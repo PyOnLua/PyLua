@@ -2,6 +2,7 @@
 # 注意：socket 延迟导入（仅解析主机名时用；embed/最小部署无 _socket.pil 也能 import psycopg）
 import logging
 from random import shuffle
+from typing import Any
 
 from . import errors as e
 from ._conninfo_utils import get_param, get_param_def, is_ip_address, split_attempts
@@ -9,7 +10,7 @@ from ._conninfo_utils import get_param, get_param_def, is_ip_address, split_atte
 logger = logging.getLogger("psycopg")
 
 
-def conninfo_attempts(params):
+def conninfo_attempts(params: dict[str, Any]) -> list[dict[str, Any]]:
     """Split a set of connection params on the single attempts to perform."""
     last_exc = None
     attempts = []
@@ -42,7 +43,7 @@ def conninfo_attempts(params):
     return attempts
 
 
-def _resolve_hostnames(params):
+def _resolve_hostnames(params: dict[str, Any]) -> list[dict[str, Any]]:
     """Perform DNS lookup of the host and return a list of connection attempts."""
     import socket
 

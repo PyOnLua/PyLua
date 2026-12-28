@@ -6,6 +6,7 @@ from ._typemod import BitTypeModifier, CharTypeModifier, IntervalTypeModifier
 from ._typemod import NumericTypeModifier, TimeTypeModifier
 from ._typeinfo import TypeInfo, TypesRegistry
 from ._adapters_map import AdaptersMap
+from typing import Any
 
 # Global objects with PostgreSQL builtins and globally registered user types.
 types = TypesRegistry()
@@ -14,7 +15,8 @@ types = TypesRegistry()
 adapters = AdaptersMap(types=types)
 
 
-def register_default_types(registry):
+def register_default_types(registry: Any) -> None:
+    """向 registry 登记 PostgreSQL 内置类型及范围/多范围类型信息。"""
     for t in [
         TypeInfo('"char"', 18, 1002, typemod=CharTypeModifier),
         TypeInfo("aclitem", 1033, 1034),
@@ -108,7 +110,8 @@ def register_default_types(registry):
         registry.add(t)
 
 
-def register_default_adapters(context):
+def register_default_adapters(context: Any) -> None:
+    """向适配器上下文 context 登记全部内置 PostgreSQL 类型适配器。"""
     from .types import array, bool, composite, datetime, enum, json, multirange
     from .types import net, none, numeric, string, uuid
     from .types import range as range_mod

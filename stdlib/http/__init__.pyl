@@ -196,31 +196,38 @@ class HTTPStatus(IntEnum):
     NETWORK_AUTHENTICATION_REQUIRED = 511
 
     @property
-    def phrase(self):
+    def phrase(self) -> str:
+        """返回该状态码对应的标准原因短语。"""
         return _PHRASES[int(self)]
 
     @property
-    def description(self):
+    def description(self) -> str:
+        """返回该状态码的标准文字说明。"""
         return _DESCRIPTIONS[int(self)]
 
     @property
-    def is_informational(self):
+    def is_informational(self) -> bool:
+        """是否为 1xx 信息状态码。"""
         return 100 <= self <= 199
 
     @property
-    def is_success(self):
+    def is_success(self) -> bool:
+        """是否为 2xx 成功状态码。"""
         return 200 <= self <= 299
 
     @property
-    def is_redirection(self):
+    def is_redirection(self) -> bool:
+        """是否为 3xx 重定向状态码。"""
         return 300 <= self <= 399
 
     @property
-    def is_client_error(self):
+    def is_client_error(self) -> bool:
+        """是否为 4xx 客户端错误状态码。"""
         return 400 <= self <= 499
 
     @property
-    def is_server_error(self):
+    def is_server_error(self) -> bool:
+        """是否为 5xx 服务端错误状态码。"""
         return 500 <= self <= 599
 
 
@@ -236,6 +243,7 @@ _METHOD_DESCRIPTIONS['PUT'] = 'Replace the target with the request payload.'
 _METHOD_DESCRIPTIONS['TRACE'] = 'Perform a message loop-back test along the path to the target.'
 
 class HTTPMethod(StrEnum):
+    """标准 HTTP 请求方法枚举。"""
     CONNECT = 'CONNECT'
     DELETE = 'DELETE'
     GET = 'GET'
@@ -247,5 +255,6 @@ class HTTPMethod(StrEnum):
     TRACE = 'TRACE'
 
     @property
-    def description(self):
+    def description(self) -> str:
+        """返回该 HTTP 方法的标准用途说明。"""
         return _METHOD_DESCRIPTIONS[str(self)]

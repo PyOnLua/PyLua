@@ -4,6 +4,14 @@
 import _blocking
 import fiber
 import greenthread as gt
+class _LazyTyping:
+    """按需加载 typing 模块的代理，避免导入本模块时立即加载 typing 与 collections。"""
+    def __getattr__(self, name: str) -> object:
+        """首次访问属性时导入 typing 并转交属性读取。"""
+        import typing as _t
+        return getattr(_t, name)
+
+typing = _LazyTyping()
 
 _PENDING = {}   # task_id -> Future
 _EARLY = {}     # task_id -> (state, value)：完成先于 Future 登记时暂存
@@ -12,7 +20,8 @@ _PUMP_THREAD = None
 _SOURCE_KEY = 'blocking'
 
 
-def _resolve(fut, state, value):
+def _resolve(fut: typing.Any, state: int, value: typing.Any) -> None:
+    """把原生任务完成状态写入 Future：state 为 1 设置结果，否则设置 RuntimeError 异常。"""
     if fut.done():
         return
     if state == 1:
@@ -21,7 +30,8 @@ def _resolve(fut, state, value):
         fut.set_exception(RuntimeError('blocking native failed (code=%d)' % (value,)))
 
 
-def _set_active(flag):
+def _set_active(flag: bool) -> None:
+    """设置 pump 等待队列的激活状态（异常时忽略）。"""
     if _PUMP_WQ:
         try:
             if flag:
@@ -32,7 +42,8 @@ def _set_active(flag):
             pass
 
 
-def _drain():
+def _drain() -> None:
+    """取出全部已完成的原生任务并投递到对应 Future；无等待者时关闭队列激活。"""
     while True:
         item = _blocking._take_ready()
         if item is None:
@@ -49,11 +60,13 @@ def _drain():
         _set_active(False)
 
 
-def _waiting():
+def _waiting() -> bool:
+    """是否仍有等待中的原生任务。"""
     return len(_PENDING) > 0
 
 
-def _pump_entry():
+def _pump_entry() -> None:
+    """pump fiber 主循环：排空完成队列并等待下一次事件唤醒。"""
     cur = fiber.current()
     if cur is None:
         return
@@ -70,7 +83,8 @@ def _pump_entry():
             pass
 
 
-def _ensure_pump():
+def _ensure_pump() -> None:
+    """按需创建 pump 事件队列并注册任务来源，首次调用时启动 pump fiber。"""
     global _PUMP_WQ, _PUMP_THREAD
     if _PUMP_THREAD is None:
         _PUMP_WQ = fiber._wq_new(True)
@@ -78,7 +92,8 @@ def _ensure_pump():
         _PUMP_THREAD = gt.spawn(_pump_entry)
 
 
-def _wrap(task_id):
+def _wrap(task_id: int) -> typing.Any:
+    """把原生任务 task_id 包装为 Future；若任务已提前完成则立即设置结果/异常。"""
     _ensure_pump()
     fut = gt.Future()
     _PENDING[task_id] = fut
@@ -100,18 +115,22 @@ def _wrap(task_id):
 
 class Task:
     """兼容旧 Task 包装：底层改为通用 Future。"""
-    def __init__(self, task_id):
+    def __init__(self, task_id: int) -> None:
+        """根据原生任务 id 建立兼容包装并初始化其 Future。"""
         self._id = int(task_id)
         self._future = _wrap(self._id)
 
-    def __await__(self):
+    def __await__(self) -> typing.Any:
+        """转到底层 Future 的 await 协议。"""
         return self._future.__await__()
 
-    def future(self):
+    def future(self) -> typing.Any:
+        """返回底层 Future 对象。"""
         return self._future
 
     @property
-    def id(self):
+    def id(self) -> int:
+        """返回任务 id。"""
         return self._id
 
 

@@ -5,6 +5,7 @@ import shutil
 import stat
 import sys
 import zipfile
+from typing import Any, BinaryIO, Callable, Optional
 
 __all__ = ['ZipAppError', 'create_archive', 'get_interpreter']
 
@@ -18,55 +19,67 @@ shebang_encoding = 'utf-8'
 
 
 class ZipAppError(ValueError):
-    pass
+    """zipapp 归档创建或检查失败。"""
 
 
 class _RelPath:
     """filter 回调收到的相对路径（CPython 传 PurePosixPath；本仓 pathlib 尚无
     PurePath，提供等价的最小面：suffix/name/as_posix + str 属性转发）。"""
 
-    def __init__(self, s):
+    def __init__(self, s: str) -> None:
+        """保存相对路径字符串。"""
         self._s = s
 
-    def __str__(self):
+    def __str__(self) -> str:
+        """返回路径字符串。"""
         return self._s
 
-    def __fspath__(self):
+    def __fspath__(self) -> str:
+        """返回路径字符串以支持 os.PathLike 协议。"""
         return self._s
 
-    def __repr__(self):
+    def __repr__(self) -> str:
+        """返回类 PurePosixPath 的调试表示。"""
         return "PurePosixPath(%r)" % (self._s,)
 
-    def __eq__(self, other):
+    def __eq__(self, other: Any) -> bool:
+        """按字符串形式比较路径是否相等。"""
         return str(other) == self._s
 
-    def __hash__(self):
+    def __hash__(self) -> int:
+        """返回路径字符串的哈希值。"""
         return hash(self._s)
 
-    def __getattr__(self, name):
+    def __getattr__(self, name: str) -> Any:
+        """将未定义属性转发到底层路径字符串。"""
         return getattr(self._s, name)
 
     @property
-    def name(self):
+    def name(self) -> str:
+        """返回路径最后一段名称。"""
         return self._s.split('/')[-1]
 
     @property
-    def suffix(self):
+    def suffix(self) -> str:
+        """返回路径的扩展名（含点），无扩展名时返回空串。"""
         base = self.name
         i = base.rfind('.')
         if i <= 0:
             return ''
         return base[i:]
 
-    def as_posix(self):
+    def as_posix(self) -> str:
+        """以 POSIX 风格字符串返回路径。"""
         return self._s
 
 
-def _is_pathlike(x):
+def _is_pathlike(x: Any) -> bool:
+    """判断 x 是否为字符串或实现了 __fspath__ 的路径对象。"""
     return isinstance(x, str) or hasattr(x, '__fspath__')
 
 
-def _read_all(obj):
+def _read_all(obj: Any) -> bytes:
+    """从路径读取全部字节，或从文件对象 obj 调用 read 读取。"""
     if _is_pathlike(obj):
         f = open(obj, 'rb')
         try:
@@ -76,7 +89,8 @@ def _read_all(obj):
     return obj.read()
 
 
-def _write_all(obj, data):
+def _write_all(obj: Any, data: bytes) -> None:
+    """将全部字节写入路径或文件对象 obj。"""
     if _is_pathlike(obj):
         f = open(obj, 'wb')
         try:
@@ -87,19 +101,23 @@ def _write_all(obj, data):
     obj.write(data)
 
 
-def _write_file_prefix(f, interpreter):
+def _write_file_prefix(f: BinaryIO, interpreter: Optional[str]) -> None:
+    """若指定解释器，则向二进制文件 f 写入 shebang 行。"""
     if interpreter:
         f.write(b'#!' + interpreter.encode(shebang_encoding) + b'\n')
 
 
-def _strip_shebang(data):
+def _strip_shebang(data: bytes) -> bytes:
+    """移除字节串开头的 shebang 行（若有）。"""
     if len(data) >= 2 and data[0:2] == b'#!':
         i = data.find(b'\n')
         return b'' if i < 0 else data[i + 1:]
     return data
 
 
-def _copy_archive(archive, new_archive, interpreter=None):
+def _copy_archive(archive: Any, new_archive: Any,
+                  interpreter: Optional[str] = None) -> None:
+    """复制归档并可选替换 shebang 解释器，必要时设置可执行权限。"""
     if isinstance(new_archive, str) and os.path.exists(new_archive):
         try:
             if os.path.samefile(archive, new_archive):
@@ -116,7 +134,8 @@ def _copy_archive(archive, new_archive, interpreter=None):
         os.chmod(new_archive, os.stat(new_archive).st_mode | 0o111)
 
 
-def _default_target(source):
+def _default_target(source: str) -> str:
+    """根据源路径推导默认目标归档路径（扩展名替换为 .pyz）。"""
     base = source
     if base.endswith(os.sep) or base.endswith('/'):
         base = base[:-1]
@@ -124,8 +143,12 @@ def _default_target(source):
     return stem + '.pyz'
 
 
-def create_archive(source, target=None, interpreter=None, main=None,
-                   filter=None, compressed=False):
+def create_archive(source: Any, target: Any = None,
+                   interpreter: Optional[str] = None,
+                   main: Optional[str] = None,
+                   filter: Optional[Callable[[_RelPath], bool]] = None,
+                   compressed: bool = False) -> None:
+    """从源目录或归档文件创建可执行 zip 归档。"""
     source_is_file = False
     if hasattr(source, 'read') and hasattr(source, 'readline'):
         source_is_file = True
@@ -219,7 +242,8 @@ def create_archive(source, target=None, interpreter=None, main=None,
                 pass
 
 
-def get_interpreter(archive):
+def get_interpreter(archive: Any) -> Optional[str]:
+    """读取归档开头 shebang 行并返回解释器路径，无则返回 None。"""
     f = open(archive, 'rb')
     try:
         if f.read(2) == b'#!':
@@ -232,7 +256,8 @@ def get_interpreter(archive):
     return None
 
 
-def main(args=None):
+def main(args: Optional[list[str]] = None) -> None:
+    """zipapp 精简命令行入口，解析参数并调用 create_archive。"""
     import argparse
     parser = argparse.ArgumentParser()
     parser.add_argument('--output', '-o', default=None)

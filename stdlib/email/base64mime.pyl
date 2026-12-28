@@ -36,6 +36,7 @@ __all__ = [
 
 from base64 import b64encode
 from binascii import b2a_base64, a2b_base64
+from typing import Union
 
 CRLF = '\r\n'
 NL = '\n'
@@ -46,7 +47,7 @@ MISC_LEN = 7
 
 
 # Helpers
-def header_length(bytearray):
+def header_length(bytearray: Union[bytes, bytearray]) -> int:
     """Return the length of s when it is encoded with base64."""
     groups_of_3, leftover = divmod(len(bytearray), 3)
     # 4 bytes out for each 3 bytes (or nonzero fraction thereof) in.
@@ -56,7 +57,8 @@ def header_length(bytearray):
     return n
 
 
-def header_encode(header_bytes, charset='iso-8859-1'):
+def header_encode(header_bytes: Union[str, bytes],
+                  charset: str = 'iso-8859-1') -> str:
     """Encode a single header line with Base64 encoding in a given charset.
 
     charset names the character set to use to encode the header.  It defaults
@@ -70,7 +72,7 @@ def header_encode(header_bytes, charset='iso-8859-1'):
     return '=?%s?b?%s?=' % (charset, encoded)
 
 
-def body_encode(s, maxlinelen=76, eol=NL):
+def body_encode(s: bytes, maxlinelen: int = 76, eol: str = NL) -> str:
     r"""Encode a string with base64.
 
     Each line will be wrapped at, at most, maxlinelen characters (defaults to
@@ -94,7 +96,7 @@ def body_encode(s, maxlinelen=76, eol=NL):
     return enc
 
 
-def decode(string):
+def decode(string: Union[str, bytes]) -> bytes:
     """Decode a raw base64 string, returning a bytes object.
 
     This function does not parse a full MIME header value encoded with

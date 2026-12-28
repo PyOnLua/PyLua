@@ -23,6 +23,7 @@
 import os
 import sys
 import subprocess
+from typing import Any, Iterable, Iterator, Optional, Sequence, Union
 
 
 class BuildError(RuntimeError):
@@ -32,9 +33,14 @@ class BuildError(RuntimeError):
 class Extension:
     """单插件构建描述（参数语义对齐 CPython distutils：纯字符串拼装）。"""
 
-    def __init__(self, name, sources, include_dirs=None, define_macros=None,
-                 libraries=None, library_dirs=None, extra_compile_args=None,
-                 extra_link_args=None):
+    def __init__(self, name: str, sources: Iterable[str],
+                 include_dirs: Optional[Iterable[str]] = None,
+                 define_macros: Optional[Iterable[Any]] = None,
+                 libraries: Optional[Iterable[str]] = None,
+                 library_dirs: Optional[Iterable[str]] = None,
+                 extra_compile_args: Optional[Iterable[str]] = None,
+                 extra_link_args: Optional[Iterable[str]] = None) -> None:
+        """初始化扩展模块构建描述并复制各列表参数。"""
         if not sources:
             raise ValueError("Extension '%s': sources must be non-empty" % name)
         self.name = name
@@ -50,7 +56,7 @@ class Extension:
 _STATS = {'built': 0, 'skipped': 0}
 
 
-def stats():
+def stats() -> dict[str, int]:
     """构建计数（测试/观测用）：{'built': 实编次数, 'skipped': 增量跳过次数}"""
     return dict(_STATS)
 
@@ -63,7 +69,8 @@ _SAFE_POSIX = ('abcdefghijklmnopqrstuvwxyz'
 _CMD_META = ' \t&|<>^()"%!;,'
 
 
-def _q(s):
+def _q(s: str) -> str:
+    """按当前平台 shell 规则为命令参数添加引号转义。"""
     if '\r' in s or '\n' in s or '\x00' in s:
         raise ValueError("unsafe character in command argument")
     if os.name == 'nt':
@@ -104,7 +111,8 @@ def _q(s):
 
 # ---- 编译器探测（PATH 拆分逐候选 isfile——getenv 宽通道修复后直通）----
 
-def _which(names):
+def _which(names: Iterable[str]) -> Optional[str]:
+    """按候选名顺序在 PATH 中查找第一个可执行文件。"""
     dirs = (os.getenv('PATH') or '').split(os.pathsep)
     exts = ['.exe', ''] if os.name == 'nt' else ['']
     for n in names:
@@ -118,14 +126,15 @@ def _which(names):
     return None
 
 
-def _family(path):
+def _family(path: str) -> str:
+    """根据编译器可执行文件名判断其工具链家族。"""
     base = os.path.basename(path).lower()
     if base == 'cl' or base == 'cl.exe':
         return 'msvc'
     return 'gnu'
 
 
-def find_cc(prefer=None):
+def find_cc(prefer: Optional[str] = None) -> dict[str, str]:
     """定位 C 编译器 → {'path': 完整路径, 'family': 'gnu'|'msvc'}。
     探测序：prefer > 环境变量 CC > PATH 扫描（gcc→clang→cc→cl）。找不到抛
     BuildError。"""
@@ -144,7 +153,8 @@ def find_cc(prefer=None):
 
 # ---- pylua_ext.h 缺省头目录探测（仓库形态 / build 旁 / embed-kit 安装形态）----
 
-def _default_include_dirs():
+def _default_include_dirs() -> list[str]:
+    """探测包含 pylua_ext.h 的默认头文件目录列表。"""
     cands = ['src']
     exe = sys.executable
     if exe:
@@ -161,7 +171,7 @@ def _default_include_dirs():
 # ---- 依赖扫描（源 + 传递闭包的本地 #include "..."；尖括号系统头不追）----
 # find 族 start/end 与码点单位已由 2026-11-24 修复轮统一——偏移算术直通。
 
-def _iter_includes(text):
+def _iter_includes(text: str) -> Iterator[str]:
     """扫描文本中的本地 #include "..." 形态，逐个产出被包含路径（滤 <...> 系统
     头与非常规形态的误报：#include 与引号之间须无实义字符且不跨行）。"""
     i = 0
@@ -182,7 +192,9 @@ def _iter_includes(text):
         i += 8
 
 
-def _scan_deps(sources, include_dirs):
+def _scan_deps(sources: Iterable[str],
+               include_dirs: Sequence[str]) -> list[str]:
+    """扫描源文件及其传递包含的本地头文件，返回依赖路径列表。"""
     seen = set()
     stack = list(sources)
     order = []
@@ -208,7 +220,8 @@ def _scan_deps(sources, include_dirs):
     return order
 
 
-def _is_fresh(out, deps):
+def _is_fresh(out: str, deps: Iterable[str]) -> bool:
+    """判断产物 out 的 mtime 是否不早于所有依赖。"""
     try:
         om = os.stat(out).st_mtime
     except OSError:  # 缺失 → 不新鲜（IOError 已为 OSError 别名，2026-11-24）
@@ -224,7 +237,9 @@ def _is_fresh(out, deps):
 
 # ---- 命令行构造与构建 ----
 
-def _cmdline(cc, ext, out, incs):
+def _cmdline(cc: dict[str, str], ext: Extension, out: str,
+             incs: Sequence[str]) -> str:
+    """根据编译器信息与 Extension 配置拼装完整编译命令字符串。"""
     msvc = cc['family'] == 'msvc'
     pre = ['/LD', '/O2'] if msvc else ['-O2', '-shared', '-fPIC']
     di, dm = ('/I', '/D') if msvc else ('-I', '-D')
@@ -259,7 +274,9 @@ def _cmdline(cc, ext, out, incs):
     return ' '.join([_q(t) for t in toks])
 
 
-def build_extension(ext, out, cc=None, verbose=True):
+def build_extension(ext: Extension, out: str,
+                    cc: Optional[Union[str, dict[str, str]]] = None,
+                    verbose: bool = True) -> str:
     """构建单 Extension → out（.pil 路径）；增量命中则跳过。返回 out。"""
     defaults = _default_include_dirs()
     incs = list(ext.include_dirs)
@@ -293,7 +310,8 @@ def build_extension(ext, out, cc=None, verbose=True):
     return out
 
 
-def _makedirs(d):
+def _makedirs(d: str) -> None:
+    """逐层创建目录 d（已存在则跳过）。"""
     # 逐层 mkdir（os 无 makedirs）。不用 pathlib.Path.mkdir(parents=)：其逐层
     # 循环对 Win 盘符首件 'D:' 会 isdir 误判后 mkdir('D:') 失败（2026-11-24 实证）
     if not d or os.path.isdir(d):
@@ -322,9 +340,13 @@ def _makedirs(d):
             os.mkdir(cur)
 
 
-def setup(name=None, version=None, ext_modules=None, build_dir=None,
-          cc=None, verbose=True, description=None, author=None, url=None,
-          license=None):
+def setup(name: Optional[str] = None, version: Optional[str] = None,
+          ext_modules: Optional[Sequence[Extension]] = None,
+          build_dir: Optional[str] = None,
+          cc: Optional[Union[str, dict[str, str]]] = None,
+          verbose: bool = True, description: Optional[str] = None,
+          author: Optional[str] = None, url: Optional[str] = None,
+          license: Optional[str] = None) -> list[str]:
     """编译 ext_modules 中每个 Extension → .pil；返回产物路径列表。
     命令行（sys.argv[1:]）：build / build_ext（同义）+ --inplace；缺省 build_ext
     （默认产物落 build_dir 或 'build/'；--inplace 落 CWD 源旁供 import 探测）。

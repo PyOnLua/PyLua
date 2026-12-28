@@ -1,19 +1,25 @@
 # cmd —— 最小行命令解释器（CPython cmd.py 的裁剪版；pdb 的基类）
 # 保留：cmdloop/onecmd/parseline/precmd/postcmd/complete*/default/emptyline/identchars。
 import sys
+from typing import Optional, TextIO
 
 class Cmd:
+    """行命令解释器基类：提供命令循环、解析分派与补全入口。"""
     prompt = '(Cmd) '
     identchars = 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_'
 
-    def __init__(self, completekey='tab', stdin=None, stdout=None):
+    def __init__(self, completekey: str = 'tab',
+                 stdin: Optional[TextIO] = None,
+                 stdout: Optional[TextIO] = None) -> None:
+        """初始化提示符、补全键、输入输出流与命令队列。"""
         self.completekey = completekey
         self.stdin = stdin if stdin is not None else sys.stdin
         self.stdout = stdout if stdout is not None else sys.stdout
         self.cmdqueue = []
         self.lastcmd = ''
 
-    def _readline(self):
+    def _readline(self) -> str:
+        """输出提示符并读取一行输入（去除行尾换行）；遇 EOF 抛 EOFError。"""
         self.stdout.write(self.prompt)
         self.stdout.flush()
         line = self.stdin.readline()
@@ -21,7 +27,8 @@ class Cmd:
             raise EOFError
         return line.rstrip('\r\n')
 
-    def cmdloop(self):
+    def cmdloop(self) -> bool:
+        """循环读取并执行命令，直到命令返回停止标志。"""
         stop = False
         while not stop:
             try:
@@ -31,7 +38,8 @@ class Cmd:
             stop = self.onecmd(line)
         return stop
 
-    def onecmd(self, line):
+    def onecmd(self, line: str) -> bool:
+        """预处理并分派一条命令行，返回是否停止命令循环。"""
         line = self.precmd(line)
         cmd, arg, rest = self.parseline(line)
         if not cmd:
@@ -45,7 +53,8 @@ class Cmd:
                 stop = fn(arg)
         return self.postcmd(stop, line)
 
-    def parseline(self, line):
+    def parseline(self, line: str) -> tuple[str, str, str]:
+        """把输入行拆分为命令名、参数部分与原始行。"""
         line = line.lstrip()
         if not line:
             return '', '', line
@@ -54,23 +63,29 @@ class Cmd:
             i += 1
         return line[:i], line[i:].strip(), line
 
-    def precmd(self, line):
+    def precmd(self, line: str) -> str:
+        """命令执行前钩子，默认原样返回输入行。"""
         return line
 
-    def postcmd(self, stop, line):
+    def postcmd(self, stop: bool, line: str) -> bool:
+        """命令执行后钩子，默认原样返回停止标志。"""
         return stop
 
-    def default(self, line):
+    def default(self, line: str) -> bool:
+        """未找到对应 do_ 方法时的默认处理：打印未知语法并返回 False。"""
         self.stdout.write('*** Unknown syntax: %s\n' % line)
         return False
 
-    def emptyline(self):
+    def emptyline(self) -> bool:
+        """空行处理：重复执行上一条非空命令；无上一条时返回 False。"""
         # CPython：空行重复上一条非空命令（pdb 重写为"继续"）。
         if self.lastcmd:
             return self.onecmd(self.lastcmd)
         return False
 
-    def completenames(self, text, line, begidx, endidx):
+    def completenames(self, text: str, line: str, begidx: int,
+                      endidx: int) -> list[str]:
+        """返回以 text 开头的命令名列表（不含 do_ 前缀）。"""
         out = []
         for name in dir(self):
             if name.startswith('do_') and name[3:].startswith(text):

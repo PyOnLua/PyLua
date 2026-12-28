@@ -1,32 +1,40 @@
 # copyreg —— copy/deepcopy 的归约函数注册表（CPython copyreg.py 接口级）
 # 无 pickle 支持：pickle() 仅登记 dispatch_table，constructor/extension 为接口桩。
+from typing import Any, Callable, NoReturn
 
 
 class Error(Exception):
+    """copyreg 相关错误（接口保留类型）。"""
     pass
 
 
 dispatch_table = {}
 
 
-def pickle(ob_type, pickle_function, constructor_ob=None):
+def pickle(ob_type: type, pickle_function: Callable[..., Any],
+           constructor_ob: Callable[..., Any] | None = None) -> None:
+    """为类型 ob_type 注册归约函数；pickle_function 不可调用时抛 TypeError。"""
     if not callable(pickle_function):
         raise TypeError('reduction functions must be callable')
     dispatch_table[ob_type] = pickle_function
 
 
-def constructor(object):
+def constructor(object: Any) -> NoReturn:
+    """未实现的 constructor 接口桩；调用恒抛 TypeError。"""
     raise TypeError('constructors are not supported for %s' %
                     (type(object).__name__,))
 
 
-def add_extension(module, name, code):
+def add_extension(module: str, name: str, code: int) -> None:
+    """未实现的 copyreg 扩展注册接口桩，不执行任何操作。"""
     return None
 
 
-def remove_extension(module, name, code):
+def remove_extension(module: str, name: str, code: int) -> None:
+    """未实现的 copyreg 扩展移除接口桩，不执行任何操作。"""
     return None
 
 
-def clear_extension_cache():
+def clear_extension_cache() -> None:
+    """未实现的扩展缓存清理接口桩，不执行任何操作。"""
     return None

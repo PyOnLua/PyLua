@@ -1,9 +1,19 @@
 # linecache —— 按文件名缓存源码行（CPython linecache.py 接口级前端）
 # 纯脚本：首次 getline/getlines 时整文件读入（UTF-8，错误替换），之后命中缓存。
+class _LazyTyping:
+    """按需加载 typing 模块的代理，避免导入本模块时立即加载 typing 与 collections。"""
+    def __getattr__(self, name: str) -> object:
+        """首次访问属性时导入 typing 并转交属性读取。"""
+        import typing as _t
+        return getattr(_t, name)
+
+typing = _LazyTyping()
+
 _cache = {}
 
 
-def _load(filename):
+def _load(filename: str) -> list[str]:
+    """从缓存或文件读取 filename 的全部源码行，失败时返回空列表并缓存。"""
     if filename in _cache:
         return _cache[filename]
     lines = []
@@ -17,30 +27,37 @@ def _load(filename):
     return lines
 
 
-def getlines(filename, module_globals=None):
+def getlines(filename: str, module_globals: dict[str, typing.Any] | None = None) -> list[str]:
+    """返回文件 filename 的源码行列表（缓存副本；读取失败时为空列表）。"""
     return list(_load(filename))
 
 
-def getline(filename, lineno, module_globals=None):
+def getline(filename: str, lineno: int | None,
+            module_globals: dict[str, typing.Any] | None = None) -> str:
+    """返回文件 filename 的第 lineno 行（1 起）；越界或 lineno 为 None 时返回空字符串。"""
     lines = _load(filename)
     if lineno is None or lineno < 1 or lineno > len(lines):
         return ''
     return lines[lineno - 1]
 
 
-def clearcache():
+def clearcache() -> None:
+    """清空行缓存。"""
     _cache.clear()
 
 
-def checkcache(filename=None):
+def checkcache(filename: str | None = None) -> None:
+    """检查缓存有效性；本实现缓存恒有效，不执行任何操作。"""
     # 引擎无「模块 __loader__ 提供源码」路径：缓存恒新鲜，无需失效
     return None
 
 
-def updatecache(filename, module_globals=None):
+def updatecache(filename: str, module_globals: dict[str, typing.Any] | None = None) -> list[str]:
+    """丢弃 filename 的旧缓存并重新读取其源码行，返回行列表。"""
     _cache.pop(filename, None)
     return getlines(filename, module_globals)
 
 
-def lazycache(filename, module_globals=None):
+def lazycache(filename: str, module_globals: dict[str, typing.Any] | None = None) -> bool:
+    """检查是否可为 filename 启用惰性缓存；本实现恒返回 True。"""
     return True

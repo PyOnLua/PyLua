@@ -3,6 +3,7 @@
 # 但结果与异步版一致，且只发生在连接建立阶段）。socket 延迟导入（同同步版）。
 import logging
 from random import shuffle
+from typing import Any
 
 from . import errors as e
 from ._conninfo_utils import get_param, get_param_def, is_ip_address, split_attempts
@@ -10,7 +11,7 @@ from ._conninfo_utils import get_param, get_param_def, is_ip_address, split_atte
 logger = logging.getLogger("psycopg")
 
 
-async def conninfo_attempts_async(params):
+async def conninfo_attempts_async(params: dict[str, Any]) -> list[dict[str, Any]]:
     """Split a set of connection params on the single attempts to perform."""
     last_exc = None
     attempts = []
@@ -43,7 +44,7 @@ async def conninfo_attempts_async(params):
     return attempts
 
 
-async def _resolve_hostnames(params):
+async def _resolve_hostnames(params: dict[str, Any]) -> list[dict[str, Any]]:
     """Perform DNS lookup of the host and return a list of connection attempts."""
     import socket
 

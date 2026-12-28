@@ -9,7 +9,7 @@
 from _weakrefset import WeakSet
 
 
-def abstractmethod(funcobj):
+def abstractmethod(funcobj: object) -> object:
     """标记抽象方法的装饰器（须配 ABCMeta 元类）。"""
     funcobj.__isabstractmethod__ = True
     return funcobj
@@ -20,7 +20,7 @@ def abstractmethod(funcobj):
 # property/classmethod/staticmethod 本解释器已真类型化、可子类化）
 
 
-def get_cache_token():
+def get_cache_token() -> int:
     """ABC 缓存令牌（每次 register 变化）。"""
     return ABCMeta._abc_invalidation_counter
 
@@ -30,7 +30,9 @@ class ABCMeta(type):
 
     _abc_invalidation_counter = 0
 
-    def __new__(mcls, name, bases, namespace, /, **kwargs):
+    def __new__(mcls: type, name: str, bases: tuple[type, ...],
+                namespace: dict[str, object], /, **kwargs: object) -> type:
+        """创建类并计算 __abstractmethods__，初始化 ABC 注册表与缓存。"""
         cls = super().__new__(mcls, name, bases, namespace, **kwargs)
         abstracts = {n for n, v in namespace.items()
                      if getattr(v, '__isabstractmethod__', False)}
@@ -46,7 +48,7 @@ class ABCMeta(type):
         cls._abc_negative_cache_version = ABCMeta._abc_invalidation_counter
         return cls
 
-    def register(cls, subclass):
+    def register(cls: type, subclass: type) -> type:
         """把 subclass 登记为虚拟子类（返回 subclass，可作类装饰器）。"""
         if not isinstance(subclass, type):
             raise TypeError('Can only register classes')
@@ -58,11 +60,12 @@ class ABCMeta(type):
         ABCMeta._abc_invalidation_counter += 1
         return subclass
 
-    def __subclasshook__(cls, subclass):
+    def __subclasshook__(cls: type, subclass: type) -> object:
+        """子类钩子默认返回 NotImplemented（CPython 的 type.__subclasshook__ 同型）。"""
         # 默认没有钩子：返回 NotImplemented（CPython 的 type.__subclasshook__ 同型）
         return NotImplemented
 
-    def __subclasscheck__(cls, subclass):
+    def __subclasscheck__(cls: type, subclass: type) -> bool:
         """issubclass(subclass, cls) 的覆盖。"""
         if not isinstance(subclass, type):
             raise TypeError('issubclass() arg 1 must be a class')
@@ -95,7 +98,7 @@ class ABCMeta(type):
         cls._abc_negative_cache.add(subclass)
         return False
 
-    def __instancecheck__(cls, instance):
+    def __instancecheck__(cls: type, instance: object) -> bool:
         """isinstance(instance, cls) 的覆盖。"""
         try:
             subclass = instance.__class__
@@ -111,7 +114,8 @@ class ABCMeta(type):
             return cls.__subclasscheck__(subclass)
         return any(cls.__subclasscheck__(c) for c in (subclass, subtype))
 
-    def _dump_registry(cls, file=None):
+    def _dump_registry(cls: type, file: object = None) -> None:
+        """把 cls 的 ABC 注册表与缓存信息打印到 file（默认标准输出）。"""
         print('Class: %s.%s' % (cls.__module__, cls.__qualname__), file=file)
         print('Inv. counter: %r' % get_cache_token(), file=file)
         for name in cls.__dict__:
@@ -121,10 +125,12 @@ class ABCMeta(type):
                     value = set(value)
                 print('%s: %r' % (name, value), file=file)
 
-    def _abc_registry_clear(cls):
+    def _abc_registry_clear(cls: type) -> None:
+        """清空 cls 的虚拟子类注册表。"""
         cls._abc_registry.clear()
 
-    def _abc_caches_clear(cls):
+    def _abc_caches_clear(cls: type) -> None:
+        """清空 cls 的正/负子类缓存。"""
         cls._abc_cache.clear()
         cls._abc_negative_cache.clear()
 
@@ -132,7 +138,7 @@ class ABCMeta(type):
 from _weakrefset import WeakSet  # noqa: E402（ABCMeta 的 __new__ 在建类时经全局名取它）
 
 
-def update_abstractmethods(cls):
+def update_abstractmethods(cls: type) -> type:
     """重算抽象方法集合（类建好后增删抽象方法时用）。"""
     if not hasattr(cls, '__abstractmethods__'):
         return cls

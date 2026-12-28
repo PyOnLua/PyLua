@@ -6,45 +6,53 @@
 # ============================================================================
 import os
 import fnmatch
+from typing import Any, Iterable, Iterator
 
 __all__ = ["glob", "iglob", "escape", "translate"]
 
 
-def has_magic(s):
+def has_magic(s: str) -> bool:
+    """判断字符串 s 是否包含通配符 *、? 或 [。"""
     for c in s:
         if c == '*' or c == '?' or c == '[':
             return True
     return False
 
 
-def _lexists(p):
+def _lexists(p: str) -> bool:
+    """判断路径 p 是否存在（包括悬空符号链接）。"""
     if os.path.islink(p):
         return True
     return os.path.exists(p)
 
 
-def _isdir(p):
+def _isdir(p: str) -> bool:
+    """判断路径 p 是否为目录。"""
     return os.path.isdir(p)
 
 
-def _join(dirname, basename):
+def _join(dirname: str, basename: str) -> str:
+    """拼接目录名与基名，任一为空时返回非空者（均为空则返回空串）。"""
     if not dirname or not basename:
         return dirname or basename
     return os.path.join(dirname, basename)
 
 
-def _ishidden(name):
+def _ishidden(name: str) -> bool:
+    """判断名字是否以 '.' 开头（隐藏文件）。"""
     return len(name) > 0 and name[0] == '.'
 
 
-def glob(pathname, *, root_dir=None, dir_fd=None, recursive=False,
-         include_hidden=False):
+def glob(pathname: str, *, root_dir: Any = None, dir_fd: int | None = None,
+         recursive: bool = False, include_hidden: bool = False) -> list[str]:
+    """按通配符模式 pathname 匹配文件系统路径，返回匹配结果列表。"""
     return list(iglob(pathname, root_dir=root_dir, dir_fd=dir_fd,
                       recursive=recursive, include_hidden=include_hidden))
 
 
-def iglob(pathname, *, root_dir=None, dir_fd=None, recursive=False,
-          include_hidden=False):
+def iglob(pathname: str, *, root_dir: Any = None, dir_fd: int | None = None,
+          recursive: bool = False, include_hidden: bool = False) -> Iterator[str]:
+    """按通配符模式 pathname 惰性生成匹配路径；** 需 recursive=True 才递归，include_hidden 控制隐藏文件。"""
     if dir_fd is not None:
         raise NotImplementedError('glob: dir_fd is not supported')
     if not isinstance(pathname, str):
@@ -81,13 +89,16 @@ def iglob(pathname, *, root_dir=None, dir_fd=None, recursive=False,
             yield p
 
 
-def _chain_first(first, it):
+def _chain_first(first: str, it: Iterable[str]) -> Iterator[str]:
+    """把单项 first 接到迭代器 it 之前依次产出。"""
     yield first
     for x in it:
         yield x
 
 
-def _iglob(pathname, recursive, include_hidden, dironly):
+def _iglob(pathname: str, recursive: bool, include_hidden: bool,
+           dironly: bool) -> Iterator[str]:
+    """glob 内部递归实现：按路径模式展开并生成匹配项。"""
     dirname, basename = os.path.split(pathname)
     if not has_magic(pathname):
         if basename:
@@ -121,7 +132,9 @@ def _iglob(pathname, recursive, include_hidden, dironly):
             yield os.path.join(d, name)
 
 
-def _glob1(dirname, pattern, dironly, include_hidden):
+def _glob1(dirname: str, pattern: str, dironly: bool,
+           include_hidden: bool) -> Iterator[str]:
+    """列出 dirname 中匹配 pattern 的条目名称（跳过隐藏项，dironly 时仅目录）。"""
     where = dirname if dirname else '.'
     try:
         names = os.listdir(where)
@@ -136,7 +149,9 @@ def _glob1(dirname, pattern, dironly, include_hidden):
             yield name
 
 
-def _glob0(dirname, basename, dironly, include_hidden):
+def _glob0(dirname: str, basename: str, dironly: bool,
+           include_hidden: bool) -> list[str]:
+    """无通配符时的精确匹配：存在则返回 [basename]，否则返回空列表。"""
     if basename:
         if _lexists(_join(dirname, basename)):
             return [basename]
@@ -146,14 +161,17 @@ def _glob0(dirname, basename, dironly, include_hidden):
     return []
 
 
-def _glob2(dirname, pattern, dironly, include_hidden):
+def _glob2(dirname: str, pattern: str, dironly: bool,
+           include_hidden: bool) -> Iterator[str]:
+    """** 递归匹配：在 dirname 下递归产出所有相对路径（可为空串表示当前目录）。"""
     if not dirname or _isdir(dirname):
         yield ''
     for x in _rlistdir(dirname, dironly, include_hidden):
         yield x
 
 
-def _rlistdir(dirname, dironly, include_hidden):
+def _rlistdir(dirname: str, dironly: bool, include_hidden: bool) -> Iterator[str]:
+    """递归遍历 dirname，产出每个目录内匹配 dironly/include_hidden 的相对路径。"""
     where = dirname if dirname else '.'
     try:
         names = os.listdir(where)
@@ -172,7 +190,8 @@ def _rlistdir(dirname, dironly, include_hidden):
                 yield _join(x, y)
 
 
-def escape(pathname):
+def escape(pathname: str) -> str:
+    """转义 pathname 中的通配符（*、?、[），使其可被 glob 当作字面量匹配。"""
     drive, p = os.path.splitdrive(pathname)
     out = []
     for c in p:
@@ -183,7 +202,8 @@ def escape(pathname):
     return drive + ''.join(out)
 
 
-def _seg_regex(part, include_hidden, sep_chars):
+def _seg_regex(part: str, include_hidden: bool, sep_chars: str) -> str:
+    """把单个路径段通配模式 part 转换为对应的正则片段。"""
     res = []
     if not include_hidden and len(part) > 0 and part[0] in '*?':
         res.append(r'(?!\.)')
@@ -230,7 +250,9 @@ def _seg_regex(part, include_hidden, sep_chars):
     return ''.join(res)
 
 
-def translate(pat, *, recursive=False, include_hidden=False, seps=None):
+def translate(pat: str, *, recursive: bool = False, include_hidden: bool = False,
+              seps: str | tuple[str, ...] | None = None) -> str:
+    """把 glob 模式 pat 转换为用于匹配路径的正则表达式字符串。"""
     if seps is None:
         if os.altsep:
             seps = (os.sep, os.altsep)

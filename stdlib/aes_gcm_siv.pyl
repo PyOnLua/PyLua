@@ -10,6 +10,7 @@
 #   key 仅 16/32 字节（AES-128/256），nonce 固定 12 字节，tag 固定 16 字节。
 # ============================================================================
 import _aes_gcm_siv
+from typing import Union
 
 NONCE_SIZE = 12
 TAG_SIZE = 16
@@ -23,7 +24,8 @@ class InvalidTag(ValueError):
     """密文或附加数据未通过认证（与 cryptography 的 InvalidTag 同名）。"""
 
 
-def _check_bytes(obj, what):
+def _check_bytes(obj: Union[bytes, bytearray], what: str) -> None:
+    """校验 obj 为 bytes 或 bytearray，否则抛出 TypeError。"""
     if not isinstance(obj, (bytes, bytearray)):
         raise TypeError(what + ' must be a bytes-like object')
 
@@ -31,13 +33,17 @@ def _check_bytes(obj, what):
 class AESGCMSIV:
     """持有密钥的 AES-GCM-SIV 上下文（RFC 8452）。"""
 
-    def __init__(self, key):
+    def __init__(self, key: Union[bytes, bytearray]) -> None:
+        """初始化 AES-GCM-SIV 上下文并校验密钥长度。"""
         _check_bytes(key, 'key')
         if len(key) not in KEY_SIZES:
             raise ValueError('key must be 16 or 32 bytes')
         self._impl = _aes_gcm_siv.new(key)
 
-    def encrypt(self, nonce, data, aad=b''):
+    def encrypt(self, nonce: Union[bytes, bytearray],
+                data: Union[bytes, bytearray],
+                aad: Union[bytes, bytearray] = b'') -> bytes:
+        """加密 data 并返回 ciphertext || tag。"""
         _check_bytes(nonce, 'nonce')
         if len(nonce) != NONCE_SIZE:
             raise ValueError('nonce must be 12 bytes')
@@ -49,7 +55,10 @@ class AESGCMSIV:
             raise ValueError('aad too large')
         return self._impl.encrypt(nonce, data, aad)
 
-    def decrypt(self, nonce, ciphertext, aad=b''):
+    def decrypt(self, nonce: Union[bytes, bytearray],
+                ciphertext: Union[bytes, bytearray],
+                aad: Union[bytes, bytearray] = b'') -> bytes:
+        """校验并解密 ciphertext，返回明文；认证失败抛 InvalidTag。"""
         _check_bytes(nonce, 'nonce')
         if len(nonce) != NONCE_SIZE:
             raise ValueError('nonce must be 12 bytes')
@@ -67,13 +76,20 @@ class AESGCMSIV:
         return out
 
     @property
-    def key_size(self):
+    def key_size(self) -> int:
+        """密钥字节数（16 或 32）。"""
         return self._impl.key_size
 
 
-def encrypt(key, nonce, data, aad=b''):
+def encrypt(key: Union[bytes, bytearray], nonce: Union[bytes, bytearray],
+            data: Union[bytes, bytearray],
+            aad: Union[bytes, bytearray] = b'') -> bytes:
+    """用给定密钥和 nonce 执行 AES-GCM-SIV 加密，返回 ciphertext || tag。"""
     return AESGCMSIV(key).encrypt(nonce, data, aad)
 
 
-def decrypt(key, nonce, ciphertext, aad=b''):
+def decrypt(key: Union[bytes, bytearray], nonce: Union[bytes, bytearray],
+            ciphertext: Union[bytes, bytearray],
+            aad: Union[bytes, bytearray] = b'') -> bytes:
+    """用给定密钥和 nonce 解密并认证，返回明文。"""
     return AESGCMSIV(key).decrypt(nonce, ciphertext, aad)

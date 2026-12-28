@@ -1,6 +1,7 @@
 # _tz — 时区工具（上游依赖 zoneinfo；本仓无 zoneinfo，统一按 UTC）
 import logging
 from datetime import timezone
+from typing import Any
 
 logger = logging.getLogger("psycopg")
 
@@ -10,7 +11,7 @@ _timezones = {
 }
 
 
-def get_tzinfo(pgconn):
+def get_tzinfo(pgconn: Any) -> Any:
     """Return the timezone info of the connection; without zoneinfo this is UTC."""
     tzname = pgconn.parameter_status(b"TimeZone") if pgconn else None
     try:

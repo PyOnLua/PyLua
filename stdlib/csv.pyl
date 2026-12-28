@@ -26,6 +26,8 @@ from _csv import (QUOTE_MINIMAL, QUOTE_ALL, QUOTE_NONNUMERIC, QUOTE_NONE,
 from _csv import Dialect as _Dialect
 
 from io import StringIO
+from typing import (Any, Callable, Iterable, Iterator, Mapping, Optional,
+                    TextIO, Union)
 
 __all__ = ["QUOTE_MINIMAL", "QUOTE_ALL", "QUOTE_NONNUMERIC", "QUOTE_NONE",
            "QUOTE_STRINGS", "QUOTE_NOTNULL",
@@ -36,7 +38,8 @@ __all__ = ["QUOTE_MINIMAL", "QUOTE_ALL", "QUOTE_NONNUMERIC", "QUOTE_NONE",
            "unix_dialect"]
 
 
-def _maxby(items, key):
+def _maxby(items: Iterable[Any], key: Callable[[Any], Any]) -> Any:
+    """按 key 返回值取最大元素；空序列返回 None。"""
     # max(items, key=key) 的本仓等价（内建 max 静默忽略 key=——已知问题记档）
     best = None
     best_v = None
@@ -64,12 +67,14 @@ class Dialect:
     lineterminator = None
     quoting = None
 
-    def __init__(self):
+    def __init__(self) -> None:
+        """初始化方言并触发属性校验。"""
         if type(self) is not Dialect:
             self._valid = True
         self._validate()
 
-    def _validate(self):
+    def _validate(self) -> None:
+        """将方言对象交给原生 _csv 校验，TypeError 转为 csv.Error。"""
         try:
             _Dialect(self)
         except TypeError as e:
@@ -103,8 +108,12 @@ register_dialect("unix", unix_dialect)
 
 
 class DictReader:
-    def __init__(self, f, fieldnames=None, restkey=None, restval=None,
-                 dialect="excel", *args, **kwds):
+    """将 CSV 行读取为以 fieldnames 为键的字典的迭代器。"""
+
+    def __init__(self, f: Iterable[str], fieldnames: Optional[Iterable[str]] = None,
+                 restkey: Optional[str] = None, restval: Any = None,
+                 dialect: Any = "excel", *args: Any, **kwds: Any) -> None:
+        """初始化字典读取器，可指定字段名、缺省值与方言。"""
         if fieldnames is not None and iter(fieldnames) is fieldnames:
             fieldnames = list(fieldnames)
         self._fieldnames = fieldnames   # 键列表
@@ -114,11 +123,13 @@ class DictReader:
         self.dialect = dialect
         self.line_num = 0
 
-    def __iter__(self):
+    def __iter__(self) -> Iterator[dict[Any, Any]]:
+        """返回自身作为迭代器。"""
         return self
 
     @property
-    def fieldnames(self):
+    def fieldnames(self) -> Optional[Iterable[str]]:
+        """当前字段名序列；未指定时从首行推断。"""
         if self._fieldnames is None:
             try:
                 self._fieldnames = next(self.reader)
@@ -128,10 +139,12 @@ class DictReader:
         return self._fieldnames
 
     @fieldnames.setter
-    def fieldnames(self, value):
+    def fieldnames(self, value: Optional[Iterable[str]]) -> None:
+        """设置字段名序列。"""
         self._fieldnames = value
 
-    def __next__(self):
+    def __next__(self) -> dict[Any, Any]:
+        """返回下一行对应的字典。"""
         if self.line_num == 0:
             # 只为副作用：触发表头推断
             self.fieldnames
@@ -153,8 +166,12 @@ class DictReader:
 
 
 class DictWriter:
-    def __init__(self, f, fieldnames, restval="", extrasaction="raise",
-                 dialect="excel", *args, **kwds):
+    """将字典按 fieldnames 顺序写入 CSV 文件。"""
+
+    def __init__(self, f: TextIO, fieldnames: Optional[Iterable[str]],
+                 restval: Any = "", extrasaction: str = "raise",
+                 dialect: Any = "excel", *args: Any, **kwds: Any) -> None:
+        """初始化字典写入器并校验 extrasaction 取值。"""
         if fieldnames is not None and iter(fieldnames) is fieldnames:
             fieldnames = list(fieldnames)
         self.fieldnames = fieldnames    # 键列表（None 延迟到写入时才报，CPython 同）
@@ -166,11 +183,13 @@ class DictWriter:
         self.extrasaction = extrasaction
         self.writer = writer(f, dialect, *args, **kwds)
 
-    def writeheader(self):
+    def writeheader(self) -> Any:
+        """写出仅含字段名的表头行。"""
         header = dict(zip(self.fieldnames, self.fieldnames))
         return self.writerow(header)
 
-    def _dict_to_list(self, rowdict):
+    def _dict_to_list(self, rowdict: Mapping[str, Any]) -> Iterator[Any]:
+        """按 fieldnames 将字典展开为值迭代器，校验多余字段。"""
         if self.extrasaction == "raise":
             wrong_fields = rowdict.keys() - set(self.fieldnames)  # 不缓存：fieldnames 可变
             if wrong_fields:
@@ -178,20 +197,24 @@ class DictWriter:
                                  + ", ".join([repr(x) for x in wrong_fields]))
         return (rowdict.get(key, self.restval) for key in self.fieldnames)
 
-    def writerow(self, rowdict):
+    def writerow(self, rowdict: Mapping[str, Any]) -> Any:
+        """写入单个字典行。"""
         return self.writer.writerow(self._dict_to_list(rowdict))
 
-    def writerows(self, rowdicts):
+    def writerows(self, rowdicts: Iterable[Mapping[str, Any]]) -> Any:
+        """批量写入多个字典行。"""
         return self.writer.writerows(map(self._dict_to_list, rowdicts))
 
 
 class Sniffer:
     '''嗅探 CSV 格式（delimiter、quotechar）——返回 Dialect 类。'''
-    def __init__(self):
+    def __init__(self) -> None:
+        """初始化候选 delimiter 偏好顺序。"""
         # 多个候选 delimiter 时的偏好序
         self.preferred = [',', '\t', ';', ' ', ':']
 
-    def sniff(self, sample, delimiters=None):
+    def sniff(self, sample: str,
+              delimiters: Optional[Iterable[str]] = None) -> type:
         """按样本返回方言（无法判定时抛 Error）。"""
         sample = sample.replace('\r\n', '\n').replace('\r', '\n')
 
@@ -205,6 +228,7 @@ class Sniffer:
             raise Error("Could not determine delimiter")
 
         class dialect(Dialect):
+            """按嗅探结果生成的 CSV 方言类。"""
             _name = "sniffed"
             lineterminator = '\r\n'
             quoting = QUOTE_MINIMAL
@@ -218,7 +242,9 @@ class Sniffer:
 
         return dialect
 
-    def _guess_quote_and_delimiter(self, data, delimiters):
+    def _guess_quote_and_delimiter(self, data: str,
+                                   delimiters: Optional[Iterable[str]]) -> tuple[
+                                       str, bool, Optional[str], Union[bool, int]]:
         """在两个同种引号（候选 quotechar）之间找被同一字符（候选 delimiter）前后
         包夹的文本，如 ,'some text',——引号/delimiter 计数最多者胜。
 
@@ -291,7 +317,9 @@ class Sniffer:
 
         return (quotechar, doublequote, delim, skipinitialspace)
 
-    def _guess_delimiter(self, data, delimiters):
+    def _guess_delimiter(self, data: str,
+                         delimiters: Optional[Iterable[str]]) -> tuple[
+                             str, Union[bool, int]]:
         """delimiter 应在每行出现相同次数；容忍小偏差（元频率模式法，分块评估）。"""
         data = list(filter(None, data.split('\n')))
 
@@ -371,7 +399,8 @@ class Sniffer:
                             data[0].count("%c " % delim))
         return (delim, skipinitialspace)
 
-    def has_header(self, sample):
+    def has_header(self, sample: str) -> bool:
+        """根据列类型一致性判断样本首行是否为表头。"""
         # 逐列建类型表：除首行外任一列类型单一（如整数）→ 首行视为标签；类型不可
         # 判定时按串长计；最后逐列"投票"。
         # 本仓偏差：complex 无内建 → float（CPython 3.10 无 complex 构建同款兜底）

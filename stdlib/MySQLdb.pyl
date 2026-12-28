@@ -1,9 +1,12 @@
-# MySQLdb — mysqlclient 2.3.2 接口兼容的顶层转发包（实现在 db.drivers.mysqlclient）
+# MySQLdb — mysqlclient 2.3.2 接口兼容的顶层转发模块（实现在 db.drivers.mysqlclient）
 # ============================================================================
-# 保留 upstream 的导入路径：`import MySQLdb`、`from MySQLdb.constants import FIELD_TYPE`、
-# `from MySQLdb.cursors import DictCursor` 等。类与异常对象和驱动包同一身份。
-# 设计见 docs/mysqlclient迁移评估.md。
+# 单文件包形态：保留 upstream 的导入路径（`import MySQLdb`、
+# `from MySQLdb.constants import FIELD_TYPE`、`from MySQLdb.cursors import DictCursor`
+# 等）。类与异常对象和驱动包同一身份；各子模块名登记到 sys.modules，使
+# MySQLdb.<sub> 与 db.drivers.mysqlclient.<sub> 指向同一模块对象。
+# 设计见 docs/子模块/mysqlclient数据库驱动使用说明及示例.md。
 # ============================================================================
+import sys as _sys
 
 import db.drivers.mysqlclient.connections
 import db.drivers.mysqlclient.cursors
@@ -66,3 +69,22 @@ from db.drivers.mysqlclient import (
     _mysql,
     _exceptions,
 )
+
+# 把 MySQLdb.<sub> 名登记到 sys.modules，支持 from/import 子模块路径
+_sys.modules['MySQLdb.connections'] = connections
+_sys.modules['MySQLdb.cursors'] = cursors
+_sys.modules['MySQLdb.converters'] = converters
+_sys.modules['MySQLdb.constants'] = constants
+_sys.modules['MySQLdb.times'] = times
+_sys.modules['MySQLdb.release'] = release
+_sys.modules['MySQLdb._mysql'] = _mysql
+_sys.modules['MySQLdb._exceptions'] = _exceptions
+
+# constants 的子模块别名（from MySQLdb.constants import CLIENT 等）
+for _cname in ('CLIENT', 'CR', 'ER', 'FIELD_TYPE', 'FLAG'):
+    _cmod = getattr(constants, _cname, None)
+    if _cmod is not None:
+        _sys.modules['MySQLdb.constants.' + _cname] = _cmod
+
+del _cname
+del _cmod

@@ -28,20 +28,20 @@ defpath = '.;C:\\bin'
 devnull = 'nul'
 
 
-def normcase(s):
+def normcase(s: str) -> str:
     "Normalize case of pathname (all lowercase, and '/' to '\\')."
     _check_str('normcase', s)
     return s.replace('/', '\\').lower()
 
 
-def isabs(s):
+def isabs(s: str) -> bool:
     "Test whether a path is absolute."
     _check_str('isabs', s)
     s = s[:3].replace('/', '\\')
     return s.startswith('\\') or s.startswith(':\\', 1)
 
 
-def splitroot(p):
+def splitroot(p: str) -> tuple[str, str, str]:
     """Split a pathname into drive, root and tail.
 
     The tail contains anything after the root.
@@ -66,13 +66,13 @@ def splitroot(p):
     return ('', '', p)
 
 
-def splitdrive(p):
+def splitdrive(p: str) -> tuple[str, str]:
     """Split a pathname into drive and path."""
     d, r, t = splitroot(p)
     return (d, r + t)
 
 
-def split(p):
+def split(p: str) -> tuple[str, str]:
     """Split a pathname.
 
     The result is (head, tail), where tail is the last component and
@@ -88,7 +88,7 @@ def split(p):
     return (d + r + head.rstrip('\\/'), tail)
 
 
-def normpath(path):
+def normpath(path: str) -> str:
     "Normalize path, eliminating double slashes, etc."
     _check_str('normpath', path)
     path = path.replace('/', '\\')
@@ -110,7 +110,7 @@ def normpath(path):
     return prefix + sep.join(out)
 
 
-def relpath(path, start=None):
+def relpath(path: str, start: str | None = None) -> str:
     """Return a relative version of a path."""
     _check_str('relpath', path)
     if not path:

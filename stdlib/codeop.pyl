@@ -3,6 +3,8 @@
 # 偏差：本仓 SyntaxError 不携带 msg/lineno（引擎 E4），不完整判定靠源码启发式
 # （未闭合括号/字符串、块语句冒号、行尾运算符）而不是编译器错误文本。
 
+from typing import Any, Callable
+
 __all__ = ['compile_command', 'Compile', 'CommandCompiler']
 
 _OPEN = '([{'
@@ -10,7 +12,8 @@ _CLOSE = ')]}'
 _OPERATORS = '+-*/%&|^~<>.,=:@'
 
 
-def _is_incomplete(source):
+def _is_incomplete(source: str) -> bool:
+    """判断源码 source 是否可能因输入尚未结束而不完整。"""
     # 1) 未闭合括号/三引号
     stack = []
     quote = None
@@ -73,7 +76,9 @@ def _is_incomplete(source):
     return False
 
 
-def _maybe_compile(compiler, source, filename, symbol):
+def _maybe_compile(compiler: Callable[..., Any], source: str, filename: str,
+                   symbol: str) -> Any:
+    """调用 compiler 编译 source；若因输入不完整触发 SyntaxError 则返回 None。"""
     blank = True
     for line in source.split('\n'):
         s = line.strip()
@@ -91,7 +96,9 @@ def _maybe_compile(compiler, source, filename, symbol):
         raise
 
 
-def compile_command(source, filename='<input>', symbol='single', flags=0):
+def compile_command(source: str, filename: str = '<input>',
+                    symbol: str = 'single', flags: int = 0) -> Any:
+    """编译单条交互式命令；输入不完整时返回 None，否则返回代码对象。"""
     return _maybe_compile(
         lambda s, f, sym: compile(s, f, sym, flags), source, filename, symbol)
 
@@ -99,16 +106,24 @@ def compile_command(source, filename='<input>', symbol='single', flags=0):
 class Compile:
     """像编译内建，但记住后续编译需要继续生效的 flags。"""
 
-    def __init__(self):
+    def __init__(self) -> None:
+        """初始化编译辅助器，flags 初始为 0。"""
         self.flags = 0
 
-    def __call__(self, source, filename, symbol, flags=0, **kwargs):
+    def __call__(self, source: str, filename: str, symbol: str,
+                 flags: int = 0, **kwargs: Any) -> Any:
+        """按累计 flags 与传入 flags 编译源码并返回代码对象。"""
         return compile(source, filename, symbol, flags | self.flags)
 
 
 class CommandCompiler:
-    def __init__(self):
+    """交互式命令编译器：使用 Compile 实例并通过 None 表示输入不完整。"""
+
+    def __init__(self) -> None:
+        """初始化内部 Compile 实例。"""
         self.compiler = Compile()
 
-    def __call__(self, source, filename='<input>', symbol='single'):
+    def __call__(self, source: str, filename: str = '<input>',
+                 symbol: str = 'single') -> Any:
+        """编译命令源码；输入不完整时返回 None，否则返回代码对象。"""
         return _maybe_compile(self.compiler, source, filename, symbol)

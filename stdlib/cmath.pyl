@@ -8,8 +8,10 @@
 import _complex as _k
 import complex as _cmod
 import math as _math
+from typing import SupportsComplex, TypeAlias
 
 _C = _cmod.complex
+_ComplexLike: TypeAlias = int | float | _C | SupportsComplex
 
 _PI = 3.14159265358979323846
 _PI_2 = 1.57079632679489661923
@@ -24,7 +26,8 @@ e = 2.71828182845904523536
 tau = 6.28318530717958647692
 
 
-def _c(z):
+def _c(z: _ComplexLike) -> _C:
+    """把参数归一化为 complex（int/float 直接转换，其余尝试 __complex__）。"""
     if isinstance(z, _C):
         return z
     if isinstance(z, (int, float)):
@@ -35,23 +38,28 @@ def _c(z):
     return _C(z)
 
 
-def _mk(r):
+def _mk(r: tuple[float, float]) -> _C:
+    """把 (real, imag) 二元组打包为 complex。"""
     return _C(r[0], r[1])
 
 
-def _isfinite(x):
+def _isfinite(x: float) -> bool:
+    """判断实数 x 是否有限（非 inf/nan）。"""
     return x == x and x != inf and x != -inf
 
 
-def _is_nan(x):
+def _is_nan(x: float) -> bool:
+    """判断实数 x 是否为 nan。"""
     return x != x
 
 
-def _is_inf(x):
+def _is_inf(x: float) -> bool:
+    """判断实数 x 是否为正负无穷。"""
     return x == inf or x == -inf
 
 
-def _expc(c):
+def _expc(c: _C) -> _C:
+    """复数指数 exp(c)，有限输入溢出时抛 OverflowError。"""
     r = _k.exp(c.real, c.imag)
     if ((r[0] == inf or r[0] == -inf or r[1] == inf or r[1] == -inf) and
             _isfinite(c.real) and _isfinite(c.imag)):
@@ -59,7 +67,8 @@ def _expc(c):
     return _mk(r)
 
 
-def exp(z):
+def exp(z: _ComplexLike) -> _C:
+    """返回复数指数 e**z；有限输入溢出时抛 OverflowError。"""
     c = _c(z)
     r = _k.exp(c.real, c.imag)
     if ((r[0] == inf or r[0] == -inf or r[1] == inf or r[1] == -inf) and
@@ -68,7 +77,8 @@ def exp(z):
     return _mk(r)
 
 
-def log(z, base=None):
+def log(z: _ComplexLike, base: _ComplexLike | None = None) -> _C:
+    """返回 z 的对数；省略 base 时为自然对数，z 为零或 base 为 1 时抛 ValueError。"""
     c = _c(z)
     if c.real == 0.0 and c.imag == 0.0:
         raise ValueError("math domain error")
@@ -81,21 +91,25 @@ def log(z, base=None):
     return r / log(b)
 
 
-def log10(z):
+def log10(z: _ComplexLike) -> _C:
+    """返回 z 的常用对数（以 10 为底）。"""
     return log(z) / _LN10
 
 
-def sqrt(z):
+def sqrt(z: _ComplexLike) -> _C:
+    """返回 z 的平方根（主值，分支切割在负实轴）。"""
     c = _c(z)
     return _mk(_k.sqrt(c.real, c.imag))
 
 
-def phase(z):
+def phase(z: _ComplexLike) -> float:
+    """返回 z 的辐角（范围 (-π, π]）。"""
     c = _c(z)
     return _k.phase(c.real, c.imag)
 
 
-def polar(z):
+def polar(z: _ComplexLike) -> tuple[float, float]:
+    """返回 z 的极坐标表示 (模, 辐角)；有限输入但模溢出时抛 OverflowError。"""
     c = _c(z)
     a = _k.abs(c.real, c.imag)
     if _is_inf(a) and _isfinite(c.real) and _isfinite(c.imag):
@@ -103,7 +117,8 @@ def polar(z):
     return (a, _k.phase(c.real, c.imag))
 
 
-def rect(r, phi):
+def rect(r: float, phi: float) -> _C:
+    """由极坐标 (模 r, 辐角 phi) 构造复数 r * (cos(phi) + i*sin(phi))。"""
     r = float(r)
     phi = float(phi)
     if not _isfinite(r) or not _isfinite(phi):
@@ -141,17 +156,20 @@ def rect(r, phi):
     return _C(r * _math.cos(phi), r * _math.sin(phi))
 
 
-def _pos_zero(x):
+def _pos_zero(x: float) -> bool:
+    """判断 x 是否为正零（含符号检查）。"""
     return x == 0.0 and not repr(x).startswith('-')
 
 
-def _acosh_abs(x):
+def _acosh_abs(x: float) -> float:
+    """计算 acosh(|x|) 的实值（用于 |x| > 1 的实轴分支）。"""
     # acosh(|x|) 的实值（|x| > 1）
     ax = abs(x)
     return log(_C(ax + sqrt(_C(ax * ax - 1.0, 0.0)).real, 0.0)).real
 
 
-def sin(z):
+def sin(z: _ComplexLike) -> _C:
+    """返回 z 的正弦值。"""
     c = _c(z)
     if _pos_zero(c.real) and _pos_zero(c.imag):
         return _C(0.0, 0.0)
@@ -161,7 +179,8 @@ def sin(z):
     return _C(d.imag * 0.5, -d.real * 0.5)
 
 
-def cos(z):
+def cos(z: _ComplexLike) -> _C:
+    """返回 z 的余弦值。"""
     c = _c(z)
     if _pos_zero(c.real) and _pos_zero(c.imag):
         return _C(1.0, -0.0)
@@ -171,14 +190,16 @@ def cos(z):
     return _C(s.real * 0.5, s.imag * 0.5)
 
 
-def tan(z):
+def tan(z: _ComplexLike) -> _C:
+    """返回 z 的正切值（sin(z)/cos(z)）。"""
     c = _c(z)
     if _pos_zero(c.real) and _pos_zero(c.imag):
         return _C(0.0, 0.0)
     return sin(z) / cos(z)
 
 
-def sinh(z):
+def sinh(z: _ComplexLike) -> _C:
+    """返回 z 的双曲正弦值。"""
     c = _c(z)
     if _pos_zero(c.real) and _pos_zero(c.imag):
         return _C(0.0, 0.0)
@@ -186,21 +207,24 @@ def sinh(z):
     return _C(s.imag, -s.real)
 
 
-def cosh(z):
+def cosh(z: _ComplexLike) -> _C:
+    """返回 z 的双曲余弦值。"""
     c = _c(z)
     if _pos_zero(c.real) and _pos_zero(c.imag):
         return _C(1.0, 0.0)
     return cos(_C(-c.imag, c.real))
 
 
-def tanh(z):
+def tanh(z: _ComplexLike) -> _C:
+    """返回 z 的双曲正切值（sinh(z)/cosh(z)）。"""
     c = _c(z)
     if _pos_zero(c.real) and _pos_zero(c.imag):
         return _C(0.0, 0.0)
     return sinh(z) / cosh(z)
 
 
-def acos(z):
+def acos(z: _ComplexLike) -> _C:
+    """返回 z 的反余弦值（主值；分支切割按 cmathmodule.c 实轴行为）。"""
     c = _c(z)
     if c.imag == 0.0 and abs(c.real) > 1.0:
         # cmathmodule.c 实轴 |x|>1 分支：acos(x) = π - i*acosh(|x|)（x<-1）/
@@ -214,7 +238,8 @@ def acos(z):
     return _C(l.imag, -l.real)
 
 
-def asin(z):
+def asin(z: _ComplexLike) -> _C:
+    """返回 z 的反正弦值（主值；分支切割按 cmathmodule.c 实轴行为）。"""
     c = _c(z)
     if c.imag == 0.0 and abs(c.real) > 1.0:
         m = _acosh_abs(c.real)
@@ -226,7 +251,8 @@ def asin(z):
     return _C(l.imag, -l.real)
 
 
-def atan(z):
+def atan(z: _ComplexLike) -> _C:
+    """返回 z 的反正切值（主值；z = ±i 时抛 ValueError）。"""
     c = _c(z)
     iz = _C(-c.imag, c.real)
     q = (_C(1.0, 0.0) + iz) / (_C(1.0, 0.0) - iz)
@@ -234,7 +260,8 @@ def atan(z):
     return _C(l.imag * 0.5, -l.real * 0.5)
 
 
-def acosh(z):
+def acosh(z: _ComplexLike) -> _C:
+    """返回 z 的反双曲余弦值（主值）。"""
     c = _c(z)
     if abs(c.real) > 1e308 or abs(c.imag) > 1e308:
         return _C(_math.log(_math.hypot(c.real / 2.0, c.imag / 2.0)) + _LN2 * 2.0,
@@ -245,7 +272,8 @@ def acosh(z):
               2.0 * _math.atan2(s1.imag, s2.real))
 
 
-def asinh(z):
+def asinh(z: _ComplexLike) -> _C:
+    """返回 z 的反双曲正弦值（主值）。"""
     c = _c(z)
     return log(c + sqrt(c * c + _C(1.0, 0.0)))
 
@@ -262,7 +290,8 @@ _ATANH_SPECIAL = (
     ((0.0, -_PI_2), (nan, nan), (nan, nan), (nan, nan), (nan, nan), (0.0, _PI_2), (nan, nan)),
 )
 
-def _atanh_sp_type(x):
+def _atanh_sp_type(x: float) -> int:
+    """把实数分类为 CPython 特殊值表索引（0..6，区分 ±0 与 ±inf/nan）。"""
     if _isfinite(x):
         if x != 0.0:
             return 4 if _math.copysign(1.0, x) > 0 else 1
@@ -271,7 +300,8 @@ def _atanh_sp_type(x):
         return 6
     return 5 if _math.copysign(1.0, x) > 0 else 0
 
-def atanh(z):
+def atanh(z: _ComplexLike) -> _C:
+    """返回 z 的反双曲正切值（主值；z = ±1 时抛 ValueError）。"""
     c = _c(z)
     if not (_isfinite(c.real) and _isfinite(c.imag)):
         pair = _ATANH_SPECIAL[_atanh_sp_type(c.real)][_atanh_sp_type(c.imag)]
@@ -295,22 +325,27 @@ def atanh(z):
     return _C(rre, rim)
 
 
-def isfinite(z):
+def isfinite(z: _ComplexLike) -> bool:
+    """判断 z 的实部和虚部是否都有限。"""
     c = _c(z)
     return _isfinite(c.real) and _isfinite(c.imag)
 
 
-def isinf(z):
+def isinf(z: _ComplexLike) -> bool:
+    """判断 z 的实部或虚部是否为无穷。"""
     c = _c(z)
     return c.real == inf or c.real == -inf or c.imag == inf or c.imag == -inf
 
 
-def isnan(z):
+def isnan(z: _ComplexLike) -> bool:
+    """判断 z 的实部或虚部是否为 nan。"""
     c = _c(z)
     return c.real != c.real or c.imag != c.imag
 
 
-def isclose(a, b, *, rel_tol=1e-09, abs_tol=0.0):
+def isclose(a: _ComplexLike, b: _ComplexLike, *,
+            rel_tol: float = 1e-09, abs_tol: float = 0.0) -> bool:
+    """判断两复数是否接近；rel_tol/abs_tol 为负或 nan 时抛 ValueError。"""
     if rel_tol < 0.0 or abs_tol < 0.0 or rel_tol != rel_tol or abs_tol != abs_tol:
         raise ValueError("tolerances must be non-negative")
     ca = _c(a)

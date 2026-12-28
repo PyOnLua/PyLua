@@ -2,13 +2,18 @@
 from _heapq import (heapify, heappush, heappop, heappushpop, heapreplace,
                     heapify_max, heappop_max, heapreplace_max,
                     _nlargest_fast, _nsmallest_fast)
+from typing import Any, Callable, Iterable, Iterator, TypeVar
+
+_T = TypeVar('_T')
 
 # 批次5B-B5（2026-11-29）：CPython heapq.py 同型移植——有界堆化 nlargest/nsmallest
 #（原全量 sorted O(m log m)；取 n << m 时 O(m log n)）+ 正序 merge 堆化（原每项 O(k)
 # 线性选优）。稳定序与 sorted() 对齐：序号序数入复合键（CPython 的 order 技巧——
 # nlargest 序号降序 0,-1,-2…、nsmallest 升序），同键先出现者胜。
 # reverse=True 的 merge 保留线性路径（CPython 用 max-堆族——本 heapq 未实现，罕见路径）。
-def nlargest(n, it, key=None):
+def nlargest(n: int, it: Iterable[_T],
+             key: Callable[[_T], Any] | None = None) -> list[_T]:
+    """返回可迭代对象 it 中最大的 n 个元素（按降序排列）；key 指定比较键。"""
     if n <= 0:
         return []
     if key is None:
@@ -46,7 +51,9 @@ def nlargest(n, it, key=None):
     return [v for (k, o, v) in result]
 
 
-def nsmallest(n, it, key=None):
+def nsmallest(n: int, it: Iterable[_T],
+              key: Callable[[_T], Any] | None = None) -> list[_T]:
+    """返回可迭代对象 it 中最小的 n 个元素（按升序排列）；key 指定比较键。"""
     # CPython 同型：max-堆（根 = kept 中最大 = 淘汰位），门限 k < top 才换
     #（🔴min-堆方向相反——首版即栽：kept 漂移成最大 n 个）
     if n <= 0:
@@ -92,15 +99,21 @@ def nsmallest(n, it, key=None):
 # reverse 保留逐项线性选优（CPython 用 max-堆族，本模块未实现；罕见路径）
 # reverse 也用堆：键包一层反序比较器（CPython max-堆族同型；旧版每项线性选优 O(k)）
 class _RevKey:
+    """反转比较键的包装器：用于在最小堆中模拟降序比较。"""
     __slots__ = ('k',)
-    def __init__(self, k):
+    def __init__(self, k: Any) -> None:
+        """包装键值 k。"""
         self.k = k
-    def __lt__(self, other):
+    def __lt__(self, other: _RevKey) -> bool:
+        """按底层键的反序比较。"""
         return self.k > other.k
-    def __eq__(self, other):
+    def __eq__(self, other: _RevKey) -> bool:
+        """比较底层键是否相等。"""
         return self.k == other.k
 
-def merge(*its, key=None, reverse=False):
+def merge(*its: Iterable[_T], key: Callable[[_T], Any] | None = None,
+          reverse: bool = False) -> Iterator[_T]:
+    """归并多个已排序的可迭代对象，惰性产出元素；reverse 为真时按降序归并。"""
     if key is None:
         kf = None
     else:

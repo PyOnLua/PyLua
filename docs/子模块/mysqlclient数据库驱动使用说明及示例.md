@@ -1,6 +1,6 @@
 # mysqlclient（MySQLdb）数据库驱动使用说明及示例
 
-> 模块名：`MySQLdb`（顶层兼容转发包，实现在 `db.drivers.mysqlclient`）
+> 模块名：`MySQLdb`（单文件顶层兼容转发模块，实现在 `db.drivers.mysqlclient`）
 > 原生底座：`_mysqlclient.pil`（外置插件）+ 运行期动态加载的 **MariaDB Connector/C**（`libmariadb`）
 > 接口基线：**mysqlclient 2.3.2 / MySQLdb API**（PEP-249 DB-API 2.0 风格）
 > 口径：主要接口兼容——模块/类/方法/属性名称与调用形状、返回值结构、异常类型一致；错误文案与细节行为不逐字对齐。
@@ -67,10 +67,8 @@ finally:
 ```text
 业务代码: import MySQLdb
   ▼
-stdlib/MySQLdb/                        顶层转发包（保留 upstream 导入路径）
-  __init__.pyl / _mysql.pyl / _exceptions.pyl / times.pyl / converters.pyl /
-  connections.pyl / cursors.pyl / release.pyl / constants/{__init__,CLIENT,CR,ER,FIELD_TYPE,FLAG}.pyl
-  → 各文件从 db.drivers.mysqlclient.X 转发
+stdlib/MySQLdb.pyl                     顶层单文件转发模块（保留 upstream 导入路径，
+                                       并把 MySQLdb.* 子模块名登记到 sys.modules）
   ▼
 stdlib/db/drivers/mysqlclient/         脚本层实现（与 db/drivers/mariadb 同构）
   Connection（继承 _mysql.connection）、Cursor/DictCursor/SSCursor/SSDictCursor、
@@ -82,9 +80,9 @@ build/Lib/_mysqlclient.pil             原生核（外置插件，C++ 编译）
 libmariadb.dll + plugin/               运行库（与 _mariadb 共用复制段）
 ```
 
-- `stdlib/MySQLdb/` 是转发包，文件和子模块路径与 upstream 对齐：`import MySQLdb`、`from MySQLdb.cursors import DictCursor`、`from MySQLdb.constants import FIELD_TYPE` 等均可直接使用。
-- 顶层转发包与 `db.drivers.mysqlclient` 共享同一份类与异常对象；例如 `MySQLdb.Error is MySQLdb._exceptions.Error`、`MySQLdb.connections.Connection is db.drivers.mysqlclient.connections.Connection`。
-- 类的 `__module__` 为 `db.drivers.mysqlclient.*`（例如 `Connection` 的模块是 `db.drivers.mysqlclient.connections`）；异常类的 `__module__` 为 `MySQLdb`。`MySQLdb._mysql` 与 `db.drivers.mysqlclient._mysql` 是两个不同的模块对象，但共享同一实现和类。
+- `stdlib/MySQLdb.pyl` 是单文件转发模块，并把子模块路径登记到 `sys.modules`：`import MySQLdb`、`import MySQLdb.cursors`、`from MySQLdb.cursors import DictCursor`、`from MySQLdb.constants import FIELD_TYPE` 等均可直接使用。
+- 顶层转发模块与 `db.drivers.mysqlclient` 共享同一份模块、类与异常对象；例如 `MySQLdb.Error is MySQLdb._exceptions.Error`、`MySQLdb.connections.Connection is db.drivers.mysqlclient.connections.Connection`。
+- 类的 `__module__` 为 `db.drivers.mysqlclient.*`（例如 `Connection` 的模块是 `db.drivers.mysqlclient.connections`）；异常类的 `__module__` 为 `MySQLdb`。`MySQLdb._mysql` 与 `db.drivers.mysqlclient._mysql` 经 `sys.modules` 别名指向同一模块对象（`MySQLdb._mysql is db.drivers.mysqlclient._mysql` 为 True）。
 - 脚本层负责接口形状、参数转换、converter 选择、行形状（tuple/dict/`table.name`）与 `describe` 7 元组；原生层只负责连接/结果句柄、查询、原始 `bytes | None` 行与字段元数据。
 - `_mysql.connection` 在本仓是**脚本类**（内部持 `_mysqlclient.pil` 原生句柄），`MySQLdb.connections.Connection` 按 upstream 继承它；这与 upstream 的 CPython C 扩展 `_mysql` 实现方式不同，但对调用方接口一致。
 
@@ -633,7 +631,7 @@ finally:
 - `class connection`：脚本基类，方法覆盖连接状态、查询/结果、会话命令、转义等（见 §3.3 与 §4）；属性 `converter`、`open`、`closed`、`server_capabilities`、`client_flag`、`port`；`repr` 形如 `<_mysql.connection open to 'host' at 0x...>`。
 - `class result`：结果集包装，见 §5.6。
 - `_mysql.connection` 直接使用时不会像 `MySQLdb.Connection` 那样设置默认 `use_unicode` converter、`encoding`、`_server_version`、`executemany_fallback` 等；业务代码应优先使用 `MySQLdb.connect()`。
-- 注意：`MySQLdb._mysql` 与 `db.drivers.mysqlclient._mysql` 是两个模块对象，但 re-export 同一组类/函数。
+- 注意：`MySQLdb._mysql` 与 `db.drivers.mysqlclient._mysql` 经 `sys.modules` 别名指向同一模块对象（`MySQLdb.pyl` 导入时登记）。
 
 ### 7.2 `_mysqlclient` 原生模块
 
@@ -688,7 +686,7 @@ print(MySQLdb.DATE == FIELD_TYPE.DATE)          # True
 - 原生插件：`build/Lib/_mysqlclient.pil`（C++ 编译，ABI v12）。
 - 运行库：`libmariadb.dll`（Windows；Linux/macOS 对应 `libmariadb.so.3` / `libmariadb.3.dylib`）与 `plugin/` 目录；与 `_mariadb.pil` 共用同一份复制段，来源为 `tools/mariadb-win/<arch>/`（仓库不直接入库二进制）。
 - 加载顺序（Windows）：`_mysqlclient.pil` 同目录 → 可执行文件同目录 → 系统搜索序；插件目录默认指向库文件所在目录，也可通过底层 `plugin_dir` 选项覆盖。
-- `MySQLdb` 已登记 `tools/embed_stdlib.py` 的 `PACKAGES`（包内文件内嵌）；`db/drivers/mysqlclient/` 在 `db` 包内自动收录。`_mysqlclient.pil`、`libmariadb.dll`、`plugin/` 保持外置。
+- `MySQLdb` 已登记 `tools/embed_stdlib.py` 的 `LAZY`（单文件顶层模块内嵌）；`db/drivers/mysqlclient/` 在 `db` 包内自动收录。`_mysqlclient.pil`、`libmariadb.dll`、`plugin/` 保持外置。
 
 ### 8.2 构建注意
 
@@ -729,7 +727,7 @@ build\pylua.exe --test-suite tests\db
    - 内置 `hash(DBAPISet 实例)` 走对象身份哈希（`__hash__()` 方法返回 frozenset 哈希）；
    - `re.Pattern.pattern` 在本仓是方法而非属性，游标正则改用源码字符串常量分别编译 str/bytes 版本；
    - `int(bytes)` 不支持，int converter 用 `decode('ascii')` 后 `int()`。
-8. **接口/模块身份细节**：`MySQLdb._mysql` 与 `db.drivers.mysqlclient._mysql` 是不同模块对象但共享实现；类 `__module__` 为 `db.drivers.mysqlclient.*`，异常类 `__module__` 为 `MySQLdb`。
+8. **接口/模块身份细节**：`MySQLdb` 为单文件转发模块，子模块经 `sys.modules` 别名指向 `db.drivers.mysqlclient.*`（`MySQLdb._mysql is db.drivers.mysqlclient._mysql` 为 True）；类 `__module__` 为 `db.drivers.mysqlclient.*`，异常类 `__module__` 为 `MySQLdb`。
 9. **文本协议**：不支持预处理语句（prepared statement）；`_mysql` 仅使用文本协议与 `mysql_real_query` 类接口。
 10. **无连接池**：驱动不提供连接池 API（mysqlclient 上游亦无连接池）；需要池化时由应用层自行管理，或参考本仓其他驱动/`thread_shared` 方案。
 11. **无 URI 连接串**：`MySQLdb.connect('mysql://...')` 不会被解析，请使用关键字参数；`tests/db/mysqlclient_compliance.pyl` 中的 URI 解析只是测试辅助逻辑。
@@ -743,5 +741,5 @@ build\pylua.exe --test-suite tests\db
 - [MariaDB数据库驱动使用说明及示例.md](MariaDB数据库驱动使用说明及示例.md)（共享 libmariadb、对比同步/异步与 URI 用法）
 - [DB-API设计.md](../DB-API设计.md)（公共 DB-API 约定）
 - [子模块/README.md](README.md)（内置模块文档索引）
-- 源码：`stdlib/MySQLdb/`、`stdlib/db/drivers/mysqlclient/`、`src/ext/mysqlclient/`
+- 源码：`stdlib/MySQLdb.pyl`、`stdlib/db/drivers/mysqlclient/`、`src/ext/mysqlclient/`
 - 用例：`tests/suite/879_mysqlclient_offline.pyl`、`tests/db/610–613_mysqlclient_*.pyl`、`tests/db/mysqlclient_compliance.pyl`

@@ -24,7 +24,8 @@ pack_len = _struct_len.pack
 unpack_len = _struct_len.unpack_from
 
 
-def pack_float4_bug_304(x):
+def pack_float4_bug_304(x: float) -> bytes:
+    """浮点打包异常时的占位实现：直接抛出 InterfaceError 提示 bug #304。"""
     raise e.InterfaceError(
         "cannot dump Float4: Python affected by bug #304. "
         "See https://github.com/psycopg/psycopg/issues/304"

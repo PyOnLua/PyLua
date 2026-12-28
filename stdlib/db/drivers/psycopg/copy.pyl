@@ -1,5 +1,6 @@
 # copy — COPY 子系统入口（上游 copy.py）
 from . import _copy, _copy_async
+from typing import Any
 
 AsyncCopy = _copy_async.AsyncCopy
 AsyncWriter = _copy_async.AsyncWriter
@@ -15,8 +16,10 @@ QueuedLibpqWriter = _copy.QueuedLibpqWriter
 class FileWriter(Writer):
     """A Writer to write copy data to a file-like object."""
 
-    def __init__(self, file):
+    def __init__(self, file: Any) -> None:
+        """保存要写入的类文件对象 file。"""
         self.file = file
 
-    def write(self, data):
+    def write(self, data: bytes) -> None:
+        """把 COPY 数据块 data 写入底层文件对象。"""
         self.file.write(data)

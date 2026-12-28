@@ -10,6 +10,7 @@
 # ValueError 报错。
 # ============================================================================
 import hashlib
+from typing import Any
 
 try:
     import _hashlib as _native_hash
@@ -22,7 +23,7 @@ _HMAC_NATIVE_ALGS = ('md5', 'sha1', 'sha224', 'sha256', 'sha384', 'sha512')
 digest_size = None
 
 
-def compare_digest(a, b):
+def compare_digest(a: str | bytes | bytearray, b: str | bytes | bytearray) -> bool:
     """常数时间比较（长度不同立即 False；纯脚本版，不依赖 _operator）。"""
     if isinstance(a, str) and isinstance(b, str):
         a = a.encode('ascii')
@@ -43,14 +44,16 @@ def compare_digest(a, b):
     return result == 0
 
 
-def _xor_bytes(data, pad):
+def _xor_bytes(data: bytes | bytearray, pad: int) -> bytes:
+    """返回 data 的每个字节与 pad 异或后的 bytes。"""
     out = bytearray(len(data))
     for i in range(len(data)):
         out[i] = data[i] ^ pad
     return bytes(out)
 
 
-def _is_shake_constructor(digest_like):
+def _is_shake_constructor(digest_like: Any) -> bool:
+    """判断 digest_like 指定的哈希算法是否为 SHAKE 变长输出算法。"""
     if isinstance(digest_like, str):
         name = digest_like
     else:
@@ -64,19 +67,23 @@ def _is_shake_constructor(digest_like):
     return name.startswith(('shake', 'SHAKE'))
 
 
-def _get_digest_constructor(digest_like):
+def _get_digest_constructor(digest_like: Any) -> Any:
+    """把算法名或哈希构造器归一化为可调用构造器（接受初始数据 bytes）。"""
     if callable(digest_like):
         return digest_like
     if isinstance(digest_like, str):
-        def digest_wrapper(d=b''):
+        def digest_wrapper(d: bytes = b'') -> Any:
+            """用算法名 digest_like 创建哈希对象，可传入初始数据 d。"""
             return hashlib.new(digest_like, d)
     else:
-        def digest_wrapper(d=b''):
+        def digest_wrapper(d: bytes = b'') -> Any:
+            """用 digest_like.new 创建哈希对象，可传入初始数据 d。"""
             return digest_like.new(d)
     return digest_wrapper
 
 
-def _select_blocksize(obj, default, stacklevel=3):
+def _select_blocksize(obj: Any, default: int, stacklevel: int = 3) -> int:
+    """读取哈希对象的 block_size；缺失或过小时发出 RuntimeWarning 并回退到 default。"""
     if hasattr(obj, 'block_size'):
         blocksize = obj.block_size
         if blocksize < 16:
@@ -99,7 +106,9 @@ class HMAC:
 
     blocksize = 64
 
-    def __init__(self, key, msg=None, digestmod=''):
+    def __init__(self, key: bytes | bytearray, msg: bytes | bytearray | None = None,
+                 digestmod: Any = '') -> None:
+        """创建 HMAC 对象；key 须为 bytes/bytearray，digestmod 指定哈希算法，msg 为可选初始数据。"""
         if not isinstance(key, (bytes, bytearray)):
             raise TypeError('key: expected bytes or bytearray, but got %r' %
                             (type(key).__name__,))
@@ -107,7 +116,9 @@ class HMAC:
             raise TypeError("Missing required argument 'digestmod'.")
         self._init(key, msg, digestmod)
 
-    def _init(self, key, msg, digestmod):
+    def _init(self, key: bytes | bytearray, msg: bytes | bytearray | None,
+              digestmod: Any) -> None:
+        """按 RFC 2104 初始化内/外层哈希状态（可用时优先走原生 _hashlib.hmac_new）。"""
         if _native_hash is not None:
             alg = digestmod if isinstance(digestmod, str) else getattr(digestmod, '__name__', None)
             if alg in _HMAC_NATIVE_ALGS:
@@ -141,18 +152,21 @@ class HMAC:
             self.update(msg)
 
     @property
-    def name(self):
+    def name(self) -> str:
+        """返回 MAC 名称（原生后端为算法名，脚本后端为 'hmac-算法名'）。"""
         if self._hmac is not None:
             return self._hmac.name
         return 'hmac-%s' % (self._inner.name,)
 
-    def update(self, msg):
+    def update(self, msg: bytes | bytearray) -> None:
+        """把新消息块 msg 加入当前 MAC 计算。"""
         if self._hmac is not None:
             self._hmac.update(msg)
         else:
             self._inner.update(msg)
 
-    def copy(self):
+    def copy(self) -> HMAC:
+        """返回当前 HMAC 对象的独立副本。"""
         if self._hmac is not None:
             other = object.__new__(self.__class__)
             other.digest_size = self.digest_size
@@ -169,25 +183,32 @@ class HMAC:
         other._outer = self._outer.copy()
         return other
 
-    def _current(self):
+    def _current(self) -> Any:
+        """返回已完成内层收尾的哈希对象，用于生成当前摘要。"""
         if self._hmac is not None:
             return self._hmac
         h = self._outer.copy()
         h.update(self._inner.digest())
         return h
 
-    def digest(self):
+    def digest(self) -> bytes:
+        """返回当前消息的二进制 MAC 摘要。"""
         return self._current().digest()
 
-    def hexdigest(self):
+    def hexdigest(self) -> str:
+        """返回当前消息的十六进制 MAC 摘要字符串。"""
         return self._current().hexdigest()
 
 
-def new(key, msg=None, digestmod=''):
+def new(key: bytes | bytearray, msg: bytes | bytearray | None = None,
+        digestmod: Any = '') -> HMAC:
+    """创建并返回 HMAC 对象（HMAC(key, msg, digestmod) 的简写）。"""
     return HMAC(key, msg, digestmod)
 
 
-def _compute_digest_fallback(key, msg, digest):
+def _compute_digest_fallback(key: bytes | bytearray, msg: bytes | bytearray,
+                             digest: Any) -> bytes:
+    """纯脚本回退路径：按 RFC 2104 直接用哈希构造器计算 HMAC 摘要 bytes。"""
     if not isinstance(key, (bytes, bytearray)):
         raise TypeError('key: expected bytes or bytearray, but got %r' %
                         (type(key).__name__,))
@@ -207,5 +228,6 @@ def _compute_digest_fallback(key, msg, digest):
     return outer.digest()
 
 
-def digest(key, msg, digest):
+def digest(key: bytes | bytearray, msg: bytes | bytearray, digest: Any) -> bytes:
+    """用指定算法 digest 计算 key/msg 的 HMAC 摘要并返回 bytes。"""
     return _compute_digest_fallback(key, msg, digest)

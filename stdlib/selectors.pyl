@@ -1,6 +1,7 @@
 # selectors — CPython selectors 的常用子集（本仓只有 select，故 DefaultSelector=SelectSelector）
 from collections import namedtuple
 import select
+from typing import Any
 
 EVENT_READ = (1 << 0)
 EVENT_WRITE = (1 << 1)
@@ -8,7 +9,8 @@ EVENT_WRITE = (1 << 1)
 SelectorKey = namedtuple('SelectorKey', ['fileobj', 'fd', 'events', 'data'])
 
 
-def _fileobj_to_fd(fileobj):
+def _fileobj_to_fd(fileobj: Any) -> int:
+    """把文件对象或整数转换为非负文件描述符；非法值抛 ValueError。"""
     if isinstance(fileobj, int):
         fd = fileobj
     else:
@@ -19,10 +21,13 @@ def _fileobj_to_fd(fileobj):
 
 
 class BaseSelector:
-    def __init__(self):
+    """IO 多路复用选择器基类，维护文件描述符到 SelectorKey 的映射。"""
+    def __init__(self) -> None:
+        """初始化空的 fd 映射表。"""
         self._fd_to_key = {}
 
-    def register(self, fileobj, events, data=None):
+    def register(self, fileobj: Any, events: int, data: Any = None) -> Any:
+        """注册文件对象及关注事件，返回生成的 SelectorKey；重复或事件非法时报错。"""
         if (events & (EVENT_READ | EVENT_WRITE)) == 0:
             raise ValueError('Invalid events: ' + repr(events))
         fd = _fileobj_to_fd(fileobj)
@@ -32,14 +37,16 @@ class BaseSelector:
         self._fd_to_key[fd] = key
         return key
 
-    def unregister(self, fileobj):
+    def unregister(self, fileobj: Any) -> Any:
+        """注销文件对象并返回原 SelectorKey；未注册时抛 KeyError。"""
         fd = _fileobj_to_fd(fileobj)
         key = self._fd_to_key.pop(fd, None)
         if key is None:
             raise KeyError('fd ' + str(fd) + ' is not registered')
         return key
 
-    def modify(self, fileobj, events, data=None):
+    def modify(self, fileobj: Any, events: int, data: Any = None) -> Any:
+        """修改已注册对象关注的事件与附加数据，返回新的 SelectorKey。"""
         if (events & (EVENT_READ | EVENT_WRITE)) == 0:
             raise ValueError('Invalid events: ' + repr(events))
         try:
@@ -50,32 +57,40 @@ class BaseSelector:
         self._fd_to_key[key.fd] = nk
         return nk
 
-    def get_key(self, fileobj):
+    def get_key(self, fileobj: Any) -> Any:
+        """返回文件对象对应的 SelectorKey；未注册时抛 KeyError。"""
         fd = _fileobj_to_fd(fileobj)
         key = self._fd_to_key.get(fd)
         if key is None:
             raise KeyError('fd ' + str(fd) + ' is not registered')
         return key
 
-    def get_map(self):
+    def get_map(self) -> dict[int, Any]:
+        """返回 fd 到 SelectorKey 的内部映射表。"""
         return self._fd_to_key
 
-    def close(self):
+    def close(self) -> None:
+        """关闭选择器并清空注册表。"""
         self._fd_to_key.clear()
 
-    def select(self, timeout=None):
+    def select(self, timeout: float | None = None) -> list[tuple[Any, int]]:
+        """等待事件就绪；基类未实现，抛出 NotImplementedError。"""
         raise NotImplementedError
 
-    def __enter__(self):
+    def __enter__(self) -> Any:
+        """上下文管理入口，返回选择器自身。"""
         return self
 
-    def __exit__(self, *exc):
+    def __exit__(self, *exc: Any) -> None:
+        """上下文管理出口，关闭选择器并返回 None。"""
         self.close()
         return None
 
 
 class SelectSelector(BaseSelector):
-    def select(self, timeout=None):
+    """基于 select.select 的选择器实现。"""
+    def select(self, timeout: float | None = None) -> list[tuple[Any, int]]:
+        """等待并返回就绪的 (SelectorKey, 事件掩码) 列表；超时时间由 timeout 指定。"""
         r = []
         w = []
         for key in self._fd_to_key.values():

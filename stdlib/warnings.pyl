@@ -3,6 +3,7 @@
 # 格式为 "file:line: 类别: 消息"；②过滤器只支持 action 的 ignore/default/error/always，
 # 不做 message/module 匹配；③DeprecationWarning 不做"仅 __main__ 显示"之外的模块级过滤。
 import sys
+from typing import Any, Optional, TextIO, Union
 
 # 异常类在 _prelude（Warning/UserWarning/DeprecationWarning/... 11 类）
 _filters = [('default', None)]  # (action, category)
@@ -10,7 +11,13 @@ _record_log = None            # catch_warnings(record=True) 的活动记录表�
 
 
 class WarningMessage:
-    def __init__(self, message, category, filename='<unknown>', lineno=0, line=None, file=None):
+    """记录模式下保存的单条警告信息。"""
+
+    def __init__(self, message: Union[str, Warning], category: type,
+                 filename: str = '<unknown>', lineno: int = 0,
+                 line: Optional[str] = None,
+                 file: Optional[TextIO] = None) -> None:
+        """初始化警告消息记录。"""
         self.message = message
         self.category = category
         self.filename = filename
@@ -19,7 +26,8 @@ class WarningMessage:
         self.file = file
 
 
-def _match(action, category):
+def _match(action: Optional[str], category: type) -> str:
+    """按过滤表查找适用于 category 的动作，缺省返回 default。"""
     # 过滤表正序匹配（M-2 修正：simplefilter 插在表首=最高优先级——原 reversed 迭代令
     # catch_warnings+simplefilter('ignore') 永远压不过表尾的 default，弃用警告刷屏）
     for act, cat in _filters:
@@ -29,7 +37,7 @@ def _match(action, category):
     return 'default'
 
 
-def _caller(stacklevel):
+def _caller(stacklevel: int) -> tuple[str, int, Optional[str], Optional[str]]:
     """(filename, lineno, funcname, module)；无帧信息时回落 <unknown>/0。"""
     try:
         # 0=_caller 自身，1=warn；stacklevel=1 要 warn 的调用方
@@ -41,7 +49,9 @@ def _caller(stacklevel):
     return info
 
 
-def warn(message, category=UserWarning, stacklevel=1):
+def warn(message: Union[str, Warning], category: type = UserWarning,
+         stacklevel: int = 1) -> None:
+    """按当前过滤策略发出警告、抛出异常、记录或忽略。"""
     if isinstance(message, Warning):
         category = type(message)
     elif not isinstance(category, type) or not issubclass(category, Warning):
@@ -64,8 +74,11 @@ def warn(message, category=UserWarning, stacklevel=1):
     showwarning(message, category, filename, lineno)
 
 
-def _deprecated(name, message='{name!r} is deprecated and slated for removal in Python {remove}', *,
-                remove=(3, 0), alternative=None):
+def _deprecated(name: str,
+                message: str = '{name!r} is deprecated and slated for removal in Python {remove}',
+                *, remove: tuple[int, int] = (3, 0),
+                alternative: Optional[str] = None) -> None:
+    """发出带模板消息的 DeprecationWarning。"""
     # M-2：对齐 3.15 签名——message 是 {name!r}/{remove} 模板（typing 惰性导出传自定义全文）；
     # alternative 是本实现的历史扩展（CPython 无），仅默认模板下附加 "; use … instead"
     msg = message.format(name=name, remove='%d.%d' % (remove[0], remove[1]))
@@ -74,26 +87,37 @@ def _deprecated(name, message='{name!r} is deprecated and slated for removal in 
     warn(msg, DeprecationWarning, stacklevel=3)
 
 
-def simplefilter(action, category=Warning, lineno=0, append=False):
+def simplefilter(action: str, category: type = Warning, lineno: int = 0,
+                 append: bool = False) -> None:
+    """向过滤器表插入或追加一条 (action, category) 规则。"""
     if append:
         _filters.append((action, category))
     else:
         _filters.insert(0, (action, category))
 
 
-def filterwarnings(action, message='', category=Warning, module='', lineno=0, append=False):
+def filterwarnings(action: str, message: str = '', category: type = Warning,
+                   module: str = '', lineno: int = 0,
+                   append: bool = False) -> None:
+    """按 action/category 过滤警告（message/module/lineno 忽略）。"""
     simplefilter(action, category, append=append)
 
 
-def resetwarnings():
+def resetwarnings() -> None:
+    """恢复默认警告过滤器。"""
     _filters[:] = [('default', None)]
 
 
-def formatwarning(message, category, filename, lineno, line=None):
+def formatwarning(message: Union[str, Warning], category: type, filename: str,
+                  lineno: int, line: Optional[str] = None) -> str:
+    """格式化单条警告为 '文件:行号: 类别: 消息' 文本。"""
     return '%s:%s: %s: %s\n' % (filename, lineno, category.__name__, message)
 
 
-def showwarning(message, category, filename, lineno, file=None, line=None):
+def showwarning(message: Union[str, Warning], category: type, filename: str,
+                lineno: int, file: Optional[TextIO] = None,
+                line: Optional[str] = None) -> None:
+    """将警告格式化后写入 file（缺省为 sys.stderr）。"""
     if file is None:
         file = sys.stderr
     file.write(formatwarning(message, category, filename, lineno, line))
@@ -101,7 +125,10 @@ def showwarning(message, category, filename, lineno, file=None, line=None):
 
 class catch_warnings:
     """上下文管理器：进入时保存过滤器、可选追加 action/category；record=True 时返回记录表。"""
-    def __init__(self, *, record=False, module=None, action=None, category=Warning):
+    def __init__(self, *, record: bool = False, module: Optional[Any] = None,
+                 action: Optional[str] = None,
+                 category: type = Warning) -> None:
+        """保存进入上下文时需要应用的过滤器与记录选项。"""
         self._module = module
         self._action = action
         self._category = category
@@ -110,7 +137,8 @@ class catch_warnings:
         self._saved_log = None
         self._entered = False
 
-    def __enter__(self):
+    def __enter__(self) -> Any:
+        """保存当前过滤器，按配置启用记录或追加规则后返回记录表或自身。"""
         global _record_log
         if self._entered:
             raise RuntimeError('Cannot enter %r twice' % (self,))
@@ -123,7 +151,8 @@ class catch_warnings:
             _filters.insert(0, (self._action, self._category))
         return _record_log if self._record else self
 
-    def __exit__(self, *exc):
+    def __exit__(self, *exc: Any) -> bool:
+        """恢复进入前的过滤器与记录状态。"""
         global _record_log
         if not self._entered:
             raise RuntimeError('Cannot exit %r without entering first' % (self,))

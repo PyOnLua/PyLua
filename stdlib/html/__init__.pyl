@@ -23,7 +23,7 @@ _ESCAPE_MAP_NOQUOTE = {
 }
 
 
-def escape(s, quote=True):
+def escape(s: str, quote: bool = True) -> str:
     """
     Replace special characters "&", "<" and ">" to HTML-safe sequences.
     If the optional flag quote is true (the default), the quotation mark
@@ -97,7 +97,8 @@ _invalid_codepoints = {
 }
 
 
-def _replace_charref(s):
+def _replace_charref(s: _re.Match) -> str:
+    """把正则匹配到的字符引用替换为对应文本或空串。"""
     s = s.group(1)
     if s[0] == '#':
         # numeric charref
@@ -128,7 +129,7 @@ _charref = _re.compile(r'&(#[0-9]+;?'
                        r'|#[xX][0-9a-fA-F]+;?'
                        r'|[^\t\n\f <&#;]{1,32};?)')
 
-def unescape(s):
+def unescape(s: str) -> str:
     """
     Convert all named and numeric character references (e.g. &gt;, &#62;,
     &x3e;) in the string s to the corresponding unicode characters.

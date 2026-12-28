@@ -1,17 +1,21 @@
 # types.none — None 适配（上游 types/none.py）
 from ..abc import NoneType
 from ..adapt import Dumper
+from typing import Any
 
 
 class NoneDumper(Dumper):
     """Not a complete dumper: implements quote() only (used in sql composition)."""
 
-    def dump(self, obj):
+    def dump(self, obj: object) -> bytes:
+        """不支持常规 dump 路径：None 以其他方式传给 PostgreSQL，恒抛 NotImplementedError。"""
         raise NotImplementedError("NULL is passed to Postgres in other ways")
 
-    def quote(self, obj):
+    def quote(self, obj: object) -> bytes:
+        """返回 SQL 字面量 b'NULL'。"""
         return b"NULL"
 
 
-def register_default_adapters(context):
+def register_default_adapters(context: Any) -> None:
+    """向 context 的适配器映射登记 NoneType 到 NoneDumper 的转换。"""
     context.adapters.register_dumper(NoneType, NoneDumper)

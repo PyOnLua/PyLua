@@ -3,6 +3,7 @@
 # 不依赖 _thread；punctuation_chars 支持基本分断。
 import sys
 from io import StringIO
+from typing import Any, Iterable, Iterator, Optional, TextIO, Union
 
 __all__ = ["shlex", "split", "quote", "join"]
 
@@ -14,8 +15,12 @@ _SAFE = ('%+,-./0123456789:=@'
 
 
 class shlex:
-    def __init__(self, instream=None, infile=None, posix=False,
-                 punctuation_chars=False):
+    """shell 风格词法分析器，按配置从输入流中逐个产出 token。"""
+
+    def __init__(self, instream: Union[TextIO, str, None] = None,
+                 infile: Optional[str] = None, posix: bool = False,
+                 punctuation_chars: Union[bool, str] = False) -> None:
+        """初始化词法分析器；instream 可为字符串或文本流。"""
         if isinstance(instream, str):
             instream = StringIO(instream)
         if instream is not None:
@@ -49,18 +54,23 @@ class shlex:
         self._pos = 0
 
     @property
-    def punctuation_chars(self):
+    def punctuation_chars(self) -> str:
+        """返回用作标点字符的字符串。"""
         return self._punctuation_chars
 
-    def _ensure(self):
+    def _ensure(self) -> None:
+        """确保输入流内容已读入内部缓冲区。"""
         if self._buf is None:
             self._buf = self.instream.read()
             self._pos = 0
 
-    def push_token(self, tok):
+    def push_token(self, tok: str) -> None:
+        """将 token 压入先行队列，下次取 token 时优先返回。"""
         self.pushback.append(tok)
 
-    def push_source(self, newstream, newfile=None):
+    def push_source(self, newstream: Union[str, TextIO],
+                    newfile: Optional[str] = None) -> None:
+        """压入新的输入源并保存当前源状态。"""
         if isinstance(newstream, str):
             newstream = StringIO(newstream)
         self.filestack.append((self.infile, self.instream, self.lineno,
@@ -72,7 +82,8 @@ class shlex:
         self._pos = 0
         self.state = ' '
 
-    def pop_source(self):
+    def pop_source(self) -> None:
+        """关闭当前输入源并恢复到上一个输入源。"""
         try:
             self.instream.close()
         except Exception:
@@ -81,7 +92,8 @@ class shlex:
          self._buf, self._pos) = self.filestack.pop()
         self.state = ' '
 
-    def get_token(self):
+    def get_token(self) -> Any:
+        """返回下一个 token；到达输入结尾时返回 eof 哨兵值。"""
         if self.pushback:
             return self.pushback.pop(0)
         tok = self.read_token()
@@ -92,7 +104,8 @@ class shlex:
             tok = self.read_token()
         return tok
 
-    def read_token(self):
+    def read_token(self) -> Any:
+        """从内部缓冲区读取并返回一个 token；到达结尾时返回 eof 哨兵。"""
         self._ensure()
         s = self._buf
         n = len(s)
@@ -185,7 +198,8 @@ class shlex:
             return None
         return result
 
-    def sourcehook(self, newfile):
+    def sourcehook(self, newfile: str) -> tuple[str, TextIO]:
+        """打开被引用文件并返回 (规范化文件名, 文件对象)。"""
         import os.path
         if newfile[0] == '"':
             newfile = newfile[1:-1]
@@ -193,24 +207,30 @@ class shlex:
             newfile = os.path.join(os.path.dirname(self.infile), newfile)
         return (newfile, open(newfile, 'r'))
 
-    def error_leader(self, infile=None, lineno=None):
+    def error_leader(self, infile: Optional[str] = None,
+                     lineno: Optional[int] = None) -> str:
+        """返回当前文件名与行号组成的位置前缀。"""
         if infile is None:
             infile = self.infile
         if lineno is None:
             lineno = self.lineno
         return '"%s", line %d: ' % (infile, lineno)
 
-    def __iter__(self):
+    def __iter__(self) -> Iterator[Any]:
+        """返回自身作为迭代器。"""
         return self
 
-    def __next__(self):
+    def __next__(self) -> str:
+        """返回下一个 token；到达输入结尾时抛出 StopIteration。"""
         token = self.get_token()
         if token == self.eof:
             raise StopIteration
         return token
 
 
-def split(s, comments=False, posix=True):
+def split(s: Optional[str], comments: bool = False,
+          posix: bool = True) -> list[str]:
+    """将字符串 s 按 shell 规则切分为 token 列表。"""
     if s is None:
         raise ValueError("s argument must not be None")
     lex = shlex(s, posix=posix)
@@ -220,7 +240,8 @@ def split(s, comments=False, posix=True):
     return list(lex)
 
 
-def quote(s):
+def quote(s: str) -> str:
+    """为字符串 s 添加 shell 引号转义，使其可安全作为单个参数。"""
     if not s:
         return "''"
     if not isinstance(s, str):
@@ -235,5 +256,6 @@ def quote(s):
     return "'" + s.replace("'", "'\"'\"'") + "'"
 
 
-def join(split_command):
+def join(split_command: Iterable[str]) -> str:
+    """将参数序列按 shell 规则引用并用空格拼接为命令行字符串。"""
     return ' '.join(quote(arg) for arg in split_command)

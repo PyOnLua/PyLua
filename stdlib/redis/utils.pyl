@@ -1,18 +1,22 @@
 # redis.utils — redis-py 兼容工具函数（parse_url/str_if_bytes 等）
 from urllib.parse import urlparse, parse_qs, unquote
+from typing import Any
 
 
-def str_if_bytes(value):
+def str_if_bytes(value: Any) -> Any:
+    """bytes/bytearray 解码为 UTF-8 str（错误替换），其他值原样返回。"""
     if isinstance(value, (bytes, bytearray)):
         return bytes(value).decode('utf-8', 'replace')
     return value
 
 
-def safe_str(value):
+def safe_str(value: Any) -> str:
+    """先把 bytes 转为 str，再调用 str() 返回安全字符串表示。"""
     return str(str_if_bytes(value))
 
 
-def to_bool(value):
+def to_bool(value: Any) -> bool:
+    """把常见布尔值/字符串（1/true/yes 等）转换为 bool，无法识别时抛 ValueError。"""
     if isinstance(value, bool):
         return value
     s = str(value).lower()
@@ -43,7 +47,7 @@ URL_QUERY_ARGUMENT_PARSERS = {
 }
 
 
-def parse_url(url):
+def parse_url(url: str) -> dict[str, Any]:
     '解析 redis:// rediss:// unix:// URL → kwargs dict（对齐 redis-py parse_url）'
     if not isinstance(url, str):
         raise ValueError('Redis URL must be a string')
@@ -91,13 +95,15 @@ def parse_url(url):
     return kwargs
 
 
-def from_url(url, **kwargs):
+def from_url(url: str, **kwargs: Any) -> Any:
+    """按 URL 创建 Redis 客户端（延迟导入 redis.client.Redis 并转交 from_url）。"""
     from redis.client import Redis
 
     return Redis.from_url(url, **kwargs)
 
 
-def dict_merge(*dicts):
+def dict_merge(*dicts: dict[Any, Any]) -> dict[Any, Any]:
+    """把传入的多个字典按顺序合并为一个新字典并返回。"""
     merged = {}
     for d in dicts:
         merged.update(d)

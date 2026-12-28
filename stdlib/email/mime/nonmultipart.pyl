@@ -8,12 +8,14 @@ __all__ = ['MIMENonMultipart']
 
 from email import errors
 from email.mime.base import MIMEBase
+from typing import Any
 
 
 class MIMENonMultipart(MIMEBase):
     """Base class for MIME non-multipart type messages."""
 
-    def attach(self, payload):
+    def attach(self, payload: Any) -> None:
+        """禁止向非 multipart 消息挂载子部分，调用即抛 MultipartConversionError。"""
         # The public API prohibits attaching multiple subparts to MIMEBase
         # derived subtypes since none of them are, by definition, of content
         # type multipart/*

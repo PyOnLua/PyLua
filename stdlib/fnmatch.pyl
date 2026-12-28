@@ -6,13 +6,15 @@
 # ============================================================================
 import os
 import re
+from typing import Any, Callable, Iterable
 
 __all__ = ["filter", "filterfalse", "fnmatch", "fnmatchcase", "translate"]
 
 _compile_cache = {}
 
 
-def _compile_pattern(pat):
+def _compile_pattern(pat: str) -> Callable[[str], Any]:
+    """编译通配符模式 pat 并返回其 match 方法，结果带缓存。"""
     m = _compile_cache.get(pat)
     if m is not None:
         return m
@@ -23,7 +25,8 @@ def _compile_pattern(pat):
     return m
 
 
-def _match_class(pat, i, ch):
+def _match_class(pat: str, i: int, ch: str) -> tuple[bool, int]:
+    """匹配 pat 中从下标 i 开始的字符类，返回 (是否匹配, 下一个下标)。"""
     # pat[i] == '['；返回 (是否匹配, ']' 之后的下标或字面 '[' 之后)
     n = len(pat)
     j = i + 1
@@ -52,7 +55,8 @@ def _match_class(pat, i, ch):
     return ((not matched) if neg else matched, j)
 
 
-def _match(name, pat):
+def _match(name: str, pat: str) -> bool:
+    """用通配符模式 pat 匹配 name（不区分大小写处理由调用方负责）。"""
     ni = 0
     pi = 0
     star = -1
@@ -92,17 +96,20 @@ def _match(name, pat):
     return pi == m
 
 
-def fnmatchcase(name, pat):
+def fnmatchcase(name: str, pat: str) -> bool:
+    """大小写敏感的 shell 通配符匹配。"""
     return _compile_pattern(pat)(name) is not None
 
 
-def fnmatch(name, pat):
+def fnmatch(name: str, pat: str) -> bool:
+    """大小写敏感的 shell 通配符匹配；按平台规则规范化大小写。"""
     name = os.path.normcase(name)
     pat = os.path.normcase(pat)
     return fnmatchcase(name, pat)
 
 
-def filter(names, pat):
+def filter(names: Iterable[str], pat: str) -> list[str]:
+    """返回 names 中匹配通配符模式 pat 的名称列表。"""
     pat = os.path.normcase(pat)
     match = _compile_pattern(pat)
     out = []
@@ -112,7 +119,8 @@ def filter(names, pat):
     return out
 
 
-def filterfalse(names, pat):
+def filterfalse(names: Iterable[str], pat: str) -> list[str]:
+    """返回 names 中不匹配通配符模式 pat 的名称列表。"""
     pat = os.path.normcase(pat)
     match = _compile_pattern(pat)
     out = []
@@ -122,13 +130,15 @@ def filterfalse(names, pat):
     return out
 
 
-def _escape_literal(c):
+def _escape_literal(c: str) -> str:
+    """对正则元字符 c 转义，其余字符原样返回。"""
     if c in '.^$*+?{}[]\\|()':
         return '\\' + c
     return c
 
 
-def translate(pat):
+def translate(pat: str) -> str:
+    """将 shell 通配符模式 pat 转换为正则表达式字符串。"""
     # 简化形态：`(?s:...)\Z`；`*`/`?`/`[seq]` 的语义与 CPython 一致。
     res = ['(?s:']
     i = 0

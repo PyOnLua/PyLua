@@ -1,7 +1,7 @@
 import re as _re
 
 
-def is_valid_name(name):
+def is_valid_name(name: str) -> bool:
     """Test whether a string is a valid element or attribute name."""
     # https://www.w3.org/TR/xml/#NT-Name
     return _re.fullmatch(
@@ -32,6 +32,6 @@ _ILLEGAL_XML_CHAR = (
         '\uFFFE\uFFFF'                  # special Unicode characters
     ']')
 
-def is_valid_text(data):
+def is_valid_text(data: str) -> bool:
     """Test whether a string is a sequence of legal XML 1.0 characters."""
     return _re.search(_ILLEGAL_XML_CHAR, data) is None

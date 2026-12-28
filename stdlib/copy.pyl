@@ -3,12 +3,16 @@
 # 走容器拷贝；tuple/frozenset 深拷贝后元素全同则复用原对象；实例先 __copy__ /
 # __deepcopy__，再 copyreg.dispatch_table，最后按 __dict__ 重建。
 import copyreg
+from typing import Any, TypeVar
 
 Error = copyreg.Error
 dispatch_table = copyreg.dispatch_table
 
+_T = TypeVar('_T')
 
-def _is_atomic(x):
+
+def _is_atomic(x: Any) -> bool:
+    """判断 x 是否为浅拷贝可直接复用的原子/不可变类型。"""
     if x is None:
         return True
     t = type(x)
@@ -16,12 +20,14 @@ def _is_atomic(x):
             t is type or t is range or t is frozenset or t is tuple)
 
 
-def _is_builtin_container(x):
+def _is_builtin_container(x: Any) -> bool:
+    """判断 x 是否为内建可变容器（list/dict/set/bytearray）实例。"""
     t = type(x)
     return t is list or t is dict or t is set or t is bytearray
 
 
-def _shallow_builtin(x):
+def _shallow_builtin(x: Any) -> Any:
+    """返回内建可变容器 x 的浅拷贝。"""
     t = type(x)
     if t is list:
         return list(x)
@@ -32,14 +38,16 @@ def _shallow_builtin(x):
     return bytearray(x)
 
 
-def _new_instance(cls):
+def _new_instance(cls: type) -> Any:
+    """不调用 __init__ 创建 cls 的空实例。"""
     try:
         return cls.__new__(cls)
     except Exception:
         return object.__new__(cls)
 
 
-def _copy_attrs(x, y):
+def _copy_attrs(x: Any, y: Any) -> None:
+    """将 x 的 __dict__ 属性浅复制到 y。"""
     d = getattr(x, '__dict__', None)
     if d is None:
         return
@@ -53,7 +61,8 @@ def _copy_attrs(x, y):
 # list/dict/set/bytearray/tuple 子类：不能走 _copy_instance（会丢元素），
 # 也不能直接 cls(x)（自定义 __init__ 可能不接受 iterable）。按 CPython reduce
 # 口径用 __new__ 建壳后逐元素填充，再复制实例 __dict__。
-def _copy_container_sub(x, cls):
+def _copy_container_sub(x: Any, cls: type) -> Any:
+    """复制容器子类实例 x：新建 cls 实例并逐元素填充，再复制实例属性。"""
     if isinstance(x, list):
         y = cls.__new__(cls)
         y.extend(x)
@@ -76,14 +85,16 @@ def _copy_container_sub(x, cls):
     return y
 
 
-def _copy_instance(x):
+def _copy_instance(x: Any) -> Any:
+    """通过新建同类实例并复制 __dict__ 实现自定义实例的浅拷贝。"""
     cls = type(x)
     y = _new_instance(cls)
     _copy_attrs(x, y)
     return y
 
 
-def copy(x):
+def copy(x: _T) -> _T:
+    """返回 x 的浅拷贝。"""
     if x is None:
         return x
     t = type(x)
@@ -123,7 +134,8 @@ def copy(x):
     return _copy_instance(x)
 
 
-def _deep_atomic(x):
+def _deep_atomic(x: Any) -> bool:
+    """判断 x 是否为深拷贝可直接复用的不可变原子类型。"""
     if x is None:
         return True
     t = type(x)
@@ -131,7 +143,8 @@ def _deep_atomic(x):
             t is type or t is range)
 
 
-def _deep_list(x, memo):
+def _deep_list(x: Any, memo: dict[int, Any]) -> list[Any]:
+    """深拷贝列表 x 并在 memo 中登记结果以处理循环引用。"""
     y = []
     memo[id(x)] = y
     ap = y.append
@@ -145,7 +158,8 @@ def _deep_list(x, memo):
     return y
 
 
-def _deep_dict(x, memo):
+def _deep_dict(x: Any, memo: dict[int, Any]) -> dict[Any, Any]:
+    """深拷贝字典 x（键值均递归处理）并登记到 memo。"""
     y = {}
     memo[id(x)] = y
     for k, v in x.items():
@@ -165,7 +179,8 @@ def _deep_dict(x, memo):
     return y
 
 
-def _deep_set(x, memo):
+def _deep_set(x: Any, memo: dict[int, Any]) -> set[Any]:
+    """深拷贝集合 x 并登记到 memo。"""
     y = set()
     memo[id(x)] = y
     add = y.add
@@ -179,7 +194,8 @@ def _deep_set(x, memo):
     return y
 
 
-def _deep_tuple(x, memo):
+def _deep_tuple(x: Any, memo: dict[int, Any]) -> Any:
+    """深拷贝元组 x；若元素全部复用原对象则返回原元组。"""
     y = []
     ap = y.append
     for a in x:
@@ -197,7 +213,8 @@ def _deep_tuple(x, memo):
     return x  # 元素全同：复用原 tuple（CPython 同）
 
 
-def _deep_frozenset(x, memo):
+def _deep_frozenset(x: Any, memo: dict[int, Any]) -> Any:
+    """深拷贝 frozenset x，返回新的 frozenset 或 memo 中已有结果。"""
     y = []
     ap = y.append
     for a in x:
@@ -213,7 +230,8 @@ def _deep_frozenset(x, memo):
     return res
 
 
-def _deep_instance(x, memo):
+def _deep_instance(x: Any, memo: dict[int, Any]) -> Any:
+    """深拷贝普通自定义实例：新建实例并递归深拷贝 __dict__ 属性。"""
     cls = type(x)
     y = _new_instance(cls)
     memo[id(x)] = y
@@ -230,7 +248,8 @@ def _deep_instance(x, memo):
     return y
 
 
-def _deep_attrs(x, y, memo):
+def _deep_attrs(x: Any, y: Any, memo: dict[int, Any]) -> None:
+    """将 x 的 __dict__ 属性递归深拷贝并写入 y。"""
     d = getattr(x, '__dict__', None)
     if d is None:
         return
@@ -241,7 +260,8 @@ def _deep_attrs(x, y, memo):
         yd[k] = deepcopy(d[k], memo)
 
 
-def _deep_container_sub(x, memo):
+def _deep_container_sub(x: Any, memo: dict[int, Any]) -> Any:
+    """深拷贝容器子类实例 x，重建同类型容器并递归填充元素与属性。"""
     cls = type(x)
     if isinstance(x, list):
         y = cls.__new__(cls)
@@ -273,7 +293,8 @@ def _deep_container_sub(x, memo):
     return y
 
 
-def deepcopy(x, memo=None):
+def deepcopy(x: _T, memo: dict[int, Any] | None = None) -> _T:
+    """返回 x 的深拷贝；memo 用于记录已拷贝对象以保持共享与循环引用。"""
     t = type(x)
     if (x is None or t is bool or t is int or t is float or t is str or
             t is bytes or t is type or t is range):

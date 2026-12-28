@@ -21,19 +21,19 @@ defpath = '/bin:/usr/bin'
 devnull = '/dev/null'
 
 
-def normcase(s):
+def normcase(s: str) -> str:
     "Normalize case of a path. Has no effect under POSIX."
     _check_str('normcase', s)
     return s
 
 
-def isabs(s):
+def isabs(s: str) -> bool:
     "Test whether a path is absolute."
     _check_str('isabs', s)
     return s.startswith('/')
 
 
-def split(p):
+def split(p: str) -> tuple[str, str]:
     """Split a pathname.  Returns tuple "(head, tail)" where "tail" is
     everything after the final slash."""
     _check_str('split', p)
@@ -44,13 +44,13 @@ def split(p):
     return (head, tail)
 
 
-def splitdrive(p):
+def splitdrive(p: str) -> tuple[str, str]:
     """Split a pathname into drive and path. On POSIX, drive is always empty."""
     _check_str('splitdrive', p)
     return ('', p)
 
 
-def splitroot(p):
+def splitroot(p: str) -> tuple[str, str, str]:
     """Split a pathname into drive, root and tail. On POSIX, drive is always
     empty; root is '/' or ''."""
     _check_str('splitroot', p)
@@ -61,7 +61,7 @@ def splitroot(p):
     return ('', p[:2], p[2:])
 
 
-def normpath(path):
+def normpath(path: str) -> str:
     "Normalize a pathname by collapsing redundant separators and up-level references."
     _check_str('normpath', path)
     if not path:
@@ -86,7 +86,7 @@ def normpath(path):
     return path or '.'
 
 
-def relpath(path, start=None):
+def relpath(path: str, start: str | None = None) -> str:
     """Return a relative version of a path."""
     _check_str('relpath', path)
     if not path:

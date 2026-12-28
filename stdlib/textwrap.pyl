@@ -4,6 +4,7 @@
 # 句尾修正均在脚本层实现；TextWrapper 的 _wrap_chunks 逐语句移植。
 # 覆盖 wrap/fill/shorten/dedent/indent 与 TextWrapper 全部公开参数。
 # ============================================================================
+from typing import Any, Callable, Optional
 
 __all__ = ['TextWrapper', 'wrap', 'fill', 'dedent', 'indent', 'shorten']
 
@@ -11,11 +12,13 @@ _whitespace = '\t\n\x0b\x0c\r '
 _WS_TRANS = {ord('\t'): 32, ord('\n'): 32, ord('\x0b'): 32, ord('\x0c'): 32, ord('\r'): 32}
 
 
-def _is_ws(ch):
+def _is_ws(ch: str) -> bool:
+    """判断字符 ch 是否为空白字符。"""
     return ch in _whitespace
 
 
-def _expand_tabs(text, tabsize):
+def _expand_tabs(text: str, tabsize: int) -> str:
+    """将字符串 text 中的制表符按 tabsize 展开为空格；tabsize<=0 时删除制表符。"""
     if tabsize <= 0:
         out = []
         for ch in text:
@@ -38,7 +41,8 @@ def _expand_tabs(text, tabsize):
     return ''.join(out)
 
 
-def _replace_ws(text):
+def _replace_ws(text: str) -> str:
+    """将 text 中的各类空白字符替换为普通空格。"""
     out = []
     for ch in text:
         if ch == '\t' or ch == '\n' or ch == '\x0b' or ch == '\x0c' or ch == '\r':
@@ -48,7 +52,8 @@ def _replace_ws(text):
     return ''.join(out)
 
 
-def _split_word(word):
+def _split_word(word: str) -> list[str]:
+    """在字母间连字符处将单词 word 拆分为若干片段。"""
     if len(word) < 3:
         return [word]
     parts = []
@@ -65,20 +70,23 @@ def _split_word(word):
 
 
 class TextWrapper:
+    """文本换行与填充器，按宽度与缩进/断词等选项包装文本。"""
+
     def __init__(self,
-                 width=70,
-                 initial_indent="",
-                 subsequent_indent="",
-                 expand_tabs=True,
-                 replace_whitespace=True,
-                 fix_sentence_endings=False,
-                 break_long_words=True,
-                 drop_whitespace=True,
-                 break_on_hyphens=True,
-                 tabsize=8,
+                 width: int = 70,
+                 initial_indent: str = "",
+                 subsequent_indent: str = "",
+                 expand_tabs: bool = True,
+                 replace_whitespace: bool = True,
+                 fix_sentence_endings: bool = False,
+                 break_long_words: bool = True,
+                 drop_whitespace: bool = True,
+                 break_on_hyphens: bool = True,
+                 tabsize: int = 8,
                  *,
-                 max_lines=None,
-                 placeholder=' [...]'):
+                 max_lines: Optional[int] = None,
+                 placeholder: str = ' [...]') -> None:
+        """初始化换行器的宽度、缩进、断词等行为选项。"""
         self.width = width
         self.initial_indent = initial_indent
         self.subsequent_indent = subsequent_indent
@@ -92,14 +100,16 @@ class TextWrapper:
         self.max_lines = max_lines
         self.placeholder = placeholder
 
-    def _munge_whitespace(self, text):
+    def _munge_whitespace(self, text: str) -> str:
+        """按配置展开制表符并替换空白字符。"""
         if self.expand_tabs:
             text = text.expandtabs(self.tabsize)
         if self.replace_whitespace:
             text = text.translate(_WS_TRANS)
         return text
 
-    def _split(self, text):
+    def _split(self, text: str) -> list[str]:
+        """将文本 text 切分为空白块与单词块（可按连字符再分）。"""
         chunks = []
         i = 0
         n = len(text)
@@ -123,7 +133,8 @@ class TextWrapper:
                 i = j
         return chunks
 
-    def _sentence_end(self, chunk):
+    def _sentence_end(self, chunk: str) -> bool:
+        """判断 chunk 是否以句末标点结束一个句子。"""
         if len(chunk) < 2:
             return False
         s = chunk
@@ -133,7 +144,8 @@ class TextWrapper:
             return False
         return ('a' <= s[-2] <= 'z') and (s[-1] == '.' or s[-1] == '!' or s[-1] == '?')
 
-    def _fix_sentence_endings(self, chunks):
+    def _fix_sentence_endings(self, chunks: list[str]) -> None:
+        """在句末后的空白块追加一个空格以形成双空格分句。"""
         i = 0
         while i < len(chunks) - 1:
             if chunks[i + 1] == " " and self._sentence_end(chunks[i]):
@@ -142,7 +154,10 @@ class TextWrapper:
             else:
                 i = i + 1
 
-    def _handle_long_word(self, reversed_chunks, cur_line, cur_len, width):
+    def _handle_long_word(self, reversed_chunks: list[str],
+                          cur_line: list[str], cur_len: int,
+                          width: int) -> None:
+        """处理超长单词：按需截断放入当前行，否则单独成行。"""
         if width < 1:
             space_left = 1
         else:
@@ -162,7 +177,8 @@ class TextWrapper:
         elif not cur_line:
             cur_line.append(reversed_chunks.pop())
 
-    def _wrap_chunks(self, chunks):
+    def _wrap_chunks(self, chunks: list[str]) -> list[str]:
+        """将已切分的块列表 chunks 按宽度与缩进组装为多行文本。"""
         lines = []
         if self.width <= 0:
             raise ValueError("invalid width %r (must be > 0)" % self.width)
@@ -227,34 +243,41 @@ class TextWrapper:
                     break
         return lines
 
-    def _split_chunks(self, text):
+    def _split_chunks(self, text: str) -> list[str]:
+        """先处理空白再将文本切分为块列表。"""
         text = self._munge_whitespace(text)
         return self._split(text)
 
-    def wrap(self, text):
+    def wrap(self, text: str) -> list[str]:
+        """将文本 text 包装为行列表。"""
         chunks = self._split_chunks(text)
         if self.fix_sentence_endings:
             self._fix_sentence_endings(chunks)
         return self._wrap_chunks(chunks)
 
-    def fill(self, text):
+    def fill(self, text: str) -> str:
+        """将文本 text 包装为用换行符连接的单行字符串。"""
         return "\n".join(self.wrap(text))
 
 
-def wrap(text, width=70, **kwargs):
+def wrap(text: str, width: int = 70, **kwargs: Any) -> list[str]:
+    """使用 TextWrapper 将文本 text 包装为行列表。"""
     return TextWrapper(width=width, **kwargs).wrap(text)
 
 
-def fill(text, width=70, **kwargs):
+def fill(text: str, width: int = 70, **kwargs: Any) -> str:
+    """使用 TextWrapper 将文本 text 包装为换行连接的字符串。"""
     return TextWrapper(width=width, **kwargs).fill(text)
 
 
-def shorten(text, width, **kwargs):
+def shorten(text: str, width: int, **kwargs: Any) -> str:
+    """将文本 text 压缩为不超过 width 的单行摘要。"""
     w = TextWrapper(width=width, max_lines=1, **kwargs)
     return w.fill(' '.join(text.strip().split()))
 
 
-def dedent(text):
+def dedent(text: str) -> str:
+    """去除多行文本 text 中所有行的公共前导空白。"""
     lines = text.split('\n')
     non_blank = []
     for l in lines:
@@ -282,7 +305,9 @@ def dedent(text):
     return '\n'.join(out)
 
 
-def indent(text, prefix, predicate=None):
+def indent(text: str, prefix: str,
+           predicate: Optional[Callable[[str], bool]] = None) -> str:
+    """为 text 中满足条件的行添加前缀 prefix；predicate 为 None 时处理所有非空白行。"""
     out = []
     if predicate is None:
         for line in text.splitlines(True):

@@ -17,6 +17,10 @@
 
 import _base64
 import sys
+from typing import Any, TypeAlias
+
+_BytesLike: TypeAlias = bytes | bytearray | memoryview
+_DecodeData: TypeAlias = bytes | bytearray | memoryview | str
 
 _b32alphabet = b'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567'
 _b32hexalphabet = b'0123456789ABCDEFGHIJKLMNOPQRSTUV'
@@ -24,7 +28,8 @@ _MAXBINSIZE = 57    # 76/4*3——encodebytes 分块（不含换行）
 _MAXLINESIZE = 76
 
 
-def _input_type_check(s):
+def _input_type_check(s: _BytesLike) -> _BytesLike:
+    """校验编码输入只能为 bytes/bytearray/memoryview，返回同一对象（子类实例归一化为 bytes）。"""
     # 编码侧：仅收 bytes-like（CPython 同型——str 不收；memoryview 轮收视图）
     # E1（2026-11-28）：文案补 not-X 尾（CPython 同文 "…required, not 'str'"）
     if not isinstance(s, (bytes, bytearray, memoryview)):
@@ -35,7 +40,8 @@ def _input_type_check(s):
     return bytes(s)
 
 
-def _bytes_from_decode_data(s):
+def _bytes_from_decode_data(s: _DecodeData) -> _BytesLike:
+    """把解码输入归一化为 bytes-like：bytes-like 直通，纯 ASCII str 编码为 bytes，否则报错。"""
     # 解码侧：bytes-like 直通；str 须纯 ASCII；其余 TypeError（E1：补 not-X 尾）
     if isinstance(s, (bytes, bytearray, memoryview)):
         if type(s) is bytes or type(s) is bytearray or type(s) is memoryview:
@@ -51,7 +57,8 @@ def _bytes_from_decode_data(s):
 
 # ---------------- base64（RFC 4648 §4） ----------------
 
-def b64encode(s, altchars=None):
+def b64encode(s: _BytesLike, altchars: _DecodeData | None = None) -> bytes:
+    """返回 bytes s 的 Base64（RFC 4648 §4）编码；altchars 可替换 '+' 和 '/'。"""
     s = _input_type_check(s)
     # E1（2026-11-28）：altchars 校责与 b64decode 同点同文——原先 encode 侧漏检，
     # 报错落在内核层带 "base64: " 前缀，与 decode 的前端文案分叉
@@ -62,7 +69,9 @@ def b64encode(s, altchars=None):
     return _base64.b64_encode(s, altchars)
 
 
-def b64decode(s, altchars=None, validate=False):
+def b64decode(s: _DecodeData, altchars: _DecodeData | None = None,
+              validate: bool = False) -> bytes:
+    """解码 Base64 数据并返回 bytes；validate 为真时拒绝非字母表字符，altchars 可指定替代字母。"""
     s = _bytes_from_decode_data(s)
     badchar = None
     if altchars is not None:
@@ -94,31 +103,38 @@ def b64decode(s, altchars=None, validate=False):
     return r
 
 
-def standard_b64encode(s):
+def standard_b64encode(s: _BytesLike) -> bytes:
+    """使用标准 Base64 字母表编码 bytes s。"""
     return b64encode(s)
 
 
-def standard_b64decode(s):
+def standard_b64decode(s: _DecodeData) -> bytes:
+    """使用标准 Base64 字母表解码数据。"""
     return b64decode(s)
 
 
-def urlsafe_b64encode(s):
+def urlsafe_b64encode(s: _BytesLike) -> bytes:
+    """使用 URL-safe Base64 字母表（'-'、'_'）编码 bytes s。"""
     s = _input_type_check(s)
     return _base64.b64_encode(s, b'-_')
 
 
-def urlsafe_b64decode(s):
+def urlsafe_b64decode(s: _DecodeData) -> bytes:
+    """使用 URL-safe Base64 字母表解码数据。"""
     return b64decode(s, b'-_')
 
 
 # ---------------- base32 / base32hex（RFC 4648 §6/§7） ----------------
 
-def b32encode(s):
+def b32encode(s: _BytesLike) -> bytes:
+    """使用 Base32（RFC 4648 §6）编码 bytes s。"""
     s = _input_type_check(s)
     return _base64.b32_encode(s, _b32alphabet)
 
 
-def b32decode(s, casefold=False, map01=None):
+def b32decode(s: _DecodeData, casefold: bool = False,
+              map01: _DecodeData | None = None) -> bytes:
+    """解码 Base32 数据；casefold 允许小写，map01 可指定 '0'/'1' 的映射字符。"""
     s = _bytes_from_decode_data(s)
     if map01 is not None:
         map01 = _bytes_from_decode_data(map01)
@@ -127,43 +143,51 @@ def b32decode(s, casefold=False, map01=None):
     return _base64.b32_decode(s, _b32alphabet, casefold, map01)
 
 
-def b32hexencode(s):
+def b32hexencode(s: _BytesLike) -> bytes:
+    """使用 Base32hex（RFC 4648 §7）编码 bytes s。"""
     s = _input_type_check(s)
     return _base64.b32_encode(s, _b32hexalphabet)
 
 
-def b32hexdecode(s, casefold=False):
+def b32hexdecode(s: _DecodeData, casefold: bool = False) -> bytes:
+    """解码 Base32hex 数据；casefold 允许小写字母。"""
     s = _bytes_from_decode_data(s)
     return _base64.b32_decode(s, _b32hexalphabet, casefold, None)
 
 
 # ---------------- base16（RFC 4648 §8） ----------------
 
-def b16encode(s):
+def b16encode(s: _BytesLike) -> bytes:
+    """把 bytes s 编码为大写 Base16（十六进制）bytes。"""
     s = _input_type_check(s)
     return _base64.b16_encode(s)
 
 
-def b16decode(s, casefold=False):
+def b16decode(s: _DecodeData, casefold: bool = False) -> bytes:
+    """解码 Base16 数据；casefold 允许小写十六进制字母。"""
     s = _bytes_from_decode_data(s)
     return _base64.b16_decode(s, casefold)
 
 
 # ---------------- base85（RFC 1924） ----------------
 
-def b85encode(s):
+def b85encode(s: _BytesLike) -> bytes:
+    """使用 Base85（RFC 1924）编码 bytes s。"""
     s = _input_type_check(s)
     return _base64.b85_encode(s)
 
 
-def b85decode(b):
+def b85decode(b: _DecodeData) -> bytes:
+    """解码 Base85（RFC 1924）数据。"""
     b = _bytes_from_decode_data(b)
     return _base64.b85_decode(b)
 
 
 # ---------------- Ascii85 ----------------
 
-def a85encode(b, foldspaces=False, wrapcol=0, pad=False, adobe=False):
+def a85encode(b: _BytesLike, foldspaces: bool = False, wrapcol: int = 0,
+              pad: bool = False, adobe: bool = False) -> bytes:
+    """使用 Ascii85 编码 b；支持空格折叠、按 wrapcol 折行、补零到 4 倍数及 Adobe 边框。"""
     b = _input_type_check(b)
     if pad and len(b) % 4:
         # 预补零至 4 倍数（CPython 内补零的同型前置——z 折叠路径等价：内核只见
@@ -183,7 +207,9 @@ def a85encode(b, foldspaces=False, wrapcol=0, pad=False, adobe=False):
     return encoded
 
 
-def a85decode(b, foldspaces=False, adobe=False, ignorechars=b' \t\n\r\v'):
+def a85decode(b: _DecodeData, foldspaces: bool = False, adobe: bool = False,
+              ignorechars: _DecodeData = b' \t\n\r\v') -> bytes:
+    """解码 Ascii85 数据 b；adobe 为真时校验并剥离 '<~ ~>' 边框，ignorechars 指定忽略字符。"""
     b = _bytes_from_decode_data(b)
     if adobe:
         b = bytes(b)  # 框剥离用 endswith/startswith + 切片：memoryview 无这两个方法
@@ -198,7 +224,8 @@ def a85decode(b, foldspaces=False, adobe=False, ignorechars=b' \t\n\r\v'):
 
 # ---------------- 整缓冲 + 旧式文件接口 ----------------
 
-def encodebytes(s):
+def encodebytes(s: _BytesLike) -> bytes:
+    """把 bytes s 编码为带每 76 字符换行的 Base64 bytes（末尾含换行）。"""
     s = _input_type_check(s)
     # B4（2026-11-28）：块表 + bytes.join 原生粘合（原逐块 bytearray += 累积）；
     # 尾部 b'' 哨兵保证输出以 \n 结尾（CPython encodebytes 同形），空输入仍产 b''
@@ -208,12 +235,14 @@ def encodebytes(s):
     return b'\n'.join(out)
 
 
-def decodebytes(s):
+def decodebytes(s: _BytesLike) -> bytes:
+    """解码 Base64 字节串（可含换行与空白）并返回 bytes。"""
     s = _input_type_check(s)
     return _base64.b64_decode(s, None, False)
 
 
-def encode(input, output=None):
+def encode(input: Any, output: Any = None) -> None:
+    """旧式文件接口：从二进制文件 input 读取全部数据，Base64 编码后写入 output。"""
     # 旧式二进制文件接口（向后兼容）：整读整写（CPython 3.12 已同型简化——
     # 57B 分块写对 BytesIO 形态不可观察）
     if output is None:
@@ -221,7 +250,8 @@ def encode(input, output=None):
     output.write(encodebytes(input.read()))
 
 
-def decode(input, output=None):
+def decode(input: Any, output: Any = None) -> None:
+    """旧式文件接口：从二进制文件 input 读取全部 Base64 数据，解码后写入 output。"""
     if output is None:
         output = sys.stdout
     output.write(_base64.b64_decode(input.read(), None, False))

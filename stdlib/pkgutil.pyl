@@ -10,6 +10,7 @@
 import os
 import sys
 from collections import namedtuple
+from typing import Any, Callable, Iterable, Iterator, Optional, Union
 
 import importlib
 
@@ -23,10 +24,12 @@ _EXT = ('.pil',)
 class _FileFinder:
     """sys.path 目录的极简 finder：只提供 iter_modules（无 loader/spec）。"""
 
-    def __init__(self, path):
+    def __init__(self, path: str) -> None:
+        """保存要枚举的目录路径。"""
         self.path = path
 
-    def iter_modules(self, prefix=''):
+    def iter_modules(self, prefix: str = '') -> Iterator[ModuleInfo]:
+        """枚举目录下的顶层包与模块，产出带前缀的 ModuleInfo。"""
         try:
             names = sorted(os.listdir(self.path))
         except OSError:
@@ -54,7 +57,8 @@ class _FileFinder:
                     break
 
 
-def get_importer(path_item):
+def get_importer(path_item: str) -> Optional[_FileFinder]:
+    """返回路径对应的 importer（缓存或新建）；目录不存在时返回 None。"""
     cache = sys.path_importer_cache
     if path_item in cache:
         return cache[path_item]
@@ -63,14 +67,17 @@ def get_importer(path_item):
     return imp
 
 
-def iter_importers(fullname=''):
+def iter_importers(fullname: str = '') -> Iterator[_FileFinder]:
+    """按 sys.path 顺序产出各有效路径对应的 importer。"""
     for item in sys.path:
         imp = get_importer(item)
         if imp is not None:
             yield imp
 
 
-def iter_modules(path=None, prefix=''):
+def iter_modules(path: Optional[Union[str, Iterable[str]]] = None,
+                 prefix: str = '') -> Iterator[ModuleInfo]:
+    """在给定路径（默认 sys.path）下枚举模块，产出 ModuleInfo。"""
     if path is None:
         path = sys.path
     elif isinstance(path, str):
@@ -83,7 +90,10 @@ def iter_modules(path=None, prefix=''):
             yield info
 
 
-def walk_packages(path=None, prefix='', onerror=None):
+def walk_packages(path: Optional[Union[str, Iterable[str]]] = None,
+                  prefix: str = '',
+                  onerror: Optional[Callable[[str], Any]] = None) -> Iterator[ModuleInfo]:
+    """递归遍历包及其子模块，产出所有 ModuleInfo；导入失败时可回调 onerror。"""
     if path is None:
         path = sys.path
     for info in iter_modules(path, prefix):
@@ -109,7 +119,7 @@ def walk_packages(path=None, prefix='', onerror=None):
                     yield sub
 
 
-def extend_path(path, name):
+def extend_path(path: list[str], name: str) -> list[str]:
     """把 sys.path 上同名包目录（含 *.pkg 清单）并入 path；返回 path。"""
     if not isinstance(path, list):
         path = list(path)
@@ -145,7 +155,7 @@ def extend_path(path, name):
     return path
 
 
-def resolve_name(name):
+def resolve_name(name: str) -> Any:
     """pkgutil.resolve_name：'pkg.mod:attr.sub' → 对象（CPython 同型）。"""
     if not isinstance(name, str):
         raise TypeError('name must be a string')

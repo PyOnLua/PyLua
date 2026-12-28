@@ -14,15 +14,17 @@ __all__ = [
 
 from base64 import encodebytes as _bencode
 from quopri import encodestring as _encodestring
+from typing import Any
 
 
-def _qencode(s):
+def _qencode(s: bytes) -> bytes:
+    """对字节串做 quoted-printable 编码，并额外转义空格。"""
     enc = _encodestring(s, quotetabs=True)
     # Must encode spaces, which quopri.encodestring() doesn't do
     return enc.replace(b' ', b'=20')
 
 
-def encode_base64(msg):
+def encode_base64(msg: Any) -> None:
     """Encode the message's payload in Base64.
 
     Also, add an appropriate Content-Transfer-Encoding header.
@@ -33,7 +35,7 @@ def encode_base64(msg):
     msg['Content-Transfer-Encoding'] = 'base64'
 
 
-def encode_quopri(msg):
+def encode_quopri(msg: Any) -> None:
     """Encode the message's payload in quoted-printable.
 
     Also, add an appropriate Content-Transfer-Encoding header.
@@ -44,7 +46,7 @@ def encode_quopri(msg):
     msg['Content-Transfer-Encoding'] = 'quoted-printable'
 
 
-def encode_7or8bit(msg):
+def encode_7or8bit(msg: Any) -> None:
     """Set the Content-Transfer-Encoding header to 7bit or 8bit."""
     orig = msg.get_payload(decode=True)
     if orig is None:
@@ -61,5 +63,5 @@ def encode_7or8bit(msg):
         msg['Content-Transfer-Encoding'] = '7bit'
 
 
-def encode_noop(msg):
+def encode_noop(msg: Any) -> None:
     """Do nothing."""

@@ -4,41 +4,52 @@ import weakref
 
 
 class WeakSet:
-    def __init__(self, data=None):
+    """弱引用集合：成员不保活，成员须可哈希且可弱引用。"""
+    def __init__(self, data: object = None) -> None:
+        """创建空集合；若给出 data 则用其中的元素初始化。"""
         self._d = weakref.WeakKeyDictionary()
         if data is not None:
             self.update(data)
 
-    def add(self, item):
+    def add(self, item: object) -> None:
+        """把可弱引用的对象 item 加入集合。"""
         self._d[item] = None
 
-    def update(self, other):
+    def update(self, other: object) -> None:
+        """把可迭代对象 other 中的全部元素加入集合。"""
         for x in other:
             self._d[x] = None
 
-    def remove(self, item):
+    def remove(self, item: object) -> None:
+        """从集合中移除 item，不存在时抛 KeyError。"""
         del self._d[item]
 
-    def discard(self, item):
+    def discard(self, item: object) -> None:
+        """从集合中移除 item，不存在时不报错。"""
         try:
             del self._d[item]
         except KeyError:
             pass
 
-    def __contains__(self, item):
+    def __contains__(self, item: object) -> bool:
+        """判断 item 是否在集合中；不可哈希对象返回 False。"""
         try:
             return item in self._d
         except TypeError:
             return False  # 不可哈希：不在集合里
 
-    def __iter__(self):
+    def __iter__(self) -> object:
+        """返回集合成员的迭代器（成员仍为弱引用）。"""
         return iter(self._d.keys())
 
-    def __len__(self):
+    def __len__(self) -> int:
+        """返回当前存活成员数量。"""
         return len(self._d)
 
-    def clear(self):
+    def clear(self) -> None:
+        """清空集合。"""
         self._d = weakref.WeakKeyDictionary()
 
-    def copy(self):
+    def copy(self) -> WeakSet:
+        """返回包含当前成员副本的新 WeakSet。"""
         return WeakSet(self)

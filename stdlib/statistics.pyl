@@ -7,6 +7,7 @@
 # ============================================================================
 import math
 from collections import namedtuple
+from typing import Any, Iterable
 
 __all__ = ['StatisticsError', 'mean', 'fmean', 'geometric_mean',
            'harmonic_mean', 'median', 'median_low', 'median_high',
@@ -16,14 +17,17 @@ __all__ = ['StatisticsError', 'mean', 'fmean', 'geometric_mean',
 
 
 class StatisticsError(ValueError):
+    """统计计算错误（如数据为空或方差不满足要求）。"""
     pass
 
 
-def _is_int(x):
+def _is_int(x: Any) -> bool:
+    """判断 x 是否为 int 类型。"""
     return isinstance(x, int)
 
 
-def mean(data):
+def mean(data: Iterable[float]) -> float:
+    """返回 data 的算术平均值；全整数且能整除时返回 int。"""
     vals = list(data)
     if not vals:
         raise StatisticsError('mean requires at least one data point')
@@ -41,7 +45,8 @@ def mean(data):
     return math.fsum(vals) / len(vals)
 
 
-def fmean(data, weights=None):
+def fmean(data: Iterable[float], weights: Iterable[float] | None = None) -> float:
+    """返回 data 的浮点算术平均值，可传入等长权重序列 weights。"""
     if weights is None:
         vals = list(data)
         if not vals:
@@ -58,7 +63,8 @@ def fmean(data, weights=None):
     return num / den
 
 
-def geometric_mean(data):
+def geometric_mean(data: Iterable[float]) -> float:
+    """返回 data 的几何平均值；负值抛 StatisticsError。"""
     vals = list(data)
     if not vals:
         raise StatisticsError('Must have a non-empty dataset')
@@ -79,7 +85,8 @@ def geometric_mean(data):
     return math.exp(total / len(vals))
 
 
-def harmonic_mean(data, weights=None):
+def harmonic_mean(data: Iterable[float], weights: Iterable[float] | None = None) -> float:
+    """返回 data 的调和平均值，可传入等长权重序列 weights。"""
     vals = list(data)
     if not vals:
         raise StatisticsError('harmonic_mean requires at least one data point')
@@ -108,7 +115,8 @@ def harmonic_mean(data, weights=None):
     return num / den
 
 
-def median(data):
+def median(data: Iterable[float]) -> float:
+    """返回 data 的中位数（偶数个数据时取中间两值的平均）。"""
     vals = sorted(data)
     n = len(vals)
     if not n:
@@ -119,7 +127,8 @@ def median(data):
     return (vals[i - 1] + vals[i]) / 2
 
 
-def median_low(data):
+def median_low(data: Iterable[float]) -> float:
+    """返回 data 的较低中位数（偶数个时取较小中间值）。"""
     vals = sorted(data)
     n = len(vals)
     if not n:
@@ -127,7 +136,8 @@ def median_low(data):
     return vals[(n - 1) // 2]
 
 
-def median_high(data):
+def median_high(data: Iterable[float]) -> float:
+    """返回 data 的较高中位数（偶数个时取较大中间值）。"""
     vals = sorted(data)
     n = len(vals)
     if not n:
@@ -135,7 +145,8 @@ def median_high(data):
     return vals[n // 2]
 
 
-def median_grouped(data, interval=1.0):
+def median_grouped(data: Iterable[float], interval: float = 1.0) -> float:
+    """按组距 interval 返回分组数据的中位数。"""
     vals = sorted(data)
     n = len(vals)
     if not n:
@@ -155,7 +166,8 @@ def median_grouped(data, interval=1.0):
     return L + interval * (n / 2.0 - cf) / f
 
 
-def _counts(data):
+def _counts(data: Iterable[Any]) -> tuple[dict[Any, int], list[Any]]:
+    """统计各值出现次数，并返回 (计数字典, 按首次出现排序的值列表)。"""
     counts = {}
     order = []
     for x in data:
@@ -167,7 +179,8 @@ def _counts(data):
     return counts, order
 
 
-def mode(data):
+def mode(data: Iterable[Any]) -> Any:
+    """返回 data 的众数（出现次数最多的值，并列取最先出现者）。"""
     counts, order = _counts(data)
     if not counts:
         raise StatisticsError('no mode for empty data')
@@ -180,7 +193,8 @@ def mode(data):
     return best
 
 
-def multimode(data):
+def multimode(data: Iterable[Any]) -> list[Any]:
+    """返回 data 中所有出现次数最多的值列表。"""
     counts, order = _counts(data)
     if not counts:
         return []
@@ -195,7 +209,8 @@ def multimode(data):
     return out
 
 
-def _values_and_mean(data, xbar):
+def _values_and_mean(data: Iterable[float], xbar: float | None) -> tuple[list[float], float]:
+    """校验数据非空并返回 (数据列表, 均值或给定的 xbar)。"""
     vals = list(data)
     if not vals:
         raise StatisticsError('at least one data point required')
@@ -206,7 +221,8 @@ def _values_and_mean(data, xbar):
     return vals, m
 
 
-def variance(data, xbar=None):
+def variance(data: Iterable[float], xbar: float | None = None) -> float:
+    """返回 data 的样本方差（分母 n-1），可传入已知均值 xbar。"""
     vals, m = _values_and_mean(data, xbar)
     n = len(vals)
     if n < 2:
@@ -215,22 +231,26 @@ def variance(data, xbar=None):
     return ss / (n - 1)
 
 
-def pvariance(data, mu=None):
+def pvariance(data: Iterable[float], mu: float | None = None) -> float:
+    """返回 data 的总体方差（分母 n），可传入已知均值 mu。"""
     vals, m = _values_and_mean(data, mu)
     n = len(vals)
     ss = math.fsum([(x - m) * (x - m) for x in vals])
     return ss / n
 
 
-def stdev(data, xbar=None):
+def stdev(data: Iterable[float], xbar: float | None = None) -> float:
+    """返回 data 的样本标准差。"""
     return math.sqrt(variance(data, xbar))
 
 
-def pstdev(data, mu=None):
+def pstdev(data: Iterable[float], mu: float | None = None) -> float:
+    """返回 data 的总体标准差。"""
     return math.sqrt(pvariance(data, mu))
 
 
-def covariance(x, y, /):
+def covariance(x: Iterable[float], y: Iterable[float], /) -> float:
+    """返回两组等长数据的样本协方差。"""
     xs = list(x)
     ys = list(y)
     if len(xs) != len(ys):
@@ -243,7 +263,9 @@ def covariance(x, y, /):
     return math.fsum([(xs[i] - mx) * (ys[i] - my) for i in range(n)]) / (n - 1)
 
 
-def correlation(x, y, /, *, method='linear'):
+def correlation(x: Iterable[float], y: Iterable[float], /, *,
+                method: str = 'linear') -> float:
+    """返回两组等长数据的相关系数（当前仅支持 method='linear'）。"""
     if method != 'linear':
         raise ValueError('Unknown method: %r' % (method,))
     xs = list(x)
@@ -262,7 +284,9 @@ def correlation(x, y, /, *, method='linear'):
 LinearRegression = namedtuple('LinearRegression', ['slope', 'intercept'])
 
 
-def linear_regression(x, y, /, *, proportional=False):
+def linear_regression(x: Iterable[float], y: Iterable[float], /, *,
+                      proportional: bool = False) -> LinearRegression:
+    """计算数据的最小二乘线性回归，返回 LinearRegression(slope, intercept)。"""
     xs = list(x)
     ys = list(y)
     if len(xs) != len(ys):
@@ -287,7 +311,9 @@ def linear_regression(x, y, /, *, proportional=False):
     return LinearRegression(slope, intercept)
 
 
-def quantiles(data, *, n=4, method='exclusive'):
+def quantiles(data: Iterable[float], *, n: int = 4,
+              method: str = 'exclusive') -> list[float]:
+    """把 data 等分为 n 份并返回 n-1 个分割点（method 支持 exclusive/inclusive）。"""
     if n < 1:
         raise StatisticsError('n must be at least 1')
     vals = sorted(data)

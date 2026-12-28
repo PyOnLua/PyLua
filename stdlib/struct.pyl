@@ -6,37 +6,43 @@
 # native 尺寸按 64 位平台（win32: l=4；其余 LP64: l=8），n/N/P 仅 native。
 # ============================================================================
 import _struct
+from typing import Any
 
 __all__ = ['calcsize', 'pack', 'pack_into', 'unpack', 'unpack_from',
            'iter_unpack', 'Struct', 'error']
 
 
 class error(Exception):
+    """struct 格式或数据错误（ValueError 的别名式异常）。"""
     pass
 
 
-def calcsize(format):
+def calcsize(format: str) -> int:
+    """返回格式字符串 format 所需字节数；非法格式抛 error。"""
     try:
         return _struct.calcsize(format)
     except ValueError as e:
         raise error(str(e))
 
 
-def pack(format, *values):
+def pack(format: str, *values: Any) -> bytes:
+    """按格式字符串 format 打包 values 并返回 bytes；参数不匹配抛 error。"""
     try:
         return _struct.pack(format, *values)
     except ValueError as e:
         raise error(str(e))
 
 
-def unpack(format, buffer):
+def unpack(format: str, buffer: bytes | bytearray) -> tuple[Any, ...]:
+    """按格式 format 解包 buffer，返回元组；长度不足抛 error。"""
     try:
         return _struct.unpack(format, buffer)
     except ValueError as e:
         raise error(str(e))
 
 
-def unpack_from(format, buffer, offset=0):
+def unpack_from(format: str, buffer: bytes | bytearray, offset: int = 0) -> tuple[Any, ...]:
+    """从 buffer 的 offset 偏移处开始按格式 format 解包，返回元组。"""
     try:
         return _struct.unpack_from(format, buffer, offset)
     except ValueError as e:
@@ -44,17 +50,22 @@ def unpack_from(format, buffer, offset=0):
 
 
 class Struct:
-    def __init__(self, format):
+    """预编译格式对象：缓存格式字符串与字节大小，提供打包/解包方法。"""
+    def __init__(self, format: str) -> None:
+        """用格式字符串 format 创建 Struct 并计算其大小。"""
         self.format = format
         self.size = calcsize(format)
 
-    def pack(self, *values):
+    def pack(self, *values: Any) -> bytes:
+        """按本对象格式打包 values 并返回 bytes。"""
         return pack(self.format, *values)
 
-    def unpack(self, buffer):
+    def unpack(self, buffer: bytes | bytearray) -> tuple[Any, ...]:
+        """按本对象格式解包 buffer 并返回元组。"""
         return unpack(self.format, buffer)
 
-    def pack_into(self, buffer, offset, *values):
+    def pack_into(self, buffer: bytearray, offset: int, *values: Any) -> None:
+        """把 values 打包后写入可写缓冲区 buffer 的 offset 位置。"""
         if not isinstance(buffer, bytearray):
             raise TypeError('pack_into requires a writable buffer')
         data = pack(self.format, *values)
@@ -63,10 +74,12 @@ class Struct:
                         (offset + len(data),))
         buffer[offset:offset + len(data)] = data
 
-    def unpack_from(self, buffer, offset=0):
+    def unpack_from(self, buffer: bytes | bytearray, offset: int = 0) -> tuple[Any, ...]:
+        """从 buffer 的 offset 偏移处开始按本对象格式解包。"""
         return unpack_from(self.format, buffer, offset)
 
-    def iter_unpack(self, buffer):
+    def iter_unpack(self, buffer: bytes | bytearray) -> Any:
+        """按本对象大小把 buffer 分块并返回逐块解包的迭代器。"""
         if not isinstance(buffer, (bytes, bytearray)):
             raise TypeError('a bytes-like object is required')
         if self.size == 0:
@@ -75,7 +88,8 @@ class Struct:
             raise error('buffer size must be a multiple of element size')
         return self._iter_unpack(buffer)
 
-    def _iter_unpack(self, buffer):
+    def _iter_unpack(self, buffer: bytes | bytearray) -> Any:
+        """惰性分块解包生成器：每次从 buffer 取一个结构大小的数据并解包。"""
         pos = 0
         while pos < len(buffer):
             try:
@@ -85,9 +99,11 @@ class Struct:
             pos = pos + self.size
 
 
-def pack_into(format, buffer, offset, *values):
+def pack_into(format: str, buffer: bytearray, offset: int, *values: Any) -> None:
+    """按格式 format 打包 values 并写入 buffer 的 offset 位置。"""
     Struct(format).pack_into(buffer, offset, *values)
 
 
-def iter_unpack(format, buffer):
+def iter_unpack(format: str, buffer: bytes | bytearray) -> Any:
+    """按格式 format 返回分块解包 buffer 的迭代器。"""
     return Struct(format).iter_unpack(buffer)

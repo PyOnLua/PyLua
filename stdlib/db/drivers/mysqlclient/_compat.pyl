@@ -9,7 +9,7 @@
 _WS = b' \t\n\r\x0b\x0c'
 
 
-def bytes_rstrip(b, chars=None):
+def bytes_rstrip(b: bytes | bytearray, chars: bytes | bytearray | None = None) -> bytes | bytearray:
     """bytes/bytearray.rstrip([chars]) 的等价实现（缺省 ASCII 空白集）。"""
     if chars is None:
         chars = _WS
@@ -19,13 +19,15 @@ def bytes_rstrip(b, chars=None):
     return b[:n]
 
 
-def _fmt_s(v):
+def _fmt_s(v: object) -> bytes:
+    """把 bytes/bytearray 参数转换为 bytes，其他类型抛 TypeError。"""
     if isinstance(v, (bytes, bytearray)):
         return bytes(v)
     raise TypeError('a bytes-like object is required, not ' + type(v).__name__)
 
 
-def _fmt_d(v):
+def _fmt_d(v: object) -> bytes:
+    """把 int/bool 参数格式化为 ASCII 十进制 bytes，其他类型抛 TypeError。"""
     if isinstance(v, bool):
         return b'1' if v else b'0'
     if isinstance(v, int):
@@ -33,7 +35,7 @@ def _fmt_d(v):
     raise TypeError('%d format: a real number is required, not ' + type(v).__name__)
 
 
-def bytes_format(fmt, args):
+def bytes_format(fmt: bytes | bytearray, args: object) -> bytes:
     """bytes % args（MySQLdb 子集）：%s/%b、%d/%i、%% 与 %(name)s 映射。"""
     if isinstance(fmt, bytearray):
         fmt = bytes(fmt)

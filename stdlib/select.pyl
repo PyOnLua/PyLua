@@ -1,16 +1,20 @@
 # select — _socket.select 的脚本包装（接受 fileno 对象，返回原对象）
 import _socket
+from typing import Any, Iterable
 
 error = OSError
 
 
-def _fd(x):
+def _fd(x: Any) -> int:
+    """取出对象或整数的文件描述符；对象需提供 fileno() 方法。"""
     if isinstance(x, int):
         return x
     return int(x.fileno())
 
 
-def select(rlist, wlist, xlist, timeout=None):
+def select(rlist: Iterable[Any], wlist: Iterable[Any], xlist: Iterable[Any],
+           timeout: float | None = None) -> tuple[list[Any], list[Any], list[Any]]:
+    """等待对象就绪；返回 (可读, 可写, 异常) 三个列表，内容为传入的原对象；系统调用失败抛 OSError。"""
     rf = []
     wf = []
     xf = []

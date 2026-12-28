@@ -1,41 +1,60 @@
 # fiber_local — 每 Fiber 原生键值存储（Coroutine::fiber_locals，GC 根托管）
 import fiber
+class _LazyTyping:
+    """按需加载 typing 模块的代理，避免导入本模块时立即加载 typing 与 collections。"""
+    def __getattr__(self, name: str) -> object:
+        """首次访问属性时导入 typing 并转交属性读取。"""
+        import typing as _t
+        return getattr(_t, name)
+
+typing = _LazyTyping()
 
 
-def set(key, value):
+def set(key: str, value: typing.Any) -> None:
+    """在当前 Fiber 的本地存储中设置 key 的值。"""
     fiber.local_set(key, value)
 
 
-def get(key, default=None):
+def get(key: str, default: typing.Any = None) -> typing.Any:
+    """读取当前 Fiber 本地存储中 key 的值，不存在时返回 default。"""
     return fiber.local_get(key, default)
 
 
-def delete(key):
+def delete(key: str) -> typing.Any:
+    """删除当前 Fiber 本地存储中的 key，并返回底层删除结果。"""
     return fiber.local_delete(key)
 
 
-def clear():
+def clear() -> None:
+    """清空当前 Fiber 的全部本地存储。"""
     fiber.local_clear()
 
 
 class FiberLocal:
-    def __init__(self, default=None):
+    """绑定到单个 Fiber 本地存储键的读写代理，构造时自动生成唯一键名。"""
+    def __init__(self, default: typing.Any = None) -> None:
+        """创建本地存储代理并保存默认值 default。"""
         self._name = 'fl_' + str(id(self))
         self._default = default
 
-    def get(self):
+    def get(self) -> typing.Any:
+        """读取当前 Fiber 中该键的值，缺失时返回默认值。"""
         return get(self._name, self._default)
 
-    def set(self, value):
+    def set(self, value: typing.Any) -> None:
+        """设置当前 Fiber 中该键的值。"""
         set(self._name, value)
 
-    def reset(self):
-        delete(self._name)
+    def reset(self) -> typing.Any:
+        """删除当前 Fiber 中该键的值。"""
+        return delete(self._name)
 
     @property
-    def value(self):
+    def value(self) -> typing.Any:
+        """读写属性：读取等同于 get()。"""
         return self.get()
 
     @value.setter
-    def value(self, v):
+    def value(self, v: typing.Any) -> None:
+        """写入属性值，等同于 set(v)。"""
         self.set(v)

@@ -11,6 +11,16 @@ import _re
 
 from _re import compile as _re_compile, escape, error
 
+
+class _LazyTyping:
+    """按需加载 typing 模块的代理，避免导入本模块时立即加载 typing 与 collections。"""
+    def __getattr__(self, name: str) -> object:
+        """首次访问属性时导入 typing 并转交属性读取。"""
+        import typing as _t
+        return getattr(_t, name)
+
+typing = _LazyTyping()
+
 # 标志（值即原生引擎位）
 I = IGNORECASE = _re.I
 M = MULTILINE = _re.M
@@ -30,13 +40,13 @@ _cache = {}
 _cache_order = []
 
 
-def purge():
+def purge() -> None:
     "Clear the pattern cache"
     _cache.clear()
     del _cache_order[:]
 
 
-def _strip_verbose(pattern):
+def _strip_verbose(pattern: str | bytes) -> str | bytes:
     """剥除 VERBOSE 模式下的未转义空白与 # 行注释（字符类内保持原样）。"""
     if isinstance(pattern, bytes):
         out = bytearray()
@@ -105,7 +115,7 @@ def _strip_verbose(pattern):
     return ''.join(out)
 
 
-def _base_str(s):
+def _base_str(s: typing.Any) -> typing.Any:
     """str/bytes 子类 → 基类实例（原生引擎只认精确类型；CPython 接受子类）。"""
     if isinstance(s, str) and type(s) is not str:
         return str(s)
@@ -115,7 +125,8 @@ def _base_str(s):
 
 
 # module-level compatibility functions
-def _compile(pattern, flags):
+def _compile(pattern: typing.Any, flags: int) -> typing.Any:
+    """编译模式并缓存（VERBOSE 预处理、字符子类归一化与 LRU 式批量淘汰）。"""
     # 快路径：exact str/bytes 免 _base_str 的 isinstance 链；flags==0 直接以 pattern 作键（免构造元组）
     tp = type(pattern)
     if tp is not str and tp is not bytes:
@@ -170,32 +181,34 @@ def _compile(pattern, flags):
     return p
 
 
-def match(pattern, string, flags=0):
+def match(pattern: typing.Any, string: typing.Any, flags: int = 0) -> typing.Any:
     "Try to apply the pattern at the start of the string, returning\n" \
     "a Match object, or None if no match was found."
     return _compile(pattern, flags).match(_base_str(string))
 
 
-def fullmatch(pattern, string, flags=0):
+def fullmatch(pattern: typing.Any, string: typing.Any, flags: int = 0) -> typing.Any:
     "Try to apply the pattern to all of the string, returning\n" \
     "a Match object, or None if no match was found."
     return _compile(pattern, flags).fullmatch(_base_str(string))
 
 
-def search(pattern, string, flags=0):
+def search(pattern: typing.Any, string: typing.Any, flags: int = 0) -> typing.Any:
     "Scan the string looking for a match to the pattern, returning\n" \
     "a Match object, or None if no match was found."
     return _compile(pattern, flags).search(_base_str(string))
 
 
-def sub(pattern, repl, string, count=0, flags=0):
+def sub(pattern: typing.Any, repl: typing.Any, string: typing.Any,
+        count: int = 0, flags: int = 0) -> typing.Any:
     "Return the string obtained by replacing the leftmost\n" \
     "non-overlapping occurrences of the pattern in string by the\n" \
     "replacement repl."
     return _compile(pattern, flags).sub(_base_str(repl), _base_str(string), count)
 
 
-def subn(pattern, repl, string, count=0, flags=0):
+def subn(pattern: typing.Any, repl: typing.Any, string: typing.Any,
+         count: int = 0, flags: int = 0) -> typing.Any:
     "Return a 2-tuple containing (new_string, number)."
     pat = _compile(pattern, flags)
     s = _base_str(string)
@@ -207,13 +220,14 @@ def subn(pattern, repl, string, count=0, flags=0):
     return pat.subn(r, s, count)
 
 
-def split(pattern, string, maxsplit=0, flags=0):
+def split(pattern: typing.Any, string: typing.Any, maxsplit: int = 0,
+          flags: int = 0) -> list[typing.Any]:
     "Split the source string by the occurrences of the pattern,\n" \
     "returning a list containing the resulting substrings."
     return _compile(pattern, flags).split(_base_str(string), maxsplit)
 
 
-def findall(pattern, string, flags=0):
+def findall(pattern: typing.Any, string: typing.Any, flags: int = 0) -> list[typing.Any]:
     "Return a list of all non-overlapping matches in the string.\n" \
     "\n" \
     "If one or more groups are present in the pattern, return a\n" \
@@ -222,13 +236,13 @@ def findall(pattern, string, flags=0):
     return _compile(pattern, flags).findall(_base_str(string))
 
 
-def finditer(pattern, string, flags=0):
+def finditer(pattern: typing.Any, string: typing.Any, flags: int = 0) -> typing.Any:
     "Return an iterator over all non-overlapping matches in the\n" \
     "string.  For each match, the iterator returns a Match object."
     return _compile(pattern, flags).finditer(_base_str(string))
 
 
-def compile(pattern, flags=0):
+def compile(pattern: typing.Any, flags: int = 0) -> typing.Any:
     "Compile a regular expression pattern, returning a Pattern object."
     # CPython 同形：re.compile 也走 _compile 缓存（原先转出的是裸 _re.compile，
     # 同 pattern 重复编译每次重编——406 的 600 次淘汰断言因此一直空转）

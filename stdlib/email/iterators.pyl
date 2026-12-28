@@ -13,10 +13,11 @@ __all__ = [
 
 import sys
 from io import StringIO
+from typing import Any, Iterator, Optional, TextIO
 
 
 # This function will become a method of the Message class
-def walk(self):
+def walk(self) -> Iterator[Any]:
     """Walk over the message tree, yielding each subpart.
 
     The walk is performed in depth-first order.  This method is a
@@ -29,7 +30,7 @@ def walk(self):
 
 
 # These two functions are imported into the Iterators.py interface module.
-def body_line_iterator(msg, decode=False):
+def body_line_iterator(msg: Any, decode: bool = False) -> Iterator[str]:
     """Iterate over the parts, returning string payloads line-by-line.
 
     Optional decode (default False) is passed through to .get_payload().
@@ -40,7 +41,8 @@ def body_line_iterator(msg, decode=False):
             yield from StringIO(payload)
 
 
-def typed_subpart_iterator(msg, maintype='text', subtype=None):
+def typed_subpart_iterator(msg: Any, maintype: str = 'text',
+                           subtype: Optional[str] = None) -> Iterator[Any]:
     """Iterate over the subparts with a given MIME type.
 
     Use 'maintype' as the main MIME type to match against; this defaults to
@@ -53,7 +55,8 @@ def typed_subpart_iterator(msg, maintype='text', subtype=None):
                 yield subpart
 
 
-def _structure(msg, fp=None, level=0, include_default=False):
+def _structure(msg: Any, fp: Optional[TextIO] = None, level: int = 0,
+               include_default: bool = False) -> None:
     """A handy debugging aid"""
     if fp is None:
         fp = sys.stdout

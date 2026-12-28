@@ -13,6 +13,7 @@
 # ============================================================================
 
 import _mariadb
+from typing import Any
 from db.drivers.mariadb._base import (
     Warning, Error, InterfaceError, DatabaseError, DataError, OperationalError, IntegrityError,
     InternalError, ProgrammingError, NotSupportedError, PoolError,
@@ -66,7 +67,7 @@ __all__ = ["DataError", "DatabaseError", "Error", "IntegrityError",
            "connections", "cursors", "connectionpool", "dbapi20", "field"]
 
 
-def _apply_uri(args, kwargs):
+def _apply_uri(args: Any, kwargs: dict[str, Any]) -> Any:
     """首个位置实参是 mariadb:// 连接串时解析成关键字参数；关键字优先于连接串。"""
     if args and isinstance(args[0], str):
         parsed = parse_uri(args[0])
@@ -78,7 +79,7 @@ def _apply_uri(args, kwargs):
     return args
 
 
-def connect(*args, connectionclass=None, **kwargs):
+def connect(*args: Any, connectionclass: Any = None, **kwargs: Any) -> Any:
     """建立一个 MariaDB 连接并返回连接对象。
 
     连接参数以关键字给出（user/username、password/passwd、database/db 互为别名）：
@@ -103,7 +104,7 @@ def connect(*args, connectionclass=None, **kwargs):
     return connectionclass(*args, **kwargs)
 
 
-async def asyncConnect(*args, connectionclass=None, **kwargs):
+async def asyncConnect(*args: Any, connectionclass: Any = None, **kwargs: Any) -> Any:
     """异步版本的 connect()（2.0）：`conn = await mariadb.asyncConnect(...)`。
     connectionclass 指定 AsyncConnection 的子类；不支持连接池。"""
     args = _apply_uri(args, kwargs)
@@ -114,9 +115,11 @@ async def asyncConnect(*args, connectionclass=None, **kwargs):
     return connectionclass(*args, **kwargs)
 
 
-def create_pool(min_size=None, max_size=10, max_idle_time=600.0, max_lifetime=3600.0,
-                validation_interval=30.0, acquire_timeout=30.0, enable_health_check=True,
-                reset_connection=False, ping_threshold=0.25, **connection_params):
+def create_pool(min_size: int | None = None, max_size: int = 10,
+                max_idle_time: float = 600.0, max_lifetime: float = 3600.0,
+                validation_interval: float = 30.0, acquire_timeout: float = 30.0,
+                enable_health_check: bool = True, reset_connection: bool = False,
+                ping_threshold: float = 0.25, **connection_params: Any) -> Any:
     """创建 2.0 同步连接池：池参数与连接参数分离，连接按需建立（上限 max_size）。
 
         pool = mariadb.create_pool(host=..., user=..., password=..., database=...,
@@ -134,11 +137,15 @@ def create_pool(min_size=None, max_size=10, max_idle_time=600.0, max_lifetime=36
                               **connection_params)
 
 
-async def create_async_pool(min_size=None, max_size=10, max_idle_time=600.0,
-                            max_lifetime=3600.0, validation_interval=30.0,
-                            acquire_timeout=30.0, enable_health_check=True,
-                            reset_connection=False, ping_threshold=0.25,
-                            **connection_params):
+async def create_async_pool(min_size: int | None = None, max_size: int = 10,
+                            max_idle_time: float = 600.0,
+                            max_lifetime: float = 3600.0,
+                            validation_interval: float = 30.0,
+                            acquire_timeout: float = 30.0,
+                            enable_health_check: bool = True,
+                            reset_connection: bool = False,
+                            ping_threshold: float = 0.25,
+                            **connection_params: Any) -> Any:
     """创建 2.0 异步连接池并预建 min_size 个连接：
 
         pool = await mariadb.create_async_pool(host=..., user=..., password=..., ...)

@@ -14,6 +14,7 @@
 # 'n' 格式类型按 'g' 处理（无 locale 数字分组）。
 
 import _decimal
+from typing import Any, Optional
 from _decimal import (Decimal, Context, getcontext, setcontext,
                        ROUND_UP, ROUND_DOWN, ROUND_CEILING, ROUND_FLOOR,
                        ROUND_HALF_UP, ROUND_HALF_DOWN, ROUND_HALF_EVEN,
@@ -26,25 +27,25 @@ ExtendedContext = Context(prec=9, rounding=ROUND_HALF_EVEN)
 
 # ---------------- 异常层级（CPython 同构——多继承支持 C3） ----------------
 class DecimalException(ArithmeticError):
-    pass
+    """十进制运算异常基类。"""
 class Clamped(DecimalException):
-    pass
+    """指数超出范围时被钳制到边界。"""
 class InvalidOperation(DecimalException):
-    pass
+    """执行了无效的十进制运算。"""
 class DivisionByZero(DecimalException, ZeroDivisionError):
-    pass
+    """十进制除法中除数为零。"""
 class Inexact(DecimalException):
-    pass
+    """运算结果因舍入而不精确。"""
 class Rounded(DecimalException):
-    pass
+    """运算结果发生了舍入。"""
 class Subnormal(DecimalException):
-    pass
+    """运算结果处于次正规数范围。"""
 class Overflow(Inexact, Rounded):
-    pass
+    """运算结果超出最大指数范围。"""
 class Underflow(Inexact, Rounded):
-    pass
+    """运算结果下溢且损失精度。"""
 class FloatOperation(DecimalException, TypeError):
-    pass
+    """混用 Decimal 与 float 触发的操作信号。"""
 
 # 信号类注册进原生层（顺序 = _decimal 信号位序；raise args=([cls],) 同 CPython）
 _decimal._use_exceptions(Clamped, InvalidOperation, DivisionByZero, Inexact,
@@ -52,18 +53,24 @@ _decimal._use_exceptions(Clamped, InvalidOperation, DivisionByZero, Inexact,
 
 # ---------------- localcontext ----------------
 class _LocalCM:
-    def __init__(self, newctx):
+    """localcontext 返回的上下文管理器，进入时切换当前上下文。"""
+
+    def __init__(self, newctx: Context) -> None:
+        """保存待切换的上下文对象。"""
         self._new = newctx
         self._saved = None
-    def __enter__(self):
+    def __enter__(self) -> Context:
+        """保存当前上下文并切换为 newctx，返回新上下文。"""
         self._saved = getcontext()
         setcontext(self._new)
         return self._new
-    def __exit__(self, *exc):
+    def __exit__(self, *exc: Any) -> bool:
+        """恢复进入前的上下文。"""
         setcontext(self._saved)
         return False
 
-def localcontext(ctx=None, **kwargs):
+def localcontext(ctx: Optional[Context] = None, **kwargs: Any) -> _LocalCM:
+    """临时切换十进制上下文，可指定上下文副本及要覆盖的属性。"""
     # ctx 缺省 → 当前 context 拷贝；显式 ctx → 直接设为当前（CPython _pydecimal 同型）；
     # kwargs 覆盖副本上的对应属性（属性不存在报 TypeError）。
     if ctx is None:
@@ -77,7 +84,8 @@ def localcontext(ctx=None, **kwargs):
     return _LocalCM(ctx)
 
 # ---------------- __format__ 引擎（脚本层；数值渲染原生 _decimal._fmt） ----------------
-def _parse_spec_impl(spec):
+def _parse_spec_impl(spec: str) -> dict[str, Any]:
+    """解析十进制格式规范字符串为字段字典。"""
     # [[fill]align][sign][#][0][minwidth][,][.prec][type]（CPython 格式规范文法）
     i = 0
     n = len(spec)
@@ -136,7 +144,8 @@ def _parse_spec_impl(spec):
 # 唯一调用点 _format_decimal 只读不写返回表（共享安全）。容量护栏超限整体清空
 _spec_cache = {}
 
-def _parse_spec(spec):
+def _parse_spec(spec: str) -> dict[str, Any]:
+    """带缓存地解析十进制格式规范。"""
     p = _spec_cache.get(spec)
     if p is None:
         p = _parse_spec_impl(spec)
@@ -145,10 +154,13 @@ def _parse_spec(spec):
         _spec_cache[spec] = p
     return p
 
-def _is_special(d):
+def _is_special(d: Decimal) -> bool:
+    """判断十进制数是否为 NaN 或无穷大。"""
     return d.is_nan() or d.is_infinite()
 
-def _pad(body, p, isneg, default_align='<'):
+def _pad(body: str, p: dict[str, Any], isneg: bool,
+         default_align: str = '<') -> str:
+    """按解析后的格式字段对正文字符串做宽度填充。"""
     width = p['width']
     if len(body) >= width:
         return body
@@ -170,10 +182,12 @@ def _pad(body, p, isneg, default_align='<'):
 _SPECIAL_BODIES = ('NaN', 'sNaN', 'nan', 'snan', 'Infinity', '-Infinity',
                    'infinity', '-infinity')
 
-def _is_special_pad_body(body):
+def _is_special_pad_body(body: str) -> bool:
+    """判断正文是否为特殊值（NaN/Infinity）文本。"""
     return body in _SPECIAL_BODIES
 
-def _fmt_sign(body, p, isneg):
+def _fmt_sign(body: str, p: dict[str, Any], isneg: bool) -> str:
+    """根据符号格式字段为正文字符串添加符号前缀。"""
     if isneg:
         return '-' + body
     if p['sign'] == '+':
@@ -182,7 +196,8 @@ def _fmt_sign(body, p, isneg):
         return ' ' + body
     return body
 
-def _group(body):
+def _group(body: str) -> str:
+    """为数字字符串的整数部分添加千分位逗号。"""
     # 整数部分千分位（[-]int[.frac]）——零填充后重分组用（对拍：'-0,001,234.50'）
     s = 1 if body and body[0] in '+-' else 0
     dot = body.find('.', s)
@@ -198,7 +213,8 @@ def _group(body):
         body = body[:s] + ','.join(reversed(parts)) + body[end:]
     return body
 
-def _format_decimal(self, spec):
+def _format_decimal(self, spec: str) -> str:
+    """Decimal.__format__ 的脚本层实现，处理填充、对齐与格式类型。"""
     p = _parse_spec(spec)
     typ = p['type']
     if _is_special(self):
@@ -277,7 +293,8 @@ except Exception:
 
 HAVE_THREADS = True
 
-def _test():
+def _test() -> bool:
+    """运行十进制模块的基本自检，全部通过返回 True。"""
     d = Decimal('1.5')
     assert d + Decimal('2') == Decimal('3.5')
     assert format(Decimal('1234.5678'), ',.2f') == '1,234.57'

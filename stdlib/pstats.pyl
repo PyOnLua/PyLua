@@ -4,10 +4,13 @@
 #   - sort_stats 的 'calls'/'tottime'/'cumtime' 都按样本数排序；
 #   - strip_dirs/reverse_order 等链式方法保留（名字已是裸函数名，strip_dirs 无事可做）。
 import re
+from typing import Any
 
 
 class Stats:
-    def __init__(self, *args):
+    """cProfile 样本统计报表：汇总样本直方图并提供排序与打印接口。"""
+    def __init__(self, *args: Any) -> None:
+        """从 JSON 文件路径、dict 样本或带 getstats() 的剖析对象读取并合并样本。"""
         self.data = {}
         for a in args:
             if isinstance(a, str):
@@ -31,7 +34,8 @@ class Stats:
         self.sort = 'samples'
 
     # 链式方法：返回 self。多键时取第一个可识别键（本仓数据只有样本数一列）。
-    def sort_stats(self, *keys):
+    def sort_stats(self, *keys: Any) -> Stats:
+        """设置排序键（未知键抛 ValueError），返回 self 以便链式调用。"""
         if not keys:
             keys = ('name',)
         key = keys[0]
@@ -45,17 +49,21 @@ class Stats:
         self.sort = key
         return self
 
-    def reverse_order(self):
+    def reverse_order(self) -> Stats:
+        """反转当前排序方向，返回 self。"""
         self.sort = self.sort[1:] if self.sort.startswith('-') else '-' + self.sort
         return self
 
-    def strip_dirs(self):
+    def strip_dirs(self) -> Stats:
+        """保留接口：本仓函数名已为裸名，直接返回 self。"""
         return self
 
-    def get_stats(self):
+    def get_stats(self) -> dict[str, int]:
+        """返回样本直方图的浅拷贝字典。"""
         return dict(self.data)
 
-    def _rows(self):
+    def _rows(self) -> list[tuple[str, int]]:
+        """返回按当前排序键与方向排好序的 (函数名, 样本数) 列表。"""
         if self.sort.lstrip('-') == 'name':
             rows = sorted(self.data.items(), key=lambda kv: kv[0])
         else:
@@ -65,7 +73,8 @@ class Stats:
         return rows
 
     # amount：整数=前 N 行；0~1 的小数=占比前 amount 的行；字符串=只看名字含该子串的行
-    def print_stats(self, *amount):
+    def print_stats(self, *amount: Any) -> Stats:
+        """打印统计报表并可限制输出（前 N 行、比例或名称正则），返回 self。"""
         rows = self._rows()
         if len(amount) == 1:
             a = amount[0]

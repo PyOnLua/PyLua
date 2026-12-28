@@ -16,60 +16,72 @@ import types
 Union = types.UnionType
 
 
-def _idfunc(x):
+def _idfunc(x: object) -> object:
+    """恒等函数：返回传入的参数本身（typing 内部用于默认类型映射）。"""
     return x
 
 
 class ParamSpecArgs:
     """P.args：参数规格的位置参数部分。"""
-    def __init__(self, origin):
+    def __init__(self, origin: object) -> None:
+        """保存该 ParamSpecArgs 所属的 ParamSpec 对象 origin。"""
         self.__origin__ = origin
 
-    def __eq__(self, other):
+    def __eq__(self, other: object) -> bool:
+        """若另一对象为同源 ParamSpecArgs 则相等，否则返回 NotImplemented。"""
         if not isinstance(other, ParamSpecArgs):
             return NotImplemented
         return self.__origin__ is other.__origin__
 
-    def __hash__(self):
+    def __hash__(self) -> int:
+        """按所属 ParamSpec 对象计算哈希。"""
         return hash(self.__origin__)
 
-    def __repr__(self):
+    def __repr__(self) -> str:
+        """返回形如 P.args 的表示。"""
         return self.__origin__.__name__ + '.args'
 
 
 class ParamSpecKwargs:
     """P.kwargs：参数规格的关键字参数部分。"""
-    def __init__(self, origin):
+    def __init__(self, origin: object) -> None:
+        """保存该 ParamSpecKwargs 所属的 ParamSpec 对象 origin。"""
         self.__origin__ = origin
 
-    def __eq__(self, other):
+    def __eq__(self, other: object) -> bool:
+        """若另一对象为同源 ParamSpecKwargs 则相等，否则返回 NotImplemented。"""
         if not isinstance(other, ParamSpecKwargs):
             return NotImplemented
         return self.__origin__ is other.__origin__
 
-    def __hash__(self):
+    def __hash__(self) -> int:
+        """按所属 ParamSpec 对象计算哈希。"""
         return hash(self.__origin__)
 
-    def __repr__(self):
+    def __repr__(self) -> str:
+        """返回形如 P.kwargs 的表示。"""
         return self.__origin__.__name__ + '.kwargs'
 
 
 class Generic:
     """泛型基类：class C(Generic[T]) 的基，Generic[int] 是泛型别名。"""
-    def __class_getitem__(cls, args):
+    def __class_getitem__(cls, args: object) -> object:
+        """委托 typing._generic_class_getitem 生成 Generic 的泛型别名。"""
         # CPython 的 C Generic.__class_getitem__ 委托 typing._generic_class_getitem
         #（typevarobject.c:generic_class_getitem）→ 返回 typing._GenericAlias（非 types.GenericAlias）。
         import typing
         return typing._generic_class_getitem(cls, args)
 
-    def __init_subclass__(cls, *args, **kwds):
+    def __init_subclass__(cls, *args: object, **kwds: object) -> None:
+        """委托 typing._generic_init_subclass 收集 __parameters__ 并校验继承。"""
         # CPython 的 C Generic.__init_subclass__ 委托回 typing._generic_init_subclass
         #（typevarobject.c:generic_init_subclass）——那里做 __parameters__ 收集与
         # "不能从裸 Generic 继承"等校验。这里同样懒 import 转交，避免 _typing↔typing 循环。
         import typing
         return typing._generic_init_subclass(cls, *args, **kwds)
 
-    def __repr__(self):
+    def __repr__(self) -> str:
+        """返回固定表示 'typing.Generic'。"""
         return 'typing.Generic'
 
 

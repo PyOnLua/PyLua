@@ -2,6 +2,8 @@
 
 # (Dec 1991 version).
 
+from typing import Any
+
 __all__ = ["encode", "decode", "encodestring", "decodestring"]
 
 ESCAPE = b'='
@@ -16,7 +18,7 @@ except ImportError:
     b2a_qp = None
 
 
-def needsquoting(c, quotetabs, header):
+def needsquoting(c: bytes, quotetabs: bool, header: bool) -> bool:
     """Decide whether a particular byte ordinal needs to be quoted.
 
     The 'quotetabs' flag indicates whether embedded tabs and spaces should be
@@ -31,7 +33,7 @@ def needsquoting(c, quotetabs, header):
         return header
     return c == ESCAPE or not (b' ' <= c <= b'~')
 
-def quote(c):
+def quote(c: bytes) -> bytes:
     """Quote a single character."""
     assert isinstance(c, bytes) and len(c)==1
     c = ord(c)
@@ -39,7 +41,7 @@ def quote(c):
 
 
 
-def encode(input, output, quotetabs, header=False):
+def encode(input: Any, output: Any, quotetabs: bool, header: bool = False) -> None:
     """Read 'input', apply quoted-printable encoding, and write to 'output'.
 
     'input' and 'output' are binary file objects. The 'quotetabs' flag
@@ -54,7 +56,8 @@ def encode(input, output, quotetabs, header=False):
         output.write(odata)
         return
 
-    def write(s, output=output, lineEnd=b'\n'):
+    def write(s: bytes, output: Any = output, lineEnd: bytes = b'\n') -> None:
+        """写出编码后的单行 s，并按 lineEnd 结束（必要时转义行尾空白或单独的点）。"""
         # RFC 1521 requires that the line ending in a space or tab must have
         # that trailing character encoded.
         if s and s[-1:] in b' \t':
@@ -98,7 +101,8 @@ def encode(input, output, quotetabs, header=False):
     if prevline is not None:
         write(prevline, lineEnd=stripped)
 
-def encodestring(s, quotetabs=False, header=False):
+def encodestring(s: bytes, quotetabs: bool = False, header: bool = False) -> bytes:
+    """对 bytes s 做 quoted-printable 编码并返回编码结果。"""
     if b2a_qp is not None:
         return b2a_qp(s, quotetabs=quotetabs, header=header)
     from io import BytesIO
@@ -109,7 +113,7 @@ def encodestring(s, quotetabs=False, header=False):
 
 
 
-def decode(input, output, header=False):
+def decode(input: Any, output: Any, header: bool = False) -> None:
     """Read 'input', apply quoted-printable decoding, and write to 'output'.
     'input' and 'output' are binary file objects.
     If 'header' is true, decode underscore as space (per RFC 1522)."""
@@ -150,7 +154,8 @@ def decode(input, output, header=False):
     if new:
         output.write(new)
 
-def decodestring(s, header=False):
+def decodestring(s: bytes, header: bool = False) -> bytes:
+    """对 quoted-printable 字节串 s 解码并返回解码结果。"""
     if a2b_qp is not None:
         return a2b_qp(s, header=header)
     from io import BytesIO
@@ -162,12 +167,12 @@ def decodestring(s, header=False):
 
 
 # Other helper functions
-def ishex(c):
+def ishex(c: bytes) -> bool:
     """Return true if the byte ordinal 'c' is a hexadecimal digit in ASCII."""
     assert isinstance(c, bytes)
     return b'0' <= c <= b'9' or b'a' <= c <= b'f' or b'A' <= c <= b'F'
 
-def unhex(s):
+def unhex(s: bytes) -> int:
     """Get the integer value of a hexadecimal number."""
     bits = 0
     for c in s:
@@ -185,7 +190,8 @@ def unhex(s):
 
 
 
-def main():
+def main() -> None:
+    """quopri 命令行入口：解析 -t/-d 选项并对文件或标准输入执行编解码。"""
     import sys
     import getopt
     try:

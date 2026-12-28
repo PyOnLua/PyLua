@@ -7,6 +7,7 @@ registerDOMImplementation should be imported from xml.dom."""
 # subsequently recorded in this file.
 
 import sys
+from typing import Any, Callable, Iterable, Optional, Union
 
 well_known_implementations = {
     'minidom':'xml.dom.minidom',
@@ -18,7 +19,7 @@ well_known_implementations = {
 
 registered = {}
 
-def registerDOMImplementation(name, factory):
+def registerDOMImplementation(name: str, factory: Callable[[], Any]) -> None:
     """registerDOMImplementation(name, factory)
 
     Register the factory function with the name. The factory function
@@ -29,14 +30,17 @@ def registerDOMImplementation(name, factory):
 
     registered[name] = factory
 
-def _good_enough(dom, features):
+def _good_enough(dom: Any,
+                 features: Iterable[tuple[str, Optional[str]]]) -> int:
     "_good_enough(dom, features) -> Return 1 if the dom offers the features"
     for f,v in features:
         if not dom.hasFeature(f,v):
             return 0
     return 1
 
-def getDOMImplementation(name=None, features=()):
+def getDOMImplementation(
+        name: Optional[str] = None,
+        features: Union[str, Iterable[tuple[str, Optional[str]]]] = ()) -> Any:
     """getDOMImplementation(name = None, features = ()) -> DOM implementation.
 
     Return a suitable DOM implementation. The name is either
@@ -79,7 +83,8 @@ def getDOMImplementation(name=None, features=()):
 
     raise ImportError("no suitable DOM implementation found")
 
-def _parse_feature_string(s):
+def _parse_feature_string(s: str) -> tuple[tuple[str, Optional[str]], ...]:
+    """把空格分隔的特性字符串解析为 (特性, 版本) 元组序列。"""
     features = []
     parts = s.split()
     i = 0

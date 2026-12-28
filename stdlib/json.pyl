@@ -2,10 +2,14 @@
 # 原生内核 _json 提供 yyjson 加速的 dumps/loads；本文件补齐流式 dump/load、
 # Encoder/Decoder 类、JSONDecodeError 与 parse_*/object_hook/object_pairs_hook/strict 路径。
 from _json import dumps as _dumps, loads as _loads
+from typing import Any, Callable, Iterator, Optional, TextIO, Union
 
 
 class JSONDecodeError(ValueError):
-    def __init__(self, msg, doc='', pos=0):
+    """JSON 解码错误，记录原始文档、错误位置及行列号。"""
+
+    def __init__(self, msg: str, doc: str = '', pos: int = 0) -> None:
+        """初始化解码错误并计算 lineno/colno。"""
         self.msg = msg
         self.doc = doc
         self.pos = pos
@@ -15,9 +19,14 @@ class JSONDecodeError(ValueError):
         ValueError.__init__(self, msg)
 
 
-def dumps(obj, *, skipkeys=False, ensure_ascii=True, check_circular=True,
-          allow_nan=True, cls=None, indent=None, separators=None,
-          default=None, sort_keys=False, **kw):
+def dumps(obj: Any, *, skipkeys: bool = False, ensure_ascii: bool = True,
+          check_circular: bool = True, allow_nan: bool = True,
+          cls: Optional[type] = None,
+          indent: Optional[Union[int, str]] = None,
+          separators: Optional[tuple[str, str]] = None,
+          default: Optional[Callable[[Any], Any]] = None,
+          sort_keys: bool = False, **kw: Any) -> str:
+    """将 Python 对象序列化为 JSON 字符串。"""
     if cls is not None:
         return cls(skipkeys=skipkeys, ensure_ascii=ensure_ascii,
                    check_circular=check_circular, allow_nan=allow_nan,
@@ -32,7 +41,8 @@ def dumps(obj, *, skipkeys=False, ensure_ascii=True, check_circular=True,
                   skipkeys=skipkeys, check_circular=check_circular)
 
 
-def _json_error(e, s):
+def _json_error(e: Exception, s: Any) -> JSONDecodeError:
+    """将内核 ValueError 转换为带位置信息的 JSONDecodeError。"""
     msg = str(e)
     pos = 0
     k = msg.rfind('at position ')
@@ -46,9 +56,14 @@ def _json_error(e, s):
     return JSONDecodeError(msg, s if isinstance(s, str) else '', pos)
 
 
-def _parse_json(s, parse_int, parse_float, parse_constant,
-                object_hook=None, object_pairs_hook=None, strict=True,
-                start=0, return_end=False):
+def _parse_json(s: Union[str, bytes, bytearray],
+                parse_int: Optional[Callable[[str], Any]],
+                parse_float: Optional[Callable[[str], Any]],
+                parse_constant: Optional[Callable[[str], Any]],
+                object_hook: Optional[Callable[[dict[str, Any]], Any]] = None,
+                object_pairs_hook: Optional[Callable[[list[tuple[str, Any]]], Any]] = None,
+                strict: bool = True, start: int = 0,
+                return_end: bool = False) -> Any:
     """完整脚本 JSON 解码器（parse_*/hooks/strict/raw_decode 共用）。"""
     if isinstance(s, (bytes, bytearray)):
         b = bytes(s)
@@ -65,7 +80,8 @@ def _parse_json(s, parse_int, parse_float, parse_constant,
     if parse_constant is not None:
         pc = parse_constant
     else:
-        def pc(tok):
+        def pc(tok: str) -> float:
+            """解析 NaN/Infinity 常量 token 为浮点值。"""
             if tok == 'NaN':
                 return float('nan')
             if tok == 'Infinity':
@@ -79,12 +95,14 @@ def _parse_json(s, parse_int, parse_float, parse_constant,
         s._enable_side_table()
     ws = ' \t\r\n'
 
-    def skip(i):
+    def skip(i: int) -> int:
+        """跳过 s 中从位置 i 起的 JSON 空白字符。"""
         while i < n and s[i] in ws:
             i = i + 1
         return i
 
-    def string(i):
+    def string(i: int) -> tuple[str, int]:
+        """解码从位置 i 开始的 JSON 字符串，返回 (字符串, 结束位置)。"""
         j = i + 1
         has_ctrl = False
         while True:
@@ -127,7 +145,8 @@ def _parse_json(s, parse_int, parse_float, parse_constant,
         except ValueError as e:
             raise _json_error(e, s)
 
-    def number(i):
+    def number(i: int) -> tuple[Any, int]:
+        """解析从位置 i 开始的 JSON 数值，返回 (数值, 结束位置)。"""
         if s.startswith('NaN', i):
             return pc('NaN'), i + 3
         if s.startswith('Infinity', i):
@@ -164,7 +183,8 @@ def _parse_json(s, parse_int, parse_float, parse_constant,
         # 用户 parse_int/parse_float 抛出的异常原样传播（CPython 同）
         return (pf(tok) if is_float else pi(tok)), j
 
-    def obj_or_array(c, i, depth):
+    def obj_or_array(c: str, i: int, depth: int) -> tuple[Any, int]:
+        """解析 JSON 对象或数组，返回 (值, 结束位置)。"""
         if c == '{':
             pairs = []
             i = skip(i + 1)
@@ -217,7 +237,9 @@ def _parse_json(s, parse_int, parse_float, parse_constant,
                 return out, i + 1
             raise JSONDecodeError("Expecting ',' delimiter", s, i)
 
-    def value(i, allow_ws=True, depth=0):
+    def value(i: int, allow_ws: bool = True,
+              depth: int = 0) -> tuple[Any, int]:
+        """解析从位置 i 开始的一个 JSON 值，返回 (值, 结束位置)。"""
         if allow_ws:
             i = skip(i)
         if i >= n:
@@ -244,12 +266,16 @@ def _parse_json(s, parse_int, parse_float, parse_constant,
     return obj
 
 
-def _loads_hooked(s, parse_int, parse_float, parse_constant):
+def _loads_hooked(s: Union[str, bytes, bytearray],
+                  parse_int: Optional[Callable[[str], Any]],
+                  parse_float: Optional[Callable[[str], Any]],
+                  parse_constant: Optional[Callable[[str], Any]]) -> Any:
     """兼容旧调用：仅 parse_* 的脚本解码路径。"""
     return _parse_json(s, parse_int, parse_float, parse_constant)
 
 
-def _has_nan_inf_text(s):
+def _has_nan_inf_text(s: Any) -> bool:
+    """判断输入中是否包含 NaN 或 Infinity 文本。"""
     text = s
     if isinstance(text, (bytes, bytearray)):
         try:
@@ -259,8 +285,14 @@ def _has_nan_inf_text(s):
     return isinstance(text, str) and ('NaN' in text or 'Infinity' in text)
 
 
-def loads(s, *, cls=None, object_hook=None, parse_float=None, parse_int=None,
-          parse_constant=None, object_pairs_hook=None, **kw):
+def loads(s: Union[str, bytes, bytearray], *, cls: Optional[type] = None,
+          object_hook: Optional[Callable[[dict[str, Any]], Any]] = None,
+          parse_float: Optional[Callable[[str], Any]] = None,
+          parse_int: Optional[Callable[[str], Any]] = None,
+          parse_constant: Optional[Callable[[str], Any]] = None,
+          object_pairs_hook: Optional[Callable[[list[tuple[str, Any]]], Any]] = None,
+          **kw: Any) -> Any:
+    """将 JSON 字符串或字节串解码为 Python 对象。"""
     strict = kw.pop('strict', True)
     if cls is not None:
         return cls(object_hook=object_hook, parse_float=parse_float,
@@ -284,9 +316,14 @@ def loads(s, *, cls=None, object_hook=None, parse_float=None, parse_int=None,
         raise _json_error(e, s)
 
 
-def dump(obj, fp, *, skipkeys=False, ensure_ascii=True, check_circular=True,
-         allow_nan=True, cls=None, indent=None, separators=None,
-         default=None, sort_keys=False, **kw):
+def dump(obj: Any, fp: TextIO, *, skipkeys: bool = False,
+         ensure_ascii: bool = True, check_circular: bool = True,
+         allow_nan: bool = True, cls: Optional[type] = None,
+         indent: Optional[Union[int, str]] = None,
+         separators: Optional[tuple[str, str]] = None,
+         default: Optional[Callable[[Any], Any]] = None,
+         sort_keys: bool = False, **kw: Any) -> None:
+    """将 Python 对象序列化为 JSON 并写入 fp。"""
     s = dumps(obj, skipkeys=skipkeys, ensure_ascii=ensure_ascii,
               check_circular=check_circular, allow_nan=allow_nan, cls=cls,
               indent=indent, separators=separators, default=default,
@@ -295,8 +332,14 @@ def dump(obj, fp, *, skipkeys=False, ensure_ascii=True, check_circular=True,
     return None
 
 
-def load(fp, *, cls=None, object_hook=None, parse_float=None, parse_int=None,
-         parse_constant=None, object_pairs_hook=None, **kw):
+def load(fp: TextIO, *, cls: Optional[type] = None,
+         object_hook: Optional[Callable[[dict[str, Any]], Any]] = None,
+         parse_float: Optional[Callable[[str], Any]] = None,
+         parse_int: Optional[Callable[[str], Any]] = None,
+         parse_constant: Optional[Callable[[str], Any]] = None,
+         object_pairs_hook: Optional[Callable[[list[tuple[str, Any]]], Any]] = None,
+         **kw: Any) -> Any:
+    """从文本文件 fp 读取并解码 JSON。"""
     return loads(fp.read(), cls=cls, object_hook=object_hook,
                  parse_float=parse_float, parse_int=parse_int,
                  parse_constant=parse_constant,
@@ -304,9 +347,16 @@ def load(fp, *, cls=None, object_hook=None, parse_float=None, parse_int=None,
 
 
 class JSONEncoder:
-    def __init__(self, *, skipkeys=False, ensure_ascii=True,
-                 check_circular=True, allow_nan=True, sort_keys=False,
-                 indent=None, separators=None, default=None, **kw):
+    """可复用的 JSON 编码器，保存 dumps 的各项配置。"""
+
+    def __init__(self, *, skipkeys: bool = False, ensure_ascii: bool = True,
+                 check_circular: bool = True, allow_nan: bool = True,
+                 sort_keys: bool = False,
+                 indent: Optional[Union[int, str]] = None,
+                 separators: Optional[tuple[str, str]] = None,
+                 default: Optional[Callable[[Any], Any]] = None,
+                 **kw: Any) -> None:
+        """初始化编码器配置（未知关键字忽略）。"""
         self.skipkeys = skipkeys
         self.ensure_ascii = ensure_ascii
         self.check_circular = check_circular
@@ -316,25 +366,35 @@ class JSONEncoder:
         self.separators = separators
         self._default = default
 
-    def default(self, o):
+    def default(self, o: Any) -> Any:
+        """处理不可直接序列化的对象；默认抛出 TypeError。"""
         raise TypeError('Object of type %s is not JSON serializable'
                         % (type(o).__name__,))
 
-    def encode(self, o):
+    def encode(self, o: Any) -> str:
+        """将对象编码为 JSON 字符串。"""
         return _dumps(o, default=self._default if self._default is not None else self.default,
                       indent=self.indent, ensure_ascii=self.ensure_ascii,
                       sort_keys=self.sort_keys, separators=self.separators,
                       allow_nan=self.allow_nan, skipkeys=self.skipkeys,
                       check_circular=self.check_circular)
 
-    def iterencode(self, o, _one_shot=False):
+    def iterencode(self, o: Any, _one_shot: bool = False) -> Iterator[str]:
+        """逐个产出编码后的 JSON 文本块。"""
         yield self.encode(o)
 
 
 class JSONDecoder:
-    def __init__(self, *, object_hook=None, parse_float=None, parse_int=None,
-                 parse_constant=None, strict=True, object_pairs_hook=None,
-                 **kw):
+    """可复用的 JSON 解码器，保存 hooks 与解析选项。"""
+
+    def __init__(self, *, object_hook: Optional[Callable[[dict[str, Any]], Any]] = None,
+                 parse_float: Optional[Callable[[str], Any]] = None,
+                 parse_int: Optional[Callable[[str], Any]] = None,
+                 parse_constant: Optional[Callable[[str], Any]] = None,
+                 strict: bool = True,
+                 object_pairs_hook: Optional[Callable[[list[tuple[str, Any]]], Any]] = None,
+                 **kw: Any) -> None:
+        """初始化解码器配置（未知关键字忽略）。"""
         self.object_hook = object_hook
         self.parse_float = parse_float
         self.parse_int = parse_int
@@ -342,7 +402,8 @@ class JSONDecoder:
         self.strict = strict
         self.object_pairs_hook = object_pairs_hook
 
-    def decode(self, s):
+    def decode(self, s: Union[str, bytes, bytearray]) -> Any:
+        """将 JSON 文档 s 解码为 Python 对象。"""
         if isinstance(s, str) and s.startswith('\ufeff'):
             raise JSONDecodeError('Unexpected UTF-8 BOM (decode using utf-8-sig)', s, 0)
         if (self.object_hook is not None or self.object_pairs_hook is not None or
@@ -358,7 +419,8 @@ class JSONDecoder:
                 return _parse_json(s, None, None, None, None, None, True)
             raise _json_error(e, s)
 
-    def raw_decode(self, s, idx=0):
+    def raw_decode(self, s: str, idx: int = 0) -> tuple[Any, int]:
+        """从位置 idx 解码一个 JSON 值，返回 (值, 结束位置)。"""
         return _parse_json(s, self.parse_int, self.parse_float,
                            self.parse_constant, self.object_hook,
                            self.object_pairs_hook, self.strict,

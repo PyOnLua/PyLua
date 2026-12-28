@@ -4,6 +4,8 @@
 
 """email package exception classes."""
 
+from typing import Any
+
 
 class MessageError(Exception):
     """Base class for errors in the email package."""
@@ -37,7 +39,8 @@ class HeaderWriteError(MessageError):
 class MessageDefect(ValueError):
     """Base class for a message defect."""
 
-    def __init__(self, line=None):
+    def __init__(self, line: Any = None) -> None:
+        """记录触发缺陷的源码行 line（可为 None）并初始化异常参数。"""
         # 零参 defect 也必须初始化 BaseException.args（CPython 为 ()）：
         # 本 VM 对脚本异常子类不调 super().__init__ 时 args 缺失，
         # 未捕获抛出会触发 0xC0000005。
@@ -90,7 +93,8 @@ class InvalidBase64LengthDefect(MessageDefect):
 class HeaderDefect(MessageDefect):
     """Base class for a header defect."""
 
-    def __init__(self, *args, **kw):
+    def __init__(self, *args: Any, **kw: Any) -> None:
+        """把消息内容参数转发给父类异常。"""
         super().__init__(*args, **kw)
 
 class InvalidHeaderDefect(HeaderDefect):
@@ -102,11 +106,13 @@ class HeaderMissingRequiredValue(HeaderDefect):
 class NonPrintableDefect(HeaderDefect):
     """ASCII characters outside the ascii-printable range found"""
 
-    def __init__(self, non_printables):
+    def __init__(self, non_printables: Any) -> None:
+        """保存发现的不可打印字符信息 non_printables。"""
         super().__init__(non_printables)
         self.non_printables = non_printables
 
-    def __str__(self):
+    def __str__(self) -> str:
+        """返回描述不可打印字符的错误字符串。"""
         return ("the following ASCII non-printables found in header: "
             "{}".format(self.non_printables))
 

@@ -8,6 +8,15 @@
 
 __all__ = ['ContextVar', 'Context', 'Token', 'copy_context']
 
+class _LazyTyping:
+    """按需加载 typing 模块的代理，避免导入本模块时立即加载 typing 与 collections。"""
+    def __getattr__(self, name: str) -> object:
+        """首次访问属性时导入 typing 并转交属性读取。"""
+        import typing as _t
+        return getattr(_t, name)
+
+typing = _LazyTyping()
+
 _MISSING = object()
 
 
@@ -15,38 +24,46 @@ class Token:
     """ContextVar.set() 的返回值：可传给 ContextVar.reset()/with 恢复旧值。"""
     MISSING = _MISSING
 
-    def __init__(self, var, old_value, missing, context):
+    def __init__(self, var: ContextVar, old_value: typing.Any, missing: bool,
+                 context: Context) -> None:
+        """记录被修改的变量、旧值、是否缺失旧值以及所属上下文。"""
         self.var = var
         self.old_value = _MISSING if missing else old_value
         self._missing = missing
         self._context = context
         self._used = False
 
-    def __enter__(self):
+    def __enter__(self) -> Token:
+        """with 语句入口：返回 Token 自身。"""
         return self
 
-    def __exit__(self, *exc):
+    def __exit__(self, *exc: typing.Any) -> bool:
+        """with 语句出口：调用 var.reset(self) 恢复旧值，不吞异常。"""
         self.var.reset(self)
         return False
 
-    def __repr__(self):
+    def __repr__(self) -> str:
+        """返回 Token 的调试表示（无旧值时标记 MISSING）。"""
         return '<Token var=%r%s>' % (self.var,
                                      '' if not self._missing else ' MISSING')
 
 
 class ContextVar:
     """上下文变量；get/set/reset 作用于当前 Context。"""
-    def __init__(self, name, *, default=_MISSING):
+    def __init__(self, name: str, *, default: typing.Any = _MISSING) -> None:
+        """创建名为 name 的上下文变量，可选提供默认值 default。"""
         if not isinstance(name, str):
             raise TypeError('context variable name must be a str')
         self._name = name
         self._default = default
 
     @property
-    def name(self):
+    def name(self) -> str:
+        """返回变量名。"""
         return self._name
 
-    def get(self, default=_MISSING):
+    def get(self, default: typing.Any = _MISSING) -> typing.Any:
+        """读取当前上下文中该变量的值；不存在时依次回退 default 与构造默认值，否则抛 LookupError。"""
         ctx = _current
         d = ctx._data
         if self in d:
@@ -57,14 +74,16 @@ class ContextVar:
             return self._default
         raise LookupError(self)
 
-    def set(self, value):
+    def set(self, value: typing.Any) -> Token:
+        """在当前上下文中把变量设为 value，返回可用于 reset 的 Token。"""
         ctx = _current
         d = ctx._data
         old = d.get(self, _MISSING)
         d[self] = value
         return Token(self, old, old is _MISSING, ctx)
 
-    def reset(self, token):
+    def reset(self, token: Token) -> None:
+        """用 Token 恢复变量旧值；Token 类型/变量/上下文不匹配或重复使用时报错。"""
         if not isinstance(token, Token):
             raise TypeError('expected an instance of Token, got %r' % (type(token).__name__,))
         if token.var is not self:
@@ -80,50 +99,61 @@ class ContextVar:
         else:
             d[self] = token.old_value
 
-    def __repr__(self):
+    def __repr__(self) -> str:
+        """返回 ContextVar 的调试表示（含名称与默认值）。"""
         return '<ContextVar name=%r%s>' % (
             self._name, '' if self._default is _MISSING else ' default=%r' % (self._default,))
 
 
 class Context:
     """ContextVar → 值 的映射（只读面 + run() 切换当前上下文）。"""
-    def __init__(self):
+    def __init__(self) -> None:
+        """创建空的上下文映射。"""
         self._data = {}
         self._entered = False
 
-    def __getitem__(self, var):
+    def __getitem__(self, var: ContextVar) -> typing.Any:
+        """按变量 var 读取值，不存在时抛 KeyError。"""
         try:
             return self._data[var]
         except KeyError:
             raise KeyError(var)
 
-    def __contains__(self, var):
+    def __contains__(self, var: ContextVar) -> bool:
+        """判断上下文是否包含变量 var。"""
         return var in self._data
 
-    def __len__(self):
+    def __len__(self) -> int:
+        """返回上下文中变量的数量。"""
         return len(self._data)
 
-    def __iter__(self):
+    def __iter__(self) -> typing.Iterator[ContextVar]:
+        """迭代上下文中的变量。"""
         return iter(self._data)
 
-    def get(self, var, default=None):
+    def get(self, var: ContextVar, default: typing.Any = None) -> typing.Any:
+        """读取变量 var 的值，不存在时返回 default。"""
         return self._data.get(var, default)
 
-    def keys(self):
+    def keys(self) -> typing.Any:
+        """返回上下文中变量键的视图。"""
         return self._data.keys()
 
-    def values(self):
+    def values(self) -> typing.Any:
+        """返回上下文中变量值的视图。"""
         return self._data.values()
 
-    def items(self):
+    def items(self) -> typing.Any:
+        """返回上下文中 (变量, 值) 对的视图。"""
         return self._data.items()
 
-    def copy(self):
+    def copy(self) -> Context:
+        """返回当前上下文的浅拷贝 Context。"""
         c = Context()
         c._data = dict(self._data)
         return c
 
-    def run(self, func, *args, **kwargs):
+    def run(self, func: typing.Any, *args: typing.Any, **kwargs: typing.Any) -> typing.Any:
         """在 self 上下文内执行 func；返回其结果（异常原样上抛）。"""
         if self._entered:
             raise RuntimeError('cannot enter context: %r is already entered' % (self,))
@@ -137,20 +167,21 @@ class Context:
             _current = old
             self._entered = False
 
-    def __repr__(self):
+    def __repr__(self) -> str:
+        """返回 Context 的调试表示（包含对象地址）。"""
         return '<Context at %x>' % (id(self),)
 
 
 _current = Context()
 
 
-def copy_context():
+def copy_context() -> Context:
     """返回当前上下文的浅拷贝（新 Context，后续修改互不影响）。"""
     return _current.copy()
 
 
 # ---- asyncio Task 集成内部 API（非 CPython 公开面）----
-def _swap(ctx):
+def _swap(ctx: Context) -> Context:
     """进入 ctx，返回旧 context（调用方 finally 里 _restore(old)）。"""
     global _current
     old = _current
@@ -158,6 +189,7 @@ def _swap(ctx):
     return old
 
 
-def _restore(old):
+def _restore(old: Context) -> None:
+    """恢复当前上下文为 old。"""
     global _current
     _current = old

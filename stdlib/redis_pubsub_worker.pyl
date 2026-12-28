@@ -4,7 +4,11 @@
 # 函数体内完成（与 threads 的模块引用约定兼容）。
 
 
-def run(arg):
+from typing import Any
+
+
+def run(arg: Any) -> Any:
+    """子线程转发入口：在函数体内延迟导入 redis.pubsub_worker 并调用其 run(arg)。"""
     import redis.pubsub_worker
 
     return redis.pubsub_worker.run(arg)

@@ -42,6 +42,7 @@ __all__ = [
 import re
 
 from string import ascii_letters, digits, hexdigits
+from typing import Union
 
 CRLF = '\r\n'
 NL = '\n'
@@ -71,17 +72,17 @@ for c in (b' !"#$%&\'()*+,-./0123456789:;<>'
 
 
 # Helpers
-def header_check(octet):
+def header_check(octet: int) -> bool:
     """Return True if the octet should be escaped with header quopri."""
     return chr(octet) != _QUOPRI_HEADER_MAP[octet]
 
 
-def body_check(octet):
+def body_check(octet: int) -> bool:
     """Return True if the octet should be escaped with body quopri."""
     return chr(octet) != _QUOPRI_BODY_MAP[octet]
 
 
-def header_length(bytearray):
+def header_length(bytearray: Union[bytes, bytearray]) -> int:
     """Return a header quoted-printable encoding length.
 
     Note that this does not include any RFC 2047 chrome added by
@@ -94,7 +95,7 @@ def header_length(bytearray):
     return sum(len(_QUOPRI_HEADER_MAP[octet]) for octet in bytearray)
 
 
-def body_length(bytearray):
+def body_length(bytearray: Union[bytes, bytearray]) -> int:
     """Return a body quoted-printable encoding length.
 
     :param bytearray: An array of bytes (a.k.a. octets).
@@ -104,7 +105,9 @@ def body_length(bytearray):
     return sum(len(_QUOPRI_BODY_MAP[octet]) for octet in bytearray)
 
 
-def _max_append(L, s, maxlen, extra=''):
+def _max_append(L: list[str], s: Union[str, int], maxlen: int,
+                extra: str = '') -> None:
+    """向行列表追加片段；超出行宽 maxlen 时另起一行。"""
     if not isinstance(s, str):
         s = chr(s)
     if not L:
@@ -115,21 +118,22 @@ def _max_append(L, s, maxlen, extra=''):
         L.append(s.lstrip())
 
 
-def unquote(s):
+def unquote(s: str) -> str:
     """Turn a string in the form =AB to the ASCII character with value 0xab"""
     return chr(int(s[1:3], 16))
 
 
-def quote(c):
+def quote(c: str) -> str:
+    """把单个字符编码为 quoted-printable 的 =XX 形式。"""
     return _QUOPRI_MAP[ord(c)]
 
 
-def _translate(s, table):
+def _translate(s: str, table: list[str]) -> str:
     """str.translate 的脚本替代（本仓 str 无 translate）。"""
     return ''.join(table[ord(c)] if ord(c) < len(table) else c for c in s)
 
 
-def header_encode(header_bytes, charset='iso-8859-1'):
+def header_encode(header_bytes: bytes, charset: str = 'iso-8859-1') -> str:
     """Encode a single header line with quoted-printable (like) encoding.
 
     Defined in RFC 2045, this 'Q' encoding is similar to quoted-printable, but
@@ -155,7 +159,7 @@ for c in b'\r\n':
     _QUOPRI_BODY_ENCODE_MAP[c] = chr(c)
 del c
 
-def body_encode(body, maxlinelen=76, eol=NL):
+def body_encode(body: str, maxlinelen: int = 76, eol: str = NL) -> str:
     """Encode with quoted-printable, wrapping at maxlinelen characters.
 
     Each line of encoded text will end with eol, which defaults to "\\n".  Set
@@ -234,7 +238,7 @@ def body_encode(body, maxlinelen=76, eol=NL):
 
 # BAW: I'm not sure if the intent was for the signature of this function to be
 # the same as base64MIME.decode() or not...
-def decode(encoded, eol=NL):
+def decode(encoded: str, eol: str = NL) -> str:
     """Decode a quoted-printable string.
 
     Lines are separated with eol, which defaults to \\n.
@@ -285,14 +289,14 @@ decodestring = decode
 
 
 
-def _unquote_match(match):
+def _unquote_match(match: re.Match) -> str:
     """Turn a match in the form =AB to the ASCII character with value 0xab"""
     s = match.group(0)
     return unquote(s)
 
 
 # Header decoding is done a bit differently
-def header_decode(s):
+def header_decode(s: str) -> str:
     """Decode a string encoded with RFC 2045 MIME header 'Q' encoding.
 
     This function does not parse a full MIME header value encoded with
