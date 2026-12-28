@@ -39,6 +39,7 @@
 | [locale](locale.md) | `_locale` | `locale` | 系统首选编码 |
 | [functools](functools.md) | `_functools`（`reduce` / `partial` / `cmp_to_key` / `_lru` 节点） | `functools`（`lru_cache` / `cache` / `wraps` / `total_ordering` / `singledispatch` / `cached_property`） | 函数归约、偏函数、LRU 缓存、元数据复制、比较补全、单分派与属性缓存 |
 | [collections](collections.md) | `_collections`（`deque` / `defaultdict` / 计数原语） | `collections`（`Counter` / `namedtuple` / `OrderedDict` / `ChainMap` / `abc`） | 双端队列、默认字典、计数器、命名元组、链式映射、有序字典与 `collections.abc` |
+| [contextlib](contextlib.md) | —（纯脚本标准库工具） | `contextlib` | `@contextmanager`、`suppress`/`closing`/`nullcontext`/`aclosing`、`ExitStack`、`redirect_*`/`chdir`、`ContextDecorator` |
 | [cProfile](cProfile.md) | `_cProfile` | `cProfile` + `pstats` | 安全点采样剖析器 |
 | [io](io.md) | `_io` | `io` | `StringIO` / `BytesIO` 原生缓冲 |
 | [binascii](binascii.md) | `_binascii` | `binascii` | hex / quoted-printable 热路径与二进制转换 |
