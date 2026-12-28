@@ -31,6 +31,7 @@
 | [time](time.md) | `_time` | `time` | 系统时钟、`struct_time`、`strftime`/`strptime`/`asctime`/`ctime` |
 | [json](json.md) | `_json` | `json` | yyjson 编解码 + 流式/钩子前端 |
 | [os](os.md) | `_os` | `os` | 系统调用、环境变量、fd 与路径底座 |
+| [subprocess](subprocess.md) | `__sub_spawn`（`stdlib_os.cpp` 内建原语） | `subprocess` | 同步子进程执行、stdout/stderr 捕获、`run`/`Popen`/`check_output`/`getoutput`/`getstatusoutput`；恒 shell 执行，无 stdin/timeout/实时流 |
 | [random](random.md) | `_random` | `random` | xorshift64* 内核 + 分布函数前端 |
 | [re](re_正则表达式.md) | `_re` | `re` | 回溯正则引擎 + 编译缓存前端 |
 | [decimal](decimal.md) | `_decimal` | `decimal` | libmpdec 十进制运算 + 异常/格式前端 |
