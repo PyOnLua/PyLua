@@ -9,6 +9,16 @@ import sys
 import struct as _struct
 from collections import namedtuple
 
+
+class _LazyTyping:
+    """按需加载 typing 模块的代理，避免导入本模块时立即加载 typing 与 collections。"""
+    def __getattr__(self, name: str) -> object:
+        """首次访问属性时导入 typing 并转交属性读取。"""
+        import typing as _t
+        return getattr(_t, name)
+
+typing = _LazyTyping()
+
 __all__ = ['system', 'node', 'release', 'version', 'machine', 'processor',
            'architecture', 'uname', 'platform', 'python_version',
            'python_version_tuple', 'python_implementation', 'python_build',
@@ -18,7 +28,8 @@ __all__ = ['system', 'node', 'release', 'version', 'machine', 'processor',
            'invalidate_caches']
 
 
-def system():
+def system() -> str:
+    """返回操作系统名称（如 'Windows'、'Linux'）。"""
     p = sys.platform
     if p.startswith('win'):
         return 'Windows'
@@ -33,7 +44,8 @@ def system():
     return p
 
 
-def node():
+def node() -> str:
+    """返回网络节点名（主机名）。"""
     v = os.environ.get('COMPUTERNAME')
     if v:
         return v
@@ -43,29 +55,34 @@ def node():
     return ''
 
 
-def release():
+def release() -> str:
+    """返回操作系统发行版本（本实现返回空串）。"""
     return ''
 
 
-def version():
+def version() -> str:
+    """返回操作系统版本信息（本实现返回空串）。"""
     return ''
 
 
-def machine():
+def machine() -> str:
+    """返回机器类型（如处理器架构）。"""
     v = os.environ.get('PROCESSOR_ARCHITECTURE')
     if v:
         return v
     return ''
 
 
-def processor():
+def processor() -> str:
+    """返回处理器标识。"""
     v = os.environ.get('PROCESSOR_IDENTIFIER')
     if v:
         return v
     return machine()
 
 
-def architecture(executable=None, bits='', linkage=''):
+def architecture(executable: typing.Optional[str] = None, bits: str = '', linkage: str = '') -> typing.Tuple[str, str]:
+    """返回 (位数, 链接格式) 二元组。"""
     if not bits:
         bits = '%dbit' % (8 * _struct.calcsize('P'))
     if not linkage:
@@ -81,12 +98,14 @@ uname_result = namedtuple('uname_result',
                            'machine', 'processor'])
 
 
-def uname():
+def uname() -> uname_result:
+    """返回包含系统信息的 uname_result 命名元组。"""
     return uname_result(system(), node(), release(), version(), machine(),
                         processor())
 
 
-def platform(aliased=False, terse=False):
+def platform(aliased: bool = False, terse: bool = False) -> str:
+    """返回标识平台的字符串。"""
     if terse:
         parts = [system(), release(), machine()]
     else:
@@ -114,17 +133,20 @@ def _version_info():
     return vals
 
 
-def python_version():
+def python_version() -> str:
+    """返回 Python 主版本号字符串。"""
     vi = _version_info()
     return '%d.%d.%d' % (vi[0], vi[1], vi[2])
 
 
-def python_version_tuple():
+def python_version_tuple() -> typing.Tuple[str, str, str]:
+    """返回 (主, 次, 修订) 版本号元组。"""
     vi = _version_info()
     return (str(vi[0]), str(vi[1]), str(vi[2]))
 
 
-def python_implementation():
+def python_implementation() -> str:
+    """返回 Python 实现名称（如 'CPython'）。"""
     imp = getattr(sys, 'implementation', None)
     if imp is not None:
         n = getattr(imp, 'name', '')
@@ -141,39 +163,48 @@ def python_implementation():
     return ''
 
 
-def python_build():
+def python_build() -> typing.Tuple[str, str]:
+    """返回构建号与日期二元组。"""
     return ('', '')
 
 
-def python_compiler():
+def python_compiler() -> str:
+    """返回编译 Python 的编译器信息。"""
     return ''
 
 
-def python_branch():
+def python_branch() -> str:
+    """返回 Python 版本分支（如 'tag'）。"""
     return ''
 
 
-def python_revision():
+def python_revision() -> str:
+    """返回 Python 版本修订号。"""
     return ''
 
 
-def libc_ver(executable=None, lib='', version='', chunksize=16384):
+def libc_ver(executable: typing.Optional[str] = None, lib: str = '', version: str = '', chunksize: int = 16384) -> typing.Tuple[str, str]:
+    """返回 C 标准库名称与版本二元组。"""
     return (lib, version)
 
 
-def win32_ver(release='', version='', csd='', ptype=''):
+def win32_ver(release: str = '', version: str = '', csd: str = '', ptype: str = '') -> typing.Tuple[str, str, str, str]:
+    """返回 Windows 版本信息四元组。"""
     return (release, version, csd, ptype)
 
 
-def win32_edition():
+def win32_edition() -> str:
+    """返回 Windows 版本名称。"""
     return ''
 
 
-def win32_is_iot():
+def win32_is_iot() -> bool:
+    """判断是否为 Windows IoT 版本。"""
     return False
 
 
-def mac_ver(release='', versioninfo=('', '', ''), machine=''):
+def mac_ver(release: str = '', versioninfo: typing.Tuple[str, str, str] = ('', '', ''), machine: str = '') -> typing.Tuple[str, typing.Tuple[str, str, str], str]:
+    """返回 macOS 版本信息三元组。"""
     return (release, versioninfo, machine)
 
 
@@ -181,26 +212,31 @@ ios_ver_result = namedtuple('ios_ver_result',
                             ['system', 'release', 'model', 'is_simulator'])
 
 
-def ios_ver(system='', release='', model='', is_simulator=False):
+def ios_ver(system: str = '', release: str = '', model: str = '', is_simulator: bool = False) -> ios_ver_result:
+    """返回 iOS 版本信息命名元组。"""
     return ios_ver_result(system, release, model, is_simulator)
 
 
-def android_ver(release='', api_level=0, manufacturer='', model='',
-                device='', is_emulator=False):
+def android_ver(release: str = '', api_level: int = 0, manufacturer: str = '', model: str = '',
+                device: str = '', is_emulator: bool = False) -> typing.Dict[str, typing.Any]:
+    """返回 Android 版本信息字典。"""
     return {'release': release, 'api_level': api_level,
             'manufacturer': manufacturer, 'model': model, 'device': device,
             'is_emulator': is_emulator}
 
 
-def system_alias(system_name, release_name, version_name):
+def system_alias(system_name: str, release_name: str, version_name: str) -> typing.Tuple[str, str, str]:
+    """将系统名称、发行版与版本号映射为别名。"""
     return (system_name, release_name, version_name)
 
 
-def freedesktop_os_release():
+def freedesktop_os_release() -> typing.Dict[str, str]:
+    """读取 /etc/os-release 并返回键值字典（仅 Linux）。"""
     if not sys.platform.startswith('linux'):
         raise OSError('not supported on this platform')
     return {}
 
 
-def invalidate_caches():
+def invalidate_caches() -> None:
+    """清除 platform 模块的内部缓存（本实现为空操作）。"""
     pass

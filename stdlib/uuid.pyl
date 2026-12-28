@@ -18,6 +18,16 @@ import time
 from enum import Enum
 
 
+class _LazyTyping:
+    """按需加载 typing 模块的代理，避免导入本模块时立即加载 typing 与 collections。"""
+    def __getattr__(self, name: str) -> object:
+        """首次访问属性时导入 typing 并转交属性读取。"""
+        import typing as _t
+        return getattr(_t, name)
+
+typing = _LazyTyping()
+
+
 RESERVED_NCS, RFC_4122, RESERVED_MICROSOFT, RESERVED_FUTURE = [
     'reserved for NCS compatibility', 'specified in RFC 4122',
     'reserved for Microsoft compatibility', 'reserved for future definition']
@@ -27,6 +37,7 @@ bytes_ = bytes
 
 
 class SafeUUID(Enum):
+    """表示 UUID 生成安全性的枚举。"""
     safe = 0
     unsafe = -1
     unknown = None
@@ -179,42 +190,51 @@ class UUID:
         return f'{x[:8]}-{x[8:12]}-{x[12:16]}-{x[16:20]}-{x[20:]}'
 
     @property
-    def bytes(self):
+    def bytes(self) -> 'bytes':
+        """以 16 字节大端序列表示的 UUID。"""
         return self.int.to_bytes(16, 'big')
 
     @property
-    def bytes_le(self):
+    def bytes_le(self) -> 'bytes':
+        """以小端字段顺序排列的 16 字节表示。"""
         bytes = self.bytes
         return (bytes[4 - 1::-1] + bytes[6 - 1:4 - 1:-1] +
                 bytes[8 - 1:6 - 1:-1] + bytes[8:])
 
     @property
-    def fields(self):
+    def fields(self) -> typing.Tuple[int, int, int, int, int, int]:
+        """返回 6 个整数字段组成的元组。"""
         return (self.time_low, self.time_mid, self.time_hi_version,
                 self.clock_seq_hi_variant, self.clock_seq_low, self.node)
 
     @property
-    def time_low(self):
+    def time_low(self) -> int:
+        """UUID 时间戳的低 32 位。"""
         return self.int >> 96
 
     @property
-    def time_mid(self):
+    def time_mid(self) -> int:
+        """UUID 时间戳的中间 16 位。"""
         return (self.int >> 80) & 0xffff
 
     @property
-    def time_hi_version(self):
+    def time_hi_version(self) -> int:
+        """UUID 时间戳的高 12 位与版本号。"""
         return (self.int >> 64) & 0xffff
 
     @property
-    def clock_seq_hi_variant(self):
+    def clock_seq_hi_variant(self) -> int:
+        """时钟序列高 8 位与变体标志。"""
         return (self.int >> 56) & 0xff
 
     @property
-    def clock_seq_low(self):
+    def clock_seq_low(self) -> int:
+        """时钟序列低 8 位。"""
         return (self.int >> 48) & 0xff
 
     @property
-    def time(self):
+    def time(self) -> int:
+        """返回 UUID 的时间戳值。"""
         if self.version == 6:
             time_hi = self.int >> 96
             time_lo = (self.int >> 64) & 0x0fff
@@ -227,24 +247,29 @@ class UUID:
             return time_hi << 48 | (self.time_mid << 32) | time_lo
 
     @property
-    def clock_seq(self):
+    def clock_seq(self) -> int:
+        """返回 14 位时钟序列。"""
         return (((self.clock_seq_hi_variant & 0x3f) << 8) |
                 self.clock_seq_low)
 
     @property
-    def node(self):
+    def node(self) -> int:
+        """返回 48 位节点号。"""
         return self.int & 0xffffffffffff
 
     @property
-    def hex(self):
+    def hex(self) -> str:
+        """返回 32 位十六进制字符串。"""
         return self.bytes.hex()
 
     @property
-    def urn(self):
+    def urn(self) -> str:
+        """返回 urn:uuid: 形式的字符串。"""
         return 'urn:uuid:' + str(self)
 
     @property
-    def variant(self):
+    def variant(self) -> str:
+        """返回 UUID 的变体说明字符串。"""
         if not self.int & (0x8000 << 48):
             return RESERVED_NCS
         elif not self.int & (0x4000 << 48):
@@ -255,7 +280,8 @@ class UUID:
             return RESERVED_FUTURE
 
     @property
-    def version(self):
+    def version(self) -> typing.Optional[int]:
+        """返回 UUID 版本号；非 RFC 4122 变体时返回 None。"""
         if self.variant == RFC_4122:
             return int((self.int >> 76) & 0xf)
 
@@ -267,7 +293,7 @@ def _random_getnode():
 _node = None
 
 
-def getnode():
+def getnode() -> int:
     """返回 48 位节点号；本仓不做 MAC 枚举，首次调用生成随机节点并缓存。"""
     global _node
     if _node is not None:
@@ -279,7 +305,8 @@ def getnode():
 _last_timestamp = None
 
 
-def uuid1(node=None, clock_seq=None):
+def uuid1(node: typing.Optional[int] = None, clock_seq: typing.Optional[int] = None) -> UUID:
+    """基于当前时间与节点生成版本 1 UUID。"""
     global _last_timestamp
     nanoseconds = time.time_ns()
     timestamp = nanoseconds // 100 + 0x01b21dd213814000
@@ -300,7 +327,8 @@ def uuid1(node=None, clock_seq=None):
                         clock_seq_hi_variant, clock_seq_low, node), version=1)
 
 
-def uuid3(namespace, name):
+def uuid3(namespace: UUID, name: typing.Union[str, bytes]) -> UUID:
+    """基于命名空间与名称的 MD5 哈希生成版本 3 UUID。"""
     if isinstance(name, str):
         name = name.encode('utf-8')
     import hashlib
@@ -311,14 +339,16 @@ def uuid3(namespace, name):
     return UUID._from_int(int_uuid_3)
 
 
-def uuid4():
+def uuid4() -> UUID:
+    """生成随机版本 4 UUID。"""
     int_uuid_4 = int.from_bytes(os.urandom(16))
     int_uuid_4 &= _RFC_4122_CLEARFLAGS_MASK
     int_uuid_4 |= _RFC_4122_VERSION_4_FLAGS
     return UUID._from_int(int_uuid_4)
 
 
-def uuid5(namespace, name):
+def uuid5(namespace: UUID, name: typing.Union[str, bytes]) -> UUID:
+    """基于命名空间与名称的 SHA-1 哈希生成版本 5 UUID。"""
     if isinstance(name, str):
         name = name.encode('utf-8')
     import hashlib
@@ -332,7 +362,8 @@ def uuid5(namespace, name):
 _last_timestamp_v6 = None
 
 
-def uuid6(node=None, clock_seq=None):
+def uuid6(node: typing.Optional[int] = None, clock_seq: typing.Optional[int] = None) -> UUID:
+    """生成按时间排序的版本 6 UUID。"""
     global _last_timestamp_v6
     nanoseconds = time.time_ns()
     timestamp = nanoseconds // 100 + 0x01b21dd213814000
@@ -366,7 +397,8 @@ def _uuid7_get_counter_and_tail():
     return counter, tail
 
 
-def uuid7():
+def uuid7() -> UUID:
+    """生成按 Unix 毫秒时间排序的版本 7 UUID。"""
     global _last_timestamp_v7
     global _last_counter_v7
 
@@ -403,7 +435,8 @@ def uuid7():
     return res
 
 
-def uuid8(a=None, b=None, c=None):
+def uuid8(a: typing.Optional[int] = None, b: typing.Optional[int] = None, c: typing.Optional[int] = None) -> UUID:
+    """生成自定义字段的版本 8 UUID。"""
     if a is None:
         import random
         a = random.getrandbits(48)

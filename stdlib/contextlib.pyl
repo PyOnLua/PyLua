@@ -5,6 +5,16 @@ import functools as _functools
 import sys as _sys
 
 
+class _LazyTyping:
+    """按需加载 typing 模块的代理，避免导入本模块时立即加载 typing 与 collections。"""
+    def __getattr__(self, name: str) -> object:
+        """首次访问属性时导入 typing 并转交属性读取。"""
+        import typing as _t
+        return getattr(_t, name)
+
+typing = _LazyTyping()
+
+
 class ContextDecorator:
     """可作装饰器的上下文管理器基类。"""
     __slots__ = ()
@@ -84,9 +94,11 @@ class _GeneratorContextManager(ContextDecorator):
         finally:
             raise RuntimeError("generator didn't stop after throw()")
 
-def contextmanager(fn):
+def contextmanager(fn: typing.Callable[..., typing.Iterator[typing.Any]]) -> typing.Callable[..., typing.Any]:
+    """将生成器函数装饰为上下文管理器工厂。"""
     @_functools.wraps(fn)
-    def wrapper(*a, **kw):
+    def wrapper(*a: typing.Any, **kw: typing.Any) -> typing.Any:
+        """接收参数并创建对应的上下文管理器。"""
         return _GeneratorContextManager(fn, a, kw)
     return wrapper
 
@@ -130,7 +142,8 @@ class ExitStack:
         self._args = []
     def __enter__(self):
         return self
-    def push(self, x):
+    def push(self, x: typing.Any) -> typing.Any:
+        """压入上下文管理器或退出回调，并返回该对象。"""
         if hasattr(x, '__exit__'):
             self._cbs.append((1, x))
         else:
@@ -140,11 +153,13 @@ class ExitStack:
             self._cbs.append((0 if (ac == 0 and not va) else 2, x))
         self._args.append(((), {}))
         return x
-    def callback(self, cb, *a, **kw):
+    def callback(self, cb: typing.Callable[..., typing.Any], *a: typing.Any, **kw: typing.Any) -> typing.Callable[..., typing.Any]:
+        """登记退出时调用的回调函数并返回该回调。"""
         self._cbs.append((0, cb))
         self._args.append((a, kw))
         return cb
-    def enter_context(self, cm):
+    def enter_context(self, cm: AbstractContextManager) -> typing.Any:
+        """进入给定上下文管理器并登记其退出。"""
         r = cm.__enter__()
         self._cbs.append((1, cm))
         self._args.append(((), {}))
@@ -185,9 +200,11 @@ class ExitStack:
         if err is not None:
             raise err
         return received and suppressed
-    def close(self):
+    def close(self) -> None:
+        """立即退出栈中所有已登记的回调与上下文管理器。"""
         self.__exit__(None, None, None)
-    def pop_all(self):
+    def pop_all(self) -> 'ExitStack':
+        """返回包含当前全部登记项的新 ExitStack，并清空本栈。"""
         new = ExitStack()
         new._cbs = self._cbs
         new._args = self._args
@@ -197,7 +214,8 @@ class ExitStack:
 
 
 @contextmanager
-def redirect_stdout(new_target):
+def redirect_stdout(new_target: typing.TextIO) -> typing.Iterator[typing.TextIO]:
+    """临时将 sys.stdout 重定向到 new_target。"""
     old = _sys.stdout
     _sys.stdout = new_target
     try:
@@ -207,7 +225,8 @@ def redirect_stdout(new_target):
 
 
 @contextmanager
-def redirect_stderr(new_target):
+def redirect_stderr(new_target: typing.TextIO) -> typing.Iterator[typing.TextIO]:
+    """临时将 sys.stderr 重定向到 new_target。"""
     old = _sys.stderr
     _sys.stderr = new_target
     try:
@@ -217,7 +236,8 @@ def redirect_stderr(new_target):
 
 
 @contextmanager
-def chdir(path):
+def chdir(path: str) -> typing.Iterator[None]:
+    """临时切换当前工作目录到 path。"""
     import os
     old = os.getcwd()
     os.chdir(path)
@@ -228,6 +248,7 @@ def chdir(path):
 
 
 class aclosing:
+    """异步上下文管理器：退出时调用 thing.aclose()。"""
     def __init__(self, thing):
         self.thing = thing
 

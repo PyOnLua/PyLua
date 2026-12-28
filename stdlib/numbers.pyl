@@ -5,6 +5,16 @@
 # ============================================================================
 from abc import ABCMeta, abstractmethod
 
+
+class _LazyTyping:
+    """按需加载 typing 模块的代理，避免导入本模块时立即加载 typing 与 collections。"""
+    def __getattr__(self, name: str) -> object:
+        """首次访问属性时导入 typing 并转交属性读取。"""
+        import typing as _t
+        return getattr(_t, name)
+
+typing = _LazyTyping()
+
 __all__ = ["Number", "Complex", "Real", "Rational", "Integral"]
 
 try:
@@ -15,11 +25,13 @@ except ImportError:
 
 
 class Number(metaclass=ABCMeta):
+    """数值塔的抽象基类（所有数值类型的根）。"""
     __slots__ = ()
     __hash__ = None
 
 
 class Complex(Number):
+    """复数抽象基类，定义复数的基本运算。"""
     __slots__ = ()
 
     @abstractmethod
@@ -31,12 +43,14 @@ class Complex(Number):
 
     @property
     @abstractmethod
-    def real(self):
+    def real(self) -> 'Real':
+        """复数的实部。"""
         pass
 
     @property
     @abstractmethod
-    def imag(self):
+    def imag(self) -> 'Real':
+        """复数的虚部。"""
         pass
 
     @abstractmethod
@@ -90,7 +104,8 @@ class Complex(Number):
         pass
 
     @abstractmethod
-    def conjugate(self):
+    def conjugate(self) -> 'Complex':
+        """返回共轭复数。"""
         pass
 
     @abstractmethod
@@ -103,6 +118,7 @@ if _complex_cls is not None:
 
 
 class Real(Complex):
+    """实数抽象基类。"""
     __slots__ = ()
 
     @abstractmethod
@@ -159,14 +175,17 @@ class Real(Complex):
         return _complex_cls(float(self))
 
     @property
-    def real(self):
+    def real(self) -> 'Real':
+        """实数的实部（即自身）。"""
         return +self
 
     @property
-    def imag(self):
+    def imag(self) -> int:
+        """实数的虚部（恒为 0）。"""
         return 0
 
-    def conjugate(self):
+    def conjugate(self) -> 'Real':
+        """返回自身（实数的共轭是自身）。"""
         return +self
 
 
@@ -174,16 +193,19 @@ Real.register(float)
 
 
 class Rational(Real):
+    """有理数抽象基类。"""
     __slots__ = ()
 
     @property
     @abstractmethod
-    def numerator(self):
+    def numerator(self) -> int:
+        """最简分数的分子。"""
         pass
 
     @property
     @abstractmethod
-    def denominator(self):
+    def denominator(self) -> int:
+        """最简分数的分母。"""
         pass
 
     def __float__(self):
@@ -191,6 +213,7 @@ class Rational(Real):
 
 
 class Integral(Rational):
+    """整数抽象基类。"""
     __slots__ = ()
 
     @abstractmethod
@@ -204,11 +227,13 @@ class Integral(Rational):
         return float(int(self))
 
     @property
-    def numerator(self):
+    def numerator(self) -> 'Integral':
+        """整数的分子（即自身）。"""
         return +self
 
     @property
-    def denominator(self):
+    def denominator(self) -> int:
+        """整数的分母（恒为 1）。"""
         return 1
 
 

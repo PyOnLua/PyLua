@@ -6,6 +6,16 @@
 # ============================================================================
 from collections import namedtuple, deque
 
+
+class _LazyTyping:
+    """按需加载 typing 模块的代理，避免导入本模块时立即加载 typing 与 collections。"""
+    def __getattr__(self, name: str) -> object:
+        """首次访问属性时导入 typing 并转交属性读取。"""
+        import typing as _t
+        return getattr(_t, name)
+
+typing = _LazyTyping()
+
 __all__ = ['SequenceMatcher', 'Differ', 'unified_diff', 'context_diff',
            'ndiff', 'get_close_matches', 'IS_LINE_JUNK', 'IS_CHARACTER_JUNK']
 
@@ -19,23 +29,27 @@ def _calculate_ratio(matches, length):
 
 
 class SequenceMatcher:
+    """比较两个序列并计算匹配块与差异操作码。"""
     def __init__(self, isjunk=None, a='', b='', autojunk=True):
         self.isjunk = isjunk
         self.a = self.b = None
         self.autojunk = autojunk
         self.set_seqs(a, b)
 
-    def set_seqs(self, a, b):
+    def set_seqs(self, a: typing.Sequence[typing.Any], b: typing.Sequence[typing.Any]) -> None:
+        """设置要比较的两个序列。"""
         self.set_seq1(a)
         self.set_seq2(b)
 
-    def set_seq1(self, a):
+    def set_seq1(self, a: typing.Sequence[typing.Any]) -> None:
+        """设置第一个序列并清除缓存的匹配结果。"""
         if a is self.a:
             return
         self.a = a
         self.matching_blocks = self.opcodes = None
 
-    def set_seq2(self, b):
+    def set_seq2(self, b: typing.Sequence[typing.Any]) -> None:
+        """设置第二个序列并重建索引与缓存。"""
         if b is self.b:
             return
         self.b = b
@@ -66,7 +80,8 @@ class SequenceMatcher:
                     del self.b2j[elt]
         self.bpopular = bpopular
 
-    def find_longest_match(self, alo=0, ahi=None, blo=0, bhi=None):
+    def find_longest_match(self, alo: int = 0, ahi: typing.Optional[int] = None, blo: int = 0, bhi: typing.Optional[int] = None) -> Match:
+        """在指定范围内查找最长的匹配块。"""
         a = self.a
         b = self.b
         b2j = self.b2j
@@ -113,7 +128,8 @@ class SequenceMatcher:
             bestsize = bestsize + 1
         return Match(besti, bestj, bestsize)
 
-    def get_matching_blocks(self):
+    def get_matching_blocks(self) -> typing.List[Match]:
+        """返回描述匹配块的三元组列表。"""
         if self.matching_blocks is not None:
             return self.matching_blocks
         la, lb = len(self.a), len(self.b)
@@ -144,7 +160,8 @@ class SequenceMatcher:
         self.matching_blocks = non_adjacent
         return self.matching_blocks
 
-    def get_opcodes(self):
+    def get_opcodes(self) -> typing.List[typing.Tuple[str, int, int, int, int]]:
+        """返回将第一个序列转换为第二个序列的操作码列表。"""
         if self.opcodes is not None:
             return self.opcodes
         i = j = 0
@@ -166,7 +183,8 @@ class SequenceMatcher:
         self.opcodes = opcodes
         return opcodes
 
-    def get_grouped_opcodes(self, n=3):
+    def get_grouped_opcodes(self, n: int = 3) -> typing.Iterator[typing.List[typing.Tuple[str, int, int, int, int]]]:
+        """按最大上下文行数 n 分组返回操作码生成器。"""
         codes = self.get_opcodes()
         if not codes:
             codes = [('equal', 0, 1, 0, 1)]
@@ -190,13 +208,15 @@ class SequenceMatcher:
         if group and not (len(group) == 1 and group[0][0] == 'equal'):
             yield group
 
-    def ratio(self):
+    def ratio(self) -> float:
+        """返回序列相似度（0.0 到 1.0）。"""
         matches = 0
         for block in self.get_matching_blocks():
             matches = matches + block[2]
         return _calculate_ratio(matches, len(self.a) + len(self.b))
 
-    def quick_ratio(self):
+    def quick_ratio(self) -> float:
+        """以较粗略的方式估算序列相似度上界。"""
         if self.fullbcount is None:
             self.fullbcount = {}
             for elt in self.b:
@@ -210,13 +230,15 @@ class SequenceMatcher:
                 matches = matches + 1
         return _calculate_ratio(matches, len(self.a) + len(self.b))
 
-    def real_quick_ratio(self):
+    def real_quick_ratio(self) -> float:
+        """以极快的方式估算序列相似度上界。"""
         la = len(self.a)
         lb = len(self.b)
         return _calculate_ratio(min(la, lb), la + lb)
 
 
-def get_close_matches(word, possibilities, n=3, cutoff=0.6):
+def get_close_matches(word: str, possibilities: typing.Iterable[str], n: int = 3, cutoff: float = 0.6) -> typing.List[str]:
+    """返回与 word 最相似的最多 n 个候选字符串。"""
     if not n > 0:
         raise ValueError('n must be > 0: %r' % (n,))
     if not 0.0 <= cutoff <= 1.0:
@@ -235,13 +257,15 @@ def get_close_matches(word, possibilities, n=3, cutoff=0.6):
     return [x for (score, x) in result[:n]]
 
 
-def IS_LINE_JUNK(line, pat=None):
+def IS_LINE_JUNK(line: str, pat: typing.Optional[typing.Callable[[str], typing.Any]] = None) -> bool:
+    """判断一行是否为可忽略的空行。"""
     if pat is None:
         return line.strip() in '#'
     return pat(line) is not None
 
 
-def IS_CHARACTER_JUNK(ch, ws=' \t'):
+def IS_CHARACTER_JUNK(ch: str, ws: str = ' \t') -> bool:
+    """判断字符是否为可忽略的空白字符。"""
     return ch in ws
 
 
@@ -255,8 +279,9 @@ def _format_range_unified(start, stop):
     return '%d,%d' % (beginning, length)
 
 
-def unified_diff(a, b, fromfile='', tofile='', fromfiledate='',
-                 tofiledate='', n=3, lineterm='\n'):
+def unified_diff(a: typing.Sequence[str], b: typing.Sequence[str], fromfile: str = '', tofile: str = '', fromfiledate: str = '',
+                 tofiledate: str = '', n: int = 3, lineterm: str = '\n') -> typing.Iterator[str]:
+    """生成统一格式差异文本的生成器。"""
     started = False
     for group in SequenceMatcher(None, a, b).get_grouped_opcodes(n):
         if not started:
@@ -292,8 +317,9 @@ def _format_range_context(start, stop):
     return '%d,%d' % (beginning, length)
 
 
-def context_diff(a, b, fromfile='', tofile='', fromfiledate='',
-                 tofiledate='', n=3, lineterm='\n'):
+def context_diff(a: typing.Sequence[str], b: typing.Sequence[str], fromfile: str = '', tofile: str = '', fromfiledate: str = '',
+                 tofiledate: str = '', n: int = 3, lineterm: str = '\n') -> typing.Iterator[str]:
+    """生成上下文格式差异文本的生成器。"""
     prefix = dict(equal='  ', replace='! ', delete='- ', insert='+ ')
     started = False
     for group in SequenceMatcher(None, a, b).get_grouped_opcodes(n):
@@ -320,11 +346,13 @@ def context_diff(a, b, fromfile='', tofile='', fromfiledate='',
 
 
 class Differ:
+    """按行比较两个文本序列并生成差异文本行。"""
     def __init__(self, linejunk=None, charjunk=IS_CHARACTER_JUNK):
         self.linejunk = linejunk
         self.charjunk = charjunk
 
-    def compare(self, a, b):
+    def compare(self, a: typing.Sequence[str], b: typing.Sequence[str]) -> typing.Iterator[str]:
+        """逐行比较 a 与 b 并生成差异文本行。"""
         cruncher = SequenceMatcher(self.linejunk, a, b)
         for tag, alo, ahi, blo, bhi in cruncher.get_opcodes():
             if tag == 'replace':
@@ -403,6 +431,7 @@ class Differ:
         yield '+ ' + bline
 
 
-def ndiff(a, b, linejunk=None, charjunk=IS_CHARACTER_JUNK):
+def ndiff(a: typing.Sequence[str], b: typing.Sequence[str], linejunk: typing.Optional[typing.Callable[[str], typing.Any]] = None, charjunk: typing.Optional[typing.Callable[[str], typing.Any]] = IS_CHARACTER_JUNK) -> typing.Iterator[str]:
+    """返回逐行比较 a 与 b 的差异生成器（精简版，无字符级标记）。"""
     # 精简版：复用 Differ 的逐行比较（不含字符级 '? ' 标记行）
     return Differ(linejunk, charjunk).compare(a, b)

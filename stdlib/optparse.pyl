@@ -6,6 +6,16 @@
 # ============================================================================
 import sys
 
+
+class _LazyTyping:
+    """按需加载 typing 模块的代理，避免导入本模块时立即加载 typing 与 collections。"""
+    def __getattr__(self, name: str) -> object:
+        """首次访问属性时导入 typing 并转交属性读取。"""
+        import typing as _t
+        return getattr(_t, name)
+
+typing = _LazyTyping()
+
 __all__ = ['OptionParser', 'Option', 'Values', 'make_option', 'OptionError',
            'BadOptionError', 'AmbiguousOptionError']
 
@@ -13,18 +23,22 @@ NO_DEFAULT = object()
 
 
 class OptionError(Exception):
+    """optparse 选项处理异常的基类。"""
     pass
 
 
 class BadOptionError(OptionError):
+    """无法识别的选项引发的异常。"""
     pass
 
 
 class AmbiguousOptionError(BadOptionError):
+    """长选项前缀存在歧义引发的异常。"""
     pass
 
 
 class Values:
+    """命令行选项解析结果的属性容器。"""
     def __init__(self, defaults=None):
         if defaults:
             for key, value in defaults.items():
@@ -35,6 +49,7 @@ class Values:
 
 
 class Option:
+    """描述单个命令行选项的配置。"""
     def __init__(self, *opts, **attrs):
         self._short_opts = []
         self._long_opts = []
@@ -76,10 +91,12 @@ class Option:
         elif self.action == 'append':
             self.default = None if self.default is NO_DEFAULT else self.default
 
-    def takes_value(self):
+    def takes_value(self) -> bool:
+        """判断该选项是否需要参数值。"""
         return self.action in ('store', 'append', 'callback') and self.nargs != 0
 
-    def convert_value(self, parser, opt, value):
+    def convert_value(self, parser: 'OptionParser', opt: str, value: str) -> typing.Any:
+        """按选项的 type 配置将字符串值转换为目标类型。"""
         if self.type is None:
             return value
         if self.type == 'string':
@@ -103,7 +120,8 @@ class Option:
         except Exception:
             parser.error('option %s: invalid value: %r' % (opt, value))
 
-    def take_action(self, action, dest, opt, value, values, parser):
+    def take_action(self, action: str, dest: str, opt: str, value: typing.Optional[str], values: Values, parser: 'OptionParser') -> None:
+        """根据 action 将解析到的值写入 Values 对象。"""
         if action == 'store':
             setattr(values, dest, self.convert_value(parser, opt, value))
         elif action == 'store_const':
@@ -130,6 +148,7 @@ make_option = Option
 
 
 class OptionParser:
+    """命令行选项解析器，负责选项注册、解析与帮助文本生成。"""
     def __init__(self, usage=None, option_list=None, add_help_option=True,
                  description=None, prog=None, version=None):
         self.usage = usage
@@ -154,7 +173,8 @@ class OptionParser:
         if version:
             self.add_option('--version', action='version', help='show program version and exit')
 
-    def add_option(self, *args, **kwargs):
+    def add_option(self, *args: typing.Any, **kwargs: typing.Any) -> Option:
+        """向解析器注册一个选项并返回对应的 Option 对象。"""
         if len(args) == 1 and isinstance(args[0], Option):
             opt = args[0]
         else:
@@ -171,7 +191,8 @@ class OptionParser:
             self.defaults[opt.dest] = None
         return opt
 
-    def get_default_values(self):
+    def get_default_values(self) -> Values:
+        """返回包含所有选项默认值的 Values 实例。"""
         d = {}
         for key, value in self.defaults.items():
             if isinstance(value, list):
@@ -182,12 +203,14 @@ class OptionParser:
                 d[key] = value
         return Values(d)
 
-    def get_usage(self):
+    def get_usage(self) -> str:
+        """返回用法说明字符串。"""
         if self.usage is not None:
             return self.usage.replace('%prog', self.prog)
         return 'Usage: %s [options]' % (self.prog,)
 
-    def format_help(self):
+    def format_help(self) -> str:
+        """返回完整的帮助文本。"""
         lines = [self.get_usage(), '']
         if self.description:
             lines.append(self.description)
@@ -203,22 +226,26 @@ class OptionParser:
         lines.append('')
         return '\n'.join(lines)
 
-    def print_help(self, file=None):
+    def print_help(self, file: typing.Optional[typing.TextIO] = None) -> None:
+        """将帮助文本写入指定文件或标准输出。"""
         if file is None:
             file = sys.stdout
         file.write(self.format_help())
 
-    def print_version(self, file=None):
+    def print_version(self, file: typing.Optional[typing.TextIO] = None) -> None:
+        """将版本号写入指定文件或标准输出。"""
         if file is None:
             file = sys.stdout
         file.write(self.get_version() + '\n')
 
-    def get_version(self):
+    def get_version(self) -> str:
+        """返回版本号字符串。"""
         if self.version is None:
             return ''
         return str(self.version)
 
-    def error(self, msg):
+    def error(self, msg: str) -> typing.NoReturn:
+        """向标准错误输出错误信息并退出程序。"""
         sys.stderr.write(self.get_usage() + '\n')
         sys.stderr.write('%s: error: %s\n' % (self.prog, msg))
         raise SystemExit(2)
@@ -246,7 +273,8 @@ class OptionParser:
             raise SystemExit(0)
         opt.take_action(opt.action, opt.dest, opt_str, value, values, self)
 
-    def parse_args(self, args=None, values=None):
+    def parse_args(self, args: typing.Optional[typing.Sequence[str]] = None, values: typing.Optional[Values] = None) -> typing.Tuple[Values, typing.List[str]]:
+        """解析命令行参数，返回 (values, 位置参数列表)。"""
         if args is None:
             args = sys.argv[1:]
         else:
