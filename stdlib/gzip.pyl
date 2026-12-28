@@ -11,12 +11,22 @@ import io
 import os
 import time
 
+class _LazyTyping:
+    """按需加载 typing 模块的代理，避免导入本模块时立即加载 typing。"""
+    def __getattr__(self, name: str) -> object:
+        """首次访问属性时导入 typing 并转交属性读取。"""
+        import typing as _t
+        return getattr(_t, name)
+
+typing = _LazyTyping()
+
 _bopen = open  # capture 内建 open（下方 def open 会遮蔽模块级名字）
 
 _COMPRESS_LEVEL_TRADEOFF = 6
 
 
 class BadGzipFile(OSError):
+    """读取到无效 gzip 数据时抛出的异常。"""
     pass
 
 
@@ -66,13 +76,15 @@ def _compress_with_mtime(data, compresslevel=_COMPRESS_LEVEL_TRADEOFF, mtime=0,
     return bytes(hdr)
 
 
-def compress(data, compresslevel=_COMPRESS_LEVEL_TRADEOFF, *, mtime=0):
+def compress(data: typing.Union[bytes, bytearray, memoryview], compresslevel: int = _COMPRESS_LEVEL_TRADEOFF, *, mtime: typing.Optional[int] = 0) -> bytes:
+    """将字节数据压缩为 gzip 格式并返回压缩结果。"""
     if not isinstance(data, (bytes, bytearray, memoryview)):
         raise TypeError('gzip.compress expects bytes')
     return _compress_with_mtime(data, compresslevel, mtime)
 
 
-def decompress(data):
+def decompress(data: typing.Union[bytes, bytearray, memoryview]) -> bytes:
+    """解压 gzip 格式数据并返回原始字节。"""
     if not isinstance(data, (bytes, bytearray, memoryview)):
         raise TypeError('gzip.decompress expects bytes')
     if len(data) == 0:
@@ -168,13 +180,16 @@ class GzipFile(_GzReadMixin):
             self._data = bytearray()
             self.mtime = mtime
 
-    def readable(self):
+    def readable(self) -> bool:
+        """返回当前模式是否可读。"""
         return 'r' in self.mode
 
-    def writable(self):
+    def writable(self) -> bool:
+        """返回当前模式是否可写。"""
         return 'r' not in self.mode
 
-    def seekable(self):
+    def seekable(self) -> bool:
+        """返回当前模式是否支持随机定位。"""
         return 'r' in self.mode
 
     def _close_own(self):
@@ -184,7 +199,8 @@ class GzipFile(_GzReadMixin):
             finally:
                 self._own = None
 
-    def write(self, data):
+    def write(self, data: typing.Any) -> int:
+        """写入字节数据并返回写入的字节数。"""
         if self.closed:
             raise ValueError('I/O operation on closed file')
         if 'r' in self.mode:
@@ -192,7 +208,8 @@ class GzipFile(_GzReadMixin):
         self._data.extend(data)
         return len(data)
 
-    def flush(self, zlib_mode=None):
+    def flush(self, zlib_mode: typing.Optional[int] = None) -> None:
+        """把已缓冲的数据压缩写入底层文件对象。"""
         if self.closed:
             raise ValueError('I/O operation on closed file')
         if 'r' in self.mode:
@@ -209,7 +226,8 @@ class GzipFile(_GzReadMixin):
         if hasattr(self.fileobj, 'flush'):
             self.fileobj.flush()
 
-    def close(self):
+    def close(self) -> None:
+        """关闭 GzipFile；写模式下先刷新并写入 gzip 成员。"""
         if self.closed:
             return
         if 'r' in self.mode:
@@ -304,8 +322,9 @@ class _GzTextWriter:
         return False
 
 
-def open(path, mode='rb', compresslevel=_COMPRESS_LEVEL_TRADEOFF, encoding=None,
-         errors=None, newline=None):
+def open(path: typing.Any, mode: str = 'rb', compresslevel: int = _COMPRESS_LEVEL_TRADEOFF, encoding: typing.Optional[str] = None,
+         errors: typing.Optional[str] = None, newline: typing.Optional[str] = None) -> typing.Any:
+    """按指定模式打开 gzip 文件，二进制模式返回 GzipFile，文本模式返回文本包装对象。"""
     if mode == 'r':
         mode = 'rb'
     elif mode == 'w':

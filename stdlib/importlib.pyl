@@ -15,10 +15,19 @@ import os
 import sys
 import types as _types
 
+class _LazyTyping:
+    """按需加载 typing 模块的代理，避免导入本模块时立即加载 typing。"""
+    def __getattr__(self, name: str) -> object:
+        """首次访问属性时导入 typing 并转交属性读取。"""
+        import typing as _t
+        return getattr(_t, name)
+
+typing = _LazyTyping()
+
 _native_import = __import__
 
 
-def resolve_name(name, package, level):
+def resolve_name(name: str, package: typing.Optional[str], level: int) -> str:
     """把相对名 name 按 package + level 解析成绝对名（importlib.util.resolve_name 同型）。"""
     if not package:
         raise ImportError('attempted relative import with no known parent package')
@@ -46,7 +55,8 @@ def _package_of(globals):
     return name.rpartition('.')[0] or None
 
 
-def import_module(name, package=None):
+def import_module(name: str, package: typing.Optional[str] = None) -> typing.Any:
+    """导入指定名称的模块并返回模块对象；name 以点开头时按 package 解析相对名。"""
     if not name:
         raise ValueError('Empty module name')
     if name.startswith('.'):
@@ -72,11 +82,13 @@ def __import__(name, globals=None, locals=None, fromlist=(), level=0):
     return mod
 
 
-def invalidate_caches():
+def invalidate_caches() -> None:
+    """使导入系统缓存的查找器信息失效（本实现为空操作）。"""
     return None
 
 
-def reload(module):
+def reload(module: typing.Any) -> typing.Any:
+    """重新加载已导入的模块并返回该模块对象。"""
     name = getattr(module, '__name__', None)
     if not name or sys.modules.get(name, None) is not module:
         raise ImportError('module %r not in sys.modules' % (name,))
@@ -97,10 +109,12 @@ EXTENSION_SUFFIXES = ['.pil']
 
 
 class Loader:
+    """导入器加载器接口的基类。"""
     pass
 
 
 class ModuleSpec:
+    """模块的导入规范，描述模块名、加载器、来源及包搜索路径。"""
     def __init__(self, name, loader, *, origin=None, loader_state=None,
                  is_package=None):
         self.name = name
@@ -112,13 +126,15 @@ class ModuleSpec:
         self._set_fileattr = False
 
     @property
-    def parent(self):
+    def parent(self) -> str:
+        """返回父包名；若本模块是包则返回自身名称。"""
         if self.submodule_search_locations is None:
             return self.name.rpartition('.')[0]
         return self.name
 
     @property
-    def has_location(self):
+    def has_location(self) -> bool:
+        """返回规范是否带有可定位的来源文件路径。"""
         return self._set_fileattr
 
     def __repr__(self):
@@ -127,35 +143,42 @@ class ModuleSpec:
 
 
 class SourceFileLoader:
+    """从源码文件加载模块的加载器。"""
     def __init__(self, fullname, path):
         self.name = fullname
         self.path = path
 
-    def get_filename(self, fullname=None):
+    def get_filename(self, fullname: typing.Optional[str] = None) -> str:
+        """返回源码文件路径。"""
         return self.path
 
-    def get_source(self, fullname=None):
+    def get_source(self, fullname: typing.Optional[str] = None) -> str:
+        """读取并返回源码文件的文本内容。"""
         f = open(self.path, 'r', encoding='utf-8')
         try:
             return f.read()
         finally:
             f.close()
 
-    def get_data(self, path):
+    def get_data(self, path: str) -> bytes:
+        """读取并返回指定路径文件的原始字节数据。"""
         f = open(path, 'rb')
         try:
             return f.read()
         finally:
             f.close()
 
-    def create_module(self, spec):
+    def create_module(self, spec: ModuleSpec) -> typing.Any:
+        """根据规范创建一个新的空模块对象。"""
         return _types.ModuleType(spec.name)
 
-    def exec_module(self, module):
+    def exec_module(self, module: typing.Any) -> None:
+        """在给定模块的命名空间中执行源码。"""
         src = self.get_source(module.__name__)
         exec(compile(src, self.path, 'exec'), module.__dict__)
 
-    def load_module(self, fullname=None):
+    def load_module(self, fullname: typing.Optional[str] = None) -> typing.Any:
+        """加载并返回模块对象，已加载过则直接复用 sys.modules 中的模块。"""
         name = fullname if fullname is not None else self.name
         if name in sys.modules:
             return sys.modules[name]
@@ -170,44 +193,55 @@ class SourceFileLoader:
 
 
 class SourcelessFileLoader:
+    """加载无源码字节码文件的加载器（本实现不支持执行字节码）。"""
     def __init__(self, fullname, path):
         self.name = fullname
         self.path = path
 
-    def get_filename(self, fullname=None):
+    def get_filename(self, fullname: typing.Optional[str] = None) -> str:
+        """返回字节码文件路径。"""
         return self.path
 
-    def create_module(self, spec):
+    def create_module(self, spec: ModuleSpec) -> typing.Any:
+        """根据规范创建一个新的空模块对象。"""
         return _types.ModuleType(spec.name)
 
-    def exec_module(self, module):
+    def exec_module(self, module: typing.Any) -> None:
+        """执行模块（本实现始终抛出 ImportError）。"""
         raise ImportError('cannot execute .plc bytecode via importlib loader')
 
-    def load_module(self, fullname=None):
+    def load_module(self, fullname: typing.Optional[str] = None) -> typing.Any:
+        """加载模块（本实现始终抛出 ImportError）。"""
         raise ImportError('cannot execute .plc bytecode via importlib loader')
 
 
 class ExtensionFileLoader:
+    """加载扩展模块文件的加载器（本实现不支持执行扩展模块）。"""
     def __init__(self, fullname, path):
         self.name = fullname
         self.path = path
 
-    def get_filename(self, fullname=None):
+    def get_filename(self, fullname: typing.Optional[str] = None) -> str:
+        """返回扩展模块文件路径。"""
         return self.path
 
-    def create_module(self, spec):
+    def create_module(self, spec: ModuleSpec) -> typing.Any:
+        """创建模块（返回 None 表示使用默认创建逻辑）。"""
         return None
 
-    def exec_module(self, module):
+    def exec_module(self, module: typing.Any) -> None:
+        """执行模块（本实现始终抛出 ImportError）。"""
         raise ImportError('cannot execute .pil extension via importlib loader')
 
 
 class FileFinder:
+    """在指定目录中查找模块并生成模块规范的查找器。"""
     def __init__(self, path, *loader_details):
         self.path = path
         self.loader_details = loader_details
 
-    def find_spec(self, fullname, target=None):
+    def find_spec(self, fullname: str, target: typing.Optional[typing.Any] = None) -> typing.Optional[ModuleSpec]:
+        """在查找器目录中查找模块并返回其模块规范。"""
         base = fullname.rpartition('.')[2]
         for loader, suffixes in self.loader_details:
             for suffix in suffixes:
@@ -225,13 +259,16 @@ class FileFinder:
                     return spec
         return None
 
-    def invalidate_caches(self):
+    def invalidate_caches(self) -> None:
+        """使查找器缓存的目录信息失效（本实现为空操作）。"""
         return None
 
 
 class PathFinder:
+    """按 sys.path 或给定搜索路径依次查找模块的查找器。"""
     @staticmethod
-    def find_spec(fullname, path=None, target=None):
+    def find_spec(fullname: str, path: typing.Optional[typing.Sequence[str]] = None, target: typing.Optional[typing.Any] = None) -> typing.Optional[ModuleSpec]:
+        """按给定路径或 sys.path 查找模块并返回其模块规范。"""
         entries = path if path is not None else sys.path
         for entry in entries:
             spec = FileFinder(
@@ -244,57 +281,71 @@ class PathFinder:
 
 
 class BuiltinImporter:
+    """查找并加载内建模块的导入器。"""
     @staticmethod
-    def find_spec(fullname, path=None, target=None):
+    def find_spec(fullname: str, path: typing.Optional[typing.Sequence[str]] = None, target: typing.Optional[typing.Any] = None) -> typing.Optional[ModuleSpec]:
+        """若 fullname 是内建模块则返回其模块规范，否则返回 None。"""
         names = getattr(sys, 'builtin_module_names', ())
         if fullname in names:
             return ModuleSpec(fullname, BuiltinImporter, origin='built-in')
         return None
 
     @staticmethod
-    def create_module(spec):
+    def create_module(spec: ModuleSpec) -> typing.Any:
+        """创建内建模块（返回 None 表示使用默认创建逻辑）。"""
         return None
 
     @staticmethod
-    def exec_module(module):
+    def exec_module(module: typing.Any) -> None:
+        """执行内建模块（内建模块无需执行，直接返回）。"""
         return None
 
     @staticmethod
-    def is_builtin(fullname):
+    def is_builtin(fullname: str) -> bool:
+        """判断 fullname 是否为内建模块名。"""
         return fullname in getattr(sys, 'builtin_module_names', ())
 
 
 class FrozenImporter:
+    """查找并加载冻结模块的导入器（本实现仅提供接口形状）。"""
     @staticmethod
-    def find_spec(fullname, path=None, target=None):
+    def find_spec(fullname: str, path: typing.Optional[typing.Sequence[str]] = None, target: typing.Optional[typing.Any] = None) -> typing.Optional[ModuleSpec]:
+        """查找冻结模块规范（本实现恒返回 None）。"""
         return None
 
     @staticmethod
-    def create_module(spec):
+    def create_module(spec: ModuleSpec) -> typing.Any:
+        """创建冻结模块（返回 None 表示使用默认创建逻辑）。"""
         return None
 
     @staticmethod
-    def exec_module(module):
+    def exec_module(module: typing.Any) -> None:
+        """执行冻结模块（本实现为空操作）。"""
         return None
 
     @staticmethod
-    def is_frozen(fullname):
+    def is_frozen(fullname: str) -> bool:
+        """判断 fullname 是否为冻结模块（本实现恒返回 False）。"""
         return False
 
 
 class NamespaceLoader:
+    """命名空间包的加载器。"""
     def __init__(self, name, path=None):
         self.name = name
         self.path = path
 
-    def create_module(self, spec):
+    def create_module(self, spec: ModuleSpec) -> typing.Any:
+        """创建命名空间包模块（返回 None 表示使用默认创建逻辑）。"""
         return None
 
-    def exec_module(self, module):
+    def exec_module(self, module: typing.Any) -> None:
+        """执行命名空间包模块（本实现为空操作）。"""
         return None
 
 
-def all_suffixes():
+def all_suffixes() -> typing.List[str]:
+    """返回导入系统识别出的所有模块文件后缀列表。"""
     return SOURCE_SUFFIXES + BYTECODE_SUFFIXES + EXTENSION_SUFFIXES
 
 
@@ -314,7 +365,8 @@ for _k, _v in (
 sys.modules['importlib.machinery'] = machinery
 
 
-def find_spec(name, package=None):
+def find_spec(name: str, package: typing.Optional[str] = None) -> typing.Optional[ModuleSpec]:
+    """查找指定模块并返回其模块规范，找不到时返回 None。"""
     if not name:
         raise ValueError('Empty module name')
     if name.startswith('.'):

@@ -6,6 +6,15 @@
 # ============================================================================
 import os
 
+class _LazyTyping:
+    """按需加载 typing 模块的代理，避免导入本模块时立即加载 typing。"""
+    def __getattr__(self, name: str) -> object:
+        """首次访问属性时导入 typing 并转交属性读取。"""
+        import typing as _t
+        return getattr(_t, name)
+
+typing = _LazyTyping()
+
 __all__ = ['Error', 'NoSectionError', 'DuplicateSectionError',
            'DuplicateOptionError', 'NoOptionError', 'InterpolationError',
            'InterpolationMissingOptionError', 'InterpolationSyntaxError',
@@ -23,7 +32,8 @@ class SectionProxy:
         self._name = name
 
     @property
-    def name(self):
+    def name(self) -> str:
+        """返回当前视图对应的段名。"""
         return self._name
 
     def __getattr__(self, attr):
@@ -63,31 +73,38 @@ class SectionProxy:
     def __repr__(self):
         return '<Section: %s>' % (self._name,)
 
-    def get(self, key, fallback=_UNSET):
+    def get(self, key: str, fallback: typing.Any = _UNSET) -> typing.Any:
+        """返回指定选项的值，选项不存在时返回 fallback 或抛出异常。"""
         return self._parser.get(self._name, key, fallback=fallback)
 
-    def keys(self):
+    def keys(self) -> typing.List[str]:
+        """返回当前段所有选项名列表。"""
         return [k for k, v in self._parser.items(self._name)]
 
-    def values(self):
+    def values(self) -> typing.List[typing.Any]:
+        """返回当前段所有选项值列表。"""
         return [v for k, v in self._parser.items(self._name)]
 
-    def items(self):
+    def items(self) -> typing.List[typing.Tuple[str, typing.Any]]:
+        """返回当前段所有 (选项名, 值) 对的列表。"""
         return self._parser.items(self._name)
 _MAX_INTERPOLATION_DEPTH = 10
 
 
 class Error(Exception):
+    """配置文件解析相关异常的基类。"""
     pass
 
 
 class NoSectionError(Error):
+    """指定段不存在时抛出的异常。"""
     def __init__(self, section):
         self.section = section
         Error.__init__(self, 'No section: %r' % (section,))
 
 
 class DuplicateSectionError(Error):
+    """段名重复时抛出的异常。"""
     def __init__(self, section, source=None, lineno=None):
         self.section = section
         self.source = source
@@ -96,6 +113,7 @@ class DuplicateSectionError(Error):
 
 
 class DuplicateOptionError(Error):
+    """同一段内选项名重复时抛出的异常。"""
     def __init__(self, section, option, source=None, lineno=None):
         self.section = section
         self.option = option
@@ -106,6 +124,7 @@ class DuplicateOptionError(Error):
 
 
 class NoOptionError(Error):
+    """指定段中不存在指定选项时抛出的异常。"""
     def __init__(self, option, section):
         self.option = option
         self.section = section
@@ -113,6 +132,7 @@ class NoOptionError(Error):
 
 
 class InterpolationError(Error):
+    """配置值插值失败时抛出的异常基类。"""
     def __init__(self, option, section, msg):
         self.option = option
         self.section = section
@@ -120,6 +140,7 @@ class InterpolationError(Error):
 
 
 class InterpolationMissingOptionError(InterpolationError):
+    """插值引用的选项不存在时抛出的异常。"""
     def __init__(self, option, section, rawval, reference):
         self.reference = reference
         InterpolationError.__init__(
@@ -130,10 +151,12 @@ class InterpolationMissingOptionError(InterpolationError):
 
 
 class InterpolationSyntaxError(InterpolationError):
+    """插值表达式语法错误时抛出的异常。"""
     pass
 
 
 class ParsingError(Error):
+    """配置文件解析出错时抛出的异常。"""
     def __init__(self, source=None, filename=None):
         self.source = source or filename
         self.errors = []
@@ -141,6 +164,7 @@ class ParsingError(Error):
 
 
 class MissingSectionHeaderError(ParsingError):
+    """配置文件中出现缺少段头的选项时抛出的异常。"""
     def __init__(self, filename, lineno, line):
         self.filename = filename
         self.lineno = lineno
@@ -151,7 +175,9 @@ class MissingSectionHeaderError(ParsingError):
 
 
 class BasicInterpolation:
-    def before_get(self, parser, section, option, value, defaults):
+    """基本的 `%(option)s` 风格配置值插值器。"""
+    def before_get(self, parser: typing.Any, section: str, option: str, value: str, defaults: typing.Mapping[str, str]) -> str:
+        """在读取选项值时执行 `%(name)s` 替换并返回结果。"""
         return self._interpolate(parser, section, option, value, defaults, 0)
 
     def _interpolate(self, parser, section, option, value, defaults, depth):
@@ -200,7 +226,8 @@ class ExtendedInterpolation:
     与 BasicInterpolation 不同，`$` 是转义符：`$$` 表示字面 `$`，其余 `$` 后必须
     是 `{name}`；未闭合/空名报 InterpolationSyntaxError，查不到报 MissingOption。
     """
-    def before_get(self, parser, section, option, value, defaults):
+    def before_get(self, parser: typing.Any, section: str, option: str, value: str, defaults: typing.Mapping[str, str]) -> str:
+        """在读取选项值时执行 `${name}` 替换并返回结果。"""
         return self._interpolate(parser, section, option, value, defaults, 0)
 
     def _lookup(self, parser, section, defaults, name):
@@ -254,6 +281,7 @@ class ExtendedInterpolation:
 
 
 class RawConfigParser:
+    """INI 配置解析器基类，不执行配置值插值。"""
     def __init__(self, defaults=None, dict_type=dict, allow_no_value=False,
                  delimiters=('=', ':'), comment_prefixes=('#', ';'),
                  inline_comment_prefixes=None, strict=True,
@@ -294,10 +322,12 @@ class RawConfigParser:
             return conv(v)
         setattr(self, 'get' + name, getter)
 
-    def optionxform(self, optionstr):
+    def optionxform(self, optionstr: str) -> str:
+        """转换选项名的大小写，默认转为小写。"""
         return optionstr.lower()
 
-    def read(self, filenames, encoding=None):
+    def read(self, filenames: typing.Any, encoding: typing.Optional[str] = None) -> typing.List[str]:
+        """读取一个或多个 INI 文件并返回成功读取的文件名列表。"""
         if isinstance(filenames, str):
             filenames = [filenames]
         read_ok = []
@@ -313,16 +343,19 @@ class RawConfigParser:
             read_ok.append(filename)
         return read_ok
 
-    def read_file(self, f, source=None):
+    def read_file(self, f: typing.IO[typing.Any], source: typing.Optional[str] = None) -> None:
+        """从文件对象中解析配置内容。"""
         if source is None:
             source = getattr(f, 'name', '<???>')
         self._read(f, source)
 
-    def read_string(self, string, source='<string>'):
+    def read_string(self, string: str, source: str = '<string>') -> None:
+        """从字符串中解析配置内容。"""
         from io import StringIO
         self._read(StringIO(string), source)
 
-    def read_dict(self, dictionary, source='<dict>'):
+    def read_dict(self, dictionary: typing.Mapping[str, typing.Mapping[str, typing.Any]], source: str = '<dict>') -> None:
+        """从字典结构中加载配置内容。"""
         for section, keys in dictionary.items():
             if not isinstance(section, str):
                 raise TypeError('Section names must be strings')
@@ -458,10 +491,12 @@ class RawConfigParser:
             line = fp.readline()
         flush_pending()
 
-    def defaults(self):
+    def defaults(self) -> typing.Dict[str, typing.Any]:
+        """返回包含默认值的字典。"""
         return self._defaults
 
-    def sections(self):
+    def sections(self) -> typing.List[str]:
+        """返回配置中所有段名列表。"""
         return list(self._sections.keys())
 
     def __getitem__(self, section):
@@ -471,15 +506,18 @@ class RawConfigParser:
             raise KeyError(section)
         return SectionProxy(self, section)
 
-    def has_section(self, section):
+    def has_section(self, section: str) -> bool:
+        """判断指定段是否存在。"""
         return section in self._sections
 
-    def add_section(self, section):
+    def add_section(self, section: str) -> None:
+        """添加一个新段，已存在时抛出 DuplicateSectionError。"""
         if section in self._sections:
             raise DuplicateSectionError(section)
         self._sections[section] = self._dict_type()
 
-    def has_option(self, section, option):
+    def has_option(self, section: str, option: str) -> bool:
+        """判断指定段或默认段中是否存在该选项。"""
         if section not in self._sections:
             return False
         return self.optionxform(option) in self._sections[section] or \
@@ -495,7 +533,8 @@ class RawConfigParser:
             return self._defaults[opt]
         raise NoOptionError(option, section)
 
-    def get(self, section, option, *, raw=False, vars=None, fallback=_UNSET):
+    def get(self, section: str, option: str, *, raw: bool = False, vars: typing.Optional[typing.Mapping[str, typing.Any]] = None, fallback: typing.Any = _UNSET) -> typing.Any:
+        """返回指定段中选项的值，必要时先执行插值。"""
         try:
             value = self._get(section, option)
         except (NoSectionError, NoOptionError):
@@ -514,7 +553,8 @@ class RawConfigParser:
                 d[self.optionxform(k)] = v
         return self._interpolation.before_get(self, section, option, value, d)
 
-    def getint(self, section, option, *, raw=False, vars=None, fallback=_UNSET):
+    def getint(self, section: str, option: str, *, raw: bool = False, vars: typing.Optional[typing.Mapping[str, typing.Any]] = None, fallback: typing.Any = _UNSET) -> typing.Any:
+        """返回指定选项转换为整数后的值。"""
         try:
             return int(self.get(section, option, raw=raw, vars=vars))
         except (ValueError, TypeError):
@@ -522,7 +562,8 @@ class RawConfigParser:
                 raise
             return fallback
 
-    def getfloat(self, section, option, *, raw=False, vars=None, fallback=_UNSET):
+    def getfloat(self, section: str, option: str, *, raw: bool = False, vars: typing.Optional[typing.Mapping[str, typing.Any]] = None, fallback: typing.Any = _UNSET) -> typing.Any:
+        """返回指定选项转换为浮点数后的值。"""
         try:
             return float(self.get(section, option, raw=raw, vars=vars))
         except (ValueError, TypeError):
@@ -530,8 +571,9 @@ class RawConfigParser:
                 raise
             return fallback
 
-    def getboolean(self, section, option, *, raw=False, vars=None,
-                   fallback=_UNSET):
+    def getboolean(self, section: str, option: str, *, raw: bool = False, vars: typing.Optional[typing.Mapping[str, typing.Any]] = None,
+                   fallback: typing.Any = _UNSET) -> typing.Any:
+        """返回指定选项转换为布尔值后的值。"""
         try:
             v = self.get(section, option, raw=raw, vars=vars)
         except (NoSectionError, NoOptionError):
@@ -547,7 +589,8 @@ class RawConfigParser:
             return False
         raise ValueError('Not a boolean: %s' % (v,))
 
-    def items(self, section=_UNSET, raw=False, vars=None):
+    def items(self, section: typing.Any = _UNSET, raw: bool = False, vars: typing.Optional[typing.Mapping[str, typing.Any]] = None) -> typing.List[typing.Tuple[str, typing.Any]]:
+        """返回所有段的 (段名, 选项列表) 列表，或指定段的 (选项名, 值) 列表。"""
         if section is _UNSET:
             result = []
             for s in self.sections():
@@ -565,7 +608,8 @@ class RawConfigParser:
             result.append((k, self.get(section, k, raw=raw, vars=vars)))
         return result
 
-    def options(self, section):
+    def options(self, section: str) -> typing.List[str]:
+        """返回指定段中所有选项名（含默认段选项）列表。"""
         if section not in self._sections:
             raise NoSectionError(section)
         opts = list(self._sections[section].keys())
@@ -574,12 +618,14 @@ class RawConfigParser:
                 opts.append(k)
         return opts
 
-    def set(self, section, option, value=None):
+    def set(self, section: str, option: str, value: typing.Any = None) -> None:
+        """设置指定段中选项的值。"""
         if section not in self._sections:
             raise NoSectionError(section)
         self._sections[section][self.optionxform(option)] = value
 
-    def remove_option(self, section, option):
+    def remove_option(self, section: str, option: str) -> bool:
+        """删除指定段中的选项，删除成功返回 True。"""
         if section not in self._sections:
             raise NoSectionError(section)
         opt = self.optionxform(option)
@@ -588,13 +634,15 @@ class RawConfigParser:
             return True
         return False
 
-    def remove_section(self, section):
+    def remove_section(self, section: str) -> bool:
+        """删除指定段，删除成功返回 True。"""
         if section in self._sections:
             del self._sections[section]
             return True
         return False
 
-    def write(self, fp, space_around_delimiters=True):
+    def write(self, fp: typing.IO[typing.Any], space_around_delimiters: bool = True) -> None:
+        """把配置内容写入文件对象。"""
         if space_around_delimiters:
             delimiter = ' = '
         else:
@@ -615,6 +663,7 @@ class RawConfigParser:
 
 
 class ConfigParser(RawConfigParser):
+    """支持 BasicInterpolation 插值的 INI 配置解析器。"""
     def __init__(self, defaults=None, dict_type=dict, allow_no_value=False,
                  delimiters=('=', ':'), comment_prefixes=('#', ';'),
                  inline_comment_prefixes=None, strict=True,
