@@ -4,9 +4,19 @@ from _collections import _count_elements, _most_common, deque, defaultdict  # �
 abc = _collections_abc
 sys.modules['collections.abc'] = _collections_abc  # collections.abc 是 _collections_abc 的别名（CPython 3.15 同）
 
+class _LazyTyping:
+    """按需加载 typing 模块的代理，避免 collections 与 typing 顶层 import 循环。"""
+    def __getattr__(self, name: str) -> object:
+        """首次访问属性时导入 typing 并转交属性读取。"""
+        import typing as _t
+        return getattr(_t, name)
+
+typing = _LazyTyping()
+
 _MISS = object()
 
 class Counter:
+    """计数器：把可迭代对象中的元素或映射中的值按出现次数累计为计数字典。"""
     def __init__(self, it=None, **kwds):
         d = {}
         self._d = d
@@ -32,7 +42,8 @@ class Counter:
         return len(self._d)
     def __iter__(self):
         return iter(list(self._d.keys()))
-    def update(self, it):
+    def update(self, it: typing.Any) -> None:
+        """用可迭代对象中的元素或映射中的值累加计数。"""
         if type(it) is list or type(it) is tuple:  # 常见词表/序列：免 hasattr 与 mapping 分支
             _count_elements(self._d, it)
             return
@@ -43,31 +54,42 @@ class Counter:
         # 批次5E-#2：原生计数（CPython Counter.update 的 _count_elements 快路径）——
         # 每元素 1 次哈希，替代脚本层 .get 方法解析 + 2 次查找
         _count_elements(self._d, it)
-    def most_common(self, n=None):
+    def most_common(self, n: typing.Optional[int] = None) -> typing.List[typing.Tuple[typing.Any, int]]:
+        """返回计数最多的前 n 个 (元素, 计数) 列表（按计数降序，n 为空时返回全部）。"""
         return _most_common(self._d, n)
-    def keys(self):
+    def keys(self) -> typing.Any:
+        """返回包含各元素的键视图。"""
         return self._d.keys()
-    def items(self):
+    def items(self) -> typing.Any:
+        """返回包含 (元素, 计数) 对的项目视图。"""
         return self._d.items()
-    def values(self):
+    def values(self) -> typing.Any:
+        """返回包含各计数的值视图。"""
         return self._d.values()
-    def get(self, k, d=None):
+    def get(self, k: typing.Any, d: typing.Any = None) -> typing.Any:
+        """返回元素 k 的计数，不存在时返回 d。"""
         return self._d.get(k, d)
-    def setdefault(self, k, d=0):
+    def setdefault(self, k: typing.Any, d: typing.Any = 0) -> typing.Any:
+        """若元素 k 不存在则把计数设为 d，并返回其当前计数。"""
         return self._d.setdefault(k, d)
-    def copy(self):
+    def copy(self) -> 'Counter':
+        """返回当前计数器的浅拷贝。"""
         c = Counter()
         c._d = dict(self._d)
         return c
-    def clear(self):
+    def clear(self) -> None:
+        """清空所有计数。"""
         self._d.clear()
-    def pop(self, k, *args):
+    def pop(self, k: typing.Any, *args: typing.Any) -> typing.Any:
+        """移除元素 k 并返回其计数；不存在且提供默认值时返回默认值。"""
         return self._d.pop(k, *args)
-    def popitem(self):
+    def popitem(self) -> typing.Tuple[typing.Any, typing.Any]:
+        """移除并返回一个 (元素, 计数) 对。"""
         return self._d.popitem()
     def __delitem__(self, k):
         del self._d[k]
-    def total(self):
+    def total(self) -> int:
+        """返回所有计数之和。"""
         return sum(self._d.values())
     # 批次5E-#2 顺带补齐：等值（CPython Counter 是 dict 子类，与 Counter/dict 均按计数字典比；
     # 缺失计为 0、空 Counter 与空 dict 相等——3.15.2 实测）。原实现无 __eq__ 走身份比较
@@ -133,21 +155,28 @@ class Counter:
             if v > 0:
                 out[k] = v
         return out
-    def subtract(self, it):
+    def subtract(self, it: typing.Any) -> None:
+        """从计数中减去可迭代对象中的元素或映射中的值（原地保留 0 和负值）。"""
         if hasattr(it, 'keys'):
             for k in it.keys():
                 self._d[k] = self._d.get(k, 0) - it[k]  # 原地减法保留 0/负值（CPython 同）
         else:
             for x in it:
                 self._d[x] = self._d.get(x, 0) - 1
-    def elements(self):
+    def elements(self) -> typing.Iterator[typing.Any]:
+        """按计数次数重复产出各元素（计数小于等于 0 的元素不产出）。"""
         for k in self._d.keys():
             for _ in range(self._d[k]):
                 yield k
     def __repr__(self):
         return 'Counter(' + repr(self._d) + ')'
-def namedtuple(name, fields, *, rename=False, defaults=None, module=None,
-               _bases=None, _orig_bases=None):
+def namedtuple(name: str, fields: typing.Union[str, typing.Iterable[str]], *,
+               rename: bool = False,
+               defaults: typing.Optional[typing.Iterable[typing.Any]] = None,
+               module: typing.Optional[str] = None,
+               _bases: typing.Optional[typing.Tuple[type, ...]] = None,
+               _orig_bases: typing.Optional[typing.Tuple[type, ...]] = None) -> type:
+    """创建具有指定字段名的元组子类（namedtuple），返回新建的类型。"""
     if isinstance(fields, str):
         fl = fields.replace(',', ' ').split()
     else:
@@ -305,7 +334,8 @@ def namedtuple(name, fields, *, rename=False, defaults=None, module=None,
 
 class OrderedDict(dict):
     """保持插入序的字典（本解释器 dict 已是插入序，故是 dict 子类，补 CPython 的 move_to_end 等）。"""
-    def move_to_end(self, key, last=True):
+    def move_to_end(self, key: typing.Any, last: bool = True) -> None:
+        """把键 key 移到字典末尾（last 为 False 时移到开头）。"""
         v = self[key]
         del self[key]
         if last:
@@ -318,7 +348,8 @@ class OrderedDict(dict):
         for k2, v2 in items:
             self[k2] = v2
 
-    def popitem(self, last=True):
+    def popitem(self, last: bool = True) -> typing.Tuple[typing.Any, typing.Any]:
+        """移除并返回末尾（last 为 False 时为开头）的 (键, 值)。"""
         if not self:
             raise KeyError('dictionary is empty')
         if last:
@@ -365,7 +396,8 @@ class ChainMap:
     def __init__(self, *maps):
         self._maps = list(maps) if maps else [{}]
     @property
-    def maps(self):
+    def maps(self) -> typing.List[typing.Any]:
+        """返回底层映射列表（可原地修改）。"""
         return self._maps
     def __getitem__(self, k):
         for m in self._maps:
@@ -398,12 +430,14 @@ class ChainMap:
                 if k not in seen:
                     seen.add(k)
                     yield k
-    def get(self, k, default=None):
+    def get(self, k: typing.Any, default: typing.Any = None) -> typing.Any:
+        """在各层映射中查找键 k，找不到时返回 default。"""
         for m in self._maps:
             if k in m:
                 return m[k]
         return default
-    def items(self):
+    def items(self) -> typing.List[typing.Tuple[typing.Any, typing.Any]]:
+        """返回合并各层后的 (键, 值) 列表（后层优先、键去重）。"""
         seen = set()
         out = []
         for m in reversed(self._maps):
@@ -412,29 +446,35 @@ class ChainMap:
                     seen.add(k)
                     out.append((k, v))
         return out
-    def values(self):
+    def values(self) -> typing.List[typing.Any]:
+        """返回合并各层后的值列表。"""
         return [self[k] for k in self]
-    def pop(self, k, *args):
+    def pop(self, k: typing.Any, *args: typing.Any) -> typing.Any:
+        """移除并返回首个包含键 k 的映射中的值；不存在时返回默认值或报 KeyError。"""
         for m in self._maps:
             if k in m:
                 return m.pop(k)
         if args:
             return args[0]
         raise KeyError(k)
-    def popitem(self):
+    def popitem(self) -> typing.Tuple[typing.Any, typing.Any]:
+        """移除并返回首个非空映射中的 (键, 值) 对。"""
         for m in self._maps:
             if m:
                 return m.popitem()
         raise KeyError('popitem(): dictionary is empty')
-    def setdefault(self, k, default=None):
+    def setdefault(self, k: typing.Any, default: typing.Any = None) -> typing.Any:
+        """若键 k 不存在则写入 default 到首层并返回该值，否则返回现有值。"""
         if k in self:
             return self[k]
         self[k] = default
         return default
-    def clear(self):
+    def clear(self) -> None:
+        """清空所有层级的映射。"""
         for m in self._maps:
             m.clear()
-    def update(self, other=None, **kwargs):
+    def update(self, other: typing.Any = None, **kwargs: typing.Any) -> None:
+        """从映射或键值对序列及关键字参数更新首层映射。"""
         if other is not None:
             if hasattr(other, 'keys'):
                 for k in other.keys():
@@ -444,7 +484,8 @@ class ChainMap:
                     self[k] = v
         for k in kwargs:
             self[k] = kwargs[k]
-    def copy(self):
+    def copy(self) -> 'ChainMap':
+        """返回各层映射均为浅拷贝的新 ChainMap。"""
         return ChainMap(*[dict(m) for m in self._maps])
     def __eq__(self, other):
         if isinstance(other, ChainMap):
@@ -454,8 +495,10 @@ class ChainMap:
         return NotImplemented
     def __repr__(self):
         return 'ChainMap(%r)' % (self._maps,)
-    def new_child(self, m=None):
+    def new_child(self, m: typing.Optional[typing.Any] = None) -> 'ChainMap':
+        """在新首层加入映射 m（默认空字典）并返回新的 ChainMap。"""
         return ChainMap(m if m is not None else {}, *self._maps)
     @property
-    def parents(self):
+    def parents(self) -> 'ChainMap':
+        """返回去掉首层映射后的父级 ChainMap。"""
         return ChainMap(*self._maps[1:])

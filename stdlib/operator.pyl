@@ -1,36 +1,106 @@
 # operator（2026-11-22 借鉴轮 B）：函数式运算符 + 取件器 + attr_accessor
-def add(a, b): return a + b
-def sub(a, b): return a - b
-def mul(a, b): return a * b
-def truediv(a, b): return a / b
-def floordiv(a, b): return a // b
-def mod(a, b): return a % b
-def pow_(a, b): return a ** b
-def neg(a): return -a
-def pos(a): return +a
-def abs_(a): return abs(a)
-def invert(a): return ~a
-def and_(a, b): return a & b
-def or_(a, b): return a | b
-def xor(a, b): return a ^ b
-def lshift(a, b): return a << b
-def rshift(a, b): return a >> b
-def eq(a, b): return a == b
-def ne(a, b): return a != b
-def lt(a, b): return a < b
-def le(a, b): return a <= b
-def gt(a, b): return a > b
-def ge(a, b): return a >= b
-def not_(a): return not a
-def truth(a): return bool(a)
-def is_(a, b): return a is b
-def is_not(a, b): return a is not b
-def contains(seq, x): return x in seq
-def concat(a, b): return a + b
-def count_of(seq, x): return seq.count(x)
-def index_of(seq, x): return seq.index(x)
+class _LazyTyping:
+    """按需加载 typing 模块的代理，避免 operator 与 typing 顶层 import 循环。"""
+    def __getattr__(self, name: str) -> object:
+        """首次访问属性时导入 typing 并转交属性读取。"""
+        import typing as _t
+        return getattr(_t, name)
+
+typing = _LazyTyping()
+
+def add(a: typing.Any, b: typing.Any) -> typing.Any:
+    """返回 a + b（加法运算）的结果。"""
+    return a + b
+def sub(a: typing.Any, b: typing.Any) -> typing.Any:
+    """返回 a - b（减法运算）的结果。"""
+    return a - b
+def mul(a: typing.Any, b: typing.Any) -> typing.Any:
+    """返回 a * b（乘法运算）的结果。"""
+    return a * b
+def truediv(a: typing.Any, b: typing.Any) -> typing.Any:
+    """返回 a / b（真除法）的结果。"""
+    return a / b
+def floordiv(a: typing.Any, b: typing.Any) -> typing.Any:
+    """返回 a // b（整除）的结果。"""
+    return a // b
+def mod(a: typing.Any, b: typing.Any) -> typing.Any:
+    """返回 a % b（取模）的结果。"""
+    return a % b
+def pow_(a: typing.Any, b: typing.Any) -> typing.Any:
+    """返回 a ** b（幂运算）的结果。"""
+    return a ** b
+def neg(a: typing.Any) -> typing.Any:
+    """返回 -a（一元负号）的结果。"""
+    return -a
+def pos(a: typing.Any) -> typing.Any:
+    """返回 +a（一元正号）的结果。"""
+    return +a
+def abs_(a: typing.Any) -> typing.Any:
+    """返回 a 的绝对值。"""
+    return abs(a)
+def invert(a: typing.Any) -> typing.Any:
+    """返回 ~a（按位取反）的结果。"""
+    return ~a
+def and_(a: typing.Any, b: typing.Any) -> typing.Any:
+    """返回 a & b（按位与）的结果。"""
+    return a & b
+def or_(a: typing.Any, b: typing.Any) -> typing.Any:
+    """返回 a | b（按位或）的结果。"""
+    return a | b
+def xor(a: typing.Any, b: typing.Any) -> typing.Any:
+    """返回 a ^ b（按位异或）的结果。"""
+    return a ^ b
+def lshift(a: typing.Any, b: typing.Any) -> typing.Any:
+    """返回 a << b（左移）的结果。"""
+    return a << b
+def rshift(a: typing.Any, b: typing.Any) -> typing.Any:
+    """返回 a >> b（右移）的结果。"""
+    return a >> b
+def eq(a: typing.Any, b: typing.Any) -> bool:
+    """返回 a == b 的比较结果。"""
+    return a == b
+def ne(a: typing.Any, b: typing.Any) -> bool:
+    """返回 a != b 的比较结果。"""
+    return a != b
+def lt(a: typing.Any, b: typing.Any) -> bool:
+    """返回 a < b 的比较结果。"""
+    return a < b
+def le(a: typing.Any, b: typing.Any) -> bool:
+    """返回 a <= b 的比较结果。"""
+    return a <= b
+def gt(a: typing.Any, b: typing.Any) -> bool:
+    """返回 a > b 的比较结果。"""
+    return a > b
+def ge(a: typing.Any, b: typing.Any) -> bool:
+    """返回 a >= b 的比较结果。"""
+    return a >= b
+def not_(a: typing.Any) -> bool:
+    """返回 not a 的布尔结果。"""
+    return not a
+def truth(a: typing.Any) -> bool:
+    """返回 bool(a) 的真值测试结果。"""
+    return bool(a)
+def is_(a: typing.Any, b: typing.Any) -> bool:
+    """返回 a is b 的身份比较结果。"""
+    return a is b
+def is_not(a: typing.Any, b: typing.Any) -> bool:
+    """返回 a is not b 的身份比较结果。"""
+    return a is not b
+def contains(seq: typing.Any, x: typing.Any) -> bool:
+    """返回 x 是否在 seq 中的结果（x in seq）。"""
+    return x in seq
+def concat(a: typing.Any, b: typing.Any) -> typing.Any:
+    """返回 a + b 的拼接结果。"""
+    return a + b
+def count_of(seq: typing.Any, x: typing.Any) -> int:
+    """返回 seq 中 x 出现的次数。"""
+    return seq.count(x)
+def index_of(seq: typing.Any, x: typing.Any) -> int:
+    """返回 seq 中 x 首次出现的下标。"""
+    return seq.index(x)
 
 class itemgetter:
+    """可从对象取出单项或多项的调用器（支持序列下标与映射键）。"""
     def __init__(self, *items):
         self._items = items
         n = len(items)
@@ -55,6 +125,7 @@ class itemgetter:
         return tuple([ob[i] for i in items])
 
 class attrgetter:
+    """按属性名从对象读取一个或多个属性的调用器。"""
     def __init__(self, *names):
         self._names = names
     def __call__(self, ob):
@@ -63,6 +134,7 @@ class attrgetter:
         return tuple(getattr(ob, n) for n in self._names)
 
 class methodcaller:
+    """调用对象指定名称方法并传入预设参数的调用器。"""
     def __init__(self, name, *a, **kw):
         self._name = name
         self._a = a
@@ -70,14 +142,18 @@ class methodcaller:
     def __call__(self, ob):
         return getattr(ob, self._name)(*self._a, **self._kw)
 
-def attr_accessor(*names):
+def attr_accessor(*names: str) -> typing.Callable[[type], type]:
     """Ruby 风格批量访问器（类装饰器）：x 属性 ↔ _x 存储位的 property 对。"""
-    def deco(cls):
+    def deco(cls: type) -> type:
+        """把 names 中每个名称安装为读写 property 并返回 cls。"""
         for n in names:
-            def mk(nm):
-                def getter(self):
+            def mk(nm: str) -> property:
+                """为名称 nm 创建读写 _nm 的 property 对象。"""
+                def getter(self) -> typing.Any:
+                    """返回属性 _nm 的当前值。"""
                     return getattr(self, '_' + nm)
-                def setter(self, v):
+                def setter(self, v: typing.Any) -> None:
+                    """把属性 _nm 设置为 v。"""
                     setattr(self, '_' + nm, v)
                 return property(getter, setter)
             setattr(cls, n, mk(n))
@@ -97,7 +173,8 @@ abs_ = _abs_impl
 pow = pow_
 countOf = count_of
 indexOf = index_of
-def index(a):  # CPython operator.index：只收整数语义对象（int/bool/__index__）
+def index(a: typing.Any) -> int:
+    """返回对象的整数索引值（仅接受 int/bool/实现 __index__ 的对象）。"""
     if isinstance(a, bool):
         return 1 if a else 0
     if isinstance(a, int):
@@ -105,10 +182,17 @@ def index(a):  # CPython operator.index：只收整数语义对象（int/bool/__
     if getattr(type(a), '__index__', None) is not None:
         return a.__index__()
     raise TypeError("'" + type(a).__name__ + "' object cannot be interpreted as an integer")
-def inv(a): return ~a                 # invert 的别名
-def getitem(ob, k): return ob[k]
-def call(ob, *a, **kw): return ob(*a, **kw)
-def length_hint(ob, default=0):
+def inv(a: typing.Any) -> typing.Any:
+    """返回 ~a（按位取反）的结果（invert 的别名）。"""
+    return ~a                 # invert 的别名
+def getitem(ob: typing.Any, k: typing.Any) -> typing.Any:
+    """返回 ob[k] 的下标或键访问结果。"""
+    return ob[k]
+def call(ob: typing.Callable[..., typing.Any], *a: typing.Any, **kw: typing.Any) -> typing.Any:
+    """以给定位置参数与关键字参数调用 ob 并返回其结果。"""
+    return ob(*a, **kw)
+def length_hint(ob: typing.Any, default: int = 0) -> int:
+    """返回对象长度的估计值；对象不支持时返回 default。"""
     try:
         h = ob.__length_hint__
     except AttributeError:
@@ -122,47 +206,62 @@ def length_hint(ob, default=0):
     if v < 0:
         raise ValueError('__length_hint__ must return a non-negative integer')
     return v
-def setitem(ob, k, v):
+def setitem(ob: typing.Any, k: typing.Any, v: typing.Any) -> None:
+    """执行 ob[k] = v，把值 v 写入下标或键 k。"""
     ob[k] = v
-def delitem(ob, k):
+def delitem(ob: typing.Any, k: typing.Any) -> None:
+    """执行 del ob[k]，删除下标或键 k 对应的项。"""
     del ob[k]
 # 原位运算符族（CPython：就地修改可变对象后返回；不可变类型返回新对象）
-def iadd(a, b):
+def iadd(a: typing.Any, b: typing.Any) -> typing.Any:
+    """执行 a += b 并返回结果。"""
     a += b
     return a
-def isub(a, b):
+def isub(a: typing.Any, b: typing.Any) -> typing.Any:
+    """执行 a -= b 并返回结果。"""
     a -= b
     return a
-def imul(a, b):
+def imul(a: typing.Any, b: typing.Any) -> typing.Any:
+    """执行 a *= b 并返回结果。"""
     a *= b
     return a
-def itruediv(a, b):
+def itruediv(a: typing.Any, b: typing.Any) -> typing.Any:
+    """执行 a /= b 并返回结果。"""
     a /= b
     return a
-def ifloordiv(a, b):
+def ifloordiv(a: typing.Any, b: typing.Any) -> typing.Any:
+    """执行 a //= b 并返回结果。"""
     a //= b
     return a
-def imod(a, b):
+def imod(a: typing.Any, b: typing.Any) -> typing.Any:
+    """执行 a %= b 并返回结果。"""
     a %= b
     return a
-def ipow(a, b):
+def ipow(a: typing.Any, b: typing.Any) -> typing.Any:
+    """执行 a **= b 并返回结果。"""
     a **= b
     return a
-def iand(a, b):
+def iand(a: typing.Any, b: typing.Any) -> typing.Any:
+    """执行 a &= b 并返回结果。"""
     a &= b
     return a
-def ior(a, b):
+def ior(a: typing.Any, b: typing.Any) -> typing.Any:
+    """执行 a |= b 并返回结果。"""
     a |= b
     return a
-def ixor(a, b):
+def ixor(a: typing.Any, b: typing.Any) -> typing.Any:
+    """执行 a ^= b 并返回结果。"""
     a ^= b
     return a
-def ilshift(a, b):
+def ilshift(a: typing.Any, b: typing.Any) -> typing.Any:
+    """执行 a <<= b 并返回结果。"""
     a <<= b
     return a
-def irshift(a, b):
+def irshift(a: typing.Any, b: typing.Any) -> typing.Any:
+    """执行 a >>= b 并返回结果。"""
     a >>= b
     return a
-def iconcat(a, b):
+def iconcat(a: typing.Any, b: typing.Any) -> typing.Any:
+    """执行 a += b（拼接）并返回结果。"""
     a += b
     return a

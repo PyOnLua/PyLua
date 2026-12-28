@@ -6,6 +6,7 @@
 # mkstemp 走 _os.open/close/read/write/fdopen（O_CREAT|O_EXCL），返回真实 fd。
 # ============================================================================
 import os
+import typing
 
 TMP_MAX = 238328
 template = 'tmp'
@@ -16,7 +17,8 @@ __all__ = ['NamedTemporaryFile', 'TemporaryFile', 'TemporaryDirectory',
            'TMP_MAX']
 
 
-def gettempdir():
+def gettempdir() -> str:
+    """返回用于创建临时文件的默认目录路径。"""
     for k in ('TMPDIR', 'TEMP', 'TMP'):
         v = os.environ.get(k)
         if v:
@@ -26,15 +28,18 @@ def gettempdir():
     return '/tmp'
 
 
-def gettempdirb():
+def gettempdirb() -> bytes:
+    """返回用于创建临时文件的默认目录路径（bytes 形式）。"""
     return gettempdir().encode('utf-8')
 
 
-def gettempprefix():
+def gettempprefix() -> str:
+    """返回临时文件名使用的前缀字符串。"""
     return template
 
 
-def gettempprefixb():
+def gettempprefixb() -> bytes:
+    """返回临时文件名使用的前缀字符串（bytes 形式）。"""
     return template.encode('ascii')
 
 
@@ -52,7 +57,10 @@ def _sanitize(suffix, prefix, dir):
     return prefix, suffix, dir
 
 
-def mkdtemp(suffix=None, prefix=None, dir=None):
+def mkdtemp(suffix: typing.Optional[str] = None,
+            prefix: typing.Optional[str] = None,
+            dir: typing.Optional[str] = None) -> str:
+    """创建并返回一个具有唯一名称的新临时目录路径。"""
     prefix, suffix, dir = _sanitize(suffix, prefix, dir)
     for i in range(TMP_MAX):
         name = os.path.join(dir, prefix + _candidate() + suffix)
@@ -64,7 +72,10 @@ def mkdtemp(suffix=None, prefix=None, dir=None):
     raise FileExistsError('No usable temporary directory name found')
 
 
-def mktemp(suffix=None, prefix=None, dir=None):
+def mktemp(suffix: typing.Optional[str] = None,
+           prefix: typing.Optional[str] = None,
+           dir: typing.Optional[str] = None) -> str:
+    """返回一个当前不存在的临时文件候选路径（不创建文件）。"""
     prefix, suffix, dir = _sanitize(suffix, prefix, dir)
     for i in range(TMP_MAX):
         name = os.path.join(dir, prefix + _candidate() + suffix)
@@ -73,7 +84,11 @@ def mktemp(suffix=None, prefix=None, dir=None):
     raise FileExistsError('No usable temporary file name found')
 
 
-def mkstemp(suffix=None, prefix=None, dir=None, text=False):
+def mkstemp(suffix: typing.Optional[str] = None,
+            prefix: typing.Optional[str] = None,
+            dir: typing.Optional[str] = None,
+            text: bool = False) -> typing.Tuple[int, str]:
+    """以独占方式创建临时文件，返回 (文件描述符, 文件路径)。"""
     prefix, suffix, dir = _sanitize(suffix, prefix, dir)
     flags = os.O_RDWR | os.O_CREAT | os.O_EXCL
     if os.name == 'nt':
@@ -131,9 +146,15 @@ class _TemporaryFileWrapper:
             pass
 
 
-def NamedTemporaryFile(mode='w+b', buffering=-1, encoding=None, newline=None,
-                       suffix=None, prefix=None, dir=None, *, errors=None,
-                       delete=True):
+def NamedTemporaryFile(mode: str = 'w+b', buffering: int = -1,
+                       encoding: typing.Optional[str] = None,
+                       newline: typing.Optional[str] = None,
+                       suffix: typing.Optional[str] = None,
+                       prefix: typing.Optional[str] = None,
+                       dir: typing.Optional[str] = None, *,
+                       errors: typing.Optional[str] = None,
+                       delete: bool = True) -> typing.IO[typing.Any]:
+    """创建具名临时文件并以文件对象形式返回；关闭时按 delete 决定是否删除文件。"""
     # 先独占创建（O_EXCL），再按请求模式打开：无编码参数时直接 os.fdopen(fd) 避免重开 TOCTOU。
     fd, name = mkstemp(suffix=suffix, prefix=prefix, dir=dir)
     if 'b' in mode or (encoding is None and errors is None and newline is None):
@@ -169,17 +190,28 @@ def NamedTemporaryFile(mode='w+b', buffering=-1, encoding=None, newline=None,
     return _TemporaryFileWrapper(f, name, delete)
 
 
-def TemporaryFile(mode='w+b', buffering=-1, encoding=None, newline=None,
-                  suffix=None, prefix=None, dir=None, *, errors=None):
+def TemporaryFile(mode: str = 'w+b', buffering: int = -1,
+                  encoding: typing.Optional[str] = None,
+                  newline: typing.Optional[str] = None,
+                  suffix: typing.Optional[str] = None,
+                  prefix: typing.Optional[str] = None,
+                  dir: typing.Optional[str] = None, *,
+                  errors: typing.Optional[str] = None) -> typing.IO[typing.Any]:
+    """创建临时文件并返回文件对象，关闭后自动删除。"""
     return NamedTemporaryFile(mode=mode, buffering=buffering,
                               encoding=encoding, newline=newline,
                               suffix=suffix, prefix=prefix, dir=dir,
                               errors=errors, delete=True)
 
 
-def SpooledTemporaryFile(max_size=0, mode='w+b', buffering=-1,
-                         encoding=None, newline=None, suffix=None,
-                         prefix=None, dir=None, *, errors=None):
+def SpooledTemporaryFile(max_size: int = 0, mode: str = 'w+b', buffering: int = -1,
+                         encoding: typing.Optional[str] = None,
+                         newline: typing.Optional[str] = None,
+                         suffix: typing.Optional[str] = None,
+                         prefix: typing.Optional[str] = None,
+                         dir: typing.Optional[str] = None, *,
+                         errors: typing.Optional[str] = None) -> typing.IO[typing.Any]:
+    """创建临时文件并返回文件对象；本实现不池化，直接落盘，关闭后自动删除。"""
     # 不池化：直接落盘（接口形状相同，性能语义偏差记入已知问题）
     return NamedTemporaryFile(mode=mode, buffering=buffering,
                               encoding=encoding, newline=newline,
@@ -188,13 +220,15 @@ def SpooledTemporaryFile(max_size=0, mode='w+b', buffering=-1,
 
 
 class TemporaryDirectory:
+    """临时目录上下文管理器：进入时返回目录路径，退出时递归清理目录。"""
     def __init__(self, suffix=None, prefix=None, dir=None,
                  ignore_cleanup_errors=False, *, delete=True):
         self.name = mkdtemp(suffix, prefix, dir)
         self._ignore = ignore_cleanup_errors
         self._delete = delete
 
-    def cleanup(self):
+    def cleanup(self) -> None:
+        """删除所创建的临时目录；若 delete 为假则保留目录本身。"""
         if self.name and self._delete:
             try:
                 import shutil
