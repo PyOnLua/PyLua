@@ -1,6 +1,16 @@
 
 import os
 
+class _LazyTyping:
+    """按需加载 typing 模块的代理，避免导入本模块时立即加载 typing 与 collections。"""
+    def __getattr__(self, name: str) -> object:
+        """首次访问属性时导入 typing 并转交属性读取。"""
+        import typing as _t
+        return getattr(_t, name)
+
+typing = _LazyTyping()
+
+
 def _split_drive(s):
     if len(s) >= 2 and s[1] == ':' and (('A' <= s[0] and s[0] <= 'Z') or ('a' <= s[0] and s[0] <= 'z')):
         rest = s[2:]
@@ -128,6 +138,7 @@ def _glob_levels(base, segs):
 
 
 class Path:
+    """路径对象：以字符串语义封装路径拼接、解析与常用文件系统操作。"""
     def __init__(self, *args):
         drive = ''
         raw = []
@@ -178,7 +189,8 @@ class Path:
         self._parent_cache = None  # 惰性构造：旧版 __init__ 递归建全祖先链 → 深路径 O(D²)
 
     @property
-    def parent(self):
+    def parent(self) -> "Path":
+        """返回父路径；根路径或空路径返回自身。"""
         if self._parent_cache is not None:
             return self._parent_cache
         rest = self._tail
@@ -193,10 +205,12 @@ class Path:
                 self._parent_cache = Path(anchor) if anchor else Path('.')
         return self._parent_cache
 
-    def resolve(self):  # v0.12 #10：绝对化（CPython 另展开符号链接——差异记档）
+    def resolve(self) -> "Path":  # v0.12 #10：绝对化（CPython 另展开符号链接——差异记档）
+        """返回绝对路径形式（不展开符号链接）。"""
         return Path(os.path.abspath(str(self)))
 
-    def glob(self, pattern):  # v0.12 #10：* ? [..] 不跨 /；** 段=递归含零层
+    def glob(self, pattern: str) -> typing.Iterator["Path"]:  # v0.12 #10：* ? [..] 不跨 /；** 段=递归含零层
+        """按通配模式生成匹配的 Path（* ? [..] 不跨目录，** 递归含零层）。"""
         import re as _re
         base = str(self)
         segs = pattern.split('/')
@@ -215,14 +229,17 @@ class Path:
     def __fspath__(self):
         return self._s
 
-    def as_posix(self):
+    def as_posix(self) -> str:
+        """返回使用正斜杠的路径字符串。"""
         return self._s.replace(os.sep, '/')
 
-    def is_absolute(self):
+    def is_absolute(self) -> bool:
+        """判断是否为绝对路径。"""
         return bool(self._abs)
 
     @property
-    def suffixes(self):
+    def suffixes(self) -> typing.List[str]:
+        """返回文件名中的全部后缀列表。"""
         out = []
         name = self.name.lstrip('.')
         i = name.find('.')
@@ -232,7 +249,8 @@ class Path:
             i = j
         return out
 
-    def with_name(self, name):
+    def with_name(self, name: str) -> "Path":
+        """返回替换文件名部分后的新路径。"""
         if not name or '/' in name or '\\' in name:
             raise ValueError('Invalid name %r' % (name,))
         if not self.name:
@@ -240,7 +258,8 @@ class Path:
         parent = self.parent
         return Path(str(parent)) / name if str(parent) != '.' else Path(name)
 
-    def with_suffix(self, suffix):
+    def with_suffix(self, suffix: str) -> "Path":
+        """返回替换后缀后的新路径。"""
         if suffix and not suffix.startswith('.'):
             raise ValueError('Invalid suffix %r' % (suffix,))
         if not self.name:
@@ -248,43 +267,53 @@ class Path:
         base = self.stem if self.suffix else self.name
         return self.with_name(base + suffix)
 
-    def rglob(self, pattern):
+    def rglob(self, pattern: str) -> typing.Iterator["Path"]:
+        """递归匹配模式，等价于 glob('**/' + pattern)。"""
         return self.glob('**/' + pattern)
 
-    def stat(self, follow_symlinks=True):
+    def stat(self, follow_symlinks: bool = True) -> typing.Any:
+        """返回路径的 stat 结果（可按参数使用 lstat）。"""
         if not follow_symlinks and hasattr(os, 'lstat'):
             return os.lstat(self._s)
         return os.stat(self._s)
 
-    def is_symlink(self):
+    def is_symlink(self) -> bool:
+        """判断路径是否为符号链接。"""
         return os.path.islink(self._s)
 
     def _filetype(self):
         return os.stat(self._s).st_mode & 0o170000
 
-    def is_fifo(self):
+    def is_fifo(self) -> bool:
+        """判断路径是否为命名管道（FIFO）。"""
         return self._filetype() == 0o010000
 
-    def is_socket(self):
+    def is_socket(self) -> bool:
+        """判断路径是否为套接字文件。"""
         return self._filetype() == 0o140000
 
-    def is_block_device(self):
+    def is_block_device(self) -> bool:
+        """判断路径是否为块设备。"""
         return self._filetype() == 0o060000
 
-    def is_char_device(self):
+    def is_char_device(self) -> bool:
+        """判断路径是否为字符设备。"""
         return self._filetype() == 0o020000
 
-    def samefile(self, other):
+    def samefile(self, other: typing.Union[str, "Path"]) -> bool:
+        """判断是否与 other 指向同一文件。"""
         try:
             return os.path.samefile(self._s, str(other))
         except (AttributeError, OSError):
             return os.path.normcase(os.path.realpath(self._s)) == \
                 os.path.normcase(os.path.realpath(str(other)))
 
-    def absolute(self):
+    def absolute(self) -> "Path":
+        """返回绝对路径形式（不做路径规范化）。"""
         return Path(os.path.abspath(self._s))
 
-    def relative_to(self, *other):
+    def relative_to(self, *other: typing.Union[str, "Path"]) -> "Path":
+        """返回相对于 other 的路径，不在其下时抛 ValueError。"""
         base = str(Path(*other))
         if self._s == base:
             return Path('.')
@@ -293,14 +322,16 @@ class Path:
             raise ValueError('%r is not in the subpath of %r' % (str(self), base))
         return Path(self._s[len(prefix):])
 
-    def is_relative_to(self, *other):
+    def is_relative_to(self, *other: typing.Union[str, "Path"]) -> bool:
+        """判断路径是否位于 other 之下。"""
         try:
             self.relative_to(*other)
             return True
         except ValueError:
             return False
 
-    def as_uri(self):
+    def as_uri(self) -> str:
+        """返回 file:// URI 表示，非绝对路径抛 ValueError。"""
         if not self.is_absolute():
             raise ValueError('relative path can\'t be converted to a URI')
         from urllib.parse import quote
@@ -309,22 +340,26 @@ class Path:
             return 'file:///' + quote(s, safe='/:')
         return 'file://' + quote(s, safe='/')
 
-    def readlink(self):
+    def readlink(self) -> "Path":
+        """读取符号链接目标并返回 Path，不支持时抛 NotImplementedError。"""
         if not hasattr(os, 'readlink'):
             raise NotImplementedError('os.readlink is not available')
         return Path(os.readlink(self._s))
 
-    def symlink_to(self, target, target_is_directory=False):
+    def symlink_to(self, target: typing.Union[str, "Path"], target_is_directory: bool = False) -> None:
+        """在当前路径创建指向 target 的符号链接。"""
         if not hasattr(os, 'symlink'):
             raise NotImplementedError('os.symlink is not available')
         os.symlink(str(target), self._s, target_is_directory)
 
-    def hardlink_to(self, target):
+    def hardlink_to(self, target: typing.Union[str, "Path"]) -> None:
+        """在当前路径创建指向 target 的硬链接。"""
         if not hasattr(os, 'link'):
             raise NotImplementedError('os.link is not available')
         os.link(str(target), self._s)
 
-    def walk(self, top_down=True, on_error=None, follow_symlinks=False):
+    def walk(self, top_down: bool = True, on_error: typing.Optional[typing.Callable[[OSError], typing.Any]] = None, follow_symlinks: bool = False) -> typing.Iterator[typing.Tuple["Path", typing.List[str], typing.List[str]]]:
+        """自顶向下或自底向上迭代目录树，生成 (Path, dirs, files) 元组。"""
         try:
             entries = os.walk(self._s)
         except OSError as e:
@@ -350,26 +385,31 @@ class Path:
     def __ge__(self, other):
         return self._s >= str(other)
 
-    def unlink(self, missing_ok=False):
+    def unlink(self, missing_ok: bool = False) -> None:
+        """删除文件；文件不存在且 missing_ok 为真时忽略。"""
         try:
             os.remove(self._s)
         except FileNotFoundError:
             if not missing_ok:
                 raise
 
-    def rmdir(self):
+    def rmdir(self) -> None:
+        """删除空目录。"""
         os.rmdir(self._s)
 
-    def rename(self, target):
+    def rename(self, target: typing.Union[str, "Path"]) -> "Path":
+        """重命名到 target 并返回目标 Path。"""
         os.rename(self._s, str(target))
         return Path(target)
 
-    def replace(self, target):
+    def replace(self, target: typing.Union[str, "Path"]) -> "Path":
+        """原子替换目标路径并返回目标 Path。"""
         # 原子覆盖目标：不得先删目标（同路径会丢源文件，跨卷失败会丢目标）
         os.replace(self._s, str(target))
         return Path(target)
 
-    def touch(self, mode=0o666, exist_ok=True):
+    def touch(self, mode: int = 0o666, exist_ok: bool = True) -> None:
+        """创建空文件或更新访问/修改时间；已存在且 exist_ok 为假时抛 FileExistsError。"""
         if os.path.exists(self._s):
             if not exist_ok:
                 raise FileExistsError("File exists: '%s'" % str(self))
@@ -382,18 +422,23 @@ class Path:
         except (AttributeError, OSError):
             pass
 
-    def open(self, mode='r', buffering=-1, encoding=None, errors=None,
-             newline=None):
+    def open(self, mode: str = 'r', buffering: int = -1,
+             encoding: typing.Optional[str] = None,
+             errors: typing.Optional[str] = None,
+             newline: typing.Optional[str] = None) -> typing.IO[typing.Any]:
+        """以指定模式打开路径并返回文件对象。"""
         return open(self._s, mode, buffering, encoding, errors, newline)
 
     @classmethod
-    def home(cls):
+    def home(cls) -> "Path":
+        """返回当前用户主目录的 Path。"""
         h = os.environ.get('USERPROFILE') or os.environ.get('HOME')
         if not h:
             raise RuntimeError('Could not determine home directory.')
         return cls(h)
 
-    def expanduser(self):
+    def expanduser(self) -> "Path":
+        """展开开头的 ~ 为用户主目录，无法展开时返回自身。"""
         s = self._s
         if s == '~' or s.startswith('~/') or s.startswith('~\\'):
             h = os.environ.get('USERPROFILE') or os.environ.get('HOME')
@@ -414,30 +459,37 @@ class Path:
     def __hash__(self):
         return hash(self._s)
 
-    def joinpath(self, *ps):
+    def joinpath(self, *ps: typing.Union[str, "Path"]) -> "Path":
+        """依次拼接多个路径组件并返回新 Path。"""
         r = self
         for p in ps:
             r = r / p
         return r
 
-    def exists(self):
+    def exists(self) -> bool:
+        """判断路径指向的目标是否存在。"""
         return os.path.exists(self._s)
 
-    def is_file(self):
+    def is_file(self) -> bool:
+        """判断路径是否为已存在的文件。"""
         return os.path.isfile(self._s)
 
-    def is_dir(self):
+    def is_dir(self) -> bool:
+        """判断路径是否为已存在的目录。"""
         return os.path.isdir(self._s)
 
     @classmethod
-    def cwd(cls):
+    def cwd(cls) -> "Path":
+        """返回当前工作目录的 Path。"""
         return cls(os.getcwd())
 
-    def iterdir(self):
+    def iterdir(self) -> typing.Iterator["Path"]:
+        """迭代目录项，逐项生成 Path。"""
         for e in os.listdir(self._s):
             yield self / e
 
-    def read_text(self, encoding=None, errors='strict'):
+    def read_text(self, encoding: typing.Optional[str] = None, errors: str = 'strict') -> str:
+        """读取文本文件并返回内容。"""
         if encoding is None:
             f = open(self._s, 'r')
         else:
@@ -447,7 +499,8 @@ class Path:
         finally:
             f.close()
 
-    def write_text(self, text, encoding=None, errors='strict'):
+    def write_text(self, text: str, encoding: typing.Optional[str] = None, errors: str = 'strict') -> None:
+        """把文本写入文件。"""
         if encoding is None:
             f = open(self._s, 'w')
         else:
@@ -457,21 +510,24 @@ class Path:
         finally:
             f.close()
 
-    def read_bytes(self):
+    def read_bytes(self) -> bytes:
+        """读取二进制文件并返回字节内容。"""
         f = open(self._s, 'rb')
         try:
             return f.read()
         finally:
             f.close()
 
-    def write_bytes(self, data):
+    def write_bytes(self, data: bytes) -> None:
+        """把字节内容写入文件。"""
         f = open(self._s, 'wb')
         try:
             f.write(data)
         finally:
             f.close()
 
-    def mkdir(self, exist_ok=False, parents=False):
+    def mkdir(self, exist_ok: bool = False, parents: bool = False) -> None:
+        """创建目录；parents 为真时逐层创建父目录。"""
         if os.path.isdir(self._s):
             if exist_ok:
                 return
@@ -497,10 +553,12 @@ class PurePath(Path):
 
 
 class PurePosixPath(PurePath):
+    """纯 POSIX 路径形（本仓 Path 已只做字符串语义）。"""
     pass
 
 
 class PureWindowsPath(PurePath):
+    """纯 Windows 路径形（本仓 Path 已只做字符串语义）。"""
     pass
 
 

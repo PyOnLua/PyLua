@@ -2,6 +2,16 @@
 import sys, os, time
 import types as _types
 
+class _LazyTyping:
+    """按需加载 typing 模块的代理，避免导入本模块时立即加载 typing 与 collections。"""
+    def __getattr__(self, name: str) -> object:
+        """首次访问属性时导入 typing 并转交属性读取。"""
+        import typing as _t
+        return getattr(_t, name)
+
+typing = _LazyTyping()
+
+
 CRITICAL = 50
 ERROR = 40
 WARNING = 30
@@ -18,7 +28,8 @@ _LEVEL_NUMBERS = {'CRITICAL': CRITICAL, 'FATAL': CRITICAL, 'ERROR': ERROR,
 raiseExceptions = True
 
 
-def getLevelName(lv):
+def getLevelName(lv: typing.Union[int, str]) -> typing.Union[int, str]:
+    """把级别名转为数值或把数值转为级别名，未知级别返回 'Level ...' 字符串。"""
     if isinstance(lv, str):
         return _LEVEL_NUMBERS.get(lv.upper(), 'Level %s' % lv)
     return _LEVEL_NAMES.get(lv, 'Level %d' % lv)
@@ -81,6 +92,7 @@ _start_time = time.time()
 
 
 class LogRecord:
+    """日志记录：保存一条日志的消息、级别、位置与时间信息。"""
     def __init__(self, name, level, pathname, lineno, msg, args, exc_info,
                  func=None, sinfo=None):
         self.name = name
@@ -119,7 +131,8 @@ class LogRecord:
             return self.getMessage()
         raise AttributeError(name)
 
-    def getMessage(self):
+    def getMessage(self) -> str:
+        """返回格式化后的日志消息（支持映射与位置参数）。"""
         msg = str(self.msg)
         if self.args:
             if len(self.args) == 1 and isinstance(self.args[0], dict):
@@ -129,11 +142,13 @@ class LogRecord:
 
 
 class Formatter:
+    """格式化器：把日志记录格式化为输出字符串。"""
     def __init__(self, fmt=None, datefmt=None):
         self._fmt = fmt if fmt is not None else '%(message)s'
         self._datefmt = datefmt
 
-    def formatTime(self, record, datefmt=None):
+    def formatTime(self, record: LogRecord, datefmt: typing.Optional[str] = None) -> str:
+        """格式化记录时间，未给 datefmt 时输出含毫秒的固定格式。"""
         df = self._datefmt if datefmt is None else datefmt
         lt = time.localtime(int(record.created))
         if df is None:
@@ -143,12 +158,14 @@ class Formatter:
                 lt['second'], msecs)
         return time.strftime(df, lt)
 
-    def formatException(self, ei):
+    def formatException(self, ei: typing.Tuple[typing.Any, typing.Any, typing.Any]) -> str:
+        """把异常信息三元组格式化为 traceback 文本。"""
         import traceback
         body = ''.join(traceback.format_exception(ei[0], ei[1], ei[2]))
         return 'Traceback (most recent call last):\n' + body
 
-    def format(self, record):
+    def format(self, record: LogRecord) -> str:
+        """格式化日志记录为最终字符串，必要时附加异常文本。"""
         if record.exc_info and not record.exc_text:
             record.exc_text = self.formatException(record.exc_info)
         record.message = record.getMessage()
@@ -179,17 +196,22 @@ class Formatter:
         return s
 
 class Handler:
+    """处理器基类：按级别过滤并输出日志记录。"""
     def __init__(self, level=NOTSET):
         self.level = level
         self.formatter = None
-    def setFormatter(self, f):
+    def setFormatter(self, f: Formatter) -> None:
+        """设置处理器使用的格式化器。"""
         self.formatter = f
-    def setLevel(self, lv):
+    def setLevel(self, lv: typing.Union[int, str]) -> None:
+        """设置处理器级别。"""
         self.level = _checkLevel(lv)
-    def format(self, record):
+    def format(self, record: LogRecord) -> str:
+        """使用当前格式化器格式化日志记录。"""
         f = self.formatter if self.formatter is not None else _default_formatter
         return f.format(record)
-    def handle(self, record):
+    def handle(self, record: LogRecord) -> None:
+        """级别达到阈值时分发记录到 emit，异常交由 handleError 处理。"""
         if record.levelno >= self.level:
             try:
                 self.emit(record)
@@ -197,32 +219,41 @@ class Handler:
                 raise
             except Exception:
                 self.handleError(record)
-    def handleError(self, record):
+    def handleError(self, record: LogRecord) -> None:
+        """处理输出过程中的异常（raiseExceptions 为假时静默）。"""
         # CPython：emit/格式化异常默认只打印诊断，不打断业务调用。
         if not raiseExceptions:
             return
         import traceback as _traceback
         _traceback.print_exc()
-    def flush(self):
+    def flush(self) -> None:
+        """刷新处理器缓冲（基类无操作）。"""
         pass
-    def close(self):
+    def close(self) -> None:
+        """关闭处理器（基类无操作）。"""
         pass
-    def emit(self, record):
+    def emit(self, record: LogRecord) -> None:
+        """输出日志记录（基类未实现，由子类覆盖）。"""
         raise NotImplementedError('Handler.emit must be overridden')
 
 class StreamHandler(Handler):
+    """流处理器：把日志输出到指定流。"""
     def __init__(self, stream=None):
         Handler.__init__(self)
         self.stream = stream if stream is not None else sys.stderr
-    def emit(self, record):
+    def emit(self, record: LogRecord) -> None:
+        """把格式化后的记录写入流并刷新。"""
         self.stream.write(self.format(record) + '\n')
         self.stream.flush()
-    def flush(self):
+    def flush(self) -> None:
+        """刷新底层流。"""
         self.stream.flush()
-    def close(self):
+    def close(self) -> None:
+        """关闭处理器（标准流不关闭）。"""
         pass   # std 流禁关；外设流由 GC/显式 close 负责
 
 class FileHandler(StreamHandler):
+    """文件处理器：把日志写入文件。"""
     def __init__(self, filename, mode='a', encoding=None):
         Handler.__init__(self)
         self._filename = filename
@@ -237,13 +268,16 @@ class FileHandler(StreamHandler):
             self.stream = open(self._filename, self.mode)
         else:
             self.stream = open(self._filename, self.mode, encoding=self._encoding)
-    def emit(self, record):
+    def emit(self, record: LogRecord) -> None:
+        """写入格式化记录到文件流并刷新。"""
         self.stream.write(self.format(record) + '\n')
         self.stream.flush()
-    def flush(self):
+    def flush(self) -> None:
+        """刷新文件流（文件已关闭时忽略）。"""
         if self.stream is not None:  # close 后 stream=None（shutdown 顺序 flush→close 容忍）
             self.stream.flush()
-    def close(self):
+    def close(self) -> None:
+        """关闭文件流并置空引用。"""
         if self.stream is not None:
             self.stream.close()
             self.stream = None
@@ -255,7 +289,8 @@ class RotatingFileHandler(FileHandler):
         FileHandler.__init__(self, filename, mode, encoding)
         self.maxBytes = maxBytes
         self.backupCount = backupCount
-    def shouldRollover(self, message):
+    def shouldRollover(self, message: str) -> bool:
+        """判断追加 message 后是否超过 maxBytes 需轮转。"""
         if self.maxBytes <= 0:
             return False
         try:
@@ -263,7 +298,8 @@ class RotatingFileHandler(FileHandler):
         except IOError:
             return False
         return sz + len(message) + 1 > self.maxBytes
-    def doRollover(self):
+    def doRollover(self) -> None:
+        """轮转备份文件并重新打开日志文件。"""
         self.stream.close()
         try:
             if self.backupCount > 0:
@@ -282,7 +318,8 @@ class RotatingFileHandler(FileHandler):
                 os.remove(self._filename)
         finally:
             self._reopen()  # 轮转失败也不留已关闭流（原路径中途抛错后 stream 永久关闭）
-    def emit(self, record):
+    def emit(self, record: LogRecord) -> None:
+        """按需轮转后写入格式化日志记录。"""
         msg = self.format(record)
         if self.shouldRollover(msg):
             self.doRollover()
@@ -291,7 +328,8 @@ class RotatingFileHandler(FileHandler):
 
 class NullHandler(Handler):
     """不输出占位 handler（库代码常用 logging.getLogger(...).addHandler(NullHandler())）。"""
-    def emit(self, record):
+    def emit(self, record: LogRecord) -> None:
+        """丢弃日志记录（静默无输出）。"""
         return None
 
 
@@ -308,7 +346,8 @@ class WatchedFileHandler(FileHandler):
         except OSError:
             return None
 
-    def reopenIfNeeded(self):
+    def reopenIfNeeded(self) -> None:
+        """文件 mtime 或 size 变化时关闭并重新打开。"""
         cur = self._stat()
         if cur != self._last:
             self._last = cur
@@ -319,7 +358,8 @@ class WatchedFileHandler(FileHandler):
                 pass
             self._reopen()
 
-    def emit(self, record):
+    def emit(self, record: LogRecord) -> None:
+        """检查重开后写入日志记录。"""
         self.reopenIfNeeded()
         FileHandler.emit(self, record)
 
@@ -359,10 +399,12 @@ class TimedRotatingFileHandler(FileHandler):
             return (now_i // 86400 + days) * 86400
         return int(now) + self._interval * self.interval
 
-    def shouldRollover(self, record):
+    def shouldRollover(self, record: LogRecord) -> bool:
+        """判断当前时间是否已到轮转时间点。"""
         return time.time() >= self.rolloverAt
 
-    def doRollover(self):
+    def doRollover(self) -> None:
+        """按时间后缀重命名旧日志并重新打开，必要时清理超量备份。"""
         try:
             if self.stream is not None:
                 self.stream.close()
@@ -392,7 +434,8 @@ class TimedRotatingFileHandler(FileHandler):
             except OSError:
                 pass
 
-    def emit(self, record):
+    def emit(self, record: LogRecord) -> None:
+        """按需轮转后写入日志记录。"""
         if self.shouldRollover(record):
             self.doRollover()
         FileHandler.emit(self, record)
@@ -407,49 +450,59 @@ class MemoryHandler(Handler):
         self.target = target
         self.buffer = []
 
-    def setTarget(self, target):
+    def setTarget(self, target: typing.Optional[Handler]) -> None:
+        """设置日志刷新目标处理器。"""
         self.target = target
 
-    def emit(self, record):
+    def emit(self, record: LogRecord) -> None:
+        """缓存记录，达到容量或 flushLevel 时刷新到目标。"""
         self.buffer.append(record)
         if (self.capacity > 0 and len(self.buffer) >= self.capacity) or \
                 record.levelno >= self.flushLevel:
             self.flush()
 
-    def flush(self):
+    def flush(self) -> None:
+        """把缓冲区记录发送给目标处理器并清空缓冲。"""
         if self.target is not None:
             for r in self.buffer:
                 self.target.handle(r)
         del self.buffer[:]
 
-    def close(self):
+    def close(self) -> None:
+        """刷新缓冲并关闭处理器。"""
         self.flush()
         Handler.close(self)
 
 
 class Logger:
+    """日志器：按名称组织处理器与级别，并向父级传播记录。"""
     def __init__(self, name):
         self.name = name
         self.level = NOTSET
         self.handlers = []
         self.parent = None
         self.propagate = True
-    def setLevel(self, lv):
+    def setLevel(self, lv: typing.Union[int, str]) -> None:
+        """设置日志器级别。"""
         self.level = _checkLevel(lv)
-    def addHandler(self, h):
+    def addHandler(self, h: Handler) -> None:
+        """添加处理器（已存在则不重复添加）。"""
         if h not in self.handlers:
             self.handlers.append(h)
-    def removeHandler(self, h):
+    def removeHandler(self, h: Handler) -> None:
+        """移除指定处理器。"""
         if h in self.handlers:
             self.handlers.remove(h)
-    def getEffectiveLevel(self):
+    def getEffectiveLevel(self) -> int:
+        """返回沿父链生效的级别，找不到时返回 WARNING。"""
         lg = self
         while lg is not None:
             if lg.level != NOTSET:
                 return lg.level
             lg = lg.parent
         return WARNING
-    def isEnabledFor(self, lv):
+    def isEnabledFor(self, lv: int) -> bool:
+        """判断该级别是否达到生效级别。"""
         return lv >= self.getEffectiveLevel()
     def _log(self, lv, msg, args, exc_info=None, extra=None, stack_info=None,
              stacklevel=1):
@@ -477,20 +530,27 @@ class Logger:
             if not lg.propagate:
                 break
             lg = lg.parent
-    def debug(self, msg, *args, **kw):
+    def debug(self, msg: typing.Any, *args: typing.Any, **kw: typing.Any) -> None:
+        """记录 DEBUG 级别日志。"""
         self._log(DEBUG, msg, args, **kw)
-    def info(self, msg, *args, **kw):
+    def info(self, msg: typing.Any, *args: typing.Any, **kw: typing.Any) -> None:
+        """记录 INFO 级别日志。"""
         self._log(INFO, msg, args, **kw)
-    def warning(self, msg, *args, **kw):
+    def warning(self, msg: typing.Any, *args: typing.Any, **kw: typing.Any) -> None:
+        """记录 WARNING 级别日志。"""
         self._log(WARNING, msg, args, **kw)
-    def error(self, msg, *args, **kw):
+    def error(self, msg: typing.Any, *args: typing.Any, **kw: typing.Any) -> None:
+        """记录 ERROR 级别日志。"""
         self._log(ERROR, msg, args, **kw)
-    def critical(self, msg, *args, **kw):
+    def critical(self, msg: typing.Any, *args: typing.Any, **kw: typing.Any) -> None:
+        """记录 CRITICAL 级别日志。"""
         self._log(CRITICAL, msg, args, **kw)
-    def exception(self, msg, *args, **kw):
+    def exception(self, msg: typing.Any, *args: typing.Any, **kw: typing.Any) -> None:
+        """记录 ERROR 级别日志并附带当前异常信息。"""
         kw.setdefault('exc_info', True)
         self._log(ERROR, msg, args, **kw)
-    def log(self, lv, msg, *args, **kw):
+    def log(self, lv: int, msg: typing.Any, *args: typing.Any, **kw: typing.Any) -> None:
+        """记录指定整数级别的日志，非整数级别抛 TypeError。"""
         if not isinstance(lv, int):  # C29 杂项：非法级别报错（原静默忽略）
             raise TypeError('Logger.log() level must be an int, not %s'
                             % type(lv).__name__)
@@ -500,7 +560,8 @@ _root = Logger('root')
 _registry = {'root': _root}
 _default_formatter = Formatter('%(levelname)s:%(name)s:%(message)s')
 
-def getLogger(name=None):
+def getLogger(name: typing.Optional[str] = None) -> Logger:
+    """按名称获取或创建日志器，None、空串或 'root' 返回根日志器。"""
     if name is None or name == '' or name == 'root':
         return _root
     lg = _registry.get(name, None)
@@ -511,8 +572,13 @@ def getLogger(name=None):
         _registry[name] = lg
     return lg
 
-def basicConfig(level=WARNING, format=None, datefmt=None,
-                filename=None, filemode='a', encoding=None, stream=None):
+def basicConfig(level: typing.Union[int, str] = WARNING,
+                format: typing.Optional[str] = None,
+                datefmt: typing.Optional[str] = None,
+                filename: typing.Optional[str] = None,
+                filemode: str = 'a',
+                encoding: typing.Optional[str] = None,
+                stream: typing.Optional[typing.IO[typing.Any]] = None) -> None:
     """root 配置；已有 handler 则不重复（CPython 口径）。stream 与 filename
     互斥（filename 优先）；缺省流 sys.stderr（CPython 同）"""
     if len(_root.handlers) > 0:
@@ -525,7 +591,8 @@ def basicConfig(level=WARNING, format=None, datefmt=None,
     _root.addHandler(h)
     _root.setLevel(level)
 
-def shutdown():
+def shutdown() -> None:
+    """刷新并关闭所有已注册日志器的处理器。"""
     for lg in _registry.values():
         for h in lg.handlers:
             h.flush()

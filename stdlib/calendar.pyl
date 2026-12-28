@@ -7,6 +7,16 @@
 import datetime
 from enum import IntEnum
 
+class _LazyTyping:
+    """按需加载 typing 模块的代理，避免导入本模块时立即加载 typing 与 collections。"""
+    def __getattr__(self, name: str) -> object:
+        """首次访问属性时导入 typing 并转交属性读取。"""
+        import typing as _t
+        return getattr(_t, name)
+
+typing = _LazyTyping()
+
+
 __all__ = ["IllegalMonthError", "IllegalWeekdayError", "setfirstweekday",
            "firstweekday", "isleap", "leapdays", "weekday", "monthrange",
            "monthcalendar", "prmonth", "month", "prcal", "calendar",
@@ -19,6 +29,7 @@ error = ValueError
 
 
 class IllegalMonthError(ValueError, IndexError):
+    """非法月份号异常（月份不在 1-12 时抛出）。"""
     def __init__(self, month):
         self.month = month
 
@@ -27,6 +38,7 @@ class IllegalMonthError(ValueError, IndexError):
 
 
 class IllegalWeekdayError(ValueError):
+    """非法星期号异常（星期不在 0-6 时抛出）。"""
     def __init__(self, weekday):
         self.weekday = weekday
 
@@ -41,6 +53,7 @@ _DAY_REPR = ('MONDAY', 'TUESDAY', 'WEDNESDAY', 'THURSDAY', 'FRIDAY',
 
 
 class Month(IntEnum):
+    """月份枚举（JANUARY=1 到 DECEMBER=12）。"""
     JANUARY = 1
     FEBRUARY = 2
     MARCH = 3
@@ -59,6 +72,7 @@ class Month(IntEnum):
 
 
 class Day(IntEnum):
+    """星期枚举（MONDAY=0 到 SUNDAY=6）。"""
     MONDAY = 0
     TUESDAY = 1
     WEDNESDAY = 2
@@ -104,17 +118,20 @@ standalone_month_name = month_name
 standalone_month_abbr = month_abbr
 
 
-def isleap(year):
+def isleap(year: int) -> bool:
+    """判断 year 是否为闰年。"""
     return year % 4 == 0 and (year % 100 != 0 or year % 400 == 0)
 
 
-def leapdays(y1, y2):
+def leapdays(y1: int, y2: int) -> int:
+    """返回 [y1, y2) 区间内的闰年天数。"""
     y1 = y1 - 1
     y2 = y2 - 1
     return (y2 // 4 - y1 // 4) - (y2 // 100 - y1 // 100) + (y2 // 400 - y1 // 400)
 
 
-def weekday(year, month, day):
+def weekday(year: int, month: int, day: int) -> Day:
+    """返回指定日期的星期（Day 枚举）。"""
     if not 1 <= year <= 9999:
         year = 2000 + year % 400
     return Day(datetime.date(year, month, day).weekday())
@@ -125,7 +142,8 @@ def _validate_month(month):
         raise IllegalMonthError(month)
 
 
-def monthrange(year, month):
+def monthrange(year: int, month: int) -> typing.Tuple[Day, int]:
+    """返回 (当月第一天星期, 当月天数)。"""
     _validate_month(month)
     day1 = weekday(year, month, 1)
     ndays = mdays[month] + (month == FEBRUARY and isleap(year))
@@ -149,26 +167,32 @@ def _nextmonth(year, month):
 
 
 class Calendar(object):
+    """日历基类：按周起始日迭代与组织月份、年份日期。"""
     def __init__(self, firstweekday=0):
         self.firstweekday = firstweekday
 
-    def getfirstweekday(self):
+    def getfirstweekday(self) -> int:
+        """返回每周起始日（0=周一 到 6=周日）。"""
         return self._firstweekday % 7
 
-    def setfirstweekday(self, firstweekday):
+    def setfirstweekday(self, firstweekday: int) -> None:
+        """设置每周起始日。"""
         self._firstweekday = firstweekday
 
     firstweekday = property(getfirstweekday, setfirstweekday)
 
-    def iterweekdays(self):
+    def iterweekdays(self) -> typing.Iterator[int]:
+        """按每周起始日顺序迭代一周的 7 个星期编号。"""
         for i in range(self.firstweekday, self.firstweekday + 7):
             yield i % 7
 
-    def itermonthdates(self, year, month):
+    def itermonthdates(self, year: int, month: int) -> typing.Iterator[datetime.date]:
+        """迭代覆盖该月整周的 datetime.date（含前后月补齐日）。"""
         for y, m, d in self.itermonthdays3(year, month):
             yield datetime.date(y, m, d)
 
-    def itermonthdays(self, year, month):
+    def itermonthdays(self, year: int, month: int) -> typing.Iterator[int]:
+        """迭代该月整周的日期号，非本月日期为 0。"""
         day1, ndays = monthrange(year, month)
         days_before = (day1 - self.firstweekday) % 7
         for i in range(days_before):
@@ -179,13 +203,15 @@ class Calendar(object):
         for i in range(days_after):
             yield 0
 
-    def itermonthdays2(self, year, month):
+    def itermonthdays2(self, year: int, month: int) -> typing.Iterator[typing.Tuple[int, int]]:
+        """迭代 (日期号, 星期编号)，非本月日期号为 0。"""
         i = self.firstweekday
         for d in self.itermonthdays(year, month):
             yield (d, i % 7)
             i = i + 1
 
-    def itermonthdays3(self, year, month):
+    def itermonthdays3(self, year: int, month: int) -> typing.Iterator[typing.Tuple[int, int, int]]:
+        """迭代 (年, 月, 日) 三元组，覆盖整周。"""
         day1, ndays = monthrange(year, month)
         days_before = (day1 - self.firstweekday) % 7
         days_after = (self.firstweekday - day1 - ndays) % 7
@@ -199,55 +225,67 @@ class Calendar(object):
         for d in range(1, days_after + 1):
             yield (y, m, d)
 
-    def itermonthdays4(self, year, month):
+    def itermonthdays4(self, year: int, month: int) -> typing.Iterator[typing.Tuple[int, int, int, int]]:
+        """迭代 (年, 月, 日, 星期编号) 四元组，覆盖整周。"""
         i = 0
         for y, m, d in self.itermonthdays3(year, month):
             yield (y, m, d, (self.firstweekday + i) % 7)
             i = i + 1
 
-    def monthdatescalendar(self, year, month):
+    def monthdatescalendar(self, year: int, month: int) -> typing.List[typing.List[datetime.date]]:
+        """返回按周分组的 datetime.date 二维列表。"""
         dates = list(self.itermonthdates(year, month))
         return [dates[i:i + 7] for i in range(0, len(dates), 7)]
 
-    def monthdays2calendar(self, year, month):
+    def monthdays2calendar(self, year: int, month: int) -> typing.List[typing.List[typing.Tuple[int, int]]]:
+        """返回按周分组的 (日期号, 星期编号) 二维列表。"""
         days = list(self.itermonthdays2(year, month))
         return [days[i:i + 7] for i in range(0, len(days), 7)]
 
-    def monthdayscalendar(self, year, month):
+    def monthdayscalendar(self, year: int, month: int) -> typing.List[typing.List[int]]:
+        """返回按周分组的日期号二维列表。"""
         days = list(self.itermonthdays(year, month))
         return [days[i:i + 7] for i in range(0, len(days), 7)]
 
-    def yeardatescalendar(self, year, width=3):
+    def yeardatescalendar(self, year: int, width: int = 3) -> typing.List[typing.List[typing.List[typing.List[datetime.date]]]]:
+        """返回按月份列分组的全年日期表。"""
         months = [self.monthdatescalendar(year, m) for m in range(1, 13)]
         return [months[i:i + width] for i in range(0, len(months), width)]
 
-    def yeardays2calendar(self, year, width=3):
+    def yeardays2calendar(self, year: int, width: int = 3) -> typing.List[typing.List[typing.List[typing.List[typing.Tuple[int, int]]]]]:
+        """返回按月份列分组的全年 (日期号, 星期编号) 表。"""
         months = [self.monthdays2calendar(year, m) for m in range(1, 13)]
         return [months[i:i + width] for i in range(0, len(months), width)]
 
-    def yeardayscalendar(self, year, width=3):
+    def yeardayscalendar(self, year: int, width: int = 3) -> typing.List[typing.List[typing.List[typing.List[int]]]]:
+        """返回按月份列分组的全年日期号表。"""
         months = [self.monthdayscalendar(year, m) for m in range(1, 13)]
         return [months[i:i + width] for i in range(0, len(months), width)]
 
 
 class TextCalendar(Calendar):
-    def prweek(self, theweek, width):
+    """文本日历：生成并打印纯文本月历与年历。"""
+    def prweek(self, theweek: typing.List[typing.Tuple[int, int]], width: int) -> None:
+        """打印单周文本。"""
         print(self.formatweek(theweek, width), end='')
 
-    def formatday(self, day, weekday, width):
+    def formatday(self, day: int, weekday: int, width: int) -> str:
+        """格式化单日文本（day 为 0 时输出空白）。"""
         if day == 0:
             s = ''
         else:
             s = '%2i' % day
         return s.center(width)
 
-    def formatweek(self, theweek, width):
+    def formatweek(self, theweek: typing.List[typing.Tuple[int, int]], width: int) -> str:
+        """格式化单周文本。"""
         parts = []
         for (d, wd) in theweek:
             parts.append(self.formatday(d, wd, width))
         return ' '.join(parts)
 
-    def formatweekday(self, day, width):
+    def formatweekday(self, day: int, width: int) -> str:
+        """格式化星期表头（按宽度选择全称或缩写）。"""
         w = 0
         for n in day_name:
             if len(n) > w:
@@ -258,23 +296,27 @@ class TextCalendar(Calendar):
             names = day_abbr
         return names[day][:width].center(width)
 
-    def formatweekheader(self, width):
+    def formatweekheader(self, width: int) -> str:
+        """格式化星期表头行。"""
         parts = []
         for i in self.iterweekdays():
             parts.append(self.formatweekday(i, width))
         return ' '.join(parts)
 
-    def formatmonthname(self, theyear, themonth, width, withyear=True):
+    def formatmonthname(self, theyear: int, themonth: int, width: int, withyear: bool = True) -> str:
+        """格式化月份标题（居中到指定宽度）。"""
         _validate_month(themonth)
         s = standalone_month_name[themonth]
         if withyear:
             s = "%s %r" % (s, theyear)
         return s.center(width)
 
-    def prmonth(self, theyear, themonth, w=0, l=0):
+    def prmonth(self, theyear: int, themonth: int, w: int = 0, l: int = 0) -> None:
+        """打印月份文本日历。"""
         print(self.formatmonth(theyear, themonth, w, l), end='')
 
-    def formatmonth(self, theyear, themonth, w=0, l=0):
+    def formatmonth(self, theyear: int, themonth: int, w: int = 0, l: int = 0) -> str:
+        """返回月份文本日历字符串。"""
         w = max(2, w)
         l = max(1, l)
         s = self.formatmonthname(theyear, themonth, 7 * (w + 1) - 1)
@@ -287,7 +329,8 @@ class TextCalendar(Calendar):
             s = s + '\n' * l
         return s
 
-    def formatyear(self, theyear, w=2, l=1, c=6, m=3):
+    def formatyear(self, theyear: int, w: int = 2, l: int = 1, c: int = 6, m: int = 3) -> str:
+        """返回全年文本日历字符串。"""
         w = max(2, w)
         l = max(1, l)
         c = max(2, c)
@@ -324,11 +367,13 @@ class TextCalendar(Calendar):
                 v.append('\n' * l)
         return ''.join(v)
 
-    def pryear(self, theyear, w=0, l=0, c=6, m=3):
+    def pryear(self, theyear: int, w: int = 0, l: int = 0, c: int = 6, m: int = 3) -> None:
+        """打印全年文本日历。"""
         print(self.formatyear(theyear, w, l, c, m), end='')
 
 
 class HTMLCalendar(Calendar):
+    """HTML 日历：生成月历与年历的 HTML 表格。"""
     cssclasses = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"]
     cssclasses_weekday_head = cssclasses
     cssclass_noday = "noday"
@@ -337,28 +382,33 @@ class HTMLCalendar(Calendar):
     cssclass_year_head = "year"
     cssclass_year = "year"
 
-    def formatday(self, day, weekday):
+    def formatday(self, day: int, weekday: int) -> str:
+        """格式化单日表格单元格。"""
         if day == 0:
             return '<td class="%s">&nbsp;</td>' % (self.cssclass_noday,)
         return '<td class="%s">%d</td>' % (self.cssclasses[weekday], day)
 
-    def formatweek(self, theweek):
+    def formatweek(self, theweek: typing.List[typing.Tuple[int, int]]) -> str:
+        """格式化单周表格行。"""
         parts = []
         for (d, wd) in theweek:
             parts.append(self.formatday(d, wd))
         return '<tr>%s</tr>' % (''.join(parts),)
 
-    def formatweekday(self, day):
+    def formatweekday(self, day: int) -> str:
+        """格式化星期表头单元格。"""
         return '<th class="%s">%s</th>' % (self.cssclasses_weekday_head[day],
                                            day_abbr[day])
 
-    def formatweekheader(self):
+    def formatweekheader(self) -> str:
+        """格式化星期表头行。"""
         parts = []
         for i in self.iterweekdays():
             parts.append(self.formatweekday(i))
         return '<tr>%s</tr>' % (''.join(parts),)
 
-    def formatmonthname(self, theyear, themonth, withyear=True):
+    def formatmonthname(self, theyear: int, themonth: int, withyear: bool = True) -> str:
+        """格式化月份标题行。"""
         _validate_month(themonth)
         if withyear:
             s = '%s %d' % (standalone_month_name[themonth], theyear)
@@ -367,7 +417,8 @@ class HTMLCalendar(Calendar):
         return '<tr><th colspan="7" class="%s">%s</th></tr>' % (
             self.cssclass_month_head, s)
 
-    def formatmonth(self, theyear, themonth, withyear=True):
+    def formatmonth(self, theyear: int, themonth: int, withyear: bool = True) -> str:
+        """返回月份 HTML 表格字符串。"""
         v = []
         v.append('<table class="%s">' % (self.cssclass_month,))
         v.append('\n')
@@ -382,7 +433,8 @@ class HTMLCalendar(Calendar):
         v.append('\n')
         return ''.join(v)
 
-    def formatyear(self, theyear, width=3):
+    def formatyear(self, theyear: int, width: int = 3) -> str:
+        """返回全年 HTML 表格字符串。"""
         v = []
         width = max(width, 1)
         v.append('<table class="%s">' % (self.cssclass_year,))
@@ -402,11 +454,13 @@ class HTMLCalendar(Calendar):
 
 
 class LocaleTextCalendar(TextCalendar):
+    """本地化文本日历（本仓固定英文，locale 参数被忽略）。"""
     def __init__(self, firstweekday=0, locale=None):
         TextCalendar.__init__(self, firstweekday)
 
 
 class LocaleHTMLCalendar(HTMLCalendar):
+    """本地化 HTML 日历（本仓固定英文，locale 参数被忽略）。"""
     def __init__(self, firstweekday=0, locale=None):
         HTMLCalendar.__init__(self, firstweekday)
 
@@ -416,7 +470,8 @@ c = TextCalendar()
 firstweekday = c.getfirstweekday
 
 
-def setfirstweekday(firstweekday):
+def setfirstweekday(firstweekday: int) -> None:
+    """设置模块默认文本日历的每周起始日。"""
     if not MONDAY <= firstweekday <= SUNDAY:
         raise IllegalWeekdayError(firstweekday)
     c.firstweekday = firstweekday
@@ -435,11 +490,13 @@ _colwidth = 7 * 3 - 1
 _spacing = 6
 
 
-def format(cols, colwidth=_colwidth, spacing=_spacing):
+def format(cols: typing.Sequence[str], colwidth: int = _colwidth, spacing: int = _spacing) -> None:
+    """打印多列对齐的格式化输出。"""
     print(formatstring(cols, colwidth, spacing))
 
 
-def formatstring(cols, colwidth=_colwidth, spacing=_spacing):
+def formatstring(cols: typing.Sequence[str], colwidth: int = _colwidth, spacing: int = _spacing) -> str:
+    """把多列文本居中并按列宽拼接为字符串。"""
     spaces = spacing * ' '
     parts = []
     for c2 in cols:
@@ -451,7 +508,8 @@ EPOCH = 1970
 _EPOCH_ORD = datetime.date(EPOCH, 1, 1).toordinal()
 
 
-def timegm(tuple):
+def timegm(tuple: typing.Sequence[int]) -> int:
+    """把 UTC 时间元组转换为 Unix 时间戳（秒）。"""
     year, month, day, hour, minute, second = tuple[:6]
     days = datetime.date(year, month, 1).toordinal() - _EPOCH_ORD + day - 1
     hours = days * 24 + hour

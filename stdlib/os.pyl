@@ -15,6 +15,16 @@ from _os import (getenv, sep, system, remove, getcwd, listdir, mkdir, rmdir,
                  O_RDONLY, O_WRONLY, O_RDWR, O_APPEND, O_CREAT, O_TRUNC,
                  O_EXCL, O_BINARY, O_TEXT)
 
+class _LazyTyping:
+    """按需加载 typing 模块的代理，避免导入本模块时立即加载 typing 与 collections。"""
+    def __getattr__(self, name: str) -> object:
+        """首次访问属性时导入 typing 并转交属性读取。"""
+        import typing as _t
+        return getattr(_t, name)
+
+typing = _LazyTyping()
+
+
 
 class _Environ(dict):
     """os.environ：写操作同步进程环境（CPython _Environ 语义）。
@@ -98,7 +108,7 @@ stat_result = _os.stat_result
 # 内核私有名 _os_stat，仅 prelude 形状层内部使用
 
 
-def walk(top):
+def walk(top: str) -> typing.List[typing.Tuple[str, typing.List[str], typing.List[str]]]:
     """自顶向下遍历目录树，物化为 (root, dirs, files) 元组列表（本引擎形态，
     非生成器；pathlib glob ** 为主要消费者）。
 
@@ -117,14 +127,16 @@ def walk(top):
     if st.st_mode & 0xF000 != 0x4000:
         raise NotADirectoryError(20, 'Not a directory', top)
 
-    def join_root(root, name):
+    def join_root(root: str, name: str) -> str:
+        """把文件名 name 按平台分隔符续接到目录 root 之后。"""
         if root and (root[-1] == sep or root[-1] == '/'):
             return root + name
         return root + sep + name
 
     out = []
 
-    def rec(root):
+    def rec(root: str) -> None:
+        """递归遍历 root 子树并把 (root, dirs, files) 追加到 out。"""
         try:
             names = _os.listdir(root)
         except OSError:
@@ -174,7 +186,7 @@ else:
     devnull = '/dev/null'
 
 
-def fspath(p):
+def fspath(p: str) -> str:
     """Return the string representation of the path.
 
     If a str is passed in, it is returned unchanged; only str paths are
@@ -190,6 +202,7 @@ def fspath(p):
 # 迭代器支持 for / with / close。偏差：follow_symlinks=False 仍按跟随处理
 # （缺原生 lstat 底座，记入已知问题）。
 class DirEntry:
+    """目录项对象：封装 scandir 返回的名称、完整路径及类型判断。"""
     def __init__(self, name, full):
         self.name = name
         self.path = full
@@ -200,20 +213,24 @@ class DirEntry:
     def __repr__(self):
         return '<DirEntry %r>' % (self.path,)
 
-    def is_dir(self, follow_symlinks=True):
+    def is_dir(self, follow_symlinks: bool = True) -> bool:
+        """判断目录项是否为目录（可不跟随符号链接）。"""
         if not follow_symlinks and islink(self.path):
             return False
         return path.isdir(self.path)
 
-    def is_file(self, follow_symlinks=True):
+    def is_file(self, follow_symlinks: bool = True) -> bool:
+        """判断目录项是否为普通文件（可不跟随符号链接）。"""
         if not follow_symlinks and islink(self.path):
             return False
         return path.isfile(self.path)
 
-    def is_symlink(self):
+    def is_symlink(self) -> bool:
+        """判断目录项是否为符号链接。"""
         return islink(self.path)
 
-    def stat(self, follow_symlinks=True):
+    def stat(self, follow_symlinks: bool = True) -> stat_result:
+        """返回目录项的 stat 结果。"""
         return stat(self.path)
 
 
@@ -243,18 +260,21 @@ class _Scandir:
         self._i = len(self._names)
 
 
-def scandir(top='.'):
+def scandir(top: str = '.') -> typing.Iterator[DirEntry]:
+    """返回目录项的迭代器（可作上下文管理器，支持 close）。"""
     return _Scandir(fspath(top))
 
 
-def fsdecode(filename):
+def fsdecode(filename: typing.Union[str, bytes]) -> str:
+    """把路径参数解码为 str（bytes 按 UTF-8 及代理转义解码）。"""
     # 本仓路径层以 str 为主；bytes 按 UTF-8（surrogateescape 近似）解码
     if isinstance(filename, bytes):
         return filename.decode('utf-8', 'surrogateescape')
     return filename
 
 
-def fsencode(filename):
+def fsencode(filename: typing.Union[str, bytes]) -> bytes:
+    """把路径参数编码为 bytes（str 按 UTF-8 及代理转义编码）。"""
     if isinstance(filename, str):
         return filename.encode('utf-8', 'surrogateescape')
     return filename
