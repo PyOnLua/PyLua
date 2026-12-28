@@ -18,6 +18,17 @@ from db import dbapi
 
 from .pq._enums import ConnStatus, DiagnosticField, PipelineStatus, TransactionStatus
 
+class _LazyTyping:
+    """按需加载 typing 模块的代理，避免导入本模块时立即加载 typing。"""
+    def __getattr__(self, name: str) -> object:
+        """首次访问属性时导入 typing 并转交属性读取。"""
+        import typing as _t
+        return getattr(_t, name)
+
+
+typing = _LazyTyping()
+
+
 ErrorInfo = None  # 文档占位：PGresult | dict | None
 
 _sqlcodes = {}
@@ -63,154 +74,203 @@ class FinishedPGconn:
         raise OperationalError("the connection is closed")
 
     @classmethod
-    def connect(cls, *args):
+    def connect(cls, *args: typing.Any) -> typing.Any:
+        """禁止通过已关闭连接重新建立连接，始终抛出 TypeError。"""
         raise TypeError(f"{cls} is unusable")
 
     @classmethod
-    def connect_start(cls, *args):
+    def connect_start(cls, *args: typing.Any) -> typing.Any:
+        """禁止通过已关闭连接启动连接，始终抛出 TypeError。"""
         raise TypeError(f"{cls} is unusable")
 
     @classmethod
-    def ping(cls, *args):
+    def ping(cls, *args: typing.Any) -> typing.Any:
+        """禁止在已关闭连接上执行 PING，始终抛出 TypeError。"""
         raise TypeError(f"{cls} is unusable")
 
-    def connect_poll(self):
+    def connect_poll(self) -> typing.Any:
+        """在已关闭连接上轮询连接状态，始终抛出 OperationalError。"""
         self._raise()
 
-    def finish(self):
+    def finish(self) -> None:
+        """关闭已结束的连接占位对象（空操作）。"""
         pass
 
-    def reset(self):
+    def reset(self) -> typing.Any:
+        """重置已关闭连接，始终抛出 OperationalError。"""
         self._raise()
 
-    def get_error_message(self, encoding=""):
+    def get_error_message(self, encoding: str = "") -> str:
+        """返回连接已关闭的错误消息。"""
         return "the connection is closed"
 
-    def reset_start(self):
+    def reset_start(self) -> typing.Any:
+        """启动连接重置，始终抛出 OperationalError。"""
         self._raise()
 
-    def reset_poll(self):
+    def reset_poll(self) -> typing.Any:
+        """轮询连接重置状态，始终抛出 OperationalError。"""
         self._raise()
 
-    def parameter_status(self, *args):
+    def parameter_status(self, *args: typing.Any) -> typing.Any:
+        """查询连接参数状态，始终抛出 OperationalError。"""
         self._raise()
 
     @property
-    def socket(self):
+    def socket(self) -> typing.Any:
+        """获取连接套接字，始终抛出 OperationalError。"""
         self._raise()
 
-    def exec_(self, *args):
+    def exec_(self, *args: typing.Any) -> typing.Any:
+        """执行查询，始终抛出 OperationalError。"""
         self._raise()
 
-    def send_query(self, *args):
+    def send_query(self, *args: typing.Any) -> typing.Any:
+        """发送查询命令，始终抛出 OperationalError。"""
         self._raise()
 
-    def exec_params(self, *args):
+    def exec_params(self, *args: typing.Any) -> typing.Any:
+        """带参数执行查询，始终抛出 OperationalError。"""
         self._raise()
 
-    def send_query_params(self, *args):
+    def send_query_params(self, *args: typing.Any) -> typing.Any:
+        """发送带参数的查询命令，始终抛出 OperationalError。"""
         self._raise()
 
-    def send_prepare(self, *args):
+    def send_prepare(self, *args: typing.Any) -> typing.Any:
+        """发送预处理语句请求，始终抛出 OperationalError。"""
         self._raise()
 
-    def send_query_prepared(self, *args):
+    def send_query_prepared(self, *args: typing.Any) -> typing.Any:
+        """发送执行已预处理语句的查询命令，始终抛出 OperationalError。"""
         self._raise()
 
-    def prepare(self, *args):
+    def prepare(self, *args: typing.Any) -> typing.Any:
+        """预处理 SQL 语句，始终抛出 OperationalError。"""
         self._raise()
 
-    def exec_prepared(self, *args):
+    def exec_prepared(self, *args: typing.Any) -> typing.Any:
+        """执行已预处理语句，始终抛出 OperationalError。"""
         self._raise()
 
-    def describe_prepared(self, *args):
+    def describe_prepared(self, *args: typing.Any) -> typing.Any:
+        """描述已预处理语句，始终抛出 OperationalError。"""
         self._raise()
 
-    def send_describe_prepared(self, *args):
+    def send_describe_prepared(self, *args: typing.Any) -> typing.Any:
+        """发送描述已预处理语句的请求，始终抛出 OperationalError。"""
         self._raise()
 
-    def describe_portal(self, *args):
+    def describe_portal(self, *args: typing.Any) -> typing.Any:
+        """描述游标门户，始终抛出 OperationalError。"""
         self._raise()
 
-    def send_describe_portal(self, *args):
+    def send_describe_portal(self, *args: typing.Any) -> typing.Any:
+        """发送描述游标门户的请求，始终抛出 OperationalError。"""
         self._raise()
 
-    def close_prepared(self, *args):
+    def close_prepared(self, *args: typing.Any) -> typing.Any:
+        """关闭已预处理语句，始终抛出 OperationalError。"""
         self._raise()
 
-    def send_close_prepared(self, *args):
+    def send_close_prepared(self, *args: typing.Any) -> typing.Any:
+        """发送关闭已预处理语句的请求，始终抛出 OperationalError。"""
         self._raise()
 
-    def close_portal(self, *args):
+    def close_portal(self, *args: typing.Any) -> typing.Any:
+        """关闭游标门户，始终抛出 OperationalError。"""
         self._raise()
 
-    def send_close_portal(self, *args):
+    def send_close_portal(self, *args: typing.Any) -> typing.Any:
+        """发送关闭游标门户的请求，始终抛出 OperationalError。"""
         self._raise()
 
-    def get_result(self):
+    def get_result(self) -> typing.Any:
+        """获取查询结果，始终抛出 OperationalError。"""
         self._raise()
 
-    def consume_input(self):
+    def consume_input(self) -> typing.Any:
+        """消费连接输入，始终抛出 OperationalError。"""
         self._raise()
 
-    def is_busy(self):
+    def is_busy(self) -> typing.Any:
+        """判断连接是否繁忙，始终抛出 OperationalError。"""
         self._raise()
 
-    def flush(self):
+    def flush(self) -> typing.Any:
+        """刷新连接输出缓冲，始终抛出 OperationalError。"""
         self._raise()
 
-    def set_single_row_mode(self):
+    def set_single_row_mode(self) -> typing.Any:
+        """启用单行结果模式，始终抛出 OperationalError。"""
         self._raise()
 
-    def set_chunked_rows_mode(self, size):
+    def set_chunked_rows_mode(self, size: typing.Any) -> typing.Any:
+        """启用分块结果模式，始终抛出 OperationalError。"""
         self._raise()
 
-    def cancel_conn(self):
+    def cancel_conn(self) -> typing.Any:
+        """取消连接上的当前操作，始终抛出 OperationalError。"""
         self._raise()
 
-    def get_cancel(self):
+    def get_cancel(self) -> typing.Any:
+        """获取连接取消对象，始终抛出 OperationalError。"""
         self._raise()
 
-    def notifies(self):
+    def notifies(self) -> typing.Any:
+        """读取异步通知，始终抛出 OperationalError。"""
         self._raise()
 
-    def put_copy_data(self, *args):
+    def put_copy_data(self, *args: typing.Any) -> typing.Any:
+        """写入 COPY 数据，始终抛出 OperationalError。"""
         self._raise()
 
-    def put_copy_end(self, *args):
+    def put_copy_end(self, *args: typing.Any) -> typing.Any:
+        """结束 COPY 数据写入，始终抛出 OperationalError。"""
         self._raise()
 
-    def get_copy_data(self, *args):
+    def get_copy_data(self, *args: typing.Any) -> typing.Any:
+        """读取 COPY 数据，始终抛出 OperationalError。"""
         self._raise()
 
-    def trace(self, *args):
+    def trace(self, *args: typing.Any) -> typing.Any:
+        """设置连接跟踪，始终抛出 OperationalError。"""
         self._raise()
 
-    def set_trace_flags(self, *args):
+    def set_trace_flags(self, *args: typing.Any) -> typing.Any:
+        """设置连接跟踪标志，始终抛出 OperationalError。"""
         self._raise()
 
-    def untrace(self):
+    def untrace(self) -> typing.Any:
+        """取消连接跟踪，始终抛出 OperationalError。"""
         self._raise()
 
-    def encrypt_password(self, *args):
+    def encrypt_password(self, *args: typing.Any) -> typing.Any:
+        """加密密码，始终抛出 OperationalError。"""
         self._raise()
 
-    def change_password(self, *args):
+    def change_password(self, *args: typing.Any) -> typing.Any:
+        """修改密码，始终抛出 OperationalError。"""
         self._raise()
 
-    def make_empty_result(self, *args):
+    def make_empty_result(self, *args: typing.Any) -> typing.Any:
+        """创建空结果对象，始终抛出 OperationalError。"""
         self._raise()
 
-    def enter_pipeline_mode(self):
+    def enter_pipeline_mode(self) -> typing.Any:
+        """进入管道模式，始终抛出 OperationalError。"""
         self._raise()
 
-    def exit_pipeline_mode(self):
+    def exit_pipeline_mode(self) -> typing.Any:
+        """退出管道模式，始终抛出 OperationalError。"""
         self._raise()
 
-    def pipeline_sync(self):
+    def pipeline_sync(self) -> typing.Any:
+        """同步管道状态，始终抛出 OperationalError。"""
         self._raise()
 
-    def send_flush_request(self):
+    def send_flush_request(self) -> typing.Any:
+        """发送刷新请求，始终抛出 OperationalError。"""
         self._raise()
 
 
@@ -223,7 +283,7 @@ _FINISHED_FIELDS = (
 )
 
 
-def finish_pgconn(pgconn):
+def finish_pgconn(pgconn: typing.Any) -> FinishedPGconn:
     """Return a FinishedPGconn with the attributes of pgconn, then close pgconn."""
     args = {}
     for f in _FINISHED_FIELDS:
@@ -257,17 +317,17 @@ class Error(dbapi.Error):
             self.sqlstate = self.diag.sqlstate
 
     @property
-    def pgconn(self):
+    def pgconn(self) -> typing.Any:
         """The connection object, if the error was raised from a connection attempt."""
         return self._pgconn if self._pgconn else None
 
     @property
-    def pgresult(self):
+    def pgresult(self) -> typing.Any:
         """The result object, if the exception was raised after a failed query."""
         return self._info if _is_pgresult(self._info) else None
 
     @property
-    def diag(self):
+    def diag(self) -> 'Diagnostic':
         """A Diagnostic object to inspect details of the errors from the database."""
         return Diagnostic(self._info, encoding=self._encoding)
 
@@ -350,75 +410,93 @@ class Diagnostic:
         self._encoding = encoding
 
     @property
-    def severity(self):
+    def severity(self) -> typing.Optional[str]:
+        """返回错误的严重级别。"""
         return self._error_message(DiagnosticField.SEVERITY)
 
     @property
-    def severity_nonlocalized(self):
+    def severity_nonlocalized(self) -> typing.Optional[str]:
+        """返回未本地化的错误严重级别。"""
         return self._error_message(DiagnosticField.SEVERITY_NONLOCALIZED)
 
     @property
-    def sqlstate(self):
+    def sqlstate(self) -> typing.Optional[str]:
+        """返回错误的 SQLSTATE 代码。"""
         return self._error_message(DiagnosticField.SQLSTATE)
 
     @property
-    def message_primary(self):
+    def message_primary(self) -> typing.Optional[str]:
+        """返回主要的错误消息。"""
         return self._error_message(DiagnosticField.MESSAGE_PRIMARY)
 
     @property
-    def message_detail(self):
+    def message_detail(self) -> typing.Optional[str]:
+        """返回错误详细消息。"""
         return self._error_message(DiagnosticField.MESSAGE_DETAIL)
 
     @property
-    def message_hint(self):
+    def message_hint(self) -> typing.Optional[str]:
+        """返回错误提示消息。"""
         return self._error_message(DiagnosticField.MESSAGE_HINT)
 
     @property
-    def statement_position(self):
+    def statement_position(self) -> typing.Optional[str]:
+        """返回出错语句的位置。"""
         return self._error_message(DiagnosticField.STATEMENT_POSITION)
 
     @property
-    def internal_position(self):
+    def internal_position(self) -> typing.Optional[str]:
+        """返回内部错误的位置。"""
         return self._error_message(DiagnosticField.INTERNAL_POSITION)
 
     @property
-    def internal_query(self):
+    def internal_query(self) -> typing.Optional[str]:
+        """返回导致错误的内部查询语句。"""
         return self._error_message(DiagnosticField.INTERNAL_QUERY)
 
     @property
-    def context(self):
+    def context(self) -> typing.Optional[str]:
+        """返回错误上下文信息。"""
         return self._error_message(DiagnosticField.CONTEXT)
 
     @property
-    def schema_name(self):
+    def schema_name(self) -> typing.Optional[str]:
+        """返回相关的模式名。"""
         return self._error_message(DiagnosticField.SCHEMA_NAME)
 
     @property
-    def table_name(self):
+    def table_name(self) -> typing.Optional[str]:
+        """返回相关的表名。"""
         return self._error_message(DiagnosticField.TABLE_NAME)
 
     @property
-    def column_name(self):
+    def column_name(self) -> typing.Optional[str]:
+        """返回相关的列名。"""
         return self._error_message(DiagnosticField.COLUMN_NAME)
 
     @property
-    def datatype_name(self):
+    def datatype_name(self) -> typing.Optional[str]:
+        """返回相关的数据类型名。"""
         return self._error_message(DiagnosticField.DATATYPE_NAME)
 
     @property
-    def constraint_name(self):
+    def constraint_name(self) -> typing.Optional[str]:
+        """返回相关的约束名。"""
         return self._error_message(DiagnosticField.CONSTRAINT_NAME)
 
     @property
-    def source_file(self):
+    def source_file(self) -> typing.Optional[str]:
+        """返回错误来源的源文件名。"""
         return self._error_message(DiagnosticField.SOURCE_FILE)
 
     @property
-    def source_line(self):
+    def source_line(self) -> typing.Optional[str]:
+        """返回错误来源的源文件行号。"""
         return self._error_message(DiagnosticField.SOURCE_LINE)
 
     @property
-    def source_function(self):
+    def source_function(self) -> typing.Optional[str]:
+        """返回错误来源的函数名。"""
         return self._error_message(DiagnosticField.SOURCE_FUNCTION)
 
     def _error_message(self, field):
@@ -441,7 +519,7 @@ def _info_to_dict(info):
     return info
 
 
-def lookup(sqlstate):
+def lookup(sqlstate: str) -> typing.Any:
     """Lookup an error code or constant name and return its exception class.
 
     Raise KeyError if the code is not found.
@@ -449,7 +527,8 @@ def lookup(sqlstate):
     return _sqlcodes[sqlstate.upper()]
 
 
-def error_from_result(result, encoding="utf-8"):
+def error_from_result(result: typing.Any, encoding: str = "utf-8") -> typing.Any:
+    """根据查询结果构造对应的数据库异常对象。"""
     state = result.error_field(int(DiagnosticField.SQLSTATE)) or b""
     cls = _class_for_state(state.decode("utf-8", "replace"))
     return cls(result.get_error_message(encoding), info=result, encoding=encoding)
@@ -466,7 +545,8 @@ def _class_for_state(sqlstate):
         return get_base_exception(sqlstate)
 
 
-def get_base_exception(sqlstate):
+def get_base_exception(sqlstate: str) -> typing.Any:
+    """按 SQLSTATE 返回对应的基础异常类。"""
     return (
         _base_exc_map.get(sqlstate[:2])
         or _base_exc_map.get(sqlstate[:1])

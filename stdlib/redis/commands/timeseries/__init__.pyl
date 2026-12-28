@@ -23,6 +23,17 @@ from redis.commands.timeseries.utils import (
     parse_range_unified,
 )
 
+class _LazyTyping:
+    """按需加载 typing 模块的代理，避免导入本模块时立即加载 typing。"""
+    def __getattr__(self, name: str) -> object:
+        """首次访问属性时导入 typing 并转交属性读取。"""
+        import typing as _t
+        return getattr(_t, name)
+
+
+typing = _LazyTyping()
+
+
 CREATE_CMD = 'TS.CREATE'
 ALTER_CMD = 'TS.ALTER'
 ADD_CMD = 'TS.ADD'
@@ -47,17 +58,19 @@ QUERYLABELS_CMD = 'TS.QUERYLABELS'
 
 
 class TimeSeriesCommands:
+    """RedisTimeSeries 命令 mixin（TS.CREATE/TS.ADD/TS.RANGE 等）。"""
     def create(
         self,
-        key,
-        retention_msecs=None,
-        uncompressed=False,
-        labels=None,
-        chunk_size=None,
-        duplicate_policy=None,
-        ignore_max_time_diff=None,
-        ignore_max_val_diff=None,
-    ):
+        key: typing.Any,
+        retention_msecs: typing.Any = None,
+        uncompressed: bool = False,
+        labels: typing.Any = None,
+        chunk_size: typing.Any = None,
+        duplicate_policy: typing.Any = None,
+        ignore_max_time_diff: typing.Any = None,
+        ignore_max_val_diff: typing.Any = None,
+    ) -> typing.Any:
+        """创建时间序列，可配置保留期、分块与标签等参数。"""
         params = [key]
         self._append_retention(params, retention_msecs)
         self._append_uncompressed(params, uncompressed)
@@ -69,14 +82,15 @@ class TimeSeriesCommands:
 
     def alter(
         self,
-        key,
-        retention_msecs=None,
-        labels=None,
-        chunk_size=None,
-        duplicate_policy=None,
-        ignore_max_time_diff=None,
-        ignore_max_val_diff=None,
-    ):
+        key: typing.Any,
+        retention_msecs: typing.Any = None,
+        labels: typing.Any = None,
+        chunk_size: typing.Any = None,
+        duplicate_policy: typing.Any = None,
+        ignore_max_time_diff: typing.Any = None,
+        ignore_max_val_diff: typing.Any = None,
+    ) -> typing.Any:
+        """修改已有时间序列的保留期、分块、重复策略或标签。"""
         params = [key]
         self._append_retention(params, retention_msecs)
         self._append_chunk_size(params, chunk_size)
@@ -87,18 +101,19 @@ class TimeSeriesCommands:
 
     def add(
         self,
-        key,
-        timestamp,
-        value,
-        retention_msecs=None,
-        uncompressed=False,
-        labels=None,
-        chunk_size=None,
-        duplicate_policy=None,
-        ignore_max_time_diff=None,
-        ignore_max_val_diff=None,
-        on_duplicate=None,
-    ):
+        key: typing.Any,
+        timestamp: typing.Any,
+        value: typing.Any,
+        retention_msecs: typing.Any = None,
+        uncompressed: bool = False,
+        labels: typing.Any = None,
+        chunk_size: typing.Any = None,
+        duplicate_policy: typing.Any = None,
+        ignore_max_time_diff: typing.Any = None,
+        ignore_max_val_diff: typing.Any = None,
+        on_duplicate: typing.Any = None,
+    ) -> typing.Any:
+        """向时间序列添加指定时间戳的样本。"""
         params = [key, timestamp, value]
         self._append_retention(params, retention_msecs)
         self._append_uncompressed(params, uncompressed)
@@ -109,7 +124,8 @@ class TimeSeriesCommands:
         self._append_labels(params, labels)
         return self.execute_command(ADD_CMD, *params)
 
-    def madd(self, ktv_tuples):
+    def madd(self, ktv_tuples: typing.Any) -> typing.Any:
+        """批量向多个时间序列添加样本。"""
         params = []
         for ktv in ktv_tuples:
             params.extend(ktv)
@@ -117,17 +133,18 @@ class TimeSeriesCommands:
 
     def incrby(
         self,
-        key,
-        value,
-        timestamp=None,
-        retention_msecs=None,
-        uncompressed=False,
-        labels=None,
-        chunk_size=None,
-        duplicate_policy=None,
-        ignore_max_time_diff=None,
-        ignore_max_val_diff=None,
-    ):
+        key: typing.Any,
+        value: typing.Any,
+        timestamp: typing.Any = None,
+        retention_msecs: typing.Any = None,
+        uncompressed: bool = False,
+        labels: typing.Any = None,
+        chunk_size: typing.Any = None,
+        duplicate_policy: typing.Any = None,
+        ignore_max_time_diff: typing.Any = None,
+        ignore_max_val_diff: typing.Any = None,
+    ) -> typing.Any:
+        """按给定增量更新时间序列在指定时间戳的样本值。"""
         params = [key, value]
         self._append_timestamp(params, timestamp)
         self._append_retention(params, retention_msecs)
@@ -140,17 +157,18 @@ class TimeSeriesCommands:
 
     def decrby(
         self,
-        key,
-        value,
-        timestamp=None,
-        retention_msecs=None,
-        uncompressed=False,
-        labels=None,
-        chunk_size=None,
-        duplicate_policy=None,
-        ignore_max_time_diff=None,
-        ignore_max_val_diff=None,
-    ):
+        key: typing.Any,
+        value: typing.Any,
+        timestamp: typing.Any = None,
+        retention_msecs: typing.Any = None,
+        uncompressed: bool = False,
+        labels: typing.Any = None,
+        chunk_size: typing.Any = None,
+        duplicate_policy: typing.Any = None,
+        ignore_max_time_diff: typing.Any = None,
+        ignore_max_val_diff: typing.Any = None,
+    ) -> typing.Any:
+        """按给定减量更新时间序列在指定时间戳的样本值。"""
         params = [key, value]
         self._append_timestamp(params, timestamp)
         self._append_retention(params, retention_msecs)
@@ -161,17 +179,20 @@ class TimeSeriesCommands:
         self._append_labels(params, labels)
         return self.execute_command(DECRBY_CMD, *params)
 
-    def delete(self, key, from_time, to_time):
+    def delete(self, key: typing.Any, from_time: typing.Any, to_time: typing.Any) -> typing.Any:
+        """删除时间序列指定时间范围内的样本。"""
         return self.execute_command(DEL_CMD, key, from_time, to_time)
 
-    def createrule(self, source_key, dest_key, aggregation_type, bucket_size_msec, align_timestamp=None):
+    def createrule(self, source_key: typing.Any, dest_key: typing.Any, aggregation_type: typing.Any, bucket_size_msec: typing.Any, align_timestamp: typing.Any = None) -> typing.Any:
+        """创建从源时间序列到目标时间序列的聚合规则。"""
         params = [source_key, dest_key]
         self._append_aggregation(params, aggregation_type, bucket_size_msec)
         if align_timestamp is not None:
             params.append(align_timestamp)
         return self.execute_command(CREATERULE_CMD, *params)
 
-    def deleterule(self, source_key, dest_key):
+    def deleterule(self, source_key: typing.Any, dest_key: typing.Any) -> typing.Any:
+        """删除时间序列之间的聚合规则。"""
         return self.execute_command(DELETERULE_CMD, source_key, dest_key)
 
     def _range_params(
@@ -191,11 +212,12 @@ class TimeSeriesCommands:
         return params
 
     def range(
-        self, key, from_time, to_time, count=None, aggregation_type=None,
-        bucket_size_msec=0, filter_by_ts=None, filter_by_min_value=None,
-        filter_by_max_value=None, align=None, latest=False,
-        bucket_timestamp=None, empty=False
-    ):
+        self, key: typing.Any, from_time: typing.Any, to_time: typing.Any, count: typing.Any = None, aggregation_type: typing.Any = None,
+        bucket_size_msec: typing.Any = 0, filter_by_ts: typing.Any = None, filter_by_min_value: typing.Any = None,
+        filter_by_max_value: typing.Any = None, align: typing.Any = None, latest: bool = False,
+        bucket_timestamp: typing.Any = None, empty: bool = False
+    ) -> typing.Any:
+        """查询时间序列指定时间范围内的样本，支持聚合与过滤。"""
         params = self._range_params(
             key, from_time, to_time, count, aggregation_type, bucket_size_msec,
             filter_by_ts, filter_by_min_value, filter_by_max_value, align, latest,
@@ -204,11 +226,12 @@ class TimeSeriesCommands:
         return self.execute_command(RANGE_CMD, *params, aggregation_type=aggregation_type)
 
     def revrange(
-        self, key, from_time, to_time, count=None, aggregation_type=None,
-        bucket_size_msec=0, filter_by_ts=None, filter_by_min_value=None,
-        filter_by_max_value=None, align=None, latest=False,
-        bucket_timestamp=None, empty=False
-    ):
+        self, key: typing.Any, from_time: typing.Any, to_time: typing.Any, count: typing.Any = None, aggregation_type: typing.Any = None,
+        bucket_size_msec: typing.Any = 0, filter_by_ts: typing.Any = None, filter_by_min_value: typing.Any = None,
+        filter_by_max_value: typing.Any = None, align: typing.Any = None, latest: bool = False,
+        bucket_timestamp: typing.Any = None, empty: bool = False
+    ) -> typing.Any:
+        """按时间逆序查询时间序列指定时间范围内的样本。"""
         params = self._range_params(
             key, from_time, to_time, count, aggregation_type, bucket_size_msec,
             filter_by_ts, filter_by_min_value, filter_by_max_value, align, latest,
@@ -216,7 +239,8 @@ class TimeSeriesCommands:
         )
         return self.execute_command(REVRANGE_CMD, *params, aggregation_type=aggregation_type)
 
-    def read(self, key, timestamp, block_milliseconds=None, block_min_count=None, max_count=None):
+    def read(self, key: typing.Any, timestamp: typing.Any, block_milliseconds: typing.Any = None, block_min_count: typing.Any = None, max_count: typing.Any = None) -> typing.Any:
+        """以阻塞方式读取指定时间戳之后的新样本。"""
         params = [key, timestamp]
         self._append_block(params, block_milliseconds, block_min_count)
         self._append_max_count(params, max_count)
@@ -243,11 +267,12 @@ class TimeSeriesCommands:
         return params
 
     def nrange(
-        self, keys, from_time, to_time, count=None, aggregators=None,
-        bucket_size_msec=0, filter_by_ts=None, filter_by_min_value=None,
-        filter_by_max_value=None, align=None, latest=False,
-        bucket_timestamp=None, empty=False
-    ):
+        self, keys: typing.Any, from_time: typing.Any, to_time: typing.Any, count: typing.Any = None, aggregators: typing.Any = None,
+        bucket_size_msec: typing.Any = 0, filter_by_ts: typing.Any = None, filter_by_min_value: typing.Any = None,
+        filter_by_max_value: typing.Any = None, align: typing.Any = None, latest: bool = False,
+        bucket_timestamp: typing.Any = None, empty: bool = False
+    ) -> typing.Any:
+        """对多个时间序列执行范围查询与聚合。"""
         params = self._n_range_params(
             keys, from_time, to_time, count, aggregators, bucket_size_msec,
             filter_by_ts, filter_by_min_value, filter_by_max_value, align, latest,
@@ -256,11 +281,12 @@ class TimeSeriesCommands:
         return self.execute_command(NRANGE_CMD, *params, keys=list(keys))
 
     def nrevrange(
-        self, keys, from_time, to_time, count=None, aggregators=None,
-        bucket_size_msec=0, filter_by_ts=None, filter_by_min_value=None,
-        filter_by_max_value=None, align=None, latest=False,
-        bucket_timestamp=None, empty=False
-    ):
+        self, keys: typing.Any, from_time: typing.Any, to_time: typing.Any, count: typing.Any = None, aggregators: typing.Any = None,
+        bucket_size_msec: typing.Any = 0, filter_by_ts: typing.Any = None, filter_by_min_value: typing.Any = None,
+        filter_by_max_value: typing.Any = None, align: typing.Any = None, latest: bool = False,
+        bucket_timestamp: typing.Any = None, empty: bool = False
+    ) -> typing.Any:
+        """对多个时间序列按时间逆序执行范围查询与聚合。"""
         params = self._n_range_params(
             keys, from_time, to_time, count, aggregators, bucket_size_msec,
             filter_by_ts, filter_by_min_value, filter_by_max_value, align, latest,
@@ -291,12 +317,13 @@ class TimeSeriesCommands:
         return params
 
     def mrange(
-        self, from_time, to_time, filters, count=None, aggregation_type=None,
-        bucket_size_msec=0, with_labels=False, filter_by_ts=None,
-        filter_by_min_value=None, filter_by_max_value=None, groupby=None,
-        reduce=None, select_labels=None, align=None, latest=False,
-        bucket_timestamp=None, empty=False, exclude_empty=False
-    ):
+        self, from_time: typing.Any, to_time: typing.Any, filters: typing.Any, count: typing.Any = None, aggregation_type: typing.Any = None,
+        bucket_size_msec: typing.Any = 0, with_labels: bool = False, filter_by_ts: typing.Any = None,
+        filter_by_min_value: typing.Any = None, filter_by_max_value: typing.Any = None, groupby: typing.Any = None,
+        reduce: typing.Any = None, select_labels: typing.Any = None, align: typing.Any = None, latest: bool = False,
+        bucket_timestamp: typing.Any = None, empty: bool = False, exclude_empty: bool = False
+    ) -> typing.Any:
+        """按标签过滤对多个时间序列执行范围查询。"""
         params = self._mrange_params(
             aggregation_type, bucket_size_msec, count, filters, from_time, to_time,
             with_labels, filter_by_ts, filter_by_min_value, filter_by_max_value,
@@ -308,12 +335,13 @@ class TimeSeriesCommands:
         )
 
     def mrevrange(
-        self, from_time, to_time, filters, count=None, aggregation_type=None,
-        bucket_size_msec=0, with_labels=False, filter_by_ts=None,
-        filter_by_min_value=None, filter_by_max_value=None, groupby=None,
-        reduce=None, select_labels=None, align=None, latest=False,
-        bucket_timestamp=None, empty=False, exclude_empty=False
-    ):
+        self, from_time: typing.Any, to_time: typing.Any, filters: typing.Any, count: typing.Any = None, aggregation_type: typing.Any = None,
+        bucket_size_msec: typing.Any = 0, with_labels: bool = False, filter_by_ts: typing.Any = None,
+        filter_by_min_value: typing.Any = None, filter_by_max_value: typing.Any = None, groupby: typing.Any = None,
+        reduce: typing.Any = None, select_labels: typing.Any = None, align: typing.Any = None, latest: bool = False,
+        bucket_timestamp: typing.Any = None, empty: bool = False, exclude_empty: bool = False
+    ) -> typing.Any:
+        """按标签过滤对多个时间序列按时间逆序执行范围查询。"""
         params = self._mrange_params(
             aggregation_type, bucket_size_msec, count, filters, from_time, to_time,
             with_labels, filter_by_ts, filter_by_min_value, filter_by_max_value,
@@ -324,12 +352,14 @@ class TimeSeriesCommands:
             MREVRANGE_CMD, *params, aggregation_type=aggregation_type, reduce=reduce
         )
 
-    def get(self, key, latest=False):
+    def get(self, key: typing.Any, latest: bool = False) -> typing.Any:
+        """获取时间序列的最新样本。"""
         params = [key]
         self._append_latest(params, latest)
         return self.execute_command(GET_CMD, *params, keys=[key])
 
-    def mget(self, filters, with_labels=False, select_labels=None, latest=False):
+    def mget(self, filters: typing.Any, with_labels: bool = False, select_labels: typing.Any = None, latest: bool = False) -> typing.Any:
+        """按标签过滤批量获取多个时间序列的最新样本。"""
         params = []
         self._append_latest(params, latest)
         self._append_with_labels(params, with_labels, select_labels)
@@ -337,14 +367,17 @@ class TimeSeriesCommands:
         params.extend(filters)
         return self.execute_command(MGET_CMD, *params)
 
-    def info(self, key):
+    def info(self, key: typing.Any) -> typing.Any:
+        """返回指定时间序列的元数据与统计信息。"""
         return self.execute_command(INFO_CMD, key, keys=[key])
 
-    def queryindex(self, filters):
+    def queryindex(self, filters: typing.Any) -> typing.Any:
+        """根据标签过滤条件返回匹配的时间序列键列表。"""
         params = list(filters)
         return self.execute_command(QUERYINDEX_CMD, *params)
 
-    def querylabels(self, label=None, filters=None):
+    def querylabels(self, label: typing.Any = None, filters: typing.Any = None) -> typing.Any:
+        """查询指定标签及其可选过滤条件对应的标签值。"""
         params = [label] if label is not None else []
         self._append_filter_expressions(params, filters)
         return self.execute_command(QUERYLABELS_CMD, *params)
@@ -565,8 +598,10 @@ class _TimeSeriesBase(TimeSeriesCommands):
 
 
 class TimeSeries(_TimeSeriesBase):
+    """同步 RedisTimeSeries 客户端命名空间。"""
     _is_async_client = False
 
 
 class AsyncTimeSeries(_TimeSeriesBase):
+    """异步 RedisTimeSeries 客户端命名空间。"""
     _is_async_client = True

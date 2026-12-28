@@ -48,6 +48,17 @@ from redis._parsers.response_callbacks import (
     _get_response_callback,
 )
 
+class _LazyTyping:
+    """按需加载 typing 模块的代理，避免导入本模块时立即加载 typing。"""
+    def __getattr__(self, name: str) -> object:
+        """首次访问属性时导入 typing 并转交属性读取。"""
+        import typing as _t
+        return getattr(_t, name)
+
+
+typing = _LazyTyping()
+
+
 READ_COMMANDS = frozenset(set('BITCOUNT BITFIELD_RO BITPOS EVAL_RO EVALSHA_RO FCALL_RO DBSIZE DIGEST DUMP EXISTS EXPIRETIME PEXPIRETIME KEYS SCAN PTTL RANDOMKEY TTL TYPE GET GETBIT GETRANGE MGET STRLEN LCS GEODIST GEOHASH GEOPOS GEOSEARCH HEXISTS HGET HGETALL HKEYS HLEN HMGET HSTRLEN HVALS HRANDFIELD HEXPIRETIME HPEXPIRETIME HTTL HPTTL HSCAN LINDEX LPOS LLEN LRANGE SCARD SDIFF SDIFFCARD SINTER SINTERCARD SISMEMBER SMISMEMBER SMEMBERS SRANDMEMBER SUNION SUNIONCARD SSCAN ZCARD ZCOUNT ZDIFF ZINTER ZINTERCARD ZLEXCOUNT ZMSCORE ZRANDMEMBER ZRANGE ZRANGEBYLEX ZRANGEBYSCORE ZRANK ZREVRANGE ZREVRANGEBYLEX ZREVRANGEBYSCORE ZREVRANK ZSCAN ZSCORE ZUNION XLEN XPENDING XRANGE XREAD XREVRANGE JSON.ARRINDEX JSON.ARRLEN JSON.GET JSON.MGET JSON.OBJKEYS JSON.OBJLEN JSON.RESP JSON.STRLEN JSON.TYPE FT.ALIASLIST FT.EXPLAIN FT.INFO FT.PROFILE FT.SEARCH'.split()))
 
 SINGLE_KEY_COMMANDS = set('GET SET GETSET GETDEL GETEX SETNX SETEX PSETEX INCR INCRBY INCRBYFLOAT DECR DECRBY APPEND STRLEN GETRANGE SETRANGE EXPIRE PEXPIRE EXPIREAT PEXPIREAT TTL PTTL PERSIST TYPE LPUSH RPUSH LPUSHX RPUSHX LPOP RPOP LLEN LRANGE LINDEX LSET LREM LTRIM LINSERT LPOS HSET HSETNX HMSET HGET HMGET HGETALL HDEL HEXISTS HINCRBY HINCRBYFLOAT HKEYS HVALS HLEN HRANDFIELD HSCAN SADD SREM SMEMBERS SISMEMBER SCARD SPOP SRANDMEMBER SSCAN ZADD ZREM ZSCORE ZMSCORE ZRANK ZREVRANK ZCARD ZCOUNT ZINCRBY ZRANGE ZREVRANGE ZRANGEBYSCORE ZREVRANGEBYSCORE ZREMRANGEBYRANK ZREMRANGEBYSCORE ZPOPMAX ZPOPMIN ZSCAN SETBIT GETBIT BITCOUNT BITPOS PFADD GEOADD GEODIST GEOPOS GEOHASH GEOSEARCH GEORADIUS XADD XLEN XRANGE XREVRANGE XDEL XTRIM XGROUP XINFO XCLAIM XAUTOCLAIM XPENDING XACK JSON.SET JSON.GET JSON.DEL JSON.FORGET JSON.TYPE JSON.RESP JSON.CLEAR JSON.ARRAPPEND JSON.ARRINDEX JSON.ARRINSERT JSON.ARRLEN JSON.ARRPOP JSON.ARRTRIM JSON.NUMINCRBY JSON.NUMMULTBY JSON.OBJKEYS JSON.OBJLEN JSON.STRAPPEND JSON.STRLEN JSON.TOGGLE JSON.DEBUG'.split())
@@ -71,7 +82,8 @@ def _command_head(args):
     return parts[0].upper() if parts else ''
 
 
-def extract_keys(args, options=None):
+def extract_keys(args: typing.Any, options: typing.Any = None) -> typing.List[typing.Any]:
+    """从命令参数中提取涉及的键列表。"""
     if options is not None and options.get('keys') is not None:
         return list(options.get('keys'))
     if not args:
@@ -149,15 +161,18 @@ def _parse_moved_target(err, default_host):
 
 
 class LoadBalancingStrategy:
+    """集群读负载均衡策略常量。"""
     ROUND_ROBIN = 'round_robin'
     RANDOM = 'random'
 
 
 class LoadBalancer:
+    """按策略选择节点索引的负载均衡器。"""
     def __init__(self, start_index=0):
         self._start_index = start_index
 
-    def get_server_index(self, servers, strategy=None):
+    def get_server_index(self, servers: typing.Any, strategy: typing.Any = None) -> int:
+        """返回按指定策略选出的服务器索引，无可用服务器时返回 -1。"""
         n = len(servers)
         if n <= 0:
             return -1
@@ -166,11 +181,13 @@ class LoadBalancer:
         self._start_index = (self._start_index + 1) % n
         return self._start_index
 
-    def reset(self):
+    def reset(self) -> None:
+        """重置轮询起始索引。"""
         self._start_index = 0
 
 
 class ClusterNode:
+    """表示集群中的一个节点（主机、端口、角色及客户端连接）。"""
     def __init__(self, host, port, server_type=None, redis_connection=None):
         self.host = str_if_bytes(host)
         self.port = int(port) if not isinstance(port, int) else port
@@ -183,6 +200,7 @@ class ClusterNode:
 
 
 class NodesManager:
+    """管理集群节点缓存、槽位映射与拓扑刷新。"""
     def __init__(
         self,
         startup_nodes,
@@ -213,7 +231,8 @@ class NodesManager:
         self.read_load_balancer = LoadBalancer()
         self.initialize()
 
-    def create_redis_node(self, node):
+    def create_redis_node(self, node: ClusterNode) -> Redis:
+        """为指定节点创建并缓存 Redis 客户端连接。"""
         kw = dict(self.connection_kwargs)
         kw.pop('connection_pool', None)
         for cluster_key in (
@@ -230,7 +249,8 @@ class NodesManager:
         self.nodes_cache[node.name] = node
         return r
 
-    def ensure_connection(self, node):
+    def ensure_connection(self, node: ClusterNode) -> Redis:
+        """确保节点已有可用连接并返回其 Redis 客户端。"""
         if node.redis_connection is None:
             self.create_redis_node(node)
         return node.redis_connection
@@ -331,7 +351,8 @@ class NodesManager:
             pass
         return old_nodes
 
-    def initialize(self):
+    def initialize(self) -> bool:
+        """从启动节点加载集群拓扑与槽位映射。"""
         old_nodes = list(self.nodes_cache.values())
         old_slots = self.slots_cache
         old_replicas = self.replicas_by_master
@@ -373,10 +394,12 @@ class NodesManager:
             'Could not initialize cluster topology: %s' % ('; '.join(errors),)
         )
 
-    def reinitialize(self):
+    def reinitialize(self) -> bool:
+        """重新加载集群拓扑信息。"""
         return self.initialize()
 
-    def get_node_from_slot(self, slot, read_from_replicas=None):
+    def get_node_from_slot(self, slot: int, read_from_replicas: typing.Optional[bool] = None) -> ClusterNode:
+        """返回负责指定槽位的节点，可按配置选择从节点。"""
         master = self.slots_cache.get(slot)
         if master is None:
             raise SlotNotCoveredError('Slot %s is not covered by any node' % (slot,))
@@ -391,33 +414,40 @@ class NodesManager:
                 return reps[idx]
         return master
 
-    def get_master_from_slot(self, slot):
+    def get_master_from_slot(self, slot: int) -> ClusterNode:
+        """返回指定槽位的主节点。"""
         node = self.slots_cache.get(slot)
         if node is None:
             raise SlotNotCoveredError('Slot %s is not covered by any node' % (slot,))
         return node
 
-    def get_replicas_from_slot(self, slot):
+    def get_replicas_from_slot(self, slot: int) -> typing.List[ClusterNode]:
+        """返回指定槽位对应的从节点列表。"""
         master = self.get_master_from_slot(slot)
         return list(self.replicas_by_master.get(master.name, []))
 
-    def get_node_by_name(self, name):
+    def get_node_by_name(self, name: str) -> typing.Optional[ClusterNode]:
+        """按节点名称获取缓存中的节点。"""
         return self.nodes_cache.get(name)
 
-    def get_primaries(self):
+    def get_primaries(self) -> typing.List[ClusterNode]:
+        """返回所有主节点。"""
         return [n for n in self.nodes_cache.values() if n.server_type == 'master']
 
-    def get_replicas(self):
+    def get_replicas(self) -> typing.List[ClusterNode]:
+        """返回所有从节点。"""
         return [n for n in self.nodes_cache.values() if n.server_type == 'replica']
 
-    def update_slot(self, slot, host, port):
+    def update_slot(self, slot: int, host: str, port: int) -> ClusterNode:
+        """更新槽位归属节点并返回该节点。"""
         node = self._get_or_create_node(host, port, 'master')
         self.slots_cache[slot] = node
         if node.name not in self.replicas_by_master:
             self.replicas_by_master[node.name] = []
         return node
 
-    def close(self):
+    def close(self) -> None:
+        """关闭所有节点连接。"""
         seen = {}
         for node in self.nodes_cache.values():
             if node.redis_connection is not None:
@@ -447,6 +477,7 @@ class RedisCluster(
     ScriptingCommands,
     StreamCommands,
 ):
+    """同步 Redis 集群客户端，支持拓扑刷新、命令路由与多路重试。"""
     READ_COMMANDS = READ_COMMANDS
 
     def __init__(
@@ -526,7 +557,8 @@ class RedisCluster(
 
     # ---- 配置访问 ----
 
-    def set_response_callback(self, command, callback):
+    def set_response_callback(self, command: str, callback: typing.Any) -> None:
+        """为指定命令注册响应解析回调并同步到各节点连接。"""
         self.response_callbacks[command] = callback
         for node in self.nodes_manager.nodes_cache.values():
             if node.redis_connection is not None:
@@ -535,10 +567,12 @@ class RedisCluster(
             if node.redis_connection is not None:
                 node.redis_connection.set_response_callback(command, callback)
 
-    def get_response_callbacks(self):
+    def get_response_callbacks(self) -> typing.Any:
+        """返回当前注册的响应回调映射。"""
         return self.response_callbacks
 
-    def get_encoder(self):
+    def get_encoder(self) -> typing.Any:
+        """返回当前的编码器实例。"""
         node = self.nodes_manager.default_node
         if node is not None:
             return self._node_redis(node).get_encoder()
@@ -551,23 +585,29 @@ class RedisCluster(
             kw.get('decode_responses', False),
         )
 
-    def get_connection_kwargs(self):
+    def get_connection_kwargs(self) -> typing.Dict[str, typing.Any]:
+        """返回连接参数字典的副本。"""
         return dict(self.connection_kwargs)
 
-    def get_nodes(self):
+    def get_nodes(self) -> typing.List[ClusterNode]:
+        """返回当前缓存的所有集群节点。"""
         return list(self.nodes_manager.nodes_cache.values())
 
-    def get_primaries(self):
+    def get_primaries(self) -> typing.List[ClusterNode]:
+        """返回所有主节点。"""
         return self.nodes_manager.get_primaries()
 
-    def get_replicas(self):
+    def get_replicas(self) -> typing.List[ClusterNode]:
+        """返回所有从节点。"""
         return self.nodes_manager.get_replicas()
 
-    def get_node_from_key(self, key, read_from_replicas=False):
+    def get_node_from_key(self, key: typing.Any, read_from_replicas: bool = False) -> ClusterNode:
+        """根据键的槽位返回负责处理该键的节点。"""
         slot = key_slot(self.get_encoder().encode(key))
         return self.nodes_manager.get_node_from_slot(slot, read_from_replicas=read_from_replicas)
 
-    def get_redis_connection(self, node):
+    def get_redis_connection(self, node: ClusterNode) -> Redis:
+        """返回指定节点对应的 Redis 客户端连接。"""
         return self._node_redis(node)
 
     def _node_redis(self, node):
@@ -640,7 +680,8 @@ class RedisCluster(
         r.connection_pool.release(conn)
         return res
 
-    def execute_command(self, *args, **options):
+    def execute_command(self, *args: typing.Any, **options: typing.Any) -> typing.Any:
+        """路由并执行一条集群命令，必要时进行重试与拓扑刷新。"""
         if not args:
             raise ValueError('execute_command requires at least one argument')
         opts = dict(options)
@@ -738,7 +779,8 @@ class RedisCluster(
             groups[slot].append((idx, k))
         return order, groups
 
-    def mget(self, keys, *args):
+    def mget(self, keys: typing.Any, *args: typing.Any) -> typing.List[typing.Any]:
+        """批量获取多个键的值，跨槽位时自动拆分请求。"""
         if not args and isinstance(keys, (list, tuple)):
             keys_list = list(keys)
         else:
@@ -781,19 +823,24 @@ class RedisCluster(
                 total += 1
         return total
 
-    def delete(self, *names):
+    def delete(self, *names: typing.Any) -> int:
+        """删除一个或多个键，返回被删除的键数量。"""
         return self._multi_key_sum('DEL', names)
 
-    def unlink(self, *names):
+    def unlink(self, *names: typing.Any) -> int:
+        """异步删除一个或多个键，返回被删除的键数量。"""
         return self._multi_key_sum('UNLINK', names)
 
-    def touch(self, *names):
+    def touch(self, *names: typing.Any) -> int:
+        """更新一个或多个键的访问时间，返回受影响的键数量。"""
         return self._multi_key_sum('TOUCH', names)
 
-    def exists(self, *names):
+    def exists(self, *names: typing.Any) -> int:
+        """返回给定键中存在的数量。"""
         return self._multi_key_sum('EXISTS', names)
 
-    def mset_nonatomic(self, mapping=None, **kwargs):
+    def mset_nonatomic(self, mapping: typing.Optional[typing.Dict[typing.Any, typing.Any]] = None, **kwargs: typing.Any) -> bool:
+        """以非原子方式批量设置多个键值，跨槽位时拆分执行。"""
         data = {}
         if mapping is not None:
             data.update(mapping)
@@ -814,7 +861,8 @@ class RedisCluster(
 
     mset = mset_nonatomic
 
-    def msetnx(self, mapping=None, **kwargs):
+    def msetnx(self, mapping: typing.Optional[typing.Dict[typing.Any, typing.Any]] = None, **kwargs: typing.Any) -> typing.Any:
+        """仅当所有键都不存在时批量设置键值。"""
         data = {}
         if mapping is not None:
             data.update(mapping)
@@ -826,10 +874,12 @@ class RedisCluster(
 
     # ---- Pipeline / 实例化 ----
 
-    def pipeline(self, transaction=True, shard_hint=None):
+    def pipeline(self, transaction: bool = True, shard_hint: typing.Any = None) -> 'ClusterPipeline':
+        """创建一个绑定到该集群的流水线对象。"""
         return ClusterPipeline(self, transaction=transaction, shard_hint=shard_hint)
 
-    def json(self, encoder=None, decoder=None):
+    def json(self, encoder: typing.Any = None, decoder: typing.Any = None) -> typing.Any:
+        """返回绑定到该集群的 JSON 命令命名空间。"""
         from json import JSONDecoder, JSONEncoder
         from redis.commands.json import JSON
 
@@ -839,48 +889,57 @@ class RedisCluster(
             decoder = JSONDecoder()
         return JSON(self, encoder=encoder, decoder=decoder)
 
-    def ft(self, index_name='idx'):
+    def ft(self, index_name: str = 'idx') -> typing.Any:
+        """返回绑定到该集群的搜索命令命名空间。"""
         from redis.commands.search import Search
 
         return Search(self, index_name=index_name)
 
-    def ts(self):
+    def ts(self) -> typing.Any:
+        """返回绑定到该集群的时序命令命名空间。"""
         from redis.commands.timeseries import TimeSeries
 
         return TimeSeries(self)
 
-    def bf(self):
+    def bf(self) -> typing.Any:
+        """返回绑定到该集群的布隆过滤器命令命名空间。"""
         from redis.commands.bf import BFBloom
 
         return BFBloom(self)
 
-    def cf(self):
+    def cf(self) -> typing.Any:
+        """返回绑定到该集群的 Cuckoo 过滤器命令命名空间。"""
         from redis.commands.bf import CFBloom
 
         return CFBloom(self)
 
-    def cms(self):
+    def cms(self) -> typing.Any:
+        """返回绑定到该集群的 Count-Min Sketch 命令命名空间。"""
         from redis.commands.bf import CMSBloom
 
         return CMSBloom(self)
 
-    def topk(self):
+    def topk(self) -> typing.Any:
+        """返回绑定到该集群的 Top-K 命令命名空间。"""
         from redis.commands.bf import TOPKBloom
 
         return TOPKBloom(self)
 
-    def tdigest(self):
+    def tdigest(self) -> typing.Any:
+        """返回绑定到该集群的 t-digest 命令命名空间。"""
         from redis.commands.bf import TDigestBloom
 
         return TDigestBloom(self)
 
-    def vset(self):
+    def vset(self) -> typing.Any:
+        """返回绑定到该集群的向量集合命令命名空间。"""
         from redis.commands.vectorset import VectorSet
 
         return VectorSet(self)
 
     @classmethod
-    def from_url(cls, url, **kwargs):
+    def from_url(cls, url: str, **kwargs: typing.Any) -> 'RedisCluster':
+        """根据 Redis URL 构造集群客户端。"""
         params = parse_url(url)
         keep = dict(kwargs)
         host = params.pop('host', keep.pop('host', '127.0.0.1'))
@@ -893,10 +952,12 @@ class RedisCluster(
         startup_nodes = [{'host': host, 'port': port}]
         return cls(startup_nodes=startup_nodes, **merged)
 
-    def close(self):
+    def close(self) -> None:
+        """关闭集群中所有节点连接。"""
         self.nodes_manager.close()
 
-    def disconnect(self):
+    def disconnect(self) -> None:
+        """断开与集群的所有连接。"""
         self.close()
 
     def __enter__(self):
@@ -908,6 +969,7 @@ class RedisCluster(
 
 
 class ClusterPipeline(RedisCluster):
+    """集群流水线，支持事务、WATCH 与按节点拆分执行。"""
     def __init__(self, redis_cluster, transaction=True, shard_hint=None):
         self.client = redis_cluster
         self.nodes_manager = redis_cluster.nodes_manager
@@ -963,40 +1025,47 @@ class ClusterPipeline(RedisCluster):
         self._pipeline_slot = None
         self.watching = False
 
-    def reset(self):
+    def reset(self) -> None:
+        """重置流水线命令栈与 WATCH 状态。"""
         self._clear_watch_state(True)
         self.command_stack = []
         self.explicit_transaction = False
         self._pipeline_slot = None
 
-    def close(self):
+    def close(self) -> None:
+        """关闭流水线并重置其状态。"""
         self.reset()
 
-    def discard(self):
+    def discard(self) -> None:
+        """丢弃流水线中的所有待执行命令。"""
         self.reset()
 
-    def multi(self):
+    def multi(self) -> None:
+        """开启显式事务模式。"""
         if self.explicit_transaction:
             raise RedisError('Cannot issue nested calls to MULTI')
         if self.command_stack:
             raise RedisError('Commands without an initial WATCH have already been issued')
         self.explicit_transaction = True
 
-    def watch(self, *names):
+    def watch(self, *names: typing.Any) -> typing.Any:
+        """监视一个或多个键以支持事务。"""
         if self.explicit_transaction:
             raise RedisError('Cannot issue a WATCH after a MULTI')
         if not names:
             raise ValueError('WATCH requires at least one key')
         return self.execute_command('WATCH', *names)
 
-    def unwatch(self):
+    def unwatch(self) -> typing.Any:
+        """取消对所有键的监视并返回 UNWATCH 结果。"""
         if not self.watching:
             return True
         res = self.execute_command('UNWATCH')
         self._clear_watch_state(True)
         return res
 
-    def pipeline(self, transaction=True, shard_hint=None):
+    def pipeline(self, transaction: bool = True, shard_hint: typing.Any = None) -> 'ClusterPipeline':
+        """创建一个共享同一集群客户端的新流水线。"""
         return ClusterPipeline(self.client, transaction=transaction, shard_hint=shard_hint)
 
     def _acquire_watch_connection(self, slot, *args, **options):
@@ -1048,7 +1117,8 @@ class ClusterPipeline(RedisCluster):
             self.watching = False
         return res
 
-    def execute_command(self, *args, **options):
+    def execute_command(self, *args: typing.Any, **options: typing.Any) -> typing.Any:
+        """将命令加入流水线，处于事务/监视状态时立即执行。"""
         if not args:
             raise ValueError('execute_command requires at least one argument')
         cmd = _command_head(args)
@@ -1145,7 +1215,8 @@ class ClusterPipeline(RedisCluster):
             self._pipeline_slot = None
         return results
 
-    def execute(self, raise_on_error=True):
+    def execute(self, raise_on_error: bool = True) -> typing.Any:
+        """执行流水线中的所有已排队命令并返回结果列表。"""
         if not self.command_stack and not self.watching:
             self.reset()
             return []
