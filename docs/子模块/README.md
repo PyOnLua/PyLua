@@ -22,7 +22,7 @@
 | [zlib](zlib.md) | `zlib` | `src/runtime/zlib_mod.cpp` | miniz 压缩、解压与校验和 |
 | [array](array.md) | `array` | `src/runtime/array_mod.cpp` | 连续原生数值数组 |
 | [builtins](builtins.md) | `builtins` | `src/runtime/prelude.cpp` / `rt_lifecycle.cpp` | 内建命名空间模块（`vm.builtins` 的模块视图） |
-| [loadlib](loadlib.md) | 内建函数 `loadlib` | `src/runtime/loadlib.cpp` | `.pil` 动态插件装载原语 |
+| [loadlib](loadlib.md) | 内建函数 `loadlib`（不可 import） | `src/runtime/loadlib.cpp` + `src/core/dylib.cpp` | `.pil` 动态插件装载、ABI 校验、入口包装与 `import` 集成 |
 
 ### 1.2 原生内核 + 脚本前端
 
