@@ -4,7 +4,7 @@
 > 原生底座：`_redis.pil`（外置插件）+ vendored **hiredis 1.5.1**
 > 接口基线：**redis-py 8.2.1**（主要接口兼容：常用同步客户端、连接池、Pipeline/事务、PubSub、`redis.asyncio`、TLS、Sentinel/Cluster 核心、Streams、Lua 脚本、RedisJSON/RediSearch/RedisBloom/TimeSeries/VectorSet 模块命令）
 > 口径：主要接口兼容——模块/类/方法/属性名称与调用形状、返回值结构、异常类型一致；错误文案与细节行为不逐字对齐。
-> 设计文档：[Redis脚本库设计.md](Redis脚本库设计.md)；差异清单：[已知问题.md](已知问题.md)（Redis 客户端条目）；公共 DB-API 层：[DB-API设计.md](DB-API设计.md)。
+> 差异清单：[已知问题.md](已知问题.md)（Redis 客户端条目）；公共 DB-API 层：[DB-API设计.md](DB-API设计.md)；原生层/脚本包装实现说明见 §10.3。
 > 回归用例：离线 `tests/suite/803–823_redis_*.pyl`（基于 fake RESP/TLS server，无需真实 Redis）；真实 TLS 联调脚本 `tests/redis/redis_ssl_live.pyl`（需真实 `redis-server`）。
 
 ---
@@ -386,6 +386,7 @@ r.execute_command('CONFIG GET', 'maxmemory')  # 首参含空格会被拆分为 C
 - 特殊 option：`NEVER_DECODE=True` 跳过 `decode_responses` 解码；`EMPTY_RESPONSE=default` 在 `ResponseError` 时返回默认值而不是抛错（Redis 内部/PubSub 等使用）。
 - `set_response_callback(command, callback)` 覆盖当前客户端私有回调表（不影响其他客户端/全局表）；`get_response_callbacks()` 返回当前表。
 - 默认 `legacy_responses=True`：协议版本决定使用哪张兼容回调表（默认 RESP3 走 `RESP3toRESP2Legacy`，显式 RESP3 走 RESP3 表，RESP2 走 RESP2 表）；`legacy_responses=False` 使用 unified 表。常见差异：`ZRANGE ... WITHSCORES` 在 legacy RESP2 下返回 `[(member, score), ...]`，在 `legacy_responses=False` 下返回 `[[member, score], ...]`（且 RESP3 响应可包含浮点分数）。
+- 如果连接发生自动 RESP2 回退（`_resp2_fallback`），该连接按 RESP2 对应表选择回调（不修改共享映射，也不覆盖用户通过 `set_response_callback` 注册的私有项）；回调表查找不区分命令名大小写，复合命令方法以单 token 键注册（如 `"CONFIG GET"`）。
 
 ### 4.2 常用命令分组
 
@@ -1171,6 +1172,16 @@ build\pylua.exe tests\suite\823_redis_modules_search.pyl
 - 本机 2026-12-28 已运行 `803–823` 全部离线用例，均通过（输出 `done`）。
 - 真实 Redis 联调：TLS 脚本 `tests/redis/redis_ssl_live.pyl` 需要真实 `redis-server` 与证书；Sentinel/Cluster/模块命令目前仅有离线 fake server 验证，**未做真实集群/Sentinel/模块服务联调**。
 
+### 10.3 原生层与脚本包装实现
+
+- **原生插件文件**：`src/ext/redis/{redis_core,redis_reply,redis_conn,redis_async,redis_tls}.cpp` + `redis_internal.h`（C++20，ABI v12，`-fexceptions -fno-rtti`，入口符号 `pyl_module__redis`）；`PIL=_redis ./build.sh release` 可单独重建。`third_party/hiredis/` 以最小核心集 vendoring（hiredis 1.5.1，含 `hiredis/read/async/net/sockcompat/alloc/dict/sds` 与对应头件、`COPYING`、`README.md`、`MANIFEST.sha256`；不 vendor `hiredis_ssl.c`/测试/示例/adapters），第三方 C 源码单独编译为对象后与插件 C++ TU 链接，不修改上游源码，MANIFEST 校验失败 fail-fast；`_redis.pil` 外置，不进 `pylua_core`/`embed-kit`。
+- **脚本包文件组织**：`stdlib/redis/` 按职责拆分为 `exceptions.pyl`、`utils.pyl`、`_parsers/{encoders,helpers,response_callbacks}.pyl`、`connection.pyl`、`pool.pyl`、`client.pyl`、`pipeline.pyl`、`pubsub.pyl`/`pubsub_worker.pyl`、`sentinel.pyl`/`cluster.pyl`/`crc.pyl`、`commands/*`（按 Keys/Strings/Hashes/Lists/Sets/SortedSets/Streams/Geo/Bitmaps/HyperLogLog/Scan/Server/PubSub/Scripting 及 json/search/bf/timeseries/vectorset 分类；对外 API 形状不因文件拆分改变）和 `asyncio/*`；`redis.__version__` 对齐上游 `8.2.1` 作为兼容版本标识，实现来源以本仓代码为准。
+- **原生公开面**：脚本层只依赖 `_redis.connect(options...) -> NativeConnection`；同步对象提供 `command(argv)`（append+flush+read 便捷路径）、`append(argv)`、`flush()`、`read_reply(timeout=None)`、`close()`（幂等）、`is_connected()`、`fd()`；异步对象提供 `async_connect(opts)`/`async_command(argv, token)`/`async_set_handler(handler_fn)`/`async_close()`。`options` 包含 `host`/`port`/`unix_socket`/`connect_timeout`/`socket_timeout`/`socket_keepalive`/`socket_keepalive_options`/`mode`（`blocking`/`nonblocking`/`async`）/`prefer_ipv4`/`prefer_ipv6`/TLS 选项；凭据、`db`、协议版本与握手均由脚本层发命令处理，原生层只负责传输、读写模式与 TLS。
+- **参数与回复转换**：`argv` 为 `list[bytes]`/`bytearray`/`memoryview`，原生层按 `bytes_data` 指针 + 长度组装 `const char** argv`/`size_t* argvlen` 调 `redisCommandArgv`/`redisAppendCommandArgv`（按长度读取，**不做 `strlen`**，支持内嵌 NUL 二进制）；回复按 hiredis 类型递归转为 VM 值：`+` STATUS/`$` STRING → bytes，`:` INTEGER → int（超出 int48 自动 bigint），`,` DOUBLE → float，`#` BOOL → bool，`_` NIL → None，`*` ARRAY → list，`%` MAP → dict，`~` SET → **list**（与 redis-py 8.2.1 一致，不返回 VM set），`=` VERB → 去掉前 4 字节 `xxx:` 前缀的 bytes，`(` BIGNUM → 内部 `_redis.BigNum` 归一化为 int，`-`/`!` ERROR → `_redis.ErrorReply` 薄对象供脚本 `parse_error` 映射（不直接抛，`EXEC` 数组内也保留 ErrorReply 元素），`>` PUSH 不返回给普通命令应答流（PubSub 消费），`|` ATTRIBUTE 不污染主应答；递归转换有嵌套深度保护，超长容器循环使用 `temp_mark`/`temp_release` 限制临时句柄累积。
+- **异常/GC/资源纪律**：传输/协议错误通过 `api->raise_exception(vm, "redis.exceptions", cls, msg)` 登记 pending 并返回 `PYL_UNDEF`（要求脚本层先加载 `redis.exceptions`；直接 `import _redis` 时回落 `RuntimeError`）；插件内部用 `ExtFail`/`std::bad_alloc` 收口，`pcall_native`/`new_object_protected` 防转换期 OOM，C++ 异常不得越过 `extern "C"` 入口，也不在回复转换中执行用户代码。`free` 钩子只释放 hiredis context/reader/obuf 与 C 堆内存、禁止调用 VM API；持脚本值的对象（如异步 dispatcher）实现 `mark_slots` + 写入后 `barrier(v)`，`free` 只允许 `handle_release` 归还持久句柄（`handle_retain_slot` 获取），脚本回调在 owner/事件循环线程执行。
+- **同步超时/PubSub/异步事件桥/TLS**：阻塞命令用 hiredis 阻塞 context（`connect_timeout`/`command_timeout`），读超时会使 context 进入错误态，因此连接收到 `TimeoutError` 后丢弃并在池中重建；PubSub 使用 `REDIS_OPT_NONBLOCK` context + 原生单次等待 helper（`poll`/`WSAPoll` 带 deadline、处理 EINTR），`redisGetReply` 无完整帧时保留 `redisReader` 半帧，到期返回 `None` 且连接存活，不写自建 `select` 轮询循环。异步层把 hiredis `redisAsyncEv` 的 `addRead/addWrite` 映射到 `aio_watch_cb`、`del*` 到 `aio_unwatch`（`owner=self`，GC 自动摘除登记），完成事件经脚本 dispatcher 的持久句柄回调到 Future，必要时用 `aio_post`；超时/取消由脚本层的 `wait_for`/Future 取消驱动并断开整条连接。TLS 不链接 OpenSSL/hiredis_ssl：`redis_tls.cpp` 运行期动态加载 OpenSSL 3.x，实现 TLS 传输并接入 hiredis `redisContextFuncs`（含 async read/write 回调），对上层暴露普通 `NativeConnection`。
+- **兼容性验收口径（四层）**：API 兼容（模块路径、类名、方法/参数名与默认值、上下文管理器、`StrictRedis`/`from_url`）；返回类型兼容（`bytes`/`str`、`decode_responses`、`dict`/`list`/`int`/`float`/`bool`/`None`/`tuple` 形状及 RESP2/RESP3 legacy/unified 回调差异）；异常兼容（类名、继承关系、`status_code`、映射触发条件与抛出时机）；行为兼容（握手/降级、超时断连、连接池上限/归还、Pipeline 错误位置、PubSub 消息形状）。离线 fake RESP/TLS server 按这四层固化行为；本实现不宣称逐项兼容 redis-py 8.2.1 全部功能（Cluster/Sentinel/模块命令等子集与限制见 §11）。
+
 ---
 
 ## 11. 限制与已知偏差
@@ -1178,11 +1189,11 @@ build\pylua.exe tests\suite\823_redis_modules_search.pyl
 1. **自动重试未实现**：`retry_on_timeout` 仅保存参数，不做自动重试/退避（超时按 `redis.exceptions.TimeoutError` 抛出并断开连接）。
 2. **同步 `BlockingConnectionPool` 单 VM 限制**：池满时同步实现只能 `sleep` 到 `timeout` 后抛 `ConnectionError("No connection available.")`；单 VM 同步执行期间没有其他执行流能归还连接，无法真正被唤醒；`timeout=None` 会一直等待。异步池（`ConnectionPool`/`BlockingConnectionPool`）用 Future 实现真实排队等待。
 3. **`socket_keepalive_options` 不生效**：参数仅接收保存；`socket_keepalive` 透传到底层。
-4. **`single_connection_client`**：兼容参数已接收，但当前实现仍通过连接池借用连接，不强制单一持久连接（见设计/已知问题）。
+4. **`single_connection_client`**：兼容参数已接收，但当前实现仍通过连接池借用连接，不强制单一持久连接（见 §10.3 与[已知问题](已知问题.md)）。
 5. **异步连接模型差异**：异步连接不复用同步的 `send_command/read_response` 分离形态，使用 `queue_command` + `finish_response`；`send_command` 为单条 await 便捷方法；任务取消/超时会断开整条连接并使在途 Future 以 `ConnectionError` 失败。
 6. **Windows 异步连接**：`WSAPoll` 对失败的非阻塞 connect 可能不报可写就绪，异步连接在 connect 期同时关注读/写就绪并在 `start()` 立即探测一次；本机回环未监听端口可能表现为 connect 超时（`TimeoutError("Timeout connecting to server")`）。
 7. **TLS 证书校验口径**：`ssl_cert_reqs='optional'` 与 `'required'` 同口径（仍校验证书链，对齐客户端 `CERT_OPTIONAL` 语义）；`'none'` 才跳过证书/主机名验证；TLS 依赖运行期 OpenSSL 3.x 动态加载。
-8. **RESP3 blob error**：hiredis 1.5.1 不识别 RESP3 `!` blob error 帧（消息可能按普通错误/兼容路径处理）；设计文档已记录。
+8. **RESP3 blob error**：hiredis 1.5.1 不识别 RESP3 `!` blob error 帧（消息可能按普通错误/兼容路径处理）；原生协议映射说明见 §10.3。
 9. **原生错误通道依赖导入顺序**：必须先 `import redis`/`redis.exceptions` 再加载连接；绕过包直接 `import _redis` 时原生异常回落 `RuntimeError`。
 10. **单 VM 线程模型**：连接、连接池、Pipeline、PubSub 对象不可跨 `threads` VM 共享；`PubSub.run_in_thread` 使用独立 VM 线程 + 独立连接，经 `thread_shared` 队列通信，回调由主线程消费消息时派发。
 11. **PubSub `run_in_thread` 限制**：默认帧队列 64 槽、单帧 64 KiB（可调 `queue_capacity`/`queue_slot_size`）；超过槽大小/队列满可能阻塞或丢帧；worker 是独立 VM，不能直接执行主 VM 回调；`get_message`/`listen` 才派发回调。
@@ -1198,7 +1209,7 @@ build\pylua.exe tests\suite\823_redis_modules_search.pyl
 
 ## 12. 参考与相关文档
 
-- [Redis脚本库设计.md](Redis脚本库设计.md)（分层、协议/回调表、连接池、PubSub、asyncio、阶段计划）
+- 架构、原生层与脚本包装实现：本文 §10.3、§10.1
 - [已知问题.md](已知问题.md)（Redis 客户端条目：已实现项、边界与未实现项）
 - [asyncio使用说明与示例.md](asyncio使用说明与示例.md)（本仓 asyncio 事件循环与协程语义）
 - [多线程使用说明与示例.md](多线程使用说明与示例.md)（`threads`/`thread_shared`，PubSub 后台线程使用）
