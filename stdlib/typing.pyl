@@ -662,7 +662,7 @@ class Any(metaclass=_AnyMeta):
 
 
 @_SpecialForm
-def NoReturn(self, parameters):
+def NoReturn(self, parameters: Any) -> Any:
     """Special type indicating functions that never return.
 
     Example::
@@ -683,7 +683,7 @@ def NoReturn(self, parameters):
 # separately so that type checkers can distinguish between the two
 # if they want.
 @_SpecialForm
-def Never(self, parameters):
+def Never(self, parameters: Any) -> Any:
     """The bottom type, a type that has no members.
 
     This can be used to define a function that should never be
@@ -708,7 +708,7 @@ def Never(self, parameters):
 
 
 @_SpecialForm
-def Self(self, parameters):
+def Self(self, parameters: Any) -> Any:
     """Used to spell the type of "self" in classes.
 
     Example::
@@ -728,7 +728,7 @@ def Self(self, parameters):
 
 
 @_SpecialForm
-def LiteralString(self, parameters):
+def LiteralString(self, parameters: Any) -> Any:
     """Represents an arbitrary literal string.
 
     Example::
@@ -755,7 +755,7 @@ def LiteralString(self, parameters):
 
 
 @_SpecialForm
-def ClassVar(self, parameters):
+def ClassVar(self, parameters: Any) -> Any:
     """Special type construct to mark class variables.
 
     An annotation wrapped in ClassVar indicates that a given
@@ -777,7 +777,7 @@ def ClassVar(self, parameters):
     return _GenericAlias(self, (item,))
 
 @_SpecialForm
-def Final(self, parameters):
+def Final(self, parameters: Any) -> Any:
     """Special typing construct to indicate final names to type checkers.
 
     A final name cannot be re-assigned or overridden in a subclass.
@@ -799,14 +799,14 @@ def Final(self, parameters):
     return _GenericAlias(self, (item,))
 
 @_SpecialForm
-def Optional(self, parameters):
+def Optional(self, parameters: Any) -> Any:
     """Optional[X] is equivalent to X | None."""
     arg = _type_check(parameters, f"{self} requires a single type.")
     return Union[arg, type(None)]
 
 @_TypedCacheSpecialForm
 @_tp_cache(typed=True)
-def Literal(self, *parameters):
+def Literal(self, *parameters: Any) -> Any:
     """Special typing form to define literal types (a.k.a. value types).
 
     This form can be used to indicate to type checkers that the corresponding
@@ -843,7 +843,7 @@ def Literal(self, *parameters):
 
 
 @_SpecialForm
-def TypeAlias(self, parameters):
+def TypeAlias(self, parameters: Any) -> Any:
     """Special form for marking type aliases.
 
     TypeAlias can be used to indicate that an assignment should
@@ -860,7 +860,7 @@ def TypeAlias(self, parameters):
 
 
 @_SpecialForm
-def Concatenate(self, parameters):
+def Concatenate(self, parameters: Any) -> Any:
     """Special form for annotating higher-order functions.
 
     ``Concatenate`` can be used in conjunction with ``ParamSpec`` and
@@ -886,7 +886,7 @@ def Concatenate(self, parameters):
 
 
 @_SpecialForm
-def TypeGuard(self, parameters):
+def TypeGuard(self, parameters: Any) -> Any:
     """Special typing construct for marking user-defined type predicate functions.
 
     ``TypeGuard`` can be used to annotate the return type of a user-defined
@@ -942,7 +942,7 @@ def TypeGuard(self, parameters):
 
 
 @_TypeFormForm
-def TypeForm(self, parameters):
+def TypeForm(self, parameters: Any) -> Any:
     """A special form representing the value that results from the evaluation
     of a type expression.
 
@@ -967,7 +967,7 @@ def TypeForm(self, parameters):
 
 
 @_SpecialForm
-def TypeIs(self, parameters):
+def TypeIs(self, parameters: Any) -> Any:
     """Special typing construct for marking user-defined type predicate functions.
 
     ``TypeIs`` can be used to annotate the return type of a user-defined
@@ -1048,15 +1048,15 @@ def _make_forward_ref(code, *, parent_fwdref=None, **kwargs):
 
 
 def evaluate_forward_ref(
-    forward_ref,
+    forward_ref: Any,
     *,
-    owner=None,
-    globals=None,
-    locals=None,
-    type_params=None,
-    format=None,
-    _recursive_guard=frozenset(),
-):
+    owner: Any = None,
+    globals: Any = None,
+    locals: Any = None,
+    type_params: Any = None,
+    format: Any = None,
+    _recursive_guard: Any = frozenset(),
+) -> Any:
     """Evaluate a forward reference as a type hint.
 
     This is similar to calling the ForwardRef.evaluate() method,
@@ -1817,7 +1817,7 @@ class _ConcatenateGenericAlias(_GenericAlias, _root=True):
 
 
 @_SpecialForm
-def Unpack(self, parameters):
+def Unpack(self, parameters: Any) -> Any:
     """Type unpack operator.
 
     The type unpack operator takes the child types from some container type,
@@ -2321,7 +2321,7 @@ class _AnnotatedAlias(_NotIterable, _GenericAlias, _root=True):
 
 @_TypedCacheSpecialForm
 @_tp_cache(typed=True)
-def Annotated(self, *params):
+def Annotated(self, *params: Any) -> Any:
     """Add context-specific metadata to a type.
 
     Example: Annotated[int, runtime_check.Unsigned] indicates to the
@@ -2380,7 +2380,7 @@ def Annotated(self, *params):
     metadata = tuple(params[1:])
     return _AnnotatedAlias(origin, metadata)
 
-def runtime_checkable(cls):
+def runtime_checkable(cls: type) -> type:
     """Mark a protocol class as a runtime protocol.
 
     Such protocol can be used with isinstance() and issubclass().
@@ -2425,7 +2425,7 @@ def runtime_checkable(cls):
     return cls
 
 
-def cast(typ, val):
+def cast(typ: Any, val: Any) -> Any:
     """Cast a value to a type.
 
     This returns the value unchanged.  To the type checker this
@@ -2436,7 +2436,7 @@ def cast(typ, val):
     return val
 
 
-def assert_type(val, typ, /):
+def assert_type(val: Any, typ: Any, /) -> Any:
     """Ask a static type checker to confirm that the value is of the given type.
 
     At runtime this does nothing: it returns the first argument unchanged with no
@@ -2452,8 +2452,8 @@ def assert_type(val, typ, /):
     return val
 
 
-def get_type_hints(obj, globalns=None, localns=None, include_extras=False,
-                   *, format=None):
+def get_type_hints(obj: Any, globalns: Any = None, localns: Any = None,
+                   include_extras: bool = False, *, format: Any = None) -> dict[str, Any]:
     """Return type hints for an object.
 
     This is often the same as annotationlib.get_annotations(obj) or obj.__annotations__,
@@ -2612,7 +2612,7 @@ def _strip_annotations(t):
     return t
 
 
-def get_origin(tp):
+def get_origin(tp: Any) -> Any:
     """Get the unsubscripted version of a type.
 
     This supports generic types, Callable, Tuple, Union, Literal, Final, ClassVar,
@@ -2642,7 +2642,7 @@ def get_origin(tp):
     return None
 
 
-def get_args(tp):
+def get_args(tp: Any) -> tuple[Any, ...]:
     """Get type arguments with all substitutions performed.
 
     For unions, basic simplifications used by Union constructor are performed.
@@ -2668,7 +2668,7 @@ def get_args(tp):
     return ()
 
 
-def is_typeddict(tp):
+def is_typeddict(tp: Any) -> bool:
     """Check if an object is a TypedDict class.
 
     For example::
@@ -2714,7 +2714,7 @@ def assert_never(arg: Never, /) -> Never:
     raise AssertionError(f"Expected code to be unreachable, but got: {value}")
 
 
-def no_type_check(arg):
+def no_type_check(arg: Any) -> Any:
     """Decorator to indicate that annotations are not type hints.
 
     The argument must be a class or function; if it is a class, it
@@ -2763,7 +2763,7 @@ def _overload_dummy(*args, **kwds):
 _overload_registry = {}
 
 
-def overload(func):
+def overload(func: Any) -> Any:
     """Decorator for overloaded functions/methods.
 
     In a non-stub file, place two or more stub definitions for the same
@@ -2805,7 +2805,7 @@ def overload(func):
     return _overload_dummy
 
 
-def get_overloads(func):
+def get_overloads(func: Any) -> list[Any]:
     """Return all defined overloads for *func* as a sequence."""
     # classmethod and staticmethod
     f = getattr(func, "__func__", func)
@@ -2817,12 +2817,12 @@ def get_overloads(func):
     return list(mod_dict[f.__qualname__].values())
 
 
-def clear_overloads():
+def clear_overloads() -> None:
     """Clear all overloads in the registry."""
     _overload_registry.clear()
 
 
-def final(f):
+def final(f: Any) -> Any:
     """Decorator to indicate final methods and final classes.
 
     Use this decorator to indicate to type checkers that the decorated
@@ -2858,7 +2858,7 @@ def final(f):
     return f
 
 
-def disjoint_base(cls):
+def disjoint_base(cls: type) -> type:
     """This decorator marks a class as a disjoint base.
 
     Child classes of a disjoint base cannot inherit from other disjoint bases that are
@@ -3221,6 +3221,7 @@ _special = frozenset({'__module__', '__name__', '__annotations__', '__annotate__
 
 
 class NamedTupleMeta(type):
+    """用于创建 NamedTuple 子类的元类。"""
     def __new__(cls, typename, bases, ns):
         assert _NamedTuple in bases
         if "__classcell__" in ns:
@@ -3297,7 +3298,7 @@ class NamedTupleMeta(type):
         return nm_tpl
 
 
-def NamedTuple(typename, fields, /):
+def NamedTuple(typename: str, fields: Any, /) -> type:
     """Typed version of collections.namedtuple.
 
     Usage::
@@ -3497,8 +3498,8 @@ class _TypedDictMeta(type):
     __instancecheck__ = __subclasscheck__
 
 
-def TypedDict(typename, fields, /, *, total=True, closed=None,
-              extra_items=NoExtraItems):
+def TypedDict(typename: str, fields: Any, /, *, total: bool = True,
+              closed: Any = None, extra_items: Any = NoExtraItems) -> type:
     """A simple typed namespace. At runtime it is equivalent to a plain dict.
 
     TypedDict creates a dictionary type such that a type checker will expect all
@@ -3595,7 +3596,7 @@ TypedDict.__mro_entries__ = lambda bases: (_TypedDict,)
 
 
 @_SpecialForm
-def Required(self, parameters):
+def Required(self, parameters: Any) -> Any:
     """Special typing construct to mark a TypedDict key as required.
 
     This is mainly useful for total=False TypedDicts.
@@ -3619,7 +3620,7 @@ def Required(self, parameters):
 
 
 @_SpecialForm
-def NotRequired(self, parameters):
+def NotRequired(self, parameters: Any) -> Any:
     """Special typing construct to mark a TypedDict key as potentially missing.
 
     For example::
@@ -3638,7 +3639,7 @@ def NotRequired(self, parameters):
 
 
 @_SpecialForm
-def ReadOnly(self, parameters):
+def ReadOnly(self, parameters: Any) -> Any:
     """A special typing construct to mark an item of a TypedDict as read-only.
 
     For example::
@@ -4005,7 +4006,8 @@ def dataclass_transform(
 
     See PEP 681 for more details.
     """
-    def decorator(cls_or_fn):
+    def decorator(cls_or_fn: Any) -> Any:
+        """为被装饰对象记录 dataclass_transform 元数据的装饰器。"""
         cls_or_fn.__dataclass_transform__ = {
             "eq_default": eq_default,
             "order_default": order_default,
@@ -4295,7 +4297,8 @@ def _check(v, t, who):
         raise TypeError(who + ': expect ' + t.__name__ + ', got ' + type(v).__name__)
     # 其它形态（ForwardRef、typing 对象等）：退回源码串格式（typed 已整份切换）
 
-def typed(fn):
+def typed(fn: Any) -> Any:
+    """运行时按函数注解检查参数和返回值类型的装饰器。"""
     from annotationlib import Format, get_annotations
     try:
         ann = get_annotations(fn, format=Format.VALUE)
@@ -4310,7 +4313,8 @@ def typed(fn):
     # L-4：位置实参按**声明序形参名**对齐（注解字典只含已标注形参——def f(x, y: int) 按
     # "注解序"对位会把 a[0] 即 x 错按 y 的注解校验）。Proto 的形参名表经 __param_names__ 取
     pnames = __param_names__(fn)
-    def wrapper(*a, **kw):
+    def wrapper(*a: Any, **kw: Any) -> Any:
+        """调用目标函数并校验实参与返回值类型的包装函数。"""
         for i in range(min(len(a), len(pnames))):
             n = pnames[i]
             if n in ann:
