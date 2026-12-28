@@ -38,9 +38,8 @@
 > 2. **Django ORM + `sqlite3`**（次目标：压元类、QuerySet 协议、thread-local/context 兼容面）；
 > 3. Peewee 等轻量 ORM 作为低成本冒烟（可选）。
 >
-> 关联文档：[语言规范](语言规范.md)、[内存管理](内存管理.md)、[精确根与safepoint](精确根与safepoint.md)、
-> [DB-API设计](DB-API设计.md)、[移动式分代GC](移动式分代GC.md)、
-> [VM整体架构与程序流程](VM整体架构与程序流程.md)。
+> 关联文档：[语言规范](语言规范.md)、[GC内存管理机制](GC内存管理机制.md)、
+> [DB-API设计](DB-API设计.md)、[VM整体架构与程序流程](VM整体架构与程序流程.md)。
 
 ---
 

@@ -3,11 +3,11 @@
 - 日期：2026-12-10（2026-12-14 侧表实现；2026-12-15 四项相邻优化实现）
 - 状态：**已实现**；§3 的 `mark_flags` 新字段方案已废弃——当前 `GCObject` 已有保留字节 `flags`，实现改为复用 `marked` 位 12（`OBJ_STR_SIDE`，原未使用的 `COPY_PROMOTE` 位，持久保留）
 - **2026-12-22 加注**（8 B 对象头与码点长度槽的现行布局见 [GC内存管理机制](GC内存管理机制.md) §1.2–1.3）：
-  - `GCObject` 头缩为 8 B（`tt/flags/marked/size`，`next` 已删除），`Str` 为 16 B、`data` 从偏移 16 起——§1.1 与 §3.1 的布局代码和偏移均已过时，现行布局见 [内存管理](内存管理.md) §1.2。
+  - `GCObject` 头缩为 8 B（`tt/flags/marked/size`，`next` 已删除），`Str` 为 16 B、`data` 从偏移 16 起——§1.1 与 §3.1 的布局代码和偏移均已过时，现行布局见 [GC内存管理机制](GC内存管理机制.md) §1.2–1.3。
   - **非 ASCII 串尾部带码点长度槽**：`len(s)` 改为首次解码后写槽、之后 O(1)（`pyl_str_cplen_vm`），不再依赖本侧表的 `cplen`；本侧表只负责“码点下标 → 字节偏移”（索引/切片/查找窗口）。`pyl_str_pos_enable` 的码点数改取自槽，条目 `cplen` 保留作 APICHECK 对账。
   - `u32str` 类型已于 2026-12-22 删除：本文所有“转 `u32str`”的建议（§1.1 末段、§1.3、§7 的取舍）不再适用；非 ASCII 串的 `len()` 已是 O(1)，密集随机访问用本侧表。§6.1 `len(s)` 的取值路径也随之改为“先看尾部槽，侧表 `cplen` 只作对账”。
 - 范围：`str` 的按对象显式 opt-in 码点位置侧表
-- 相关文档：[语言规范](语言规范.md)、[已知问题](已知问题.md)、[内存管理](内存管理.md)、[移动式分代GC](移动式分代GC.md)
+- 相关文档：[语言规范](语言规范.md)、[已知问题](已知问题.md)、[GC内存管理机制](GC内存管理机制.md)
 
 ---
 
@@ -527,7 +527,7 @@ reg_method(vm, PK_STR, "_enable_side_table", m_str_enable_side_table);
 | `src/runtime/methods.cpp` | `m_str_enable_side_table` + `reg_method` |
 | `tests/suite/718_str_side_table.pyl` / `.out` | 新增脚本回归 |
 | `tests/test_all.cpp` | 新增布局/侧表/GC 用例 |
-| `docs/语言规范.md`、`docs/已知问题.md`、`docs/使用说明.md`、`docs/内存管理.md` | 实现时同步更新（见 §9） |
+| `docs/语言规范.md`、`docs/已知问题.md`、`docs/使用说明.md`、`docs/GC内存管理机制.md` | 实现时同步更新（见 §9） |
 
 ---
 
@@ -624,7 +624,7 @@ PYLUA_GC_POISON=1 ./build/pylua --test-suite tests/suite
 实现时需要同步更新的现有文档：
 
 - `src/pyl.h:195-197` 的“16B 对象头”注释；
-- `docs/内存管理.md`（对象头/侧表/uid 表相关段落，agent 标注约 `:50`、`:111`）；
+- `docs/GC内存管理机制.md`（对象头/侧表/uid 表相关段落）；
 - `docs/语言规范.md:28-29`（复杂度弱点与建议）与 `:100`（方法列表）；
 - `docs/已知问题.md:54`（字符串 O(N²) 描述）；
 - `docs/使用说明.md:152`（`str` 弱点与 `u32str` 建议）；

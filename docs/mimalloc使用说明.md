@@ -5,7 +5,7 @@
 > 仓内适配：`src/ext/mimalloc_override.cpp`、`src/ext/mimalloc_force_include.h`、`src/ext/mimalloc_force_include_c.h`
 > 构建产物：`build/libmimalloc.a`（`MIMALLOC=1` 时）；`build/embed-kit/lib/libmimalloc.a`（随包）
 > 回归用例：`tests/test_all.cpp` 的 `allocator_backend`
-> 相关：[内存管理](内存管理.md) §1.4、[已知问题](已知问题.md)、[嵌入指南](嵌入指南.md)、[`third_party/mimalloc/README.md`](../third_party/mimalloc/README.md)
+> 相关：[GC内存管理机制](GC内存管理机制.md) §2.1、[已知问题](已知问题.md)、[嵌入指南](嵌入指南.md)、[`third_party/mimalloc/README.md`](../third_party/mimalloc/README.md)
 
 ---
 
@@ -247,7 +247,7 @@ build\pylua.exe -c "print(1)"
 - **OOM**：
   - C 分配入口（`malloc/calloc/realloc` 等）遵循 C 语义返回 `NULL`；
   - C++ `operator new` 遵循 `std::get_new_handler()` / `std::bad_alloc` 契约（不会因 `mi_new` 的 C 版 OOM 行为直接 `abort()`）；
-  - 引擎侧分配失败仍按既有 GC/VM 路径转为 `MemoryError` 或 fail-stop（详见[内存管理](内存管理.md)）。
+  - 引擎侧分配失败仍按既有 GC/VM 路径转为 `MemoryError` 或 fail-stop（详见[GC内存管理机制](GC内存管理机制.md) §2.1）。
 - **调试版**：仓内构建始终以 `-DNDEBUG` 编译上游 `static.c`；不要把上游 debug 断言版直接替换进生产构建。
 
 ---
@@ -318,7 +318,7 @@ build\tests.exe allocator_backend
 
 ## 6. 相关文档与源码
 
-- [内存管理](内存管理.md) §1.4：GC 分配器后端、`vm.alloc_fn` 与同源覆盖关系
+- [GC内存管理机制](GC内存管理机制.md) §1.5/§2.1：GC 分配器后端、`vm.alloc_fn` 与同源覆盖关系
 - [已知问题](已知问题.md)：mimalloc 回落边界条目
 - [嵌入指南](嵌入指南.md)：`libpylua.a` / `pylua.dll` 与 embed-kit 分发
 - [`third_party/mimalloc/README.md`](../third_party/mimalloc/README.md)：vendored 来源、构建形态、生效边界与实证记录

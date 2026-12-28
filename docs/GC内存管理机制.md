@@ -1,10 +1,10 @@
 # GC 内存管理机制与 C++ RAII 规范
 
-本文以当前源码为准，说明 PyOnLua 的 GC 内存管理机制：值/对象布局、内存分配与回收、精确根与 safepoint、C++ RAII 守卫的正确用法，以及避免悬垂指针的硬性要求。
+本文以当前源码为准，整合说明 PyOnLua 的 GC 内存管理机制：值/对象布局、对象模型、堆空间与分配器、内存分配与回收、精确根与 safepoint 协议、C++ RAII 守卫、避免悬垂指针的硬性要求、已删除的历史机制以及性能优化方向。
 
-> **重要**：`docs/内存管理.md` 与 `docs/精确根与safepoint.md` 中涉及 `setjmp/longjmp`、`JmpCleanup`、`CxxGuard` 清理链的旧段落属于历史机制，**当前内核已全部移除**；当前异常通道是 C++ `PylThrown` + 标准 RAII，根模型是「`Coroutine::stack` + `Coroutine::roots` 精确根 + 显式 safepoint」，C 栈永不扫描。`src/host/pylua_ext.hpp` 中的 `CxxGuard` 只是**插件侧 placement-new 析构守卫**，与宿主内部清理链无关。
+> **历史机制说明**：早期文档中的 `setjmp/longjmp`、`JmpCleanup`、`CxxGuard` 清理链、`KeepTable`/keep 表、独立 `OP_SAFEPOINT` 以及旧 `pin/unpin`/`roots_*` ABI 均已从当前内核移除；当前异常通道是 C++ `PylThrown` + 标准 RAII，根模型是「`Coroutine::stack` + `Coroutine::roots` 精确根 + 显式 safepoint」，C 栈永不扫描。`src/host/pylua_ext.hpp` 中的 `CxxGuard` 只是**插件侧 placement-new 析构守卫**，与宿主内部清理链无关。
 
-适用实现：`fiber` 分支，`src/mm/*`、`src/core/gc.cpp`、`src/pyl.h`、`src/vm/*`、`src/runtime/*`、`src/host/*`。相关文档：[内存管理](内存管理.md)、[精确根与safepoint](精确根与safepoint.md)、[GC配置](GC配置.md)、[VM整体架构与程序流程](VM整体架构与程序流程.md)、[编码规范](编码规范.md)、[c++与pyl的互操作规范](c++与pyl的互操作规范.md)。
+适用实现：`fiber` 分支，`src/mm/*`、`src/core/gc.cpp`、`src/pyl.h`、`src/vm/*`、`src/runtime/*`、`src/host/*`。相关文档：[GC配置](GC配置.md)、[VM整体架构与程序流程](VM整体架构与程序流程.md)、[编码规范](编码规范.md)、[c++与pyl的互操作规范](c++与pyl的互操作规范.md)、[str 字符串系统设计和使用说明](str字符串系统设计和使用说明.md)、[mimalloc 使用说明](mimalloc使用说明.md)、[悬垂指针，契约层约束](悬垂指针，契约层约束.md)、[插件开发](插件开发.md)。
 
 ---
 
@@ -52,10 +52,11 @@ struct GCObject {
 };                 // 共 8 字节；对象整体 16 字节对齐，负载从偏移 8 起
 ```
 
-- **转发条目**：年轻代对象被复制到新地址后，旧副本 8 字节头改写为 `tt == T_FORWARD`，其后 56 位是 Next 指针；任何可能读到旧副本的代码必须先判 `tt == T_FORWARD` 再访问其它字段。
-- **`marked` 位域**（权威定义 `src/mm/value.h`）：`0–1` 三色（WHITE0/WHITE1/GRAY/BLACK）、`2–3` 分代龄、`4` `OBJ_OLD`、`5` `OBJ_INTERNED`、`6` `OBJ_FINALIZABLE`、`7` `OBJ_FINALIZED`、`8` `OBJ_REMEMBERED`、`9` `OBJ_HASH_OK`、`10` `OBJ_ASCII`、`11` 保留、`12` `OBJ_STR_SIDE`、`13` `OBJ_PINNED`、`14–15` `OBJ_EPOCH`。
-- **对象大小/对齐**：对象按 16 字节对齐分配（负载只保证 8 字节对齐）；`h.size` 是分配器实际字节数，List/Instance/ByteArray 的内联容量由 `h.size` 推出（见 1.3）。
-- **UID 侧表**：稳定身份 `id()`/默认 `hash()`/`handle_identity` 惰性登记到 `GC::uids` 开放寻址表（`OBJ_FLAG_HAS_UID` 短路）；对象搬迁/释放先按标志位 O(1) 短路；uid 单调递增、永不复用、跨搬迁不变。
+- **转发条目**：年轻代对象被复制到新地址后，旧副本 8 字节头改写为 `tt == T_FORWARD`，其后 56 位是 Next 指针；任何可能读到旧副本的代码必须先判 `tt == T_FORWARD` 再访问其它字段。旧副本的 `size` 随头失效，需在改写前经 `ImmixSpace::note_forwarded(size)` 从年轻代账上扣除；`ImmixSpace::sweep` 对转发条目只清分配位，避免再次按旧 `size` 扣账。`marked` 位 11（原 `OBJ_FORWARDED`）自 ABI v11 起保留不复用。
+- **`marked` 位域**（权威定义 `src/mm/value.h`）：`0–1` 三色（WHITE0/WHITE1/GRAY/BLACK）、`2–3` 分代龄（`AGE_NEW`→`AGE_SURVIVAL`→`AGE_OLD`）、`4` `OBJ_OLD`、`5` `OBJ_INTERNED`、`6` `OBJ_FINALIZABLE`、`7` `OBJ_FINALIZED`、`8` `OBJ_REMEMBERED`、`9` `OBJ_HASH_OK`、`10` `OBJ_ASCII`、`11` 保留、`12` `OBJ_STR_SIDE`、`13` `OBJ_PINNED`、`14–15` `OBJ_EPOCH`。`src/pyl.h` 的 `GC_*` 是 `OBJ_*` 的别名，权威定义在 `src/mm/value.h`。
+- **对象大小/对齐**：对象按 16 字节对齐分配（负载只保证 8 字节对齐，不得假设 16）；`h.size` 是分配器实际字节数，List/Instance/ByteArray 的内联容量由 `h.size` 推出（见 1.5）。`alignof(GCObject)` 为 4，不能拿它判对象对齐（用 `mm::kObjectAlign`）。
+- **老年代空闲链**：`OldSpace` 小页空闲槽的链指针 `old_free_link` 位于槽内偏移 8 的 4 字节，不碰 8 字节对象头——清扫后残留引用读到的头字段（`tt`/`marked` 等）保持完整，minor 判 OLD 即返回（2026-12-22 缩头曾因链指针占槽首覆盖头字段导致崩溃，详见 [编码规范](编码规范.md) §7）。
+- **UID 侧表**：稳定身份不在随机对象头内联，`id()`/默认 `hash()`/`handle_identity` 首次请求时才在 `GC::uids` 开放寻址侧表（对象地址 → uid）登记并置位 `OBJ_FLAG_HAS_UID`；对象搬迁（`gc_uid_move`）与释放（`gc_uid_erase`）先按标志位 O(1) 短路，仅对有 uid 的对象查表更新/删除。uid 单调递增、永不复用、跨搬迁不变。IC 键改存对象地址 + `ic_addr_epoch`（搬迁/清扫释放后整批失效；`ic_epoch` 回绕时调用 `gc_clear_all_ics` 清空全堆 `Proto::ics`），命中路径不再查身份表。
 
 ### 1.3 对象类型：可搬 vs 非移动
 
@@ -67,7 +68,7 @@ struct GCObject {
 
 对象布局要点：
 
-- **Str**：16 字节结构（8B 头 + `hash`/`len`）+ UTF-8 数据；非 ASCII 串在 NUL 后带 4 字节 `uint32` 码点长度槽（`len()` O(1)）；ASCII 标志位；短串可驻留（`strtab`，非强根可回收）；`_enable_side_table` 显式启用的码点位置侧表（`VM::str_pos`，非 GC 根，Str 死亡时删除）；`T_STR` 分配仅允许经 `string.cpp` / `vm_exec.cpp` CONCAT 链且大小必须经 `pyl_str_alloc_size`（门禁 R25）。
+- **Str**：16 字节结构（8B 头 + `hash`/`len`）+ UTF-8 数据；非 ASCII 串在 NUL 后带 4 字节 `uint32` 码点长度槽（`len()` O(1)，不设独立存在标志位；`h.size` 覆盖槽，随对象搬迁）；ASCII 标志位；短串可驻留（`strtab`，非强根可回收）；`_enable_side_table` 显式启用的码点位置侧表（`VM::str_pos`，非 GC 根，条目 `offs` 走 `gc_block_*`、计入 `payload_bytes`，Str 死亡时删除；启用后对象 `pin_forever`）；`T_STR` 分配仅允许经 `string.cpp` / `vm_exec.cpp` CONCAT 链且大小必须经 `pyl_str_alloc_size`（门禁 R25）；完整布局/取值规则/侧表见 [str 字符串系统设计和使用说明](str字符串系统设计和使用说明.md)。
 - **List**：`Value* items` + `size/cap` + 内联尾区；`ListStrat`（`EMPTY`/`INT48`/`DOUBLE`/`GENERIC`）存 `h.flags`；INT48/DOUBLE 时 GC 跳过逐元素扫描，JIT 可省略拆箱检查；小列表内联在对象内，超过容量转外置块（`gc_block_*`）。
 - **Tuple**：定长不可变；空元组 `vm.empty_tuple` 老年代单例（裸指针稳定）。
 - **Dict**：紧凑 `entries` + 开放寻址 `index` + 惰性哈希备注；`dict_get_str/dict_set_str/dict_del_str/dict_find_index_str/set_add_str` 为不重入字符串键变体；`Dict` 外置块可增长/重排，裸 `entries/index` 指针在重入后不可缓存。
@@ -96,8 +97,17 @@ mm::Heap
 ```
 
 - **对象本体 vs 裸资源载荷**：对象本体由 `gc_alloc`/`gc_alloc_old` 分配并受 GC 管理；裸载荷由对象 `free` 钩子在 sweep 期释放，或由 `gc_block_*` 管理。`free` 钩子只释放自有资源，禁止触碰 VM 或解引用其他可能已回收的 `GCObject*`（`MemView`/`Coroutine` 等有特定顺序不变式的除外）。
-- **payload 记账**：容器外置块等计入 `gc.payload_bytes`（`gc_payload_add/sub`），参与 minor/major 触发判定；`gc.stats()` 暴露 `payload_bytes/payload_peak`。
-- **导出保护**：`MemView` 持有 `ByteArray`/`Array` 时 `exports > 0`，期间禁止改变长度/重分配（`BufferError`）；`memoryview.release()` 或 GC 回收视图归还计数；`gc_free_memview` 在搬迁 GC 下先解析转发条目再归还 owner 计数。
+- **全堆遍历**：两代之外不再有“全堆单链”；需要遍历全堆的代码（统计/监控状态维护）走 `Heap::for_each_object`，同时覆盖 Immix、老年代 `pages_` 与增量清扫期待扫页集合 `sweep_pages_`。
+- **payload 记账**：容器外置块（`List.items`、`Dict.entries`/`index`、`ByteArray`/`Array` 数据、`Instance` slots、shape edges、lru slots 等）计入 `gc.payload_bytes`（`gc_payload_add/sub`），参与 minor/major 触发判定；`gc.stats()` 暴露 `payload_bytes/payload_peak`；major 增长判据使用 `total_bytes + payload_bytes`，`major_finish` 按存活对象重算兜底。
+- **导出保护（`memoryview` / `array`）**：`MemView` 持 owner 的 `Value` 根与底层数据指针快照；`exports > 0` 期间基对象禁止改变长度/重分配（`BufferError`），`memoryview.release()` 或 GC 回收视图归还计数（`released` 标志保证互斥）。搬迁 GC 下 `gc_free_memview` 先解析转发条目再归还 owner 计数；死亡视图由 `before_sweep` 钩子在清扫前 detach（`owner=VAL_NONE`）并归还 exports，避免 owner 先死导致 UAF/计数泄漏；`GC::memview_count == 0` 时 `gc_before_sweep` 直接跳过全堆扫描。
+
+### 1.5 原始块页、内联容量与 VM 内部缓冲
+
+- **原始块页（≤512 B 裸块）**：`gc_block_alloc/free/grow` → `Heap::try_alloc_block/free_block` 走 `mm::OldSpace` 的原始块页；与老年代对象共用 16 B 步长尺寸分箱、256 KiB arena 与页表，页打 `is_raw` 标记、每类一条空闲页链，空闲链指针占块首 4 B（裸块无对象头）。原始块不是 GC 对象，不进 `old_bytes`/对象计数，不被对象清扫/遍历/保守扫描命中，生命周期只由 `alloc_block`/`free_block` 决定。页一空即转入 `OldSpace` 通用空页链供任意类复用；内存回落靠 major 收尾回收空 arena（整 arena 空闲才归还，至少留 1 个）；`pool_off`（自定义分配器/故障注入/`PYLUA_NO_POOL`）禁用池并通常关闭年轻代，池外块保持原 `realloc` 语义。块是否在池内按地址查页表（`Heap::owns_block`）；`gc.stats` 的 `pool_outstanding`/`pool_slabs` 对应在外块与仍挂着块的原始块页数；APICHECK 在 major 收尾对拍每页 `live_count == 位图计数` 与汇总计数。
+- **内联容量按 `h.size` 推出**：`List`、`Instance`、`ByteArray` 的容量 = `(h.size − 尾区偏移) / 元素大小`（`list_inline_cap`/`inst_inline_cap`/`bytearray_inline_cap`），默认构造各得 5 个 `Value`、5 槽、36 字节。已知元素数的构造点（`NEWLIST` 字面量、`list.copy`、重复/拼接、反序列化、宿主 `to_value`、带 `maxsplit` 的 rsplit 等）走 `pyl_new_list_n(n)`；总大小 ≤ 1 KiB 时整个对象单次分配并内联（容量 ≥ n），`pyl_new_bytearray(p, n)` 同理；超过上限回到“默认对象 + 外置块”。内联对象增长越过容量时照旧外置（新块 + 拷贝）；外置块落在池内（≤512 B）时容量取到尺寸类槽位大小（零头给容量）。结构体定义与 `sizeof` 不变，访问尾区一律经 `items`/`slots`/`data` 指针；`sys.getsizeof` 对列表只在外置时另算 `cap × 8`。
+- **`StrBuf` 尺寸类对齐**：字符串构建器（repr、f-string、`%`/`format`、编解码、traceback 文本）的缓冲经 `gc_block_grow/free` 走同一裸块入口：首块取容得下当前需求且不小于 64 B 的尺寸类（下限 64 避免 17–64 B 串多一次增长，实测 repr/格式化快 8–30%），之后取 `max(2 × 旧容量, 需求)` 再取整到尺寸类（`gc_block_usable_size`），`cap` 即块大小、类内零头归缓冲；超过 512 B 回落 `alloc_fn`（同样按 `max(2 × 旧容量, 需求)`，不再凑 2 的幂）；`pool_off`/自定义分配器/故障注入下保持 `realloc` 语义（64 B 下限仍作用于请求值）。`finish()` 产出 Str 后清空缓冲，`free_buf` 幂等，`SbGuard` 负责异常出口释放。
+- **VM 内部小块缓冲**：str 码点侧表（`vm.str_pos` 表本体与每串 `offs`）、Proto 的 quickening/IC 侧表（`quick_state`/`ic_map`/`ics`）、异常回溯帧（`vm.tb_frames`/`InstanceExt.tb_frames`）、协程初栈与 `gc_pin` 根数组（`Coroutine::vs.slots` 首块 512 B、`Coroutine::roots`）、监控 `ProtoMon`/`dis` 位图、yyjson 分配回调、Windows 转码与 `str_to_double` 临时缓冲、zip 条目/模块文件读入、zlib 压缩缓冲、`.plc` 反序列化读入等同样走 `gc_block_*`；无尺寸释放传 `gc_block_free(vm, p, 0)`（池块按页记录的槽位大小归还，非池块交 `alloc_fn(p, 0, 0)`）。
+- **释放顺序与跨线程例外**：挂在 VM 上的块缓冲（`vm.tb`/`tb_frames`/`main_co.roots`/`diag_cache_buf` 等）在 `vm_destroy` 中先于 `gc_free_all` 释放（池内块不能在堆销毁后再按地址归还）；`gc_free_all` 先清 str 侧表再销毁对象（`gc_note_dead` 在销毁时逐串归还 `offs`）。只跨线程/跨 VM 的缓冲（channel 消息 `MsgBuf`、`pyl_ser_dumps_buf` 返回值、fiber 栈）与无 VM 上下文的边界转换（`pyl_u8_to_wide` 等）留在原生堆。
 
 ---
 
@@ -118,8 +128,10 @@ mm::Heap
 分配器：
 
 - `VM::alloc_fn/alloc_ud` 统一承担 malloc/realloc/free；缺省 `realloc/free`；release 默认 mimalloc 3.7.2 全进程覆盖（`MIMALLOC=0` 关闭）；自定义 `vm_create(alloc_fn, ud)` 优先。
-- `gc_block_alloc/free/grow`（checked 版）管理裸块：≤512 B 走 OldSpace 原始块页（尺寸类复用、页空闲链），>512 B 回落 `alloc_fn`；`pool_off`（自定义分配器/故障注入/`PYLUA_NO_POOL`）禁用池并通常关闭年轻代；`gc_block_usable_size` 返回槽位实际可用字节。
-- `StrBuf` 经 `gc_block_*`（首块 ≥64 B、后续倍增取整到尺寸类，>512 B 回落 `alloc_fn`）；`finish()` 产出 Str 后清空缓冲；`free_buf` 幂等；`SbGuard` 负责异常出口释放。
+- **mimalloc 覆盖细节**（见 [mimalloc 使用说明](mimalloc使用说明.md)）：release 以独立静态库 `build/libmimalloc.a` 链接 vendored mimalloc 3.7.2（`MIMALLOC=0 ./build.sh release` 关闭；其它档与 CMake 默认关，`MIMALLOC=1`/`-DPYL_USE_MIMALLOC=ON` 开启）；链接该库的模块内 `malloc/calloc/realloc/free/strdup` 与 C++ `operator new/delete`（含 aligned 版本）全部转 mimalloc；GC 对象/容器载荷走 `vm.alloc_fn`（默认即 mimalloc），宿主自定义 `vm_create(alloc_fn, ud)` 仍优先。系统 DLL 内部堆自洽；CRT 产出的内存（`_getcwd(NULL)`/`_fullpath(NULL)`/`_strdup` 等）经全局 `free` 时按 `mi_is_in_heap_region` 回落 CRT 释放；插件 `.pil` 为独立 DLL，不继承覆盖。回归用例 `allocator_backend` 仅在链接覆盖库时执行，验证 `malloc`/`new[]`/`std::vector`/`std::string`/`strdup` 与 VM 初栈指针位于 mi heap，并覆盖 `std::filesystem::current_path` 的 CRT 回落路径。
+- `gc_block_alloc/free/grow`（checked 版）管理裸块：≤512 B 走 OldSpace 原始块页（尺寸类复用、页空闲链），>512 B 回落 `alloc_fn`；`pool_off`（自定义分配器/故障注入/`PYLUA_NO_POOL`）禁用池并通常关闭年轻代；`gc_block_usable_size` 返回槽位实际可用字节。原始块页/内联容量/`StrBuf`/VM 临时缓冲细节见 §1.5。
+- **分配清零**：分配入口按对齐后的 `size` 整体清零（`ImmixSpace::allocate_in`/`OldSpace::allocate` 默认 `zero=true`；搬迁路径 `zero=false` 后紧跟 `memcpy` 覆写），`T_STR` 尾部码点槽与对齐填充恒为 0。构造函数仍须在下一次可失败分配前写好所有引用字段（规则 R11），不得依赖清零契约省略。
+- **GC 内部队列 OOM**：`Heap` 的灰栈/记忆集/弱槽/终结队列使用 `std::vector` + `push_or_abort`/`reserve_or_abort`，OOM 为 fail-stop（`abort`）；引擎侧 `uids`/`weak_pending`/`co_roots`/`strtab`/`str_pos` 扩容失败按路径安全降级或抛 `MemoryError`（`weak_pending` 扩容失败丢弃本轮弱回调，避免陈旧 callback 与白保活）。
 - **分配失败**：`Heap::try_allocate` 失败不触发 GC，`gc_alloc_oom_slow` 置 `oom_pending` 并抛预置 `MemoryError` 单例；下一安全点 `gc_check` 发现 `oom_pending` 走 `gc_full` 补救。`Heap` 内部灰栈/记忆集/弱槽等 `std::vector` 扩容失败为 fail-stop（abort）。
 
 ### 2.2 分配与根化的安全顺序
@@ -159,8 +171,9 @@ list_push(vm, bad, elem);                      // UAF / 写已回收/旧地址
 GC 入口只有 `gc_check`（`gc_safepoint`/`pyl_gc_poll` 下游）与显式 `gc_full`/`gc_minor`：
 
 - **解释器**：重入/分配 handler 尾部 `gc_safepoint_blocked`（`CALL`/`CALL_LIST`/`TAILCALL`/`NEWLIST`/`NEWTUPLE`/`NEWDICT`/`NEWSET`/`LIST_APPEND`/`DICT_INSERT`/`SET_INSERT`/`CLOSURE`/`CONCAT`）；回边 `JMP(back)/JMPF/JMPT/FORLOOP` 的 `gc_due` 单字快判（`eval_breaker` + `minor_used >= backedge_young_limit`）；`precall` 的生成器/类型构造分支保留 `gc_safepoint`。
-- **native/宿主**：长循环每 N 次迭代调用 `pyl_gc_poll(vm)`（插件侧 `api->gc_poll`），语义等同 `gc_safepoint`。
+- **native/宿主**：长循环每 N 次迭代调用 `pyl_gc_poll(vm)`（插件侧 `api->gc_poll`，Host `Engine::gc_poll()` 为便捷入口），语义等同 `gc_safepoint`。
 - **显式**：`gc.collect()` 直接 `gc_full`（不受 `gc.disable()`/`user_pause` 影响，但受 `gc.freeze` 冻结影响）；`gc.disable()/enable()/paused()` 通过 `gc.user_pause` 计数影响自动触发。
+- **独立 `OP_SAFEPOINT` 已删除**：GC 轮询折入上述重入/分配 handler 尾部的 `gc_safepoint_blocked`，每实例一次；旧二进制 `.plc` 若仍携带已删除的操作码不得执行，须按当前 `.plc` 版本清理旧缓存重新生成（见 [字节码规范](字节码规范.md) §5）。
 - **JIT**：每 64 次迭代检查 `pyl_jit_backedge_due`（`gc_backedge_due`），到期 bail 回解释器循环头处理。
 
 `gc_check` 概览：
@@ -211,8 +224,8 @@ gc_check(vm)
 3. `mm::Heap::roots_`（低层 `mm::Root`/`mm::RootScope` 根栈）与 `HeapHooks::trace_extra_roots`。
 4. ABI 句柄表（临时 + 持久句柄本身即根；搬迁就地更新 `AbiHandle::v`）。
 5. 插件 `T_PLUGIN` 的 `mark` 钩子枚举的脚本值；`aio_post` 队列 payload 由 `pyl_aio_mark_posts` 在标记期枚举。
-6. **不扫描**：C 栈、旧 `keep` 表（已删除）、`strtab`/`co_roots` 不作为强根（未引用的驻留串/协程随 sweep 释放）。
-7. **寄存器死槽**：语句结束 codegen 对临时寄存器区发 `LOADNIL`（区间清零）丢弃死值，避免残值保守保活；帧返回整窗释放。
+6. **不扫描**：C 栈、旧 `keep` 表（已删除）、`strtab`（驻留串表）/`co_roots`（协程登记表）不作为强根（未引用的驻留串/协程随 sweep 释放；`co_roots` 通过 `Coroutine::co_roots_idx` 实现 O(1) swap-and-pop 摘除）。挂起协程是非移动老对象，minor 前由 `gc_rescan_coroutines_minor` 显式重扫其栈/roots/`gen_*`（`may_young` 为假只跳过栈扫描，仍扫描生成器槽）；挂起生成器被回收时走终结队列执行 close（注入 `GeneratorExit`、运行 `finally`、异常静默）。
+7. **寄存器死槽**：每条语句结束 codegen 对临时寄存器区 `[base, session)` 发 `LOADNIL`（`B=count` 区间清零；`return`/`break`/`continue`/`raise` 与 `Block` 尾部不重复发射），只清分配器水位之上的临时区，不动 locals/外层构造状态；丢弃的对象/生成器最多被钉住一条语句，帧返回整窗释放（回归锁 suite 583）。
 
 ### 3.5 写屏障与记忆集
 
@@ -224,6 +237,7 @@ gc_check(vm)
 - 批量填充判定：`gc_fill_barrier_needed(vm, o)` 返回 `!young(o) || major_marking()`；禁止裸用 `!young` 跳过屏障（已发布年轻容器可能已标黑）。
 - 记忆集在 minor 扫描，major 收尾清空 `OBJ_REMEMBERED` 位与记忆集（防止只增不减）；结构边（类 dict/mro、模块 globals、半建对象等）由 minor 前兜底登记覆盖。
 - `OBJ_REMEMBERED` 与 `OBJ_FLAG_DIRTY_TRACKED` 位配合脏块跟踪；`gc_barrier` 是唯一写堆引用路径（解释器、native、JIT 均走它）。
+- **字符串键与重入**：键静态为 `Str*` 时优先调用不重入字符串键变体 `dict_get_str`/`dict_set_str`/`dict_del_str`/`dict_find_index_str`/`set_add_str`（仅匹配 `str` 键，不调 `__eq__`）；`Dict` 对实例/元组/`frozenset`/`Decimal` 等通用键启用惰性哈希备注区，避免 `rehash` 过程重入脚本。
 
 ### 3.6 弱引用、终结器与异常路径
 
@@ -232,6 +246,13 @@ gc_check(vm)
 - 生成器/协程：挂起生成器被回收时走终结队列执行 close（注入 `GeneratorExit`，运行 `finally`，异常静默）。
 - 异常安全：`PylThrown` 是 C++ 异常，标准 RAII 析构自动释放局部根/缓冲/守卫；`pyl_land_recover` 按入口水位恢复 `roots_n`/`addr_roots`/`vm.co`/`ci`/栈顶并关闭被抛弃帧的 open upvalue；不存在 `longjmp` 跳过的析构。
 
+### 3.7 地址敏感设施与搬迁
+
+- **IC 与属性缓存**：年轻代搬迁递增 `ic_young_epoch`，清扫释放递增 `ic_addr_epoch`（必要时 `ic_epoch` 回绕清空全堆 IC）；`gc_trav_proto` 只标记 epoch 匹配的 IC 值，陈旧缓存不再作为根。类型属性/描述符缓存按 `type_dict_epoch`/`dunder_epoch` 等代际校验，过期项在遍历/访问时跳过，不标记陈旧值。
+- **稳定身份**：`id()`/默认实例哈希/插件 `handle_identity` 使用 `GC::uids` 稳定 uid（跨搬迁不变、死亡后不复用；搬迁/释放先用 `OBJ_FLAG_HAS_UID` 短路）。
+- **长期存活容器**：`builtins`/`modules`/模块 globals/`Type.dict`/`method_tables`/`Engine` 根等长期对象通过 `gc_alloc_old`/`pyl_new_dict_old` 直接落老年代，保持裸 `Dict*` 地址稳定；写入路径仍需 `gc_barrier`。
+- **监控与驻留表**：`vm.mon` 是根，但 minor 只扫年轻对象/重扫挂起协程，监控对象持有的可搬引用由根/遍历钩子更新；`strtab`（驻留串表）与 `str_pos`（码点位置侧表）不是强根/GC 根，随参照对象存活，死亡对象在 sweep/`gc_note_dead` 时摘除对应条目并归还 `offs`。
+
 ---
 
 ## 4. 精确根与 Safepoint 协议
@@ -239,7 +260,7 @@ gc_check(vm)
 ### 4.1 根来源
 
 1. **`Coroutine::stack[0, stack_top)`**：解释器寄存器/实参/局部/表达式临时值；`dead_wm` 维护 `[dead_wm, stacksize)` 恒 `VAL_NONE`。
-2. **`Coroutine::roots[0, roots_n)`**：`RootScope`/`Root<T>`/`Handle<T>`/`IterGuard` 的显式根槽（`gc_pin` 压入/`gc_unpin_at` 释放；`RootScope` 用 `roots_n` 水位批量截断）。
+2. **`Coroutine::roots[0, roots_n)`**：`RootScope`/`Root<T>`/`Handle<T>`/`IterGuard` 的显式根槽（`gc_pin` 压入，必要时经 `pyl_realloc_checked` 扩容；`gc_unpin_at` 释放；`RootScope` 用 `roots_n` 水位批量截断，O(1) 批量释放）。根栈属于创建时的协程：`pyl_resume`/内联 resume 切换 `vm.co` 时根区随协程走；跨协程持久值用宿主 `Engine::hold`/插件持久句柄。
 3. **地址锚根**：`Root<Value>(RootLocalTag{}, vm, local)` 把 `&局部Value` 挂入 `vm.addr_roots` 侵入链；GC 搬迁就地写回局部变量；`pyl_addr_root_land` 在落点按水位批量摘除被抛弃帧节点。
 4. **`mm::Heap::roots_`**：`mm::Root`/`mm::RootScope` 的根栈（低层 GC/弱回调等使用），与 `Coroutine::roots` 是两套独立根栈，均被扫描。
 5. **全局根/句柄表/插件 mark/Aio posts**：见 3.4。
@@ -248,13 +269,26 @@ gc_check(vm)
 
 - **抬升 `stack_raise_top(co, new_top, cleared_from)`**：活窗 `[0, stack_top)` 恒为已初始化值；`[max(old_top, cleared_from), new_top)` 统一清 `VAL_NONE` 后抬升；`[old_top, cleared_from)` 是调用方已写实参区，不清但只抬不降 `dead_wm`。
 - **收缩 `stack_shrink_top(co, new_top)`**：`[new_top, old_top)` 清 `VAL_NONE`（槽死亡契约：不清则死值在后续深调用落入根扫描区 → 标记已回收对象 UAF）。
-- **扩容 `stack_grow`**：主协程 OS 预留/commit；非主协程堆栈倍增并通过 `stack_translate` 按偏移修正 Frame 指针/upvalue slot；`Frame` 地址恒稳（FrameStack 分页）。
+- **扩容 `stack_grow`**：主协程使用 OS 虚拟地址预留按页 commit；非主协程（生成器/async 协程）初始栈走 64 `Value` 堆分配并按需倍增；堆分配栈扩容时通过 `stack_translate` 按偏移修正 `CallInfo.base`/`func` 与本协程私有 `co->open_upvals` 链的 `slot`；`CallInfo` 统一经 `vm.alloc_fn` 分配/释放、地址恒稳（`Frame` 地址经分页 FrameStack 恒稳）。
 - `stack_ensure` / `stack_reserve` / `stack_release` 管理容量；APICHECK 校验抬升/收缩/水位契约。
 
 ### 4.3 根纪律（两句话模型）
 
 1. **传出去的不归你管**：`pyl_call`/`pyl_pcall`/`pyl_resume` 入口先将函数与全部实参压栈成根，再发生 GC；仅作为实参传出、返回后不再使用的 `Value` 无需设根。注意 `dict_set`/`pyl_hash`/`pyl_strvalue` 等内核原语**不替调用方保活实参**。
 2. **要留的放进作用域**：跨重入点仍需使用的旧对象/跨轮值按场景使用 RAII 守卫（第 5 节）。
+
+### 4.4 已删除的旧机制
+
+| 旧机制 | 现行替代 |
+|---|---|
+| `VM::keep*` / `gc_keep_*` / `keep_mark` / `keep_trim` / `gc_check_tail` / `KeepRelease` | 精确根 `Coroutine::roots` + `RootScope`/`Root<T>`/`IterGuard` + `pyl_gc_poll` |
+| 独立指令 `OP_SAFEPOINT` | 重入/分配 handler 尾部 `gc_safepoint_blocked` + 回边 `gc_due` |
+| `setjmp`/`longjmp`、`JmpCleanup`、宿主 `CxxGuard` 清理链 | C++ `PylThrown` 异常 + 标准 RAII；落点 `pyl_land_recover` 按水位恢复根/栈 |
+| ABI v7 `pin/unpin`、`roots_mark`/`roots_push`/`roots_release` | 插件 `pyl_value` 句柄（v8 起，句柄本身即根；临时/持久句柄 + `handle_retain`/`handle_release`/`handle_retain_slot`） |
+| `gc_alloc`/`pyl_new_*` 自动入根 | 未根返回；调用方立即写入 `stack`/`roots`/GC 可见容器 |
+
+- 旧 `.pil`（低于当前 ABI 版本）加载期拒绝，必须按当前头重建；旧 `.plc` 缓存若版本不符会按当前版本规则拒收/重新编译。
+- `src/host/pylua_ext.hpp` 的 `CxxGuard` 仅用于插件侧 placement-new 析构守卫，不接入宿主异常/清理链。
 
 ---
 
@@ -457,19 +491,19 @@ bo.p = nullptr;                // 正常出口：先释放再置空，析构不�
 
 | 工具 | 覆盖 |
 | --- | --- |
-| `tools/trav_check.py` | R1–R25：GC 遍历覆盖、`_tmp` 构造窗、`StrBuf` 登记、OP 体裸 `base` 写、`pyl_new_tuple`、摘根后使用、半建窗清字段、指针置空、冗余 pin、未用 `_str` 变体、裸 pin 白名单、只传不留、调用入口前序、native `nargs`、重入闭包、`T_STR` 分配门禁等 |
+| `tools/trav_check.py` | R1–R25：GC 遍历覆盖、`_tmp` 构造窗、`StrBuf` 登记、OP 体裸 `base` 写、`pyl_new_tuple`、摘根后使用、半建窗清字段、指针置空、冗余 pin、未用 `_str` 变体、裸 pin 白名单、只传不留、调用入口前序、native `nargs`、异常落点恢复、重入闭包、`T_STR` 分配门禁（R25）等 |
 | `tools/reentry_ptr_check.py` | 重入/裸指针纪律（跨重入缓存裸指针检查） |
-| `tools/safepoint_check.py` | `gc_check`/`gc_safepoint`/`pyl_gc_poll` 允许位置 |
+| `tools/safepoint_check.py` | `gc_check(` 只允许出现在 `src/core/gc.cpp`；`gc_safepoint(` 只允许出现在 `gc.cpp`/`vm.cpp`；`pyl_gc_poll(` 允许任意 native/host 代码 |
 | `tools/check_ptr_hygiene.py` | 指针悬垂/重分配/判空 |
 | `tools/r16_r17_controls.py` / `tools/r26_barrier_controls.py` | 门禁阳性/阴性对照、屏障控制 |
-| `tools/reentry_map.py` | 基于调用图闭包判定函数是否可能重入脚本（`--why <fn>`） |
+| `tools/reentry_map.py` | 基于调用图闭包判定函数是否可能重入脚本（`--why <fn>`）；键恒为 `Str*` 的字典/集合操作优先使用 `dict_*_str`/`set_add_str` 等不重入变体（R15） |
 
 **动态验证**（以当前源码实际读取的开关为准）：
 
 - `PYLUA_GC_STRESS=1`：每个安全点完整回收（major）；`PYLUA_GC_STRESS_MINOR=1`：每安全点年轻代搬迁/回收（不触发 major），覆盖挂起 Fiber × 搬迁组合。
 - `PYLUA_GC_MOVE_CHECK=1` / `PYLUA_GC_FORCE_MOVE=1`：APICHECK 陈旧指针检查/强制搬迁；`PYLUA_GC_VERIFY_BARRIERS=1`：minor 收尾后全老扫描校验写屏障（O(老年代) 开销，违例 abort）。
 - `./build.sh apicheck`：`NoGCGuard` 深度、根水位/LIFO、栈协议、协程归属、GC 不变式断言。
-- `PYLUA_ALLOC_FAIL_NTH` / `PYLUA_ALLOC_FAIL_HARD`：按 `alloc_fn` 次数注入 OOM（年轻代/池内小对象不一定经过 `alloc_fn`，需配合大块/关闭池；见 [内存管理](内存管理.md) §6.2）。
+- `PYLUA_ALLOC_FAIL_NTH` / `PYLUA_ALLOC_FAIL_HARD`：按 `alloc_fn` 调用次数注入 OOM；年轻代对象从 chunk 切、池内块按页取，都不逐个经过 `alloc_fn`，内联小对象更不计；要让脚本走到第 N 次分配，循环体需分配超过池上限的外置块或开启 `pool_off`（见 §1.5/§2.1）。
 - `PYLUA_CRASH_DUMP`：崩溃小型转储；`build/tests`、`tests/suite` 全量回归。
 - 说明：历史文档中的 `PYLUA_GC_POISON` / `PYLUA_GC_GUARD` 在当前源码中已无 `getenv` 读取（旧 `stack_poison_old` 为空函数/已退役）；不要依赖它们做当前门禁。
 
@@ -526,6 +560,6 @@ bo.p = nullptr;                // 正常出口：先释放再置空，析构不�
   - `src/vm/vm_coro.cpp`、`vm_call.cpp`、`vm_exec.cpp`：栈协议、`pyl_call_status`/`pyl_land_recover`、根水位、`VM_BREAK`。
   - `src/host/pylua_ext.hpp`、`pylua_ext.h`、`pylua_api.h`：插件句柄/辅助守卫/宿主 API。
 - 文档：
-  - [内存管理](内存管理.md)（布局/GC 细节；注意其中旧 longjmp/CxxGuard 段落已过时，以本文与源码为准）
-  - [精确根与safepoint](精确根与safepoint.md) · [GC配置](GC配置.md) · [VM整体架构与程序流程](VM整体架构与程序流程.md) · [编码规范](编码规范.md) · [c++与pyl的互操作规范](c++与pyl的互操作规范.md) · [插件开发](插件开发.md)
+  - [GC配置](GC配置.md) · [VM整体架构与程序流程](VM整体架构与程序流程.md) · [编码规范](编码规范.md) · [c++与pyl的互操作规范](c++与pyl的互操作规范.md) · [插件开发](插件开发.md)
+  - [str 字符串系统设计和使用说明](str字符串系统设计和使用说明.md) · [mimalloc 使用说明](mimalloc使用说明.md) · [悬垂指针，契约层约束](悬垂指针，契约层约束.md)
 - 测试/门禁：`build/tests`、`tests/suite/`（GC/根/Fiber/thread_shared/JIT/SIMD 等）、`./build.sh apicheck`、`./build.sh check`、`PYLUA_GC_STRESS=1`、`PYLUA_GC_STRESS_MINOR=1`、`PYLUA_GC_MOVE_CHECK=1`、`PYLUA_GC_VERIFY_BARRIERS=1`、`PYLUA_ALLOC_FAIL_NTH`。
