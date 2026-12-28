@@ -53,7 +53,7 @@
 | [bisect](bisect.md) | `_bisect` | `bisect` | 二分查找与有序插入 |
 | [heapq](heapq.md) | `_heapq` | `heapq` | 原地堆与有界 Top-N |
 | [struct](struct.md) | `_struct` | `struct` | 二进制打包/解包 |
-| [itertools](itertools.md) | `_itertools` | `itertools` | 迭代器组合热路径 |
+| [itertools](itertools.md) | `_itertools`（惰性注册） | `itertools`（无限 / 组合 / 过滤 / 分组 / 并行迭代） | 无限序列、切片、累积、排列/组合/笛卡尔积、`groupby`/`tee`/`batched` 等；原生快路径 + 脚本生成器 |
 | [thread_shared](thread_shared.md) | `_thread_shared` | `thread_shared` | 进程内共享内存、队列、映射与同步原语 |
 | [executor](executor.md) | `_fiber_executor` | `executor` | 常驻 worker VM 线程池 |
 | [blocking](blocking.md) | `_blocking` | `blocking` | 阻塞 Worker 池与 Future 适配 |
