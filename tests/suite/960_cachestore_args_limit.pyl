@@ -1,0 +1,72 @@
+# 960 — _cachestore 原生参数域 / 前端 BigInt 限制 / 统计饱和
+import cache
+import _cachestore
+
+ok = []
+
+# 1) 原生 new 参数域（L-04 + 原生不支持 BigInt）
+for bad_ttl in (-1, -0.5, float('nan'), float('inf'), True, False, 1 << 80):
+    try:
+        _cachestore.new(10, bad_ttl)
+        ok.append(False)
+    except (TypeError, ValueError):
+        ok.append(True)
+try:
+    _cachestore.new(True)
+    ok.append(False)
+except TypeError:
+    ok.append(True)
+try:
+    _cachestore.new(10, -0.0)  # -0.0 非负，允许
+    ok.append(True)
+except Exception:
+    ok.append(False)
+st = _cachestore.new(10, 1.5)
+_cachestore.put(st, 'k', 'v')
+ok.append(_cachestore.get(st, 'k') == 'v')
+
+# 2) 前端 BigInt 限制与提示（L-03）
+for kw, name in (({'maxsize': 1 << 80}, 'maxsize'), ({'ttl': 1 << 80}, 'ttl')):
+    try:
+        cache.Cacheable(cache='big_' + name, **kw)
+        ok.append(False)
+    except OverflowError as e:
+        ok.append(name in str(e))
+# 负 maxsize BigInt 仍按 0 归一
+@cache.Cacheable(cache='neg_big_max', maxsize=-(1 << 80))
+def f(x):
+    return x + 1
+ok.append(f(1) == 2)
+# cache_purge limit 超界提示
+@cache.Cacheable(cache='big_purge')
+def g(x):
+    return x + 2
+ok.append(g(1) == 3)
+for bad_limit in (1 << 80, -(1 << 80)):
+    try:
+        g.cache_purge(limit=bad_limit)
+        ok.append(False)
+    except OverflowError as e:
+        ok.append('limit' in str(e))
+ok.append(g.cache_purge(limit=0) == 0)
+# ttl inf 前端拒绝
+try:
+    cache.Cacheable(cache='inf_ttl', ttl=float('inf'))
+    ok.append(False)
+except ValueError:
+    ok.append(True)
+
+# 3) hits/misses 计数饱和（L-06）
+st2 = _cachestore.new(10, None)
+_cachestore.put(st2, 'k', 'v')
+st2[3] = (1 << 63) - 1
+_cachestore.get(st2, 'k')
+ok.append(_cachestore.info(st2)[0] == (1 << 63) - 1)
+st3 = _cachestore.new(10, None)
+st3[4] = (1 << 63) - 1
+_cachestore.get(st3, 'miss')
+ok.append(_cachestore.info(st3)[1] == (1 << 63) - 1)
+
+print('cachestore-args-limit', ok)
+assert all(ok)
+print('960 done')

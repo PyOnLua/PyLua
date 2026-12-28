@@ -7,6 +7,7 @@
 #include "../pyl.h"
 
 #include <chrono>
+#include <cmath>
 #include <cstring>
 
 namespace pyl {
@@ -222,7 +223,7 @@ static Value cs_miss(VM &vm) { return v_ptrv(pyl_rstr(vm, RID_CS_MISS)); }
 static void cs_inc(VM &vm, RootScope &rs, RootScope::Slot s_store, int field) {
     List *st = cs_as_store(vm, rs.get(s_store), "cachestore");
     int64_t n = cs_int_field(vm, ::pyl::root_arg<List>(vm, st), field);
-    Value nv = pyl_int(vm, n + 1);
+    Value nv = pyl_int(vm, n == INT64_MAX ? n : n + 1); // 饱和，避免 n+1 有符号溢出 UB
     st = cs_as_store(vm, rs.get(s_store), "cachestore"); // 重取并重新校验 store 结构（H27）
     cs_set(vm, st, (uint32_t)field, nv);
 }
@@ -319,7 +320,7 @@ static Value cs_new(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
         pyl_error(vm, EXC_TYPE, "cachestore: new() takes at most 2 arguments");
     int64_t maxsize = -1;
     if (nargs >= 1 && !v_is_none(ARG(0))) {
-        if (!v_as_int64(vm, ARG(0), &maxsize))
+        if (ARG(0) == VAL_TRUE || ARG(0) == VAL_FALSE || !v_as_int64(vm, ARG(0), &maxsize))
             pyl_error(vm, EXC_TYPE, "cachestore: maxsize must be an int or None");
         if (maxsize < 0)
             maxsize = 0;
@@ -327,8 +328,11 @@ static Value cs_new(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
     bool has_ttl = false;
     double ttl = 0.0;
     if (nargs >= 2 && !v_is_none(ARG(1))) {
-        if (!v_as_double_chk(vm, ARG(1), &ttl))
+        if (ARG(1) == VAL_TRUE || ARG(1) == VAL_FALSE || v_is_bigint(ARG(1)) ||
+            !v_as_double_chk(vm, ARG(1), &ttl))
             pyl_error(vm, EXC_TYPE, "cachestore: ttl must be a number or None");
+        if (!std::isfinite(ttl) || ttl < 0.0)
+            pyl_error(vm, EXC_VALUE, "cachestore: ttl must be a non-negative finite number");
         has_ttl = true;
     }
     RootScope rs(vm);

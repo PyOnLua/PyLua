@@ -10,6 +10,8 @@ _I_MARK = object()
 _UNSET = object()
 _GLOBAL = {}
 _STORE_LIMIT = 1024
+_INT64_MAX = (1 << 63) - 1
+_INT64_MIN = -(1 << 63)
 _REG_EPOCH = 0
 _inflight = {}
 
@@ -32,7 +34,18 @@ def _norm_maxsize(maxsize):
         raise TypeError('maxsize must be an int or None')
     if maxsize < 0:
         return 0
+    if maxsize > _INT64_MAX:
+        raise OverflowError('maxsize exceeds supported int64 range (max %d)' % (_INT64_MAX,))
     return maxsize
+
+
+def _check_limit(limit):
+    if isinstance(limit, bool) or not isinstance(limit, int):
+        raise TypeError('limit must be an int')
+    if limit < _INT64_MIN or limit > _INT64_MAX:
+        raise OverflowError('limit exceeds supported int64 range (min %d, max %d)' %
+                            (_INT64_MIN, _INT64_MAX))
+    return limit
 
 
 def _check_pred(fn, name):
@@ -289,8 +302,11 @@ def _make(kind, cache, scope, key, maxsize, ttl, all_entries, refresh,
     maxsize = _norm_maxsize(maxsize)
     if ttl is not None:
         if (isinstance(ttl, bool) or not isinstance(ttl, (int, float)) or
-                ttl != ttl or ttl < 0):
-            raise ValueError('ttl must be a non-negative number or None')
+                ttl != ttl or ttl < 0 or
+                (isinstance(ttl, float) and ttl == float('inf'))):
+            raise ValueError('ttl must be a non-negative finite number or None')
+        if isinstance(ttl, int) and ttl > _INT64_MAX:
+            raise OverflowError('ttl exceeds supported int64 range (max %d)' % (_INT64_MAX,))
     if key is not None and not callable(key):
         raise TypeError('key must be callable or None')
     _check_pred(condition, 'condition')
@@ -526,6 +542,7 @@ def _make(kind, cache, scope, key, maxsize, ttl, all_entries, refresh,
                     _cachestore.clear(rec[0])
 
         def cache_purge(limit=64):
+            limit = _check_limit(limit)
             total = 0
             for entry in list(_used.values()):
                 rec = _resolve_used(entry[0], entry[1], entry[2])
