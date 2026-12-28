@@ -7,6 +7,16 @@ documented public API and should not be used directly.
 
 import re
 
+
+class _LazyTyping:
+    """按需加载 typing 模块的代理，避免导入本模块时立即加载 typing。"""
+    def __getattr__(self, name: str) -> object:
+        """首次访问属性时导入 typing 并转交属性读取。"""
+        import typing as _t
+        return getattr(_t, name)
+
+typing = _LazyTyping()
+
 _declname_match = re.compile(r'[a-zA-Z][-_.a-zA-Z0-9]*\s*').match
 _declstringlit_match = re.compile(r'(\'[^\']*\'|"[^"]*")\s*').match
 _commentclose = re.compile(r'--\s*>')
@@ -29,11 +39,12 @@ class ParserBase:
             raise RuntimeError(
                 "_markupbase.ParserBase must be subclassed")
 
-    def reset(self):
+    def reset(self) -> None:
+        """重置当前行号与偏移量。"""
         self.lineno = 1
         self.offset = 0
 
-    def getpos(self):
+    def getpos(self) -> typing.Tuple[int, int]:
         """Return current line number and offset."""
         return self.lineno, self.offset
 
@@ -41,7 +52,8 @@ class ParserBase:
     # called for each piece of data exactly once, in order -- in other
     # words the concatenation of all the input strings to this
     # function should be exactly the entire input.
-    def updatepos(self, i, j):
+    def updatepos(self, i: int, j: int) -> int:
+        """根据已消费的输入片段更新行号与偏移量，返回新位置。"""
         if i >= j:
             return j
         rawdata = self.rawdata
@@ -57,7 +69,8 @@ class ParserBase:
     _decl_otherchars = ''
 
     # Internal -- parse declaration (for use by subclasses).
-    def parse_declaration(self, i):
+    def parse_declaration(self, i: int) -> int:
+        """解析 <!...> 声明，返回结束位置；数据不完整时返回 -1。"""
         # This is some sort of declaration; in "HTML as
         # deployed," this should only be the document type
         # declaration ("<!DOCTYPE html...>").
@@ -138,7 +151,8 @@ class ParserBase:
 
     # Internal -- parse a marked section
     # Override this to handle MS-word extension syntax <![if word]>content<![endif]>
-    def parse_marked_section(self, i, report=1):
+    def parse_marked_section(self, i: int, report: int = 1) -> int:
+        """解析标记段（marked section），返回结束位置；数据不完整时返回 -1。"""
         rawdata= self.rawdata
         assert rawdata[i:i+3] == '<![', "unexpected call to parse_marked_section()"
         sectName, j = self._scan_name( i+3, i )
@@ -162,7 +176,8 @@ class ParserBase:
         return match.end(0)
 
     # Internal -- parse comment, return length or -1 if not terminated
-    def parse_comment(self, i, report=1):
+    def parse_comment(self, i: int, report: int = 1) -> int:
+        """解析注释，返回结束位置；注释未终止时返回 -1。"""
         rawdata = self.rawdata
         if rawdata[i:i+4] != '<!--':
             raise AssertionError('unexpected call to parse_comment()')
@@ -392,5 +407,6 @@ class ParserBase:
             )
 
     # To be overridden -- handlers for unknown objects
-    def unknown_decl(self, data):
+    def unknown_decl(self, data: str) -> None:
+        """处理无法识别的声明；默认不做任何操作，可由子类覆盖。"""
         pass

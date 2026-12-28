@@ -15,6 +15,16 @@ __all__ = [
 
 import time
 
+
+class _LazyTyping:
+    """按需加载 typing 模块的代理，避免导入本模块时立即加载 typing。"""
+    def __getattr__(self, name: str) -> object:
+        """首次访问属性时导入 typing 并转交属性读取。"""
+        import typing as _t
+        return getattr(_t, name)
+
+typing = _LazyTyping()
+
 SPACE = ' '
 EMPTYSTRING = ''
 COMMASPACE = ', '
@@ -42,7 +52,7 @@ _timezones = {'UT':0, 'UTC':0, 'GMT':0, 'Z':0,
               }
 
 
-def parsedate_tz(data):
+def parsedate_tz(data: str) -> typing.Optional[typing.Tuple[int, ...]]:
     """Convert a date string to a time tuple.
 
     Accounts for military timezones.
@@ -180,7 +190,7 @@ def _parsedate_tz(data):
     return [yy, mm, dd, thh, tmm, tss, 0, 1, -1, tzoffset]
 
 
-def parsedate(data):
+def parsedate(data: str) -> typing.Optional[typing.Tuple[int, ...]]:
     """Convert a time string to a time tuple."""
     t = parsedate_tz(data)
     if isinstance(t, tuple):
@@ -189,7 +199,7 @@ def parsedate(data):
         return t
 
 
-def mktime_tz(data):
+def mktime_tz(data: typing.Tuple[typing.Any, ...]) -> float:
     """Turn a 10-tuple as returned by parsedate_tz() into a POSIX timestamp."""
     if data[9] is None:
         # No zone info, so localtime is better assumption than GMT
@@ -202,7 +212,7 @@ def mktime_tz(data):
         return t - data[9]
 
 
-def quote(str):
+def quote(str: str) -> str:
     """Prepare string to be used in a quoted string.
 
     Turns backslash and double quote characters into quoted pairs.  These
@@ -243,7 +253,7 @@ class AddrlistClass:
         self.field = field
         self.commentlist = []
 
-    def gotonext(self):
+    def gotonext(self) -> str:
         """Skip white space and extract comments."""
         wslist = []
         while self.pos < len(self.field):
@@ -257,7 +267,7 @@ class AddrlistClass:
                 break
         return EMPTYSTRING.join(wslist)
 
-    def getaddrlist(self):
+    def getaddrlist(self) -> typing.List[typing.Tuple[str, str]]:
         """Parse all addresses.
 
         Returns a list containing all of the addresses.
@@ -271,7 +281,7 @@ class AddrlistClass:
                 result.append(('', ''))
         return result
 
-    def getaddress(self):
+    def getaddress(self) -> typing.List[typing.Tuple[str, str]]:
         """Parse the next address."""
         self.commentlist = []
         self.gotonext()
@@ -330,7 +340,7 @@ class AddrlistClass:
             self.pos += 1
         return returnlist
 
-    def getrouteaddr(self):
+    def getrouteaddr(self) -> typing.Optional[str]:
         """Parse a route address (Return-path value).
 
         This method just skips all the route stuff and returns the addrspec.
@@ -362,7 +372,7 @@ class AddrlistClass:
 
         return adlist
 
-    def getaddrspec(self):
+    def getaddrspec(self) -> str:
         """Parse an RFC 2822 addr-spec."""
         aslist = []
 
@@ -400,7 +410,7 @@ class AddrlistClass:
             return EMPTYSTRING
         return EMPTYSTRING.join(aslist) + domain
 
-    def getdomain(self):
+    def getdomain(self) -> str:
         """Get the complete domain name from an address."""
         sdlist = []
         while self.pos < len(self.field):
@@ -423,7 +433,8 @@ class AddrlistClass:
                 sdlist.append(self.getatom())
         return EMPTYSTRING.join(sdlist)
 
-    def getdelimited(self, beginchar, endchars, allowcomments=True):
+    def getdelimited(self, beginchar: str, endchars: str,
+                     allowcomments: bool = True) -> str:
         """Parse a header fragment delimited by special characters.
 
         'beginchar' is the start character for the fragment.
@@ -460,19 +471,19 @@ class AddrlistClass:
 
         return EMPTYSTRING.join(slist)
 
-    def getquote(self):
+    def getquote(self) -> str:
         """Get a quote-delimited fragment from self's field."""
         return self.getdelimited('"', '"\r', False)
 
-    def getcomment(self):
+    def getcomment(self) -> str:
         """Get a parenthesis-delimited fragment from self's field."""
         return self.getdelimited('(', ')\r', True)
 
-    def getdomainliteral(self):
+    def getdomainliteral(self) -> str:
         """Parse an RFC 2822 domain-literal."""
         return '[%s]' % self.getdelimited('[', ']\r', False)
 
-    def getatom(self, atomends=None):
+    def getatom(self, atomends: typing.Optional[str] = None) -> str:
         """Parse an RFC 2822 atom.
 
         Optional atomends specifies a different set of end token delimiters
@@ -492,7 +503,7 @@ class AddrlistClass:
 
         return EMPTYSTRING.join(atomlist)
 
-    def getphraselist(self):
+    def getphraselist(self) -> typing.List[str]:
         """Parse a sequence of RFC 2822 phrases.
 
         A phrase is a sequence of words, which are in turn either RFC 2822

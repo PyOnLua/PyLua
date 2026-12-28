@@ -13,7 +13,18 @@ from .. import errors as e
 logger = logging.getLogger("psycopg")
 
 
-def set_json_dumps(dumps, context=None):
+class _LazyTyping:
+    """按需加载 typing 模块的代理，避免导入本模块时立即加载 typing。"""
+    def __getattr__(self, name: str) -> object:
+        """首次访问属性时导入 typing 并转交属性读取。"""
+        import typing as _t
+        return getattr(_t, name)
+
+typing = _LazyTyping()
+
+
+def set_json_dumps(dumps: typing.Callable[[typing.Any], typing.Any],
+                   context: typing.Optional[typing.Any] = None) -> None:
     """Set the JSON serialisation function to store JSON objects in the database."""
     if context is None:
         # If changing load function globally, just change the default on the
@@ -36,7 +47,8 @@ def set_json_dumps(dumps, context=None):
             adapters.register_dumper(wrapper, dumper)
 
 
-def set_json_loads(loads, context=None):
+def set_json_loads(loads: typing.Callable[[bytes], typing.Any],
+                   context: typing.Optional[typing.Any] = None) -> None:
     """Set the JSON parsing function to fetch JSON objects from the database."""
     if context is None:
         # If changing load function globally, just change the default on the
@@ -153,10 +165,12 @@ class _JsonWrapper:
 
 
 class Json(_JsonWrapper):
+    """JSON 文本数据的包装类型，用于与普通字符串区分。"""
     pass
 
 
 class Jsonb(_JsonWrapper):
+    """JSONB 数据的包装类型，用于与普通字符串区分。"""
     pass
 
 
@@ -182,23 +196,28 @@ class _JsonDumper(Dumper):
 
 
 class JsonDumper(_JsonDumper):
+    """JSON 文本格式转储器。"""
     oid = _oids.JSON_OID
 
 
 class JsonBinaryDumper(_JsonDumper):
+    """JSON 二进制格式转储器。"""
     format = Format.BINARY
     oid = _oids.JSON_OID
 
 
 class JsonbDumper(_JsonDumper):
+    """JSONB 文本格式转储器。"""
     oid = _oids.JSONB_OID
 
 
 class JsonbBinaryDumper(_JsonDumper):
+    """JSONB 二进制格式转储器。"""
     format = Format.BINARY
     oid = _oids.JSONB_OID
 
-    def dump(self, obj):
+    def dump(self, obj: typing.Any) -> typing.Optional[bytes]:
+        """转储 JSONB 值，并在二进制内容前添加版本字节。"""
         obj_bytes = super().dump(obj)
         if obj_bytes is not None:
             return b"\x01" + obj_bytes
@@ -223,21 +242,26 @@ class _JsonLoader(Loader):
 
 
 class JsonLoader(_JsonLoader):
+    """JSON 文本格式加载器。"""
     pass
 
 
 class JsonbLoader(_JsonLoader):
+    """JSONB 文本格式加载器。"""
     pass
 
 
 class JsonBinaryLoader(_JsonLoader):
+    """JSON 二进制格式加载器。"""
     format = Format.BINARY
 
 
 class JsonbBinaryLoader(_JsonLoader):
+    """JSONB 二进制格式加载器。"""
     format = Format.BINARY
 
-    def load(self, data):
+    def load(self, data: bytes) -> typing.Any:
+        """校验版本字节后加载 JSONB 二进制数据。"""
         if data and data[0] != 1:
             raise DataError(f"unknown jsonb binary format: {data[0]}")
         data = data[1:]
@@ -261,7 +285,8 @@ _default_dumpers = {
 }
 
 
-def register_default_adapters(context):
+def register_default_adapters(context: typing.Any) -> None:
+    """注册 JSON 与 JSONB 类型的默认转储器和加载器。"""
     adapters = context.adapters
 
     # Currently json binary format is nothing different than text, maybe with

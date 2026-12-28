@@ -31,6 +31,16 @@ from email._policybase import compat32
 from collections import deque
 from io import StringIO
 
+
+class _LazyTyping:
+    """按需加载 typing 模块的代理，避免导入本模块时立即加载 typing。"""
+    def __getattr__(self, name: str) -> object:
+        """首次访问属性时导入 typing 并转交属性读取。"""
+        import typing as _t
+        return getattr(_t, name)
+
+typing = _LazyTyping()
+
 NLCRE = re.compile(r'\r\n|\r|\n')
 NLCRE_bol = re.compile(r'(\r\n|\r|\n)')
 NLCRE_eol = re.compile(r'(\r\n|\r|\n)\Z')
@@ -65,13 +75,16 @@ class BufferedSubFile(object):
         # A flag indicating whether the file has been closed or not.
         self._closed = False
 
-    def push_eof_matcher(self, pred):
+    def push_eof_matcher(self, pred: typing.Callable[[str], typing.Any]) -> None:
+        """压入一个判断当前行是否到达伪 EOF 的谓词。"""
         self._eofstack.append(pred)
 
-    def pop_eof_matcher(self):
+    def pop_eof_matcher(self) -> typing.Callable[[str], typing.Any]:
+        """弹出最近压入的伪 EOF 谓词。"""
         return self._eofstack.pop()
 
-    def close(self):
+    def close(self) -> None:
+        """关闭输入流，并将残留的部分行作为完整行加入缓冲。"""
         # Don't forget any trailing partial line.
         self._partial.seek(0)
         self.pushlines(self._partial.readlines())
@@ -79,7 +92,8 @@ class BufferedSubFile(object):
         self._partial.truncate()
         self._closed = True
 
-    def readline(self):
+    def readline(self) -> typing.Any:
+        """读取下一行；无数据时返回 NeedMoreData，到达 EOF 时返回空字符串。"""
         if not self._lines:
             if self._closed:
                 return ''
@@ -97,12 +111,13 @@ class BufferedSubFile(object):
                 return ''
         return line
 
-    def unreadline(self, line):
+    def unreadline(self, line: str) -> None:
+        """将一行文本放回缓冲队列头部。"""
         # Let the consumer push a line back into the buffer.
         assert line is not NeedMoreData
         self._lines.appendleft(line)
 
-    def push(self, data):
+    def push(self, data: str) -> None:
         """Push some new data into this object."""
         self._partial.write(data)
         if '\n' not in data and '\r' not in data:
@@ -123,7 +138,8 @@ class BufferedSubFile(object):
             self._partial.write(parts.pop())
         self.pushlines(parts)
 
-    def pushlines(self, lines):
+    def pushlines(self, lines: typing.Iterable[str]) -> None:
+        """将多行文本加入行缓冲队列。"""
         self._lines.extend(lines)
 
     def __iter__(self):
@@ -174,7 +190,7 @@ class FeedParser:
     def _set_headersonly(self):
         self._headersonly = True
 
-    def feed(self, data):
+    def feed(self, data: str) -> None:
         """Push more data into the parser."""
         self._input.push(data)
         self._call_parse()
@@ -185,7 +201,7 @@ class FeedParser:
         except StopIteration:
             pass
 
-    def close(self):
+    def close(self) -> typing.Any:
         """Parse all remaining data and return the root message object."""
         self._input.close()
         self._call_parse()
@@ -540,5 +556,6 @@ class FeedParser:
 class BytesFeedParser(FeedParser):
     """Like FeedParser, but feed accepts bytes."""
 
-    def feed(self, data):
+    def feed(self, data: bytes) -> None:
+        """推入字节数据，按 ASCII 解码后交给文本解析器处理。"""
         super().feed(data.decode('ascii', 'surrogateescape'))

@@ -10,6 +10,16 @@ import time
 
 from db.dbapi import OperationalError, InterfaceError
 
+
+class _LazyTyping:
+    """按需加载 typing 模块的代理，避免导入本模块时立即加载 typing。"""
+    def __getattr__(self, name: str) -> object:
+        """首次访问属性时导入 typing 并转交属性读取。"""
+        import typing as _t
+        return getattr(_t, name)
+
+typing = _LazyTyping()
+
 __all__ = ['Timeout', 'RetryPolicy']
 
 
@@ -28,14 +38,16 @@ class Timeout:
         self._deadline = None
         self.start()
 
-    def start(self):
+    def start(self) -> typing.Self:
+        """重置超时截止时间并返回自身。"""
         if self.seconds is None:
             self._deadline = None
         else:
             self._deadline = time.monotonic() + self.seconds
         return self
 
-    def remaining(self):
+    def remaining(self) -> typing.Optional[float]:
+        """返回剩余秒数；未设置超时时返回 None。"""
         if self._deadline is None:
             return None
         if self.seconds == 0:
@@ -43,11 +55,13 @@ class Timeout:
         left = self._deadline - time.monotonic()
         return 0.0 if left < 0 else left
 
-    def expired(self):
+    def expired(self) -> bool:
+        """判断超时预算是否已耗尽。"""
         r = self.remaining()
         return r is not None and r <= 0
 
-    def check(self):
+    def check(self) -> typing.Self:
+        """已超时时抛出 TimeoutError，否则返回自身。"""
         if self.expired():
             raise TimeoutError('operation timed out')
         return self
@@ -95,22 +109,27 @@ class RetryPolicy:
         else:
             self.retry_on = tuple(retry_on)
 
-    def should_retry(self, exc, attempt):
+    def should_retry(self, exc: BaseException, attempt: int) -> bool:
+        """判断第 attempt 次失败后是否应重试。"""
         return attempt < self.max_attempts and isinstance(exc, self.retry_on)
 
-    def delay_for(self, attempt):
+    def delay_for(self, attempt: int) -> float:
+        """计算第 attempt 次失败后的重试延迟秒数。"""
         d = self.delay * (self.backoff ** (attempt - 1))
         if self.max_delay is not None and d > self.max_delay:
             d = self.max_delay
         return d
 
-    def sleep(self, attempt):
+    def sleep(self, attempt: int) -> float:
+        """按重试次数休眠对应延迟并返回该延迟。"""
         d = self.delay_for(attempt)
         if d > 0:
             time.sleep(d)
         return d
 
-    def run(self, fn, *args, **kwds):
+    def run(self, fn: typing.Callable[..., typing.Any],
+            *args: typing.Any, **kwds: typing.Any) -> typing.Any:
+        """调用 fn 并在可重试异常时按策略重试，返回其结果。"""
         attempt = 1
         last = None
         while attempt <= self.max_attempts:

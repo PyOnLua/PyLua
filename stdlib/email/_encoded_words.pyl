@@ -46,6 +46,16 @@ import functools
 from string import ascii_letters, digits
 from email import errors
 
+
+class _LazyTyping:
+    """按需加载 typing 模块的代理，避免导入本模块时立即加载 typing。"""
+    def __getattr__(self, name: str) -> object:
+        """首次访问属性时导入 typing 并转交属性读取。"""
+        import typing as _t
+        return getattr(_t, name)
+
+typing = _LazyTyping()
+
 __all__ = ['decode_q',
            'encode_q',
            'decode_b',
@@ -64,7 +74,8 @@ __all__ = ['decode_q',
 _q_byte_subber = functools.partial(re.compile(br'=([a-fA-F0-9]{2})').sub,
         lambda m: bytes.fromhex(m.group(1).decode()))
 
-def decode_q(encoded):
+def decode_q(encoded: bytes) -> typing.Tuple[bytes, typing.List[typing.Any]]:
+    """解码 Quoted-Printable 编码的字节串，返回解码结果与缺陷列表。"""
     encoded = encoded.replace(b'_', b' ')
     return _q_byte_subber(encoded), []
 
@@ -96,10 +107,12 @@ def _q_for(x):
         _q_byte_map[x] = v
     return v
 
-def encode_q(bstring):
+def encode_q(bstring: bytes) -> str:
+    """将字节串编码为 Quoted-Printable 字符串。"""
     return ''.join(_q_for(x) for x in bstring)
 
-def len_q(bstring):
+def len_q(bstring: bytes) -> int:
+    """计算字节串经 Quoted-Printable 编码后的长度。"""
     return sum(len(_q_for(x)) for x in bstring)
 
 
@@ -107,7 +120,8 @@ def len_q(bstring):
 # Base64
 #
 
-def decode_b(encoded):
+def decode_b(encoded: bytes) -> typing.Tuple[bytes, typing.List[typing.Any]]:
+    """解码 Base64 编码的字节串，返回解码结果与缺陷列表。"""
     # First try encoding with validate=True, fixing the padding if needed.
     # This will succeed only if encoded includes no invalid characters.
     pad_err = len(encoded) % 4
@@ -145,10 +159,12 @@ def decode_b(encoded):
                 # way to decode.
                 return encoded, [errors.InvalidBase64LengthDefect()]
 
-def encode_b(bstring):
+def encode_b(bstring: bytes) -> str:
+    """将字节串编码为 Base64 ASCII 字符串。"""
     return base64.b64encode(bstring).decode('ascii')
 
-def len_b(bstring):
+def len_b(bstring: bytes) -> int:
+    """计算字节串经 Base64 编码后的长度。"""
     groups_of_3, leftover = divmod(len(bstring), 3)
     # 4 bytes out for each 3 bytes (or nonzero fraction thereof) in.
     return groups_of_3 * 4 + (4 if leftover else 0)
@@ -159,7 +175,7 @@ _cte_decoders = {
     'b': decode_b,
     }
 
-def decode(ew):
+def decode(ew: str) -> typing.Tuple[str, str, str, typing.List[typing.Any]]:
     """Decode encoded word and return (string, charset, lang, defects) tuple.
 
     An RFC 2047/2243 encoded word has the form:
@@ -211,7 +227,8 @@ _cte_encode_length = {
     'b': len_b,
     }
 
-def encode(string, charset='utf-8', encoding=None, lang=''):
+def encode(string: str, charset: str = 'utf-8',
+           encoding: typing.Optional[str] = None, lang: str = '') -> str:
     """Encode string using the CTE encoding that produces the shorter result.
 
     Produces an RFC 2047/2243 encoded word of the form:
