@@ -2,7 +2,7 @@
 
 > 原生内核：`_json`，源码 `src/runtime/stdlib_json.cpp`（基于 yyjson 0.13.0），惰性注册
 > 脚本前端：`stdlib/json.pyl`
-> 相关：[serialize](serialize.md)（二进制序列化，不是 JSON）
+> 相关：[serialize](serialize_序列化.md)（二进制序列化，不是 JSON）
 
 ## 1. 定位与设计
 
@@ -81,7 +81,7 @@ decode error at 1
 
 ## 4. 限制与注意事项
 
-- **不是 pickle/serialize**：JSON 只覆盖 JSON 数据模型；类实例、`bytes`、`set`、`Decimal` 等需 `default=` 或使用 [serialize](serialize.md)。
+- **不是 pickle/serialize**：JSON 只覆盖 JSON 数据模型；类实例、`bytes`、`set`、`Decimal` 等需 `default=` 或使用 [serialize](serialize_序列化.md)。
 - **大整数**：`_json.loads` 对超 `int64/uint64` 的整数走 `BIGINT` 路径，精确返回 `BigInt`；但 JSON 规范本身不限制整数宽度，输出时 `BigInt` 按十进制文本写出。
 - **浮点特殊值**：`allow_nan` 默认允许 `NaN/Infinity`（CPython 兼容）；严格 JSON 消费者可能拒绝，跨系统传输建议设 `allow_nan=False`（前端检查）。
 - **`indent`**：整数或字符串缩进；`separators` 仅前端/脚本路径完整生效，`_json` 内核只接受 `indent`。
@@ -92,7 +92,7 @@ decode error at 1
 
 ## 5. 相关文档
 
-- [serialize 模块](serialize.md)
+- [serialize 模块](serialize_序列化.md)
 - [标准库说明](../标准库说明.md)
 - [已知问题](../已知问题.md)
 - [性能对比文档](../性能对比_CPython3.15.2_2026-12-28.md)

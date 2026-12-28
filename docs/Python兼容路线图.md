@@ -191,7 +191,7 @@ mimalloc 可选 override。
 
 `sys.monitoring`（PEP 669 风格事件层 + tool 生命周期 + 全局/局部事件 + DISABLE/restart）、Frame/Code 对象与
 `sys._getframe/_current_frames`、`sys.settrace/setprofile` 兼容桥、`cmd/codeop/bdb/pdb`、`breakpoint()` 与
-`pylua --pdb`；`.plc` v18 增加局部变量调试信息（v16/v17 只读兼容）。偏差与限制见[调试支持](调试支持.md)。
+`pylua --pdb`；`.plc` v18 增加局部变量调试信息（v16/v17 只读兼容）。偏差与限制见[内置调试功能支持](内置调试功能支持.md)与 [pdb/bdb 调试使用说明](pdb_bdb调试使用说明.md)。
 后续：远程附加（`--debug-listen`/`sys.remote_exec`）、tracing/sampling 剖析、post-mortem 帧对象。
 
 ### Phase F — DB-API 2.0 与 SQLite 驱动（已完成 2026-12-04，用例 588–595）

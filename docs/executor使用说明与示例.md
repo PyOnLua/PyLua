@@ -2,7 +2,7 @@
 
 本文面向使用 `executor` 模块的脚本作者，详细说明 **本线程同一 VM 内调用**、**跨线程独立 VM 调用**、以及 **FiberEvent 事件** 三条主线，并给出可直接运行的示例、边界条件和排错清单。
 
-适用实现：`fiber` 分支，脚本前端 `stdlib/executor.pyl` + 原生模块 `src/runtime/executor_mod.cpp`（`_fiber_executor`）+ 通用 `greenthread.Future`（`stdlib/greenthread.pyl`）。设计与历史背景见 [Fiber任务执行框架设计_2026-12-20.md](Fiber任务执行框架设计_2026-12-20.md)，Fiber/GreenThread 基础见 [Fiber_用户态纤程_使用示例.md](Fiber_用户态纤程_使用示例.md)。
+适用实现：`fiber` 分支，脚本前端 `stdlib/executor.pyl` + 原生模块 `src/runtime/executor_mod.cpp`（`_fiber_executor`）+ 通用 `greenthread.Future`（`stdlib/greenthread.pyl`）。Fiber/GreenThread 基础见 [Fiber_用户态纤程_使用示例.md](Fiber_用户态纤程_使用示例.md)。
 
 > 一句话理解：
 >
@@ -938,7 +938,7 @@ fiber._wq_set_active(pump_wq, False)
   - `src/runtime/fiber_mod.cpp`、`src/core/fiber_event.h/.cpp`：事件队列、FiberEvent 派发、external WaitQueue、TimerService。
   - `stdlib/blocking.pyl`、`stdlib/thread_shared.pyl`：同类桥接与跨 VM 共享区。
 - 设计/说明文档：
-  - [Fiber任务执行框架设计_2026-12-20.md](Fiber任务执行框架设计_2026-12-20.md)
+  - [Fiber_用户态纤程_使用示例.md](Fiber_用户态纤程_使用示例.md)
   - [Fiber_用户态纤程_使用示例.md](Fiber_用户态纤程_使用示例.md)
   - [线程共享数据结构.md](线程共享数据结构.md)
 - 回归测试（`tests/suite/`）：

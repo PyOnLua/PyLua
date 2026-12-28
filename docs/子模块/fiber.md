@@ -105,6 +105,7 @@ done
 - **`local_*`**：只在当前 Fiber 有效；主协程也可用（存在主协程 locals），但不应作为跨线程共享存储。
 - **内部接口**：`_sched_*`/`_wq_*`/`_event_*` 是 `greenthread`/`executor`/`asyncio` 的协议面，直接调用需要严格配对（登记/唤醒/取消/代际），普通业务请用上层 API。
 - **线程**：Fiber 属于创建 VM，不可跨 VM 线程恢复；跨线程任务用 `executor`/`threads`。
+- **OS 线程状态**：C/C++ `thread_local`、`errno`、Windows `GetLastError()` 等是 OS 线程级状态，不随 Fiber 隔离/虚拟化；依赖这些状态的第三方库不得在调用中途切出，需要隔离时走 `blocking`/`executor` worker 线程。
 - **异常**：Fiber 内未捕获异常在 `resume` 处重抛；`fiber.alive` 在异常结束后为 `False`，清理回调仍会执行。
 
 ## 5. 相关文档
@@ -112,5 +113,5 @@ done
 - [Fiber 用户态纤程使用示例](../Fiber_用户态纤程_使用示例.md)
 - [executor 使用说明与示例](../executor使用说明与示例.md)
 - [asyncio 使用说明与示例](../asyncio使用说明与示例.md)
-- [Fiber 任务执行框架设计](../Fiber任务执行框架设计_2026-12-20.md)
+- [executor 使用说明与示例](../executor使用说明与示例.md)
 - [VM 整体架构与程序流程](../VM整体架构与程序流程.md)

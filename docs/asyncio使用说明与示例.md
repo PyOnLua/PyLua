@@ -2,7 +2,7 @@
 
 本文面向使用 `asyncio` 模块的脚本作者，详细介绍 PyOnLua 的异步处理架构（无栈协程 → 事件循环 → 原生 aio 后端 → 跨模块事件源）、常用 API、完整示例、取消/超时/异常语义，以及与 CPython `asyncio` 的差异和限制。
 
-适用实现：`fiber` 分支，`stdlib/asyncio.pyl`、`src/core/aio.cpp`、`src/runtime/rt_async_match.cpp`。相关文档：[使用说明](使用说明.md)、[多线程使用说明与示例](多线程使用说明与示例.md)、[executor使用说明与示例](executor使用说明与示例.md)、[Fiber_用户态纤程_使用示例](Fiber_用户态纤程_使用示例.md)、[ABI-v6异步扩展计划](ABI-v6异步扩展计划.md)。
+适用实现：`fiber` 分支，`stdlib/asyncio.pyl`、`src/core/aio.cpp`、`src/runtime/rt_async_match.cpp`。相关文档：[使用说明](使用说明.md)、[多线程使用说明与示例](多线程使用说明与示例.md)、[executor使用说明与示例](executor使用说明与示例.md)、[Fiber_用户态纤程_使用示例](Fiber_用户态纤程_使用示例.md)、[插件开发](插件开发.md)。
 
 > 一句话理解：
 >
@@ -194,7 +194,7 @@ _run_once()
 
 - **`threads.arecv/ajoin`**：`threads` 模块在 `asyncio` 上挂 `_threads_drain/_waiting`；`_run_once` 顶部调用 `_drain` 收割已就绪的 channel 消息/线程结果，空闲 poll 时 `_threads_waiting()` 为真会把 poll 纳入阻塞条件；子线程 send/结束/关闭 channel 时通过 `pyl_aio_wake` 唤醒 poll。详见 [多线程使用说明与示例](多线程使用说明与示例.md)。
 - **`greenthread.Future`（executor/blocking）**：`greenthread.Future.__await__` 创建 asyncio Future 并注册完成回调；`greenthread.register_future_source(key, drain, waiting)` 注册完成源，`asyncio._fiber_future_drain/_waiting` 在 `_run_once` 中调用；executor/blocking worker 完成时 `pyl_aio_wake` 唤醒 poll。`asyncio.wait_for` 超时只取消桥接 Future，不会取消底层 worker 任务。
-- **插件/原生事件桥**：ABI v6 起提供 `aio_watch/aio_watch_cb/aio_unwatch/aio_warm/aio_wake/aio_wake_ref/aio_wake_unref/aio_post/aio_running`（当前 ABI 更高版本保持兼容）；插件可在任意线程 `aio_post` 回调到循环线程，或用 `aio_watch(_cb)` 登记 fd 就绪；详见 [插件开发](插件开发.md) 与 [ABI-v6异步扩展计划](ABI-v6异步扩展计划.md)。
+- **插件/原生事件桥**：ABI v6 起提供 `aio_watch/aio_watch_cb/aio_unwatch/aio_warm/aio_wake/aio_wake_ref/aio_wake_unref/aio_post/aio_running`（当前 ABI 更高版本保持兼容）；插件可在任意线程 `aio_post` 回调到循环线程，或用 `aio_watch(_cb)` 登记 fd 就绪；详见 [插件开发](插件开发.md) §2.5/§2.6。
 
 ---
 
@@ -790,7 +790,7 @@ async def bad():
   - `src/runtime/rt_async_match.cpp`：`__net_*`/`__aio_*` 内建桥接、`__aio_watch/__aio_unwatch/__aio_drain_posts/__aio_set_running`。
   - `stdlib/threads.pyl`、`stdlib/greenthread.pyl`：`_threads_drain/_waiting`、`_fiber_future_drain/_waiting` 完成源。
 - 文档：
-  - [ABI-v6异步扩展计划.md](ABI-v6异步扩展计划.md)（aio 事件桥设计背景）
+  - [插件开发.md](插件开发.md)（aio 事件桥与通用 8 槽契约）
   - [使用说明.md](使用说明.md)、[多线程使用说明与示例.md](多线程使用说明与示例.md)、[executor使用说明与示例.md](executor使用说明与示例.md)、[插件开发.md](插件开发.md)
 - 回归测试（`tests/suite/`）：
   - `230_asyncio.pyl`：核心协程/调度顺序/`sleep`/`gather`/异常/`run`。

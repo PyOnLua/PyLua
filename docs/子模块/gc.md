@@ -104,5 +104,5 @@ stress toggled
 - [GC 内存管理机制](../GC内存管理机制.md)
 - [GC 配置](../GC配置.md)
 - [VM 整体架构与程序流程](../VM整体架构与程序流程.md)
-- [weakref 模块](weakref.md)
+- [weakref 模块](weakref_弱引用.md)
 - [标准库说明](../标准库说明.md)

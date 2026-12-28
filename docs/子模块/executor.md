@@ -2,7 +2,7 @@
 
 > 原生内核：`_fiber_executor`，源码 `src/runtime/executor_mod.cpp`，惰性注册
 > 脚本前端：`stdlib/executor.pyl`
-> 使用文档：[executor 使用说明与示例](../executor使用说明与示例.md)、[Fiber 任务执行框架设计](../Fiber任务执行框架设计_2026-12-20.md)、[asyncio 使用说明](../asyncio使用说明与示例.md)
+> 使用文档：[executor 使用说明与示例](../executor使用说明与示例.md)、[Fiber_用户态纤程_使用示例](../Fiber_用户态纤程_使用示例.md)、[asyncio 使用说明](../asyncio使用说明与示例.md)
 
 ## 1. 定位与设计
 
@@ -85,7 +85,7 @@ True True 5
 ## 5. 相关文档
 
 - [executor 使用说明与示例](../executor使用说明与示例.md)
-- [Fiber 任务执行框架设计](../Fiber任务执行框架设计_2026-12-20.md)
+- [Fiber_用户态纤程_使用示例](../Fiber_用户态纤程_使用示例.md)
 - [asyncio 使用说明与示例](../asyncio使用说明与示例.md)
 - [thread_shared 模块](thread_shared.md)
-- [serialize 模块](serialize.md)
+- [serialize 模块](serialize_序列化.md)

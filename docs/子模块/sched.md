@@ -3,7 +3,7 @@
 > 模块导入名：`sched`（纯脚本标准库模块 `stdlib/sched.pyl`；核心调度类为 `scheduler`，扩展提供 `FiberScheduler`/`CronScheduler`）
 > 接口基线：CPython 3.15.2 `sched` 常用接口 + crontab 表达式 / Fiber 并行定时任务扩展；偏差见 §5
 > 回归用例：`tests/suite/536_graphlib_sched_zipapp.pyl`、`962_sched_fiber_cron.pyl`
-> 相关：[标准库说明](标准库说明.md)、[已知问题](已知问题.md)、[使用说明](使用说明.md)、[fiber](fiber.md)、[子模块文档索引](README.md)
+> 相关：[标准库说明](../标准库说明.md)、[已知问题](../已知问题.md)、[使用说明](../使用说明.md)、[fiber](fiber.md)、[子模块文档索引](README.md)
 
 ---
 
@@ -449,8 +449,8 @@ build\pylua.exe tests\suite\962_sched_fiber_cron.pyl
 
 ## 6. 相关文档
 
-- [标准库说明](标准库说明.md)
-- [已知问题](已知问题.md)
-- [使用说明](使用说明.md)
+- [标准库说明](../标准库说明.md)
+- [已知问题](../已知问题.md)
+- [使用说明](../使用说明.md)
 - [fiber 模块](fiber.md)
 - [子模块文档索引](README.md)

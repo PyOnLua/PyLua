@@ -2,7 +2,7 @@
 
 > 模块名：`array`（公开原生模块，惰性注册）
 > 源码：`src/runtime/array_mod.cpp`
-> 相关：[serialize](serialize.md)（`array` 规范宽度序列化）、`memoryview`（缓冲视图）
+> 相关：[serialize](serialize_序列化.md)（`array` 规范宽度序列化）、`memoryview`（缓冲视图）
 
 ## 1. 定位与设计
 
@@ -101,7 +101,7 @@ bad typecode
 ## 4. 限制与注意事项
 
 - **数值范围**：写入超出类型码范围的值抛 `OverflowError`（如 `array('b').append(200)`）；浮点写整数型会截断/转换（按实现），建议显式 `int()`。
-- **`l/L` 平台宽度**：Windows 下 `itemsize == 4`，LP64 下为 8；跨平台二进制协议请用 `i/I/q/Q` 明确宽度，或依赖 [serialize](serialize.md) 的规范宽度。
+- **`l/L` 平台宽度**：Windows 下 `itemsize == 4`，LP64 下为 8；跨平台二进制协议请用 `i/I/q/Q` 明确宽度，或依赖 [serialize](serialize_序列化.md) 的规范宽度。
 - **不可哈希**：`array` 不能作为 dict key/set 元素；需要键请转 `bytes` 或 `tuple`。
 - **导出期间改长度**：持有 `memoryview`/`buffer_info` 导出时，`append/extend/insert/pop/remove/frombytes/fromlist` 等改变长度的操作抛 `BufferError`；先释放视图再修改。
 - **切片类型**：切片返回同类型码 `array`，不是 `list`；跨类型码比较按值而非按类型码。
@@ -112,6 +112,6 @@ bad typecode
 ## 5. 相关文档
 
 - [thread_shared 模块](thread_shared.md)
-- [serialize 模块](serialize.md)
+- [serialize 模块](serialize_序列化.md)
 - [标准库说明](../标准库说明.md)
 - [语言规范：序列与缓冲](../语言规范.md)

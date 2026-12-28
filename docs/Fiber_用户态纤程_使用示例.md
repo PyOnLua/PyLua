@@ -1066,6 +1066,7 @@ except RuntimeError as e:
 - `Future.wait()`/`WaitSet.wait()`/`GreenThread.join()`/`FiberGroup.join()` 等协作等待必须在 GreenThread 内调用（顶层可用 `gt.run_until_complete` 包一层）；`gt.run()` 只能在主执行上下文调用。
 - `asyncio.run` 中不要使用 `Executor(workers=0)` 等待本地任务（没有 GreenThread 调度器驱动，会死锁）；asyncio 场景用 `workers>0` 或 `blocking`。
 - 在 `yield`/`sleep` 持有期间不要持有 `threading.Lock`/`std::mutex` 等 OS 阻塞锁；纤程间互斥使用 `FiberMutex` 等协作原语。
+- C/C++ 的 `thread_local`、`errno`、Windows `GetLastError()` 等属于 OS 线程状态，不随 Fiber 隔离/虚拟化；Fiber 切换不会为它们逐 Fiber 保存恢复。依赖这些状态的第三方库不要在调用中途 `yield`/`await`，需要隔离时放到 `blocking`/`executor` 的 worker 线程。
 
 ---
 

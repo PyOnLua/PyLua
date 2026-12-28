@@ -643,5 +643,5 @@ CLI/宿主启动
   - [技术方案](../技术方案.md) · [内存管理](内存管理.md) · [精确根与safepoint](精确根与safepoint.md) · [字节码规范](字节码规范.md) · [语言规范](语言规范.md) · [GC配置](GC配置.md)
   - [Fiber_用户态纤程_使用示例](Fiber_用户态纤程_使用示例.md) · [asyncio使用说明与示例](asyncio使用说明与示例.md) · [多线程使用说明与示例](多线程使用说明与示例.md) · [executor使用说明与示例](executor使用说明与示例.md)
   - [jit实时编译性能优化使用说明与参考示例](jit实时编译性能优化使用说明与参考示例.md) · [simd向量库性能优化使用说明与示例](simd向量库性能优化使用说明与示例.md)
-  - [插件开发](插件开发.md) · [嵌入指南](嵌入指南.md) · [已知问题](已知问题.md) · [代码审核_src_2026-12-28](代码审核_src_2026-12-28.md)
+  - [插件开发](插件开发.md) · [嵌入指南](嵌入指南.md) · [已知问题](已知问题.md)
 - 测试：`tests/test_all.cpp`、`tests/suite/`（语言/标准库/GC/Fiber/asyncio/JIT/SIMD/thread_shared 等）、`benchmarks/`。

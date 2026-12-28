@@ -4,7 +4,7 @@
 
 > **定位**：JIT 是**可选/实验性**的运行时优化层，不是 Python 可调用的模块——脚本不能 `import jit`，也没有脚本级开关 API。控制方式只有环境变量（`PYLUA_JIT`、`PYLUA_JIT_DEBUG`）；Python 侧通过代码形态与数据结构影响 JIT 是否命中。当前运行时 JIT 仅在 **x86-64** 接入；AArch64 机器码后端已有发射器与单测，但 VM 运行时尚未接入验证（见 1.7）。
 
-适用实现：`fiber` 分支，`src/jit/*`、`src/vm/vm_jit.cpp`、`src/vm/vm_exec.cpp`（回边触发）、`src/core/gc.cpp`（代码释放）、`src/core/obj_containers.cpp`（List 策略）。相关文档：[技术方案 §4.5](file:///D:/RSocket/PyOnLua/技术方案.md)、[PyPy参考优化.md](PyPy参考优化.md)、[性能优化-2026-12-23.md](性能优化-2026-12-23.md)、[性能对比报告（2026-12-28）](性能对比_CPython3.15.2_2026-12-28.md)。
+适用实现：`fiber` 分支，`src/jit/*`、`src/vm/vm_jit.cpp`、`src/vm/vm_exec.cpp`（回边触发）、`src/core/gc.cpp`（代码释放）、`src/core/obj_containers.cpp`（List 策略）。相关文档：[技术方案 §4.5](file:///D:/RSocket/PyOnLua/技术方案.md)、[VM 整体架构与程序流程](VM整体架构与程序流程.md)、[性能对比报告（2026-12-28）](性能对比_CPython3.15.2_2026-12-28.md)。
 
 ---
 
@@ -281,7 +281,7 @@ PYLUA_JIT=0 build/pylua script.pyl
 | `int.divmod.100k` | 2.47 ms | 0.458 ms | ~5.4× |
 | `int.bitops.100k` | 1.78 ms | 0.189 ms | ~9.4× |
 
-> 该表来自 [性能优化-2026-12-23.md](性能优化-2026-12-23.md) 的历史基准；后续版本增加 IR 管线/优化/安全加固，实际收益请用本机同脚本 A/B 复测。
+> 该表为早期模板 JIT 阶段的历史基准；后续版本增加 IR 管线/优化/安全加固，实际收益请用本机同脚本 A/B 复测，最新全量对照见 [性能对比报告（2026-12-28）](性能对比_CPython3.15.2_2026-12-28.md)。
 
 ---
 
@@ -598,7 +598,7 @@ C++ 单测（`tests/test_all.cpp`，`build/tests.exe jit_` 可过滤）：
 
 ### 6.2 正确性验证口径
 
-- **JIT on/off 语义一致**：同一 suite/脚本分别 `PYLUA_JIT=0` 与 `PYLUA_JIT=1` 输出一致；覆盖 BigInt/溢出、负数 floor div/mod、break/continue、嵌套循环、异常、局部写回、GC stress（历史记录见 [性能优化-2026-12-23.md](性能优化-2026-12-23.md)）。
+- **JIT on/off 语义一致**：同一 suite/脚本分别 `PYLUA_JIT=0` 与 `PYLUA_JIT=1` 输出一致；覆盖 BigInt/溢出、负数 floor div/mod、break/continue、嵌套循环、异常、局部写回、GC stress。
 - **GC/写屏障**：JIT 循环内写堆指针必须走 `pyl_jit_write_barrier_chunk`；`GC_STRESS`/`GC_POISON` 下验证不崩、结果一致。
 - **安全点/失效**：每 64 次迭代 poll，epoch 变化释放重编译；`tests/suite/936` 覆盖 `type_dict_epoch` 失效，`935` 覆盖类型切换 bail。
 - **ARM64**：仅编码单测；真机运行时未接入，不做性能/语义承诺。
@@ -611,7 +611,13 @@ C++ 单测（`tests/test_all.cpp`，`build/tests.exe jit_` 可过滤）：
 4. **寄存器分配**：`jit_regalloc.cpp` 把新指令的操作数/snapshot/vtuple 元素计入 `mark_use`。
 5. **发射器**：`jit_x64.cpp` 与 `jit_arm64.cpp` 同步实现，保持 NaN-box/溢出/Guard/Bailout/写屏障/分配语义一致；x64 注意 Win64/SysV 调用约定与 caller-saved 寄存器保存。
 6. **测试**：`test_jit_*` 单测 + `tests/suite/93x` 语义用例；分别用 `PYLUA_JIT=0/1`、多类型/溢出/边界/GC stress 验证；确认 `build/tests.exe jit_`、全量 `build/tests`、suite 与 `build.sh check`。
-7. **文档/基准**：更新本文与 [PyPy参考优化.md](PyPy参考优化.md)/技术方案；用同脚本 A/B 记录收益。
+7. **文档/基准**：更新本文与技术方案；用同脚本 A/B 记录收益，最新对照见 [性能对比报告（2026-12-28）](性能对比_CPython3.15.2_2026-12-28.md)。
+
+### 6.4 设计取舍与后续方向（PyPy 借鉴）
+
+- **不照搬 RPython Meta-Tracing**：PyOnLua 是手写 C++20 寄存器 VM，采用“热循环区域/字节码追踪 → 线性 SSA IR → 优化 Pass → x86-64/AArch64 后端”的轻量路线，工程复杂度和编译延迟低于元追踪；当前已落地 Loop Peeling、GVN/CSE/LICM、intbounds、DCE、线性扫描寄存器分配、Trace-time 内联、虚拟元组逃逸分析、Side-Exit Bridge、List 同质策略与逃逸元组快路径分配。
+- **仍可借鉴的方向**：Dict/Set 等更多容器策略（当前仅 List 有 `INT48`/`DOUBLE`/`GENERIC`/`EMPTY` 策略）、更广的函数/方法/内建内联与虚拟对象覆盖、更完善的寄存器分配/PHI 移动与溢出处理、ARM64 运行时接入与真机 CI 验证、JIT 与 quickening/IC/GC 安全点的协同优化；`PYLUA_JIT_DEBUG=1` 用于观测 compile FAIL/bail 原因。
+- **语义约束不变**：JIT 是可选优化层，任何优化都必须保持与解释器相同的 Python 语义与 GC/异常安全；语言边界（`locals()` 快照、`__class__`/`__bases__`/函数核心字段只读等）见[语言规范](语言规范.md)与[已知问题](已知问题.md)。
 
 ---
 
@@ -628,8 +634,7 @@ C++ 单测（`tests/test_all.cpp`，`build/tests.exe jit_` 可过滤）：
   - `src/vm/vm_exec.cpp`：回边 `OP_JMP` 触发与 `pyl_jit_backedge_due`。
   - `src/core/obj_containers.cpp`、`src/core/gc.cpp`：List 策略、GC 跳过标量扫描、`pyl_jit_free_proto`。
 - 文档：
-  - [PyPy参考优化.md](PyPy参考优化.md)（JIT 分阶段设计背景与差距分析）
-  - [性能优化-2026-12-23.md](性能优化-2026-12-23.md)（JIT on/off 历史基准）
+  - [VM 整体架构与程序流程](VM整体架构与程序流程.md)（JIT 在整体架构中的位置与设计取舍）
   - [性能对比_CPython3.15.2_2026-12-28.md](性能对比_CPython3.15.2_2026-12-28.md)
   - [技术方案.md §4.5](file:///D:/RSocket/PyOnLua/技术方案.md)
   - [SIMD 向量库性能优化使用说明与参考示例](simd向量库性能优化使用说明与示例.md)
