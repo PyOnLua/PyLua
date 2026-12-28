@@ -1,0 +1,39 @@
+# 963_typing_lazy_import — typing 内部惰性导入与公开名惰性构造回归
+import os
+import subprocess
+import sys
+
+BASE = 'build/_963_typing_lazy'
+if not os.path.isdir(BASE):
+    os.mkdir(BASE)
+
+EXE = sys.executable
+
+def run(path):
+    r = subprocess.run(EXE + ' ' + path, capture_output=True)
+    out = r.stdout
+    if isinstance(out, bytes):
+        out = out.decode('utf-8', 'replace')
+    out = out.replace('\r\n', '\n').replace('\r', '\n')
+    return r.returncode, out.strip()
+
+def w(path, s):
+    f = open(path, 'w')
+    f.write(s)
+    f.close()
+
+p = os.path.join(BASE, 'probe.pyl')
+w(p, "import sys\n"
+     "import typing\n"
+     "print('lazy:', [m for m in ('collections', 'collections.abc', 'functools', 'operator', 'annotationlib', 'abc') if m in sys.modules])\n"
+     "print('absent:', 'List' not in typing.__dict__, 'Protocol' not in typing.__dict__, 'SupportsInt' not in typing.__dict__, 'IO' not in typing.__dict__)\n"
+     "print('alias:', typing.List[int], typing.Callable[[int], str])\n"
+     "print('ident:', typing.List is typing.List, typing.Protocol is typing.Protocol)\n"
+     "print('names:', typing.Protocol.__qualname__, typing.SupportsInt.__qualname__, typing.IO.__qualname__, typing.BinaryIO.__qualname__, typing.TextIO.__qualname__)\n"
+     "print('built:', 'List' in typing.__dict__, 'Protocol' in typing.__dict__, 'SupportsInt' in typing.__dict__, 'IO' in typing.__dict__)\n"
+     "print('overload:', typing.get_overloads(int))\n"
+     "print('ok')\n")
+
+rc, out = run(p)
+print(rc)
+print(out)

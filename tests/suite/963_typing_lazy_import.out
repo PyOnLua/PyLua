@@ -1,0 +1,9 @@
+0
+lazy: []
+absent: True True True True
+alias: typing.List[int] typing.Callable[[int], str]
+ident: True True
+names: Protocol SupportsInt IO BinaryIO TextIO
+built: True True True True
+overload: []
+ok
