@@ -5,6 +5,17 @@ from ._tz import get_tzinfo
 from .conninfo import make_conninfo
 
 
+class _LazyTyping:
+    """按需加载 typing 模块的代理，避免导入本模块时立即加载 typing。"""
+    def __getattr__(self, name: str) -> object:
+        """首次访问属性时导入 typing 并转交属性读取。"""
+        import typing as _t
+        return getattr(_t, name)
+
+
+typing = _LazyTyping()
+
+
 class ConnectionInfo:
     """Allow access to information about the connection."""
 
@@ -12,19 +23,23 @@ class ConnectionInfo:
         self.pgconn = pgconn
 
     @property
-    def vendor(self):
+    def vendor(self) -> str:
+        """返回数据库厂商名称（固定为 PostgreSQL）。"""
         return "PostgreSQL"
 
     @property
-    def host(self):
+    def host(self) -> str:
+        """返回连接使用的主机名。"""
         return self._get_pgconn_attr("host")
 
     @property
-    def hostaddr(self):
+    def hostaddr(self) -> str:
+        """返回连接使用的主机 IP 地址。"""
         return self._get_pgconn_attr("hostaddr")
 
     @property
-    def port(self):
+    def port(self) -> int:
+        """返回连接使用的端口号。"""
         if port := self._get_pgconn_attr("port"):
             return int(port)
         elif port := pq.misc.get_compiled_port():
@@ -32,22 +47,26 @@ class ConnectionInfo:
         raise e.InternalError("couldn't find the connection port")
 
     @property
-    def dbname(self):
+    def dbname(self) -> str:
+        """返回当前连接的数据库名。"""
         return self._get_pgconn_attr("db")
 
     @property
-    def user(self):
+    def user(self) -> str:
+        """返回当前连接使用的用户名。"""
         return self._get_pgconn_attr("user")
 
     @property
-    def password(self):
+    def password(self) -> str:
+        """返回当前连接使用的密码。"""
         return self._get_pgconn_attr("password")
 
     @property
-    def options(self):
+    def options(self) -> str:
+        """返回连接参数中的 options 选项值。"""
         return self._get_pgconn_attr("options")
 
-    def get_parameters(self):
+    def get_parameters(self) -> typing.Dict[str, str]:
         """Return the connection parameters values (excluding defaults and password)."""
         pyenc = self.encoding
 
@@ -75,50 +94,61 @@ class ConnectionInfo:
         }
 
     @property
-    def dsn(self):
+    def dsn(self) -> str:
+        """返回当前连接参数组成的连接字符串（DSN）。"""
         return make_conninfo(**self.get_parameters())
 
     @property
-    def status(self):
+    def status(self) -> typing.Any:
+        """返回底层连接的连接状态枚举值。"""
         return pq.ConnStatus(self.pgconn.status)
 
     @property
-    def transaction_status(self):
+    def transaction_status(self) -> typing.Any:
+        """返回底层连接的事务状态枚举值。"""
         return pq.TransactionStatus(self.pgconn.transaction_status)
 
     @property
-    def pipeline_status(self):
+    def pipeline_status(self) -> typing.Any:
+        """返回底层连接的流水线状态枚举值。"""
         return pq.PipelineStatus(self.pgconn.pipeline_status)
 
-    def parameter_status(self, param_name):
+    def parameter_status(self, param_name: str) -> typing.Optional[str]:
+        """返回服务端指定运行参数的当前值，不存在则返回 None。"""
         res = self.pgconn.parameter_status(param_name.encode(self.encoding))
         return res.decode(self.encoding) if res is not None else None
 
     @property
-    def server_version(self):
+    def server_version(self) -> int:
+        """返回服务端版本号（整数形式）。"""
         return self.pgconn.server_version
 
     @property
-    def full_protocol_version(self):
+    def full_protocol_version(self) -> int:
+        """返回完整协议版本号，不支持时按主版本推算。"""
         try:
             return self.pgconn.full_protocol_version
         except e.NotSupportedError:
             return self.pgconn.protocol_version * 10000
 
     @property
-    def backend_pid(self):
+    def backend_pid(self) -> int:
+        """返回服务端后端进程的 PID。"""
         return self.pgconn.backend_pid
 
     @property
-    def error_message(self):
+    def error_message(self) -> str:
+        """返回最近一次连接错误的详细信息。"""
         return self._get_pgconn_attr("error_message")
 
     @property
-    def timezone(self):
+    def timezone(self) -> typing.Any:
+        """返回服务端时区对应的 tzinfo 对象。"""
         return get_tzinfo(self.pgconn)
 
     @property
-    def encoding(self):
+    def encoding(self) -> str:
+        """返回当前连接使用的编码名称。"""
         return self.pgconn._encoding
 
     def _get_pgconn_attr(self, name):

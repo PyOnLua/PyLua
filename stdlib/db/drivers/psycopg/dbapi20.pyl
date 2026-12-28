@@ -4,10 +4,23 @@ import datetime as dt
 from . import _oids
 from .types.string import BytesBinaryDumper, BytesDumper
 
+
+class _LazyTyping:
+    """按需加载 typing 模块的代理，避免导入本模块时立即加载 typing。"""
+    def __getattr__(self, name: str) -> object:
+        """首次访问属性时导入 typing 并转交属性读取。"""
+        import typing as _t
+        return getattr(_t, name)
+
+
+typing = _LazyTyping()
+
 EPOCH = dt.datetime(1970, 1, 1, tzinfo=dt.timezone.utc)
 
 
 class DBAPITypeObject:
+    """DB-API 2.0 类型对象，可用一组 OID 与整型类型码做相等比较。"""
+
     def __init__(self, name, oids):
         self.name = name
         self.values = tuple(oids)
@@ -58,6 +71,8 @@ STRING = DBAPITypeObject(
 
 
 class Binary:
+    """包装二进制数据的适配对象，供 DB-API 参数转义使用。"""
+
     def __init__(self, obj):
         self.obj = obj
 
@@ -69,7 +84,10 @@ class Binary:
 
 
 class BinaryBinaryDumper(BytesBinaryDumper):
-    def dump(self, obj):
+    """二进制 Dumper，解包 Binary 包装对象后按字节转义。"""
+
+    def dump(self, obj: typing.Any) -> typing.Any:
+        """转储 Binary 包装的原始对象或普通对象为二进制字节。"""
         if isinstance(obj, Binary):
             return super().dump(obj.obj)
         else:
@@ -77,38 +95,48 @@ class BinaryBinaryDumper(BytesBinaryDumper):
 
 
 class BinaryTextDumper(BytesDumper):
-    def dump(self, obj):
+    """文本 Dumper，解包 Binary 包装对象后按字节转义。"""
+
+    def dump(self, obj: typing.Any) -> typing.Any:
+        """转储 Binary 包装的原始对象或普通对象为文本表示。"""
         if isinstance(obj, Binary):
             return super().dump(obj.obj)
         else:
             return super().dump(obj)
 
 
-def Date(year, month, day):
+def Date(year: int, month: int, day: int) -> dt.date:
+    """根据年、月、日构造 date 对象。"""
     return dt.date(year, month, day)
 
 
-def DateFromTicks(ticks):
+def DateFromTicks(ticks: float) -> dt.date:
+    """根据 Unix 时间戳构造 date 对象。"""
     return TimestampFromTicks(ticks).date()
 
 
-def Time(hour, minute, second):
+def Time(hour: int, minute: int, second: int) -> dt.time:
+    """根据时、分、秒构造 time 对象。"""
     return dt.time(hour, minute, second)
 
 
-def TimeFromTicks(ticks):
+def TimeFromTicks(ticks: float) -> dt.time:
+    """根据 Unix 时间戳构造 time 对象。"""
     return TimestampFromTicks(ticks).time()
 
 
-def Timestamp(year, month, day, hour, minute, second):
+def Timestamp(year: int, month: int, day: int, hour: int, minute: int, second: int) -> dt.datetime:
+    """根据日期与时间分量构造 datetime 对象。"""
     return dt.datetime(year, month, day, hour, minute, second)
 
 
-def TimestampFromTicks(ticks):
+def TimestampFromTicks(ticks: float) -> dt.datetime:
+    """根据 Unix 时间戳构造 UTC datetime 对象。"""
     return EPOCH + dt.timedelta(seconds=ticks)
 
 
-def register_dbapi20_adapters(context):
+def register_dbapi20_adapters(context: typing.Any) -> None:
+    """向适配器上下文注册 Binary 包装对象的默认 Dumper。"""
     adapters = context.adapters
     adapters.register_dumper(Binary, BinaryTextDumper)
     adapters.register_dumper(Binary, BinaryBinaryDumper)

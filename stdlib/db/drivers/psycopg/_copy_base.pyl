@@ -10,6 +10,17 @@ from . import pq
 from .pq.misc import connection_summary
 from .generators import copy_from
 
+
+class _LazyTyping:
+    """按需加载 typing 模块的代理，避免导入本模块时立即加载 typing。"""
+    def __getattr__(self, name: str) -> object:
+        """首次访问属性时导入 typing 并转交属性读取。"""
+        import typing as _t
+        return getattr(_t, name)
+
+
+typing = _LazyTyping()
+
 PY_TEXT = adapt.PyFormat.TEXT
 PY_BINARY = adapt.PyFormat.BINARY
 
@@ -64,7 +75,7 @@ class BaseCopy:
         if self._finished:
             raise TypeError("copy blocks can be used only once")
 
-    def set_types(self, types):
+    def set_types(self, types: typing.Iterable[typing.Any]) -> None:
         """Set the types expected in a COPY operation (oids or type names)."""
         registry = self.cursor.adapters.types
         oids = [t if isinstance(t, int) else registry.get_oid(t) for t in types]
@@ -114,6 +125,7 @@ class BaseCopy:
 
 
 class Formatter:
+    """COPY 数据格式转换器的抽象基类。"""
     format = TEXT
 
     def __init__(self, transformer):
@@ -121,38 +133,46 @@ class Formatter:
         self._write_buffer = bytearray()
         self._row_mode = False
 
-    def parse_row(self, data):
+    def parse_row(self, data: typing.Any) -> typing.Any:
+        """解析一行 COPY 输入数据，返回解析后的行或 None。"""
         raise NotImplementedError
 
-    def write(self, buffer):
+    def write(self, buffer: typing.Any) -> typing.Any:
+        """把整块 COPY 数据原样写入并返回待发送的字节。"""
         raise NotImplementedError
 
-    def write_row(self, row):
+    def write_row(self, row: typing.Any) -> typing.Any:
+        """格式化一行 COPY 数据，达到缓冲区阈值时返回待发送的字节。"""
         raise NotImplementedError
 
-    def end(self):
+    def end(self) -> typing.Any:
+        """结束 COPY 写入并返回缓冲区中剩余的字节。"""
         raise NotImplementedError
 
 
 class TextFormatter(Formatter):
+    """以文本格式解析和生成 COPY 数据。"""
     format = TEXT
 
     def __init__(self, transformer, encoding="utf-8"):
         super().__init__(transformer)
         self._encoding = encoding
 
-    def parse_row(self, data):
+    def parse_row(self, data: typing.Any) -> typing.Any:
+        """解析一行文本格式的 COPY 数据。"""
         rv = None
         if data:
             rv = parse_row_text(data, self.transformer)
         return rv
 
-    def write(self, buffer):
+    def write(self, buffer: typing.Any) -> typing.Any:
+        """把整块文本数据转换为字节写入。"""
         data = self._ensure_bytes(buffer)
         self._signature_sent = True
         return data
 
-    def write_row(self, row):
+    def write_row(self, row: typing.Any) -> typing.Any:
+        """把一行对象格式化为文本 COPY 数据。"""
         self._row_mode = True
         format_row_text(row, self.transformer, self._write_buffer)
         if len(self._write_buffer) > BUFFER_SIZE:
@@ -161,7 +181,8 @@ class TextFormatter(Formatter):
             return buffer
         return b""
 
-    def end(self):
+    def end(self) -> typing.Any:
+        """结束文本 COPY 写入并刷新剩余缓冲区。"""
         buffer = self._write_buffer
         self._write_buffer = bytearray()
         return buffer
@@ -173,13 +194,15 @@ class TextFormatter(Formatter):
 
 
 class BinaryFormatter(Formatter):
+    """以二进制格式解析和生成 COPY 数据。"""
     format = BINARY
 
     def __init__(self, transformer):
         super().__init__(transformer)
         self._signature_sent = False
 
-    def parse_row(self, data):
+    def parse_row(self, data: typing.Any) -> typing.Any:
+        """解析一行二进制格式的 COPY 数据并校验头部签名。"""
         rv = None
         if not isinstance(data, bytes):
             data = bytes(data)
@@ -197,12 +220,14 @@ class BinaryFormatter(Formatter):
 
         return rv
 
-    def write(self, buffer):
+    def write(self, buffer: typing.Any) -> typing.Any:
+        """把整块二进制数据转换为字节写入。"""
         data = self._ensure_bytes(buffer)
         self._signature_sent = True
         return data
 
-    def write_row(self, row):
+    def write_row(self, row: typing.Any) -> typing.Any:
+        """把一行对象格式化为二进制 COPY 数据（必要时补写签名）。"""
         self._row_mode = True
         if not self._signature_sent:
             self._write_buffer += _binary_signature
@@ -215,7 +240,8 @@ class BinaryFormatter(Formatter):
             return buffer
         return b""
 
-    def end(self):
+    def end(self) -> typing.Any:
+        """结束二进制 COPY 写入并补写尾部标记、刷新缓冲区。"""
         if not self._signature_sent:
             self._write_buffer += _binary_signature
             self._write_buffer += _binary_trailer

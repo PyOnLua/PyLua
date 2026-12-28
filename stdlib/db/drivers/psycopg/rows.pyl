@@ -7,6 +7,17 @@ from . import errors as e
 from . import pq
 from ._encodings import _as_python_identifier
 
+
+class _LazyTyping:
+    """按需加载 typing 模块的代理，避免导入本模块时立即加载 typing。"""
+    def __getattr__(self, name: str) -> object:
+        """首次访问属性时导入 typing 并转交属性读取。"""
+        import typing as _t
+        return getattr(_t, name)
+
+
+typing = _LazyTyping()
+
 COMMAND_OK = pq.ExecStatus.COMMAND_OK
 TUPLES_OK = pq.ExecStatus.TUPLES_OK
 SINGLE_TUPLE = pq.ExecStatus.SINGLE_TUPLE
@@ -17,24 +28,25 @@ TupleRow = tuple
 DictRow = dict
 
 
-def tuple_row(cursor):
+def tuple_row(cursor: typing.Any) -> typing.Any:
     """Row factory to represent rows as simple tuples (the default)."""
     return tuple
 
 
-def dict_row(cursor):
+def dict_row(cursor: typing.Any) -> typing.Any:
     """Row factory to represent rows as dictionaries keyed by column name."""
     names = _get_names(cursor)
     if names is not None:
 
-        def dict_row_(values):
+        def dict_row_(values: typing.Any) -> typing.Any:
+            """按列名把一行值组装成字典。"""
             return dict(zip(names, values))
 
         return dict_row_
     return no_result
 
 
-def namedtuple_row(cursor):
+def namedtuple_row(cursor: typing.Any) -> typing.Any:
     """Row factory to represent rows as namedtuples."""
     res = cursor.pgresult
     if res is not None:
@@ -55,14 +67,16 @@ def _make_nt(enc, *names):
         raise e.DataError(f"can't create a namedtuple row: {ex}") from None
 
 
-def class_row(cls):
+def class_row(cls: typing.Any) -> typing.Any:
     """Generate a row factory to represent rows as instances of cls."""
 
-    def class_row_(cursor):
+    def class_row_(cursor: typing.Any) -> typing.Any:
+        """根据游标列名构造 cls 实例的行工厂。"""
         names = _get_names(cursor)
         if names is not None:
 
-            def class_row__(values):
+            def class_row__(values: typing.Any) -> typing.Any:
+                """按列名以关键字参数创建 cls 实例。"""
                 return cls(**dict(zip(names, values)))
 
             return class_row__
@@ -71,11 +85,13 @@ def class_row(cls):
     return class_row_
 
 
-def args_row(func):
+def args_row(func: typing.Any) -> typing.Any:
     """Generate a row factory calling func with positional parameters for every row."""
 
-    def args_row_(cur):
-        def args_row__(values):
+    def args_row_(cur: typing.Any) -> typing.Any:
+        """返回调用 func(*values) 的行工厂。"""
+        def args_row__(values: typing.Any) -> typing.Any:
+            """把一行值作为位置参数传给 func。"""
             return func(*values)
 
         return args_row__
@@ -83,14 +99,16 @@ def args_row(func):
     return args_row_
 
 
-def kwargs_row(func):
+def kwargs_row(func: typing.Any) -> typing.Any:
     """Generate a row factory calling func with keyword parameters for every row."""
 
-    def kwargs_row_(cursor):
+    def kwargs_row_(cursor: typing.Any) -> typing.Any:
+        """根据游标列名构造按关键字参数调用 func 的行工厂。"""
         names = _get_names(cursor)
         if names is not None:
 
-            def kwargs_row__(values):
+            def kwargs_row__(values: typing.Any) -> typing.Any:
+                """按列名把一行值作为关键字参数传给 func。"""
                 return func(**dict(zip(names, values)))
 
             return kwargs_row__
@@ -99,7 +117,7 @@ def kwargs_row(func):
     return kwargs_row_
 
 
-def scalar_row(cursor):
+def scalar_row(cursor: typing.Any) -> typing.Any:
     """Generate a row factory returning the first column as a scalar value."""
     res = cursor.pgresult
     if res is not None:
@@ -108,14 +126,15 @@ def scalar_row(cursor):
             if nfields < 1:
                 raise e.ProgrammingError("at least one column expected")
 
-            def scalar_row_(values):
+            def scalar_row_(values: typing.Any) -> typing.Any:
+                """返回一行中的首个列值。"""
                 return values[0]
 
             return scalar_row_
     return no_result
 
 
-def no_result(values):
+def no_result(values: typing.Any) -> typing.Any:
     """A RowMaker that always fails (factory called with no result)."""
     raise e.InterfaceError("the cursor doesn't have a result")
 

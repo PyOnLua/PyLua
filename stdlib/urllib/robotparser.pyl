@@ -16,6 +16,17 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
+
+class _LazyTyping:
+    """按需加载 typing 模块的代理，避免导入本模块时立即加载 typing。"""
+    def __getattr__(self, name: str) -> object:
+        """首次访问属性时导入 typing 并转交属性读取。"""
+        import typing as _t
+        return getattr(_t, name)
+
+
+typing = _LazyTyping()
+
 __all__ = ["RobotFileParser"]
 
 RequestRate = collections.namedtuple("RequestRate", "requests seconds")
@@ -37,7 +48,7 @@ class RobotFileParser:
         self.set_url(url)
         self.last_checked = 0
 
-    def mtime(self):
+    def mtime(self) -> typing.Any:
         """Returns the time the robots.txt file was last fetched.
 
         This is useful for long-running web spiders that need to
@@ -46,7 +57,7 @@ class RobotFileParser:
         """
         return self.last_checked
 
-    def modified(self):
+    def modified(self) -> None:
         """Sets the time the robots.txt file was last fetched to the
         current time.
 
@@ -54,12 +65,12 @@ class RobotFileParser:
         import time
         self.last_checked = time.time()
 
-    def set_url(self, url):
+    def set_url(self, url: str) -> None:
         """Sets the URL referring to a robots.txt file."""
         self.url = url
         self.host, self.path = urllib.parse.urlsplit(url)[1:3]
 
-    def read(self):
+    def read(self) -> None:
         """Reads the robots.txt URL and feeds it to the parser."""
         try:
             f = urllib.request.urlopen(self.url)
@@ -93,7 +104,7 @@ class RobotFileParser:
             else:
                 self.groups[agent] = merge_entries(self.groups[agent], entry)
 
-    def parse(self, lines):
+    def parse(self, lines: typing.Iterable[str]) -> None:
         """Parse the input lines from a robots.txt file.
 
         We allow that a user-agent: line is not preceded by
@@ -175,7 +186,7 @@ class RobotFileParser:
                 return entry
         return self.groups.get('*')
 
-    def can_fetch(self, useragent, url):
+    def can_fetch(self, useragent: str, url: str) -> bool:
         """using the parsed robots.txt decide if useragent can fetch url"""
         if self.disallow_all:
             return False
@@ -202,7 +213,8 @@ class RobotFileParser:
             return True
         return entry.allowance(url)
 
-    def crawl_delay(self, useragent):
+    def crawl_delay(self, useragent: str) -> typing.Optional[int]:
+        """返回指定 user-agent 的抓取延迟秒数，未配置则返回 None。"""
         if not self.mtime():
             return None
         entry = self._find_entry(useragent)
@@ -210,7 +222,8 @@ class RobotFileParser:
             return None
         return entry.delay
 
-    def request_rate(self, useragent):
+    def request_rate(self, useragent: str) -> typing.Optional[typing.Any]:
+        """返回指定 user-agent 的请求速率，未配置则返回 None。"""
         if not self.mtime():
             return None
         entry = self._find_entry(useragent)
@@ -218,7 +231,8 @@ class RobotFileParser:
             return None
         return entry.req_rate
 
-    def site_maps(self):
+    def site_maps(self) -> typing.Optional[typing.List[str]]:
+        """返回解析到的站点地图 URL 列表，没有则返回 None。"""
         if not self.sitemaps:
             return None
         return self.sitemaps
@@ -253,7 +267,8 @@ class RuleLine:
         self.path = path
         self.allowance = allowance
 
-    def applies_to(self, filename):
+    def applies_to(self, filename: str) -> int:
+        """返回规则与给定路径的匹配长度（匹配成功时长度加一），不匹配返回 0。"""
         # If the filename matches the rule, return the matching length plus 1.
         # If it does not match, return 0.
         if self.matcher is not None:
@@ -299,7 +314,7 @@ class Entry:
             ret.append("Allow:")
         return '\n'.join(ret)
 
-    def applies_to(self, useragent):
+    def applies_to(self, useragent: typing.Optional[str]) -> bool:
         """check if this entry applies to the specified agent"""
         if useragent is None:
             return '*' in self.useragents
@@ -312,7 +327,7 @@ class Entry:
                     return True
         return False
 
-    def allowance(self, filename):
+    def allowance(self, filename: str) -> bool:
         """Preconditions:
         - our agent applies to this entry
         - filename is URL encoded
@@ -330,11 +345,13 @@ class Entry:
         return allowance
 
 
-def normalize(path):
+def normalize(path: str) -> str:
+    """对 URL 路径做统一解码再编码，使其可用于规则匹配。"""
     unquoted = urllib.parse.unquote(path, errors='surrogateescape')
     return urllib.parse.quote(unquoted, errors='surrogateescape')
 
-def normalize_uri(path):
+def normalize_uri(path: str) -> str:
+    """规范化 URI 的路径与查询串部分。"""
     path, sep, query = path.partition('?')
     path = normalize(path)
     if sep:
@@ -342,7 +359,8 @@ def normalize_uri(path):
         path += '?' + query
     return path
 
-def normalize_pattern(path):
+def normalize_pattern(path: str) -> str:
+    """规范化含通配符的 robots.txt 规则路径。"""
     path, sep, query = path.partition('?')
     path = re.sub(r'[^*$]+', lambda m: normalize(m.group(0)), path)
     if sep:
@@ -350,7 +368,8 @@ def normalize_pattern(path):
         path += '?' + query
     return path
 
-def translate_pattern(path):
+def translate_pattern(path: str) -> str:
+    """把含 * 通配符的规则路径转换为对应的正则表达式字符串。"""
     parts = list(map(re.escape, path.split('*')))
     for i in range(1, len(parts)-1):
         # 本仓 re 不支持原子组 (?>...)；用非捕获组近似（语义相同，极端回溯
@@ -359,7 +378,8 @@ def translate_pattern(path):
     parts[-1] = f'.*{parts[-1]}'
     return ''.join(parts)
 
-def merge_entries(e1, e2):
+def merge_entries(e1: typing.Any, e2: typing.Any) -> typing.Any:
+    """合并两个 Entry 的规则与延迟配置（重复 user-agent 取交集）。"""
     entry = Entry()
     entry.useragents = list(filter(set(e2.useragents).__contains__, e1.useragents))
     entry.rulelines = e1.rulelines + e2.rulelines

@@ -6,7 +6,20 @@ from redis._parsers.encoders import Encoder
 from redis.utils import parse_url
 
 
+class _LazyTyping:
+    """按需加载 typing 模块的代理，避免导入本模块时立即加载 typing。"""
+    def __getattr__(self, name: str) -> object:
+        """首次访问属性时导入 typing 并转交属性读取。"""
+        import typing as _t
+        return getattr(_t, name)
+
+
+typing = _LazyTyping()
+
+
 class ConnectionPool:
+    """单事件循环下的 Redis 异步连接池，连接不足时通过 Future 排队等待。"""
+
     def __init__(self, connection_class=Connection, max_connections=None, **connection_kwargs):
         if max_connections is None:
             max_connections = 100
@@ -28,18 +41,22 @@ class ConnectionPool:
     def __repr__(self):
         return '%s(connection_class=%s)' % (self.__class__.__name__, self.connection_class)
 
-    def get_encoder(self):
+    def get_encoder(self) -> typing.Any:
+        """返回连接池共享的编解码器实例。"""
         return self.encoder
 
-    def get_protocol(self):
+    def get_protocol(self) -> typing.Any:
+        """返回连接参数中配置的 RESP 协议版本（未配置则为 None）。"""
         return self.connection_kwargs.get('protocol')
 
-    def make_connection(self):
+    def make_connection(self) -> typing.Any:
+        """使用连接类与连接参数创建并记录一个新的连接实例。"""
         conn = self.connection_class(**self.connection_kwargs)
         self._created_connections += 1
         return conn
 
-    async def ensure_connection(self, connection, command_name=None):
+    async def ensure_connection(self, connection: typing.Any, command_name: typing.Optional[str] = None) -> None:
+        """确保给定连接处于已连接且健康的状态，必要时重连。"""
         if connection.is_connected:
             if connection.health_check_interval:
                 try:
@@ -54,7 +71,8 @@ class ConnectionPool:
         await connection.connect()
 
     @classmethod
-    def from_url(cls, url, **kwargs):
+    def from_url(cls, url: str, **kwargs: typing.Any) -> typing.Any:
+        """根据 Redis URL 构造连接池，可选自定义 connection_class。"""
         params = parse_url(url)
         keep = dict(kwargs)
         cc = keep.pop('connection_class', None)
@@ -90,7 +108,8 @@ class ConnectionPool:
                     pass
                 return
 
-    async def get_connection(self, command_name=None, *keys, **options):
+    async def get_connection(self, command_name: typing.Optional[str] = None, *keys: typing.Any, **options: typing.Any) -> typing.Any:
+        """获取一个可用连接，达到上限时等待其他调用归还连接。"""
         while True:
             if self._available:
                 conn = self._available.pop()
@@ -119,7 +138,8 @@ class ConnectionPool:
                 if fut in self._waiters:
                     self._waiters.remove(fut)
 
-    def release(self, connection):
+    def release(self, connection: typing.Any) -> None:
+        """将使用完毕的连接归还到可用列表并唤醒等待者。"""
         if connection in self._in_use:
             self._in_use.remove(connection)
             self._available.append(connection)
@@ -138,10 +158,12 @@ class ConnectionPool:
             self._created_connections -= 1
         self._wake_one()
 
-    def discard(self, connection):
+    def discard(self, connection: typing.Any) -> None:
+        """丢弃并中止给定连接，同时释放其占用的连接池名额。"""
         self._discard(connection)
 
-    async def disconnect(self, inuse_connections=True):
+    async def disconnect(self, inuse_connections: bool = True) -> None:
+        """断开池中所有连接，可选择是否同时处理正在使用的连接。"""
         for conn in self._available:
             try:
                 await conn.disconnect()
@@ -160,17 +182,22 @@ class ConnectionPool:
             self._created_connections = len(self._in_use)
         self._wake_one()
 
-    async def aclose(self):
+    async def aclose(self) -> None:
+        """异步关闭连接池并断开所有连接（含使用中的连接）。"""
         await self.disconnect(inuse_connections=True)
 
-    async def close(self):
+    async def close(self) -> None:
+        """关闭连接池并断开所有连接（含使用中的连接）。"""
         await self.disconnect(inuse_connections=True)
 
-    async def reset(self):
+    async def reset(self) -> None:
+        """重置连接池，断开所有连接以便后续按需重建。"""
         await self.disconnect(inuse_connections=True)
 
 
 class BlockingConnectionPool(ConnectionPool):
+    """带获取超时限制的阻塞式连接池（超时后抛出连接错误）。"""
+
     def __init__(
         self,
         max_connections=50,
@@ -187,7 +214,8 @@ class BlockingConnectionPool(ConnectionPool):
         )
         self.timeout = timeout
 
-    async def get_connection(self, command_name=None, *keys, **options):
+    async def get_connection(self, command_name: typing.Optional[str] = None, *keys: typing.Any, **options: typing.Any) -> typing.Any:
+        """获取一个可用连接，若在 timeout 内无法获得则抛出 ConnectionError。"""
         while True:
             if self._available:
                 conn = self._available.pop()

@@ -5,8 +5,20 @@
 # ============================================================================
 from enum import Enum
 
+class _LazyTyping:
+    """按需加载 typing 模块的代理，避免导入本模块时立即加载 typing。"""
+    def __getattr__(self, name: str) -> object:
+        """首次访问属性时导入 typing 并转交属性读取。"""
+        import typing as _t
+        return getattr(_t, name)
+
+
+typing = _LazyTyping()
+
+
 
 class ExceptionType(Enum):
+    """Redis 客户端异常的错误类型分类枚举。"""
     NETWORK = 'network'
     TLS = 'tls'
     AUTH = 'auth'
@@ -14,6 +26,7 @@ class ExceptionType(Enum):
 
 
 class RedisError(Exception):
+    """所有 Redis 客户端异常的基类，记录错误类型与状态码。"""
     def __init__(self, *args, status_code=None):
         super().__init__(*args)
         self.error_type = ExceptionType.SERVER
@@ -24,104 +37,126 @@ class RedisError(Exception):
 
 
 class ConnectionError(RedisError):
+    """连接 Redis 服务器失败或连接中断时抛出的异常。"""
     def __init__(self, *args, status_code=None):
         super().__init__(*args, status_code=status_code)
         self.error_type = ExceptionType.NETWORK
 
 
 class TimeoutError(RedisError):
+    """Redis 操作超时抛出的异常。"""
     def __init__(self, *args, status_code=None):
         super().__init__(*args, status_code=status_code)
         self.error_type = ExceptionType.NETWORK
 
 
 class AuthenticationError(ConnectionError):
+    """认证失败（如密码错误）时抛出的异常。"""
     def __init__(self, *args, status_code=None):
         super().__init__(*args, status_code=status_code)
         self.error_type = ExceptionType.AUTH
 
 
 class AuthorizationError(ConnectionError):
+    """认证通过但无权执行操作时抛出的异常。"""
     def __init__(self, *args, status_code=None):
         super().__init__(*args, status_code=status_code)
         self.error_type = ExceptionType.AUTH
 
 
 class BusyLoadingError(ConnectionError):
+    """服务器正在加载数据、暂时不可用时抛出的异常。"""
     def __init__(self, *args, status_code=None):
         super().__init__(*args, status_code=status_code)
         self.error_type = ExceptionType.NETWORK
 
 
 class MaxConnectionsError(ConnectionError):
+    """服务器已达到最大连接数限制时抛出的异常。"""
     pass
 
 
 class MaxClientsReachedError(ConnectionError):
+    """服务器已达到最大客户端数限制时抛出的异常。"""
     pass
 
 
 class ExternalAuthProviderError(ConnectionError):
+    """外部认证提供方（如 LDAP）出错时抛出的异常。"""
     pass
 
 
 class InvalidResponse(RedisError):
+    """收到无法解析的响应时抛出的异常。"""
     pass
 
 
 class ResponseError(RedisError):
+    """服务端返回一般性错误应答时抛出的异常。"""
     pass
 
 
 class DataError(RedisError):
+    """数据格式或类型不符合要求时抛出的异常。"""
     pass
 
 
 class PubSubError(RedisError):
+    """发布订阅相关错误时抛出的异常。"""
     pass
 
 
 class WatchError(RedisError):
+    """事务 WATCH 监视的键被修改导致事务失败时抛出的异常。"""
     pass
 
 
 class NoScriptError(ResponseError):
+    """指定的 Lua 脚本不存在时抛出的异常。"""
     pass
 
 
 class OutOfMemoryError(ResponseError):
+    """服务器内存不足（OOM）时抛出的异常。"""
     pass
 
 
 class ExecAbortError(ResponseError):
+    """事务执行被中止时抛出的异常。"""
     pass
 
 
 class ReadOnlyError(ResponseError):
+    """向只读副本写入数据时抛出的异常。"""
     pass
 
 
 class NoPermissionError(ResponseError):
+    """当前用户缺少执行命令的权限时抛出的异常。"""
     def __init__(self, *args, status_code=None):
         super().__init__(*args, status_code=status_code)
         self.error_type = ExceptionType.AUTH
 
 
 class ModuleError(ResponseError):
+    """Redis 模块加载或卸载出错时抛出的异常。"""
     pass
 
 
 class NoSuchFieldsetError(ResponseError):
+    """请求的哈希字段集合不存在时抛出的异常。"""
     pass
 
 
 class AuthenticationWrongNumberOfArgsError(ResponseError):
+    """AUTH 命令参数个数错误时抛出的异常。"""
     def __init__(self, *args, status_code=None):
         super().__init__(*args, status_code=status_code)
         self.error_type = ExceptionType.AUTH
 
 
 class LockError(RedisError, ValueError):
+    """分布式锁相关操作失败时抛出的异常。"""
     def __init__(self, message=None, lock_name=None):
         super().__init__(message)
         self.message = message
@@ -129,62 +164,77 @@ class LockError(RedisError, ValueError):
 
 
 class LockNotOwnedError(LockError):
+    """尝试释放或延长非自身持有的锁时抛出的异常。"""
     pass
 
 
 class ChildDeadlockedError(Exception):
+    """子进程发生死锁时抛出的异常。"""
     pass
 
 
 class RedisClusterException(Exception):
+    """Redis 集群相关异常的基类。"""
     pass
 
 
 class ClusterError(RedisError):
+    """集群操作出错时抛出的异常。"""
     pass
 
 
 class ClusterDownError(ClusterError, ResponseError):
+    """集群处于不可用（CLUSTERDOWN）状态时抛出的异常。"""
     pass
 
 
 class AskError(ResponseError):
+    """集群返回 ASK 重定向时抛出的异常。"""
     pass
 
 
 class TryAgainError(ResponseError):
+    """集群要求稍后重试（TRYAGAIN）时抛出的异常。"""
     pass
 
 
 class ClusterCrossSlotError(ResponseError):
+    """集群命令涉及多个哈希槽（CROSSSLOT）时抛出的异常。"""
     pass
 
 
 class MovedError(AskError):
+    """集群返回 MOVED 重定向时抛出的异常。"""
     pass
 
 
 class MasterDownError(ClusterDownError):
+    """集群主节点不可用时抛出的异常。"""
     pass
 
 
 class SlotNotCoveredError(RedisClusterException):
+    """哈希槽未被任何节点覆盖时抛出的异常。"""
     pass
 
 
 class RedisClusterUnreachableError(RedisClusterException):
+    """无法连接 Redis 集群时抛出的异常。"""
     pass
 
 
 class CrossSlotTransactionError(RedisClusterException):
+    """跨槽事务不受支持时抛出的异常。"""
     pass
 
 
 class InvalidPipelineStack(RedisClusterException):
+    """流水线栈状态无效时抛出的异常。"""
     pass
 
 
 class IncorrectPolicyType(Exception):
+    """重试或连接策略类型不正确时抛出的异常。"""
     pass
 
 
@@ -245,8 +295,8 @@ def _is_error_code(s):
     return True
 
 
-def parse_error(response):
-    '把服务端错误文本映射为 redis.exceptions 异常实例（含 status_code）'
+def parse_error(response: typing.Any) -> typing.Any:
+    """把服务端错误文本映射为 redis.exceptions 异常实例（含 status_code）。"""
     if isinstance(response, (bytes, bytearray)):
         response = bytes(response).decode('utf-8', 'replace')
     error_code = response.split(' ', 1)[0]

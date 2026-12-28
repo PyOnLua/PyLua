@@ -11,6 +11,17 @@ import redis.exceptions as rexc
 from redis.exceptions import parse_error
 from redis._parsers.encoders import Encoder
 
+
+class _LazyTyping:
+    """按需加载 typing 模块的代理，避免导入本模块时立即加载 typing。"""
+    def __getattr__(self, name: str) -> object:
+        """首次访问属性时导入 typing 并转交属性读取。"""
+        import typing as _t
+        return getattr(_t, name)
+
+
+typing = _LazyTyping()
+
 DEFAULT_RESP_VERSION = 3
 
 
@@ -24,10 +35,13 @@ def _error_text(rep):
 
 
 class AbstractConnection:
+    """异步连接抽象基类占位，供类型检查与 isinstance 判断使用。"""
     pass
 
 
 class Connection(AbstractConnection):
+    """基于原生连接与事件循环的 Redis 异步连接。"""
+
     def __init__(
         self,
         host='localhost',
@@ -115,7 +129,8 @@ class Connection(AbstractConnection):
     # ---- 状态 ----
 
     @property
-    def is_connected(self):
+    def is_connected(self) -> bool:
+        """返回当前连接是否已建立且底层传输处于连接状态。"""
         return self._native is not None and self._connected and self._native.is_connected()
 
     def __repr__(self):
@@ -237,7 +252,8 @@ class Connection(AbstractConnection):
             except Exception:
                 pass
 
-    async def connect(self):
+    async def connect(self) -> None:
+        """建立与 Redis 服务器的异步连接并完成握手。"""
         if self.is_connected:
             return
         proto = self._user_protocol
@@ -373,16 +389,20 @@ class Connection(AbstractConnection):
                 return
         await self._raw_command_await('AUTH', self.password)
 
-    async def disconnect(self):
+    async def disconnect(self) -> None:
+        """断开当前连接并让所有未完成的命令以连接错误失败。"""
         self._abort_sync('Connection closed')
 
-    async def aclose(self):
+    async def aclose(self) -> None:
+        """异步关闭连接（与 disconnect 等价）。"""
         await self.disconnect()
 
-    async def close(self):
+    async def close(self) -> None:
+        """关闭连接（与 disconnect 等价）。"""
         await self.disconnect()
 
-    async def reset(self):
+    async def reset(self) -> None:
+        """断开后重新建立连接。"""
         await self.disconnect()
         await self.connect()
 
@@ -416,7 +436,8 @@ class Connection(AbstractConnection):
             return out
         return v
 
-    def encode_command(self, *args):
+    def encode_command(self, *args: typing.Any) -> typing.List[typing.Any]:
+        """把一条命令的参数编码为供原生层发送的字节序列列表。"""
         first = args[0]
         if isinstance(first, (bytes, bytearray)):
             head = bytes(first).decode('utf-8', 'replace').split()
@@ -449,13 +470,14 @@ class Connection(AbstractConnection):
             raise
         return fut
 
-    def queue_command(self, *args):
-        '入队命令：返回绑定该命令的 raw Future（不等待，供并发任务/Pipeline 批量提交）'
+    def queue_command(self, *args: typing.Any) -> typing.Any:
+        """入队命令：返回绑定该命令的 raw Future（不等待，供并发任务/Pipeline 批量提交）。"""
         return self._queue_encoded(self.encode_command(*args))
 
     # ---- PubSub 监听（同 token 持续接收 push/消息帧，不逐条 pop） ----
 
-    def enable_pubsub_listener(self, callback):
+    def enable_pubsub_listener(self, callback: typing.Callable[..., typing.Any]) -> int:
+        """启用 PubSub 推送监听并返回绑定的监听 token。"""
         if self._native is not None:
             try:
                 self._native.enable_push()
@@ -470,7 +492,8 @@ class Connection(AbstractConnection):
         self._pubsub_listeners[tok] = callback
         return tok
 
-    def send_pubsub_command(self, *args):
+    def send_pubsub_command(self, *args: typing.Any) -> None:
+        """通过已启用的 PubSub 监听通道发送订阅类命令。"""
         if self._pubsub_listener_token is None:
             raise rexc.ConnectionError('PubSub listener is not enabled')
         if self._native is None or self._closed or not self._transport_ok:
@@ -488,7 +511,8 @@ class Connection(AbstractConnection):
             self._abort_sync(msg)
             raise rexc.TimeoutError(msg)
 
-    async def finish_response(self, raw_fut, disable_decoding=False):
+    async def finish_response(self, raw_fut: typing.Any, disable_decoding: bool = False) -> typing.Any:
+        """等待原始应答 Future，并在解码后返回结果或抛出服务端异常。"""
         raw = await self._await_raw(raw_fut)
         if self.health_check_interval:
             self.next_health_check = time.time() + self.health_check_interval
@@ -499,12 +523,13 @@ class Connection(AbstractConnection):
             raise exc
         return self._convert_value(raw, disable_decoding)
 
-    async def send_command(self, *args):
-        '发送单条命令并等待转换后的应答（服务端错误以异常抛出）'
+    async def send_command(self, *args: typing.Any) -> typing.Any:
+        """发送单条命令并等待转换后的应答（服务端错误以异常抛出）。"""
         raw_fut = self.queue_command(*args)
         return await self.finish_response(raw_fut)
 
-    async def health_check(self):
+    async def health_check(self) -> None:
+        """在达到健康检查间隔时发送 PING，失败则中止连接。"""
         if not self.health_check_interval:
             return
         now = time.time()
@@ -520,6 +545,8 @@ class Connection(AbstractConnection):
 
 
 class UnixDomainSocketConnection(Connection):
+    """通过 Unix 域套接字连接 Redis 服务器的异步连接。"""
+
     def __init__(self, path='', **kwargs):
         if path:
             kwargs['unix_socket_path'] = path
@@ -527,6 +554,8 @@ class UnixDomainSocketConnection(Connection):
 
 
 class SSLConnection(Connection):
+    """使用 TLS/SSL 加密连接 Redis 服务器的异步连接。"""
+
     def __init__(self, **kwargs):
         kwargs['ssl'] = True
         Connection.__init__(self, **kwargs)
