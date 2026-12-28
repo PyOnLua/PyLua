@@ -215,7 +215,7 @@ PEP 249 公共层 `stdlib/db/dbapi/__init__.pyl`（异常层级/类型对象/`Co
 `Cursor`/`ConnectionPool`、`constants`、`dbapi20`、`fieldinfo`，qmark 与 `%s`/`%(name)s` 占位符、
 XA 两阶段提交；2.0 的异步接口为可等待门面）+ 外置原生低层 `_mariadb.pil`
 （`src/ext/mariadb/`，**运行期动态加载 MariaDB Connector/C 3.4**，手写最小 ABI 并有开发机校验程序）。
-设计见 [MariaDB驱动设计.md](MariaDB驱动设计.md)；差异见[已知问题](已知问题.md) §3.3。
+使用与设计见 [MariaDB数据库驱动使用说明及示例.md](MariaDB数据库驱动使用说明及示例.md)；差异见[已知问题](已知问题.md) §3.3。
 顶层 `stdlib/mariadb.pyl` 为兼容 shim。
 待办：在真实服务器上执行 `tests/db/597–601` 并录制基线（需 `PYLUA_TEST_MARIADB`）；真正的
 异步 I/O 卸载、批量协议 `executemany` 另行立项。

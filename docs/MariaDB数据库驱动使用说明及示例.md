@@ -4,7 +4,7 @@
 > 原生底座：`_mariadb.pil`（外置插件）+ 运行期动态加载的 **MariaDB Connector/C**（`libmariadb`）
 > 接口基线：**MariaDB Connector/Python 1.1.16 同步接口 + 2.0 新增项**（URI、`asyncConnect`、`AsyncConnection`/`AsyncCursor`、`create_pool`/`create_async_pool`）
 > 口径：主要接口兼容（模块/类/方法/属性名称与调用形状、返回值结构、异常类型一致；错误文案与细节行为不逐字对齐）。
-> 设计文档：[MariaDB驱动设计.md](MariaDB驱动设计.md)；差异清单：[已知问题.md](已知问题.md) §3.3；公共 DB-API 层：[DB-API设计.md](DB-API设计.md)。
+> 差异清单：[已知问题.md](已知问题.md) §3.3；公共 DB-API 层：[DB-API设计.md](DB-API设计.md)；架构与实现说明见 §8.4–§8.5。
 > 回归用例：离线 `tests/suite/596_mariadb_offline.pyl`；联机 `tests/db/597–601`（需 `PYLUA_TEST_MARIADB`）。
 
 ---
@@ -546,7 +546,7 @@ asyncio.run(main())
 
 ---
 
-## 8. 运行库、构建与验证
+## 8. 运行库、架构、构建与验证
 
 ### 8.1 运行库分发
 
@@ -566,6 +566,52 @@ asyncio.run(main())
 - 离线回归 `tests/suite/596_mariadb_offline.pyl`：模块导入、接口清单、常量、`DbApiType`、URI 解析、非法连接参数，以及用假连接覆盖游标层的参数校验、文本替换、协议选择、缓冲/非缓冲、行形状、`scroll`、`executemany`、两种连接池与异步门面。
 - 联机回归 `tests/db/597–601`：需环境变量 `PYLUA_TEST_MARIADB`（URI 形式），运行 `pylua --test-suite tests/db`；当前**尚未在真实服务器上执行/录制基线**（见[已知问题](已知问题.md) §3.3）。
 - ABI 校验：更换 Connector/C 大版本后重跑 `tests/ext/mariadb_abi_check.c`、`mariadb_abi_proto.c`（开发机 GCC，命令见文件头）。
+
+### 8.4 架构、分层与实现说明
+
+- **目标与分层**：兼容目标是 PyPI 包 `mariadb`（官方 Connector/Python），便于把 CPython 上的 MariaDB/MySQL 代码原样移植到 PyOnLua；沿用 [DB-API 设计](DB-API设计.md) 的分层——原生插件只提供“句柄 + 原语”、运行期动态加载 `libmariadb`，协议/认证/TLS/类型编解码交给 Connector/C，接口形状放在 `.pyl` 脚本层；不修改内核 C++、不需要提升 ABI 版本。
+- **不继承公共基类**：`mariadb` 自带 `Connection`/`Cursor` 类，只复用 `db.dbapi` 的异常身份，不继承 `ConnectionBase`/`CursorBase`——公共基类的 `execute()` 返回 self、`__exit__` 正常时提交，而 `mariadb` 是 `execute()` 返回 `None`、`with connect()` 退出即关闭；硬套会改变默认行为。
+- **文件布局（与上游 `mariadb/` 包同构）**：
+
+```text
+stdlib/mariadb.pyl                        顶层兼容 shim（from db.drivers.mariadb import *）
+stdlib/db/drivers/mariadb/
+  __init__.pyl        connect / asyncConnect / create_pool / create_async_pool、URI、版本
+  _base.pyl           异常别名（= db.dbapi）、PoolError、版本标识、空锁
+  _sql.pyl            语句解析（占位符/注释/字面量）、参数归一、字面量替换、URI 解析
+  connections.pyl     Connection / AsyncConnection / xid / XA(TPC)
+  cursors.pyl         Cursor / AsyncCursor
+  connectionpool.pyl  1.1 ConnectionPool；2.0 PoolConfig / SyncConnectionPool / AsyncConnectionPool
+  constants/          CLIENT CAPABILITY CURSOR FIELD_TYPE FIELD_FLAG INDICATOR STATUS ERR
+                      EXT_FIELD_TYPE INFO TPC_STATE（同名同值）
+  dbapi20.pyl         DbApiType 与 PEP 249 类型对象/构造器
+  field.pyl           field_types / field_flags / fieldinfo
+  ▼
+build/Lib/_mariadb.pil                    外置原生低层（不 embed；src/ext/mariadb/）
+  mariadb_abi.h       手写最小 Connector/C 3.4 ABI（不含 mysql.h，构建期无需 SDK）
+  mariadb_core.c      动态库加载、模块函数、connect()、错误映射、待决结果清理
+  mariadb_conn.c      连接对象；mariadb_result.c 文本协议结果；mariadb_stmt.c 预编译语句
+  mariadb_conv.c      取值转换、description/metadata、行组装
+  ▼
+libmariadb（Windows: .pil 同目录 libmariadb.dll；macOS: libmariadb.3.dylib；POSIX: libmariadb.so.3）
+```
+
+- **原生层接口与对象**：`_mariadb` 模块函数为 `available()`/`libversion()`/`load_error()`/`connect(opts)`/`set_types(date, datetime, timedelta, Decimal)`（后者登记四个构造类，取值时经 `pcall` 构造脚本对象）；`connect(opts)` 接收脚本层归一后的 `[名称, 值]` 列表，未知名称抛 `ProgrammingError`。三个私有插件对象：`_mariadb.connection`（连接方法/只读属性）、`_mariadb.result`（文本协议结果：`fetch_row/fetch_rows/field_count/affected_rows/description/metadata/more_results/next_result/close` 等）、`_mariadb.stmt`（二进制协议预编译语句：`execute(params)` 及同型取值/状态方法 + `param_count/errno/sqlstate/error/cursor`）；行形状码 0=元组、1=字典、2=命名元组（命名元组类由脚本层创建后传入）。
+- **ABI 核对**：`mariadb_abi.h` 按官方公共头手写用到的结构体（`MYSQL_BIND`/`MYSQL_FIELD`/`MYSQL_TIME`）、枚举与函数指针表 `MariadbApi`，与“不含 sqlite3.h”同法；开发机校验程序（不进构建，更换 Connector/C 大版本后重跑）：`tests/ext/mariadb_abi_check.c` 对结构体 `sizeof`/`offsetof` 与关键常量做静态断言，`tests/ext/mariadb_abi_proto.c` 用 `__builtin_types_compatible_p` 逐项比对函数指针类型（曾抓到 `mysql_more_results`/`mysql_stmt_more_results` 返回 `my_bool` 而非 `int` 的错误）。错误码常量表可用 `python -I tools/gen_mariadb_err.py tools/mariadb-win/x64/include` 再生成。
+- **生命周期/GC 与协议细节**：连接、结果、语句各持连接引用计数，`free` 钩子只释放 C 资源、不触碰 VM；同连接发新命令前先清待决结果（非缓冲文本结果读尽、语句结果逐个 `stmt_free_result`），否则服务器会报 `CR_COMMANDS_OUT_OF_SYNC`；`close`/`reset`/`change_user`/重连会使全部预编译语句失效（`ma_invalidate_stmts`）；会触发脚本异常的路径走 `pcall_native` 守护（`madb_guard`），先释放 C 资源再抛错。文本协议按 `?` 位置替换字面量（`None→NULL`、`Number→str()`、`bytes` 做 latin1 解码后转义、`timedelta→[-]H:MM:SS[.ffffff]`、其余转义后加引号）；二进制协议用 `MADB_BIND_DUMMY` 只记录 NULL/长度，再按需 `mysql_stmt_fetch_column` 重取该列，避免为每列预估缓冲。
+- **构建备注**：`./build.sh release` 产出 `Lib/_mariadb.pil` 并复制 DLL 与认证插件；`CMakeLists.txt` 有同构 `_mariadb` 目标。`tests/ext/mariadb_abi_*.c` 的编译命令见各文件头。
+
+### 8.5 1.1 与 2.0 兼容取舍
+
+| 项 | 本实现取舍 |
+|---|---|
+| 游标参数 | 保留 1.1 的 `cursor_type`/`prepared`/`binary`/`buffered`/`dictionary`/`named_tuple`（2.0 移除 `cursor_type`/`prepared`，本实现仍保留） |
+| `reconnect` / `auto_reconnect` | 保留 1.1 的连接参数与属性（2.0 移除） |
+| `Cursor.next()`、`statement` | 保留（2.0 移除） |
+| 类名 | `Connection` = `SyncConnection`、`Cursor` = `SyncCursor`（2.0 名字同时可用） |
+| TLS 缺省 | 保留 1.1 行为（不强制校验证书） |
+| 版本标识 | `__version__`/`__version_info__` 报告对齐的 API 版本 `1.1.16`；`mariadbapi_version`/`client_version_info`/`client_version` 是运行期实际加载的 Connector/C 版本；`__impl__ == 'pyonlua'` 标明实现来源 |
+| 不做项 | 不做 MariaDB 批量协议（`executemany` 用预编译语句循环）、`status_callback`（收下忽略）、真正异步 I/O（异步为可等待门面）、对端证书解析 |
 
 ---
 
@@ -588,8 +634,9 @@ asyncio.run(main())
 
 ## 10. 参考
 
-- [MariaDB驱动设计.md](MariaDB驱动设计.md)：原生/脚本分层、ABI、store/游标/池设计、错误映射
+- 架构、分层、ABI 与实现说明：本文 §8.4–§8.5
 - [已知问题.md](已知问题.md) §3.3：MariaDB 驱动的详细偏差与验证状态
 - [DB-API设计.md](DB-API设计.md)：公共 `db.dbapi` 层与驱动分层
 - 源码：`stdlib/mariadb.pyl`、`stdlib/db/drivers/mariadb/`、`src/ext/mariadb/`
 - 用例：`tests/suite/596_mariadb_offline.pyl`、`tests/suite/754_audit_p0_mariadb_http.pyl`、`tests/db/597–601`
+- ABI 核对：`tests/ext/mariadb_abi_check.c`、`tests/ext/mariadb_abi_proto.c`；错误码再生成：`python -I tools/gen_mariadb_err.py tools/mariadb-win/x64/include`
