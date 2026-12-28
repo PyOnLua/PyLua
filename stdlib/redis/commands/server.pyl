@@ -2,55 +2,85 @@
 from redis.exceptions import DataError
 
 
+class _LazyTyping:
+    """按需加载 typing 模块的代理，避免导入本模块时立即加载 typing。"""
+    def __getattr__(self, name: str) -> object:
+        """首次访问属性时导入 typing 并转交属性读取。"""
+        import typing as _t
+        return getattr(_t, name)
+
+typing = _LazyTyping()
+
+
 class ServerCommands:
-    def ping(self, message=None):
+    """Redis 服务端（Server）管理命令 mixin，封装 PING/INFO/CLIENT 等运维命令。"""
+    def ping(self, message: typing.Optional[typing.Any] = None) -> typing.Any:
+        """向服务端发送 PING 以检测连通性，可选附带消息。"""
         if message is None:
             return self.execute_command('PING')
         return self.execute_command('PING', message)
 
-    def echo(self, value):
+    def echo(self, value: typing.Any) -> typing.Any:
+        """回显给定的消息。"""
         return self.execute_command('ECHO', value)
 
-    def info(self, section=None):
+    def info(self, section: typing.Optional[str] = None) -> typing.Any:
+        """获取服务端的统计与状态信息，可指定信息分区。"""
         if section is None:
             return self.execute_command('INFO')
         return self.execute_command('INFO', section)
 
-    def select(self, db):
+    def select(self, db: int) -> typing.Any:
+        """切换当前连接使用的数据库。"""
         return self.execute_command('SELECT', db)
 
-    def flushdb(self, asynchronous=False):
+    def flushdb(self, asynchronous: bool = False) -> typing.Any:
+        """清空当前数据库，可选择异步执行。"""
         if asynchronous:
             return self.execute_command('FLUSHDB', 'ASYNC')
         return self.execute_command('FLUSHDB')
 
-    def flushall(self, asynchronous=False):
+    def flushall(self, asynchronous: bool = False) -> typing.Any:
+        """清空所有数据库，可选择异步执行。"""
         if asynchronous:
             return self.execute_command('FLUSHALL', 'ASYNC')
         return self.execute_command('FLUSHALL')
 
-    def save(self):
+    def save(self) -> typing.Any:
+        """将数据集同步快照保存到磁盘。"""
         return self.execute_command('SAVE')
 
-    def bgsave(self):
+    def bgsave(self) -> typing.Any:
+        """在后台异步保存数据集快照到磁盘。"""
         return self.execute_command('BGSAVE')
 
-    def lastsave(self):
+    def lastsave(self) -> typing.Any:
+        """获取最近一次成功保存数据到磁盘的时间戳。"""
         return self.execute_command('LASTSAVE')
 
-    def time(self):
+    def time(self) -> typing.Any:
+        """获取服务端的当前时间。"""
         return self.execute_command('TIME')
 
-    def config_get(self, pattern='*'):
+    def config_get(self, pattern: str = '*') -> typing.Any:
+        """按模式获取服务端配置参数。"""
         return self.execute_command('CONFIG GET', pattern)
 
-    def config_set(self, name, value):
+    def config_set(self, name: str, value: typing.Any) -> typing.Any:
+        """设置单个服务端配置参数的值。"""
         return self.execute_command('CONFIG SET', name, value)
 
-    def config_resetstat(self):
+    def config_resetstat(self) -> typing.Any:
+        """重置服务端的运行统计信息。"""
         return self.execute_command('CONFIG RESETSTAT')
 
-    def client_list(self, _type=None, client_id=[], **kwargs):
+    def client_list(
+        self,
+        _type: typing.Optional[str] = None,
+        client_id: typing.List[typing.Any] = [],
+        **kwargs: typing.Any
+    ) -> typing.Any:
+        """列出当前连接的客户端信息，可按类型或客户端 ID 过滤。"""
         args = []
         if _type is not None:
             types = ('normal', 'master', 'replica', 'pubsub')
@@ -64,46 +94,61 @@ class ServerCommands:
             args.extend(client_id)
         return self.execute_command('CLIENT LIST', *args, **kwargs)
 
-    def client_list_iter(self, _type=None, client_id=[], **kwargs):
+    def client_list_iter(
+        self,
+        _type: typing.Optional[str] = None,
+        client_id: typing.List[typing.Any] = [],
+        **kwargs: typing.Any
+    ) -> typing.Iterator[typing.Any]:
+        """以迭代器方式遍历当前连接的客户端信息。"""
         return iter(self.client_list(_type=_type, client_id=client_id, **kwargs))
 
-    def client_getname(self, **kwargs):
+    def client_getname(self, **kwargs: typing.Any) -> typing.Any:
+        """获取当前连接的客户端名称。"""
         return self.execute_command('CLIENT GETNAME', **kwargs)
 
-    def client_getredir(self, **kwargs):
+    def client_getredir(self, **kwargs: typing.Any) -> typing.Any:
+        """获取当前连接的重定向客户端 ID。"""
         return self.execute_command('CLIENT GETREDIR', **kwargs)
 
-    def client_reply(self, reply, **kwargs):
+    def client_reply(self, reply: str, **kwargs: typing.Any) -> typing.Any:
+        """控制当前连接是否接收服务端应答。"""
         if reply not in ('ON', 'OFF', 'SKIP'):
             raise DataError("CLIENT REPLY must be one of ['ON', 'OFF', 'SKIP']")
         return self.execute_command('CLIENT REPLY', reply, **kwargs)
 
-    def client_id(self, **kwargs):
+    def client_id(self, **kwargs: typing.Any) -> typing.Any:
+        """获取当前连接的客户端 ID。"""
         return self.execute_command('CLIENT ID', **kwargs)
 
-    def client_setname(self, name, **kwargs):
+    def client_setname(self, name: str, **kwargs: typing.Any) -> typing.Any:
+        """设置当前连接的客户端名称。"""
         return self.execute_command('CLIENT SETNAME', name, **kwargs)
 
-    def client_setinfo(self, attr, value, **kwargs):
+    def client_setinfo(self, attr: str, value: str, **kwargs: typing.Any) -> typing.Any:
+        """设置当前连接客户端的信息属性。"""
         return self.execute_command('CLIENT SETINFO', attr, value, **kwargs)
 
-    def client_info(self, **kwargs):
+    def client_info(self, **kwargs: typing.Any) -> typing.Any:
+        """获取当前连接客户端的详细信息。"""
         return self.execute_command('CLIENT INFO', **kwargs)
 
-    def client_kill(self, address, **kwargs):
+    def client_kill(self, address: str, **kwargs: typing.Any) -> typing.Any:
+        """关闭指定地址的客户端连接。"""
         return self.execute_command('CLIENT KILL', address, **kwargs)
 
     def client_kill_filter(
         self,
-        _id=None,
-        _type=None,
-        addr=None,
-        skipme=None,
-        laddr=None,
-        user=None,
-        maxage=None,
-        **kwargs
-    ):
+        _id: typing.Optional[typing.Any] = None,
+        _type: typing.Optional[str] = None,
+        addr: typing.Optional[str] = None,
+        skipme: typing.Optional[bool] = None,
+        laddr: typing.Optional[str] = None,
+        user: typing.Optional[str] = None,
+        maxage: typing.Optional[int] = None,
+        **kwargs: typing.Any
+    ) -> typing.Any:
+        """按过滤条件关闭客户端连接。"""
         args = []
         if _type is not None:
             types = ('normal', 'master', 'slave', 'replica', 'pubsub')
@@ -128,7 +173,8 @@ class ServerCommands:
             raise DataError('CLIENT KILL <filter> <value> ... ... <filter> <value> must specify at least one filter')
         return self.execute_command('CLIENT KILL', *args, **kwargs)
 
-    def client_pause(self, timeout, all=True, **kwargs):
+    def client_pause(self, timeout: int, all: bool = True, **kwargs: typing.Any) -> typing.Any:
+        """暂停处理客户端命令指定的毫秒数。"""
         if not isinstance(timeout, int):
             raise DataError('CLIENT PAUSE timeout must be an integer')
         args = ['CLIENT PAUSE', str(timeout)]
@@ -136,16 +182,20 @@ class ServerCommands:
             args.append('WRITE')
         return self.execute_command(*args, **kwargs)
 
-    def client_unpause(self, **kwargs):
+    def client_unpause(self, **kwargs: typing.Any) -> typing.Any:
+        """恢复此前被暂停的客户端命令处理。"""
         return self.execute_command('CLIENT UNPAUSE', **kwargs)
 
-    def client_no_evict(self, mode):
+    def client_no_evict(self, mode: str) -> typing.Any:
+        """设置当前客户端连接是否参与内存淘汰。"""
         return self.execute_command('CLIENT NO-EVICT', mode)
 
-    def client_no_touch(self, mode):
+    def client_no_touch(self, mode: str) -> typing.Any:
+        """设置当前客户端连接是否更新 LRU/LFU 访问时间。"""
         return self.execute_command('CLIENT NO-TOUCH', mode)
 
-    def client_unblock(self, client_id, error=False, **kwargs):
+    def client_unblock(self, client_id: int, error: bool = False, **kwargs: typing.Any) -> typing.Any:
+        """解除指定客户端的阻塞状态。"""
         pieces = [client_id]
         if error:
             pieces.append('ERROR')

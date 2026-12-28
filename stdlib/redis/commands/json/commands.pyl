@@ -7,6 +7,16 @@ from redis.commands.json.path import Path
 from redis.commands.json.decoders import decode_dict_keys
 
 
+class _LazyTyping:
+    """按需加载 typing 模块的代理，避免导入本模块时立即加载 typing。"""
+    def __getattr__(self, name: str) -> object:
+        """首次访问属性时导入 typing 并转交属性读取。"""
+        import typing as _t
+        return getattr(_t, name)
+
+typing = _LazyTyping()
+
+
 class _FPHAMember:
     def __init__(self, value):
         self.value = value
@@ -16,13 +26,15 @@ class _FPHAMember:
 
 
 class FPHAType:
+    """RedisJSON FPHA 浮点类型枚举集合。"""
     BF16 = _FPHAMember('BF16')
     FP16 = _FPHAMember('FP16')
     FP32 = _FPHAMember('FP32')
     FP64 = _FPHAMember('FP64')
 
     @staticmethod
-    def from_value(value):
+    def from_value(value: typing.Any) -> typing.Any:
+        """根据给定值或名称解析对应的 FPHA 类型成员。"""
         if isinstance(value, _FPHAMember):
             return value
         v = str(value).upper()
@@ -34,16 +46,31 @@ class FPHAType:
 
 
 class JSONCommands:
+    """RedisJSON 命令 mixin，封装 JSON.GET/JSON.SET 等路径化文档操作。"""
     def _encode(self, obj):
         raise NotImplementedError
 
-    def arrappend(self, name, path=Path.root_path(), *args):
+    def arrappend(
+        self,
+        name: typing.Any,
+        path: typing.Any = Path.root_path(),
+        *args: typing.Any
+    ) -> typing.Any:
+        """向 JSON 数组末尾追加一个或多个值。"""
         pieces = [name, str(path)]
         for o in args:
             pieces.append(self._encode(o))
         return self.execute_command('JSON.ARRAPPEND', *pieces)
 
-    def arrindex(self, name, path, scalar, start=None, stop=None):
+    def arrindex(
+        self,
+        name: typing.Any,
+        path: typing.Any,
+        scalar: typing.Any,
+        start: typing.Optional[int] = None,
+        stop: typing.Optional[int] = None,
+    ) -> typing.Any:
+        """查找 JSON 数组中指定标量值的索引。"""
         pieces = [name, str(path), self._encode(scalar)]
         if start is not None:
             pieces.append(start)
@@ -51,54 +78,94 @@ class JSONCommands:
                 pieces.append(stop)
         return self.execute_command('JSON.ARRINDEX', *pieces, keys=[name])
 
-    def arrinsert(self, name, path, index, *args):
+    def arrinsert(
+        self,
+        name: typing.Any,
+        path: typing.Any,
+        index: int,
+        *args: typing.Any
+    ) -> typing.Any:
+        """在 JSON 数组的指定索引处插入一个或多个值。"""
         pieces = [name, str(path), index]
         for o in args:
             pieces.append(self._encode(o))
         return self.execute_command('JSON.ARRINSERT', *pieces)
 
-    def arrlen(self, name, path=Path.root_path()):
+    def arrlen(self, name: typing.Any, path: typing.Any = Path.root_path()) -> typing.Any:
+        """获取 JSON 数组的长度。"""
         return self.execute_command('JSON.ARRLEN', name, str(path), keys=[name])
 
-    def arrpop(self, name, path=Path.root_path(), index=-1):
+    def arrpop(
+        self,
+        name: typing.Any,
+        path: typing.Any = Path.root_path(),
+        index: int = -1
+    ) -> typing.Any:
+        """从 JSON 数组的指定位置弹出元素。"""
         return self.execute_command('JSON.ARRPOP', name, str(path), index)
 
-    def arrtrim(self, name, path, start, stop):
+    def arrtrim(
+        self,
+        name: typing.Any,
+        path: typing.Any,
+        start: int,
+        stop: int
+    ) -> typing.Any:
+        """将 JSON 数组裁剪为指定的索引区间。"""
         return self.execute_command('JSON.ARRTRIM', name, str(path), start, stop)
 
-    def type(self, name, path=Path.root_path()):
+    def type(self, name: typing.Any, path: typing.Any = Path.root_path()) -> typing.Any:
+        """获取 JSON 文档指定路径处的值类型。"""
         return self.execute_command('JSON.TYPE', name, str(path), keys=[name])
 
-    def resp(self, name, path=Path.root_path()):
+    def resp(self, name: typing.Any, path: typing.Any = Path.root_path()) -> typing.Any:
+        """以 RESP 形式获取 JSON 文档指定路径处的内容。"""
         return self.execute_command('JSON.RESP', name, str(path), keys=[name])
 
-    def objkeys(self, name, path=Path.root_path()):
+    def objkeys(self, name: typing.Any, path: typing.Any = Path.root_path()) -> typing.Any:
+        """获取 JSON 对象指定路径下的所有键。"""
         return self.execute_command('JSON.OBJKEYS', name, str(path), keys=[name])
 
-    def objlen(self, name, path=Path.root_path()):
+    def objlen(self, name: typing.Any, path: typing.Any = Path.root_path()) -> typing.Any:
+        """获取 JSON 对象指定路径下的键数量。"""
         return self.execute_command('JSON.OBJLEN', name, str(path), keys=[name])
 
-    def numincrby(self, name, path, number):
+    def numincrby(
+        self,
+        name: typing.Any,
+        path: typing.Any,
+        number: typing.Any
+    ) -> typing.Any:
+        """将 JSON 文档指定路径处的数值增加给定值。"""
         path = str(path)
         return self.execute_command(
             'JSON.NUMINCRBY', name, path, self._encode(number), _json_path=path
         )
 
-    def nummultby(self, name, path, number):
+    def nummultby(
+        self,
+        name: typing.Any,
+        path: typing.Any,
+        number: typing.Any
+    ) -> typing.Any:
+        """将 JSON 文档指定路径处的数值乘以给定值。"""
         path = str(path)
         return self.execute_command(
             'JSON.NUMMULTBY', name, path, self._encode(number), _json_path=path
         )
 
-    def clear(self, name, path=Path.root_path()):
+    def clear(self, name: typing.Any, path: typing.Any = Path.root_path()) -> typing.Any:
+        """清空 JSON 指定路径处的容器值。"""
         return self.execute_command('JSON.CLEAR', name, str(path))
 
-    def delete(self, key, path=Path.root_path()):
+    def delete(self, key: typing.Any, path: typing.Any = Path.root_path()) -> typing.Any:
+        """删除 JSON 文档指定路径处的值。"""
         return self.execute_command('JSON.DEL', key, str(path))
 
     forget = delete
 
-    def get(self, name, *args, no_escape=False):
+    def get(self, name: typing.Any, *args: typing.Any, no_escape: bool = False) -> typing.Any:
+        """获取 JSON 文档指定路径处的内容。"""
         pieces = [name]
         if no_escape:
             pieces.append('noescape')
@@ -112,7 +179,8 @@ class JSONCommands:
         except TypeError:
             return None
 
-    def mget(self, keys, path):
+    def mget(self, keys: typing.Iterable[typing.Any], path: typing.Any) -> typing.Any:
+        """批量获取多个 JSON 文档指定路径处的内容。"""
         pieces = []
         for k in keys:
             pieces.append(k)
@@ -121,14 +189,15 @@ class JSONCommands:
 
     def set(
         self,
-        name,
-        path,
-        obj,
-        nx=False,
-        xx=False,
-        decode_keys=False,
-        fpha=None,
-    ):
+        name: typing.Any,
+        path: typing.Any,
+        obj: typing.Any,
+        nx: bool = False,
+        xx: bool = False,
+        decode_keys: bool = False,
+        fpha: typing.Optional[typing.Any] = None,
+    ) -> typing.Any:
+        """设置 JSON 文档指定路径处的值。"""
         if decode_keys:
             obj = decode_dict_keys(obj)
         pieces = [name, str(path), self._encode(obj)]
@@ -144,13 +213,21 @@ class JSONCommands:
             pieces.extend(['FPHA', FPHAType.from_value(fpha).value])
         return self.execute_command('JSON.SET', *pieces)
 
-    def mset(self, triplets):
+    def mset(self, triplets: typing.Iterable[typing.Any]) -> typing.Any:
+        """批量设置多个 JSON 文档中指定路径处的值。"""
         pieces = []
         for triplet in triplets:
             pieces.extend([triplet[0], str(triplet[1]), self._encode(triplet[2])])
         return self.execute_command('JSON.MSET', *pieces)
 
-    def merge(self, name, path, obj, decode_keys=False):
+    def merge(
+        self,
+        name: typing.Any,
+        path: typing.Any,
+        obj: typing.Any,
+        decode_keys: bool = False
+    ) -> typing.Any:
+        """将给定 JSON 对象合并到文档指定路径处。"""
         if decode_keys:
             obj = decode_dict_keys(obj)
         pieces = [name, str(path), self._encode(obj)]
@@ -158,14 +235,15 @@ class JSONCommands:
 
     def set_file(
         self,
-        name,
-        path,
-        file_name,
-        nx=False,
-        xx=False,
-        decode_keys=False,
-        fpha=None,
-    ):
+        name: typing.Any,
+        path: typing.Any,
+        file_name: str,
+        nx: bool = False,
+        xx: bool = False,
+        decode_keys: bool = False,
+        fpha: typing.Optional[typing.Any] = None,
+    ) -> typing.Any:
+        """从本地 JSON 文件读取内容并写入文档指定路径。"""
         with open(file_name) as fp:
             file_content = loads(fp.read())
         return self.set(
@@ -174,13 +252,14 @@ class JSONCommands:
 
     def set_path(
         self,
-        json_path,
-        root_folder,
-        nx=False,
-        xx=False,
-        decode_keys=False,
-        fpha=None,
-    ):
+        json_path: typing.Any,
+        root_folder: str,
+        nx: bool = False,
+        xx: bool = False,
+        decode_keys: bool = False,
+        fpha: typing.Optional[typing.Any] = None,
+    ) -> typing.Any:
+        """遍历目录下的文件并将其内容写入 JSON 文档，返回各文件处理结果。"""
         set_files_result = {}
         for root, dirs, files in os.walk(root_folder):
             for file in files:
@@ -201,20 +280,34 @@ class JSONCommands:
                     set_files_result[file_path] = False
         return set_files_result
 
-    def strlen(self, name, path=None):
+    def strlen(self, name: typing.Any, path: typing.Optional[typing.Any] = None) -> typing.Any:
+        """获取 JSON 字符串值在指定路径处的长度。"""
         pieces = [name]
         if path is not None:
             pieces.append(str(path))
         return self.execute_command('JSON.STRLEN', *pieces, keys=[name])
 
-    def toggle(self, name, path=Path.root_path()):
+    def toggle(self, name: typing.Any, path: typing.Any = Path.root_path()) -> typing.Any:
+        """翻转 JSON 指定路径处的布尔值。"""
         return self.execute_command('JSON.TOGGLE', name, str(path))
 
-    def strappend(self, name, value, path=Path.root_path()):
+    def strappend(
+        self,
+        name: typing.Any,
+        value: typing.Any,
+        path: typing.Any = Path.root_path()
+    ) -> typing.Any:
+        """向 JSON 字符串值末尾追加给定字符串。"""
         pieces = [name, str(path), self._encode(value)]
         return self.execute_command('JSON.STRAPPEND', *pieces)
 
-    def debug(self, subcommand, key=None, path=Path.root_path()):
+    def debug(
+        self,
+        subcommand: str,
+        key: typing.Optional[typing.Any] = None,
+        path: typing.Any = Path.root_path()
+    ) -> typing.Any:
+        """执行 JSON.DEBUG 子命令以调试 JSON 文档。"""
         valid_subcommands = ['MEMORY', 'HELP']
         if subcommand not in valid_subcommands:
             raise DataError(
@@ -228,11 +321,14 @@ class JSONCommands:
             pieces.append(str(path))
         return self.execute_command('JSON.DEBUG', *pieces)
 
-    def jsonget(self, *args, **kwargs):
+    def jsonget(self, *args: typing.Any, **kwargs: typing.Any) -> typing.Any:
+        """JSON.GET 的别名，获取 JSON 文档指定路径处的内容。"""
         return self.get(*args, **kwargs)
 
-    def jsonmget(self, *args, **kwargs):
+    def jsonmget(self, *args: typing.Any, **kwargs: typing.Any) -> typing.Any:
+        """JSON.MGET 的别名，批量获取多个 JSON 文档的内容。"""
         return self.mget(*args, **kwargs)
 
-    def jsonset(self, *args, **kwargs):
+    def jsonset(self, *args: typing.Any, **kwargs: typing.Any) -> typing.Any:
+        """JSON.SET 的别名，设置 JSON 文档指定路径处的值。"""
         return self.set(*args, **kwargs)

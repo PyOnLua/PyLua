@@ -2,8 +2,30 @@
 from redis.exceptions import DataError
 
 
+class _LazyTyping:
+    """按需加载 typing 模块的代理，避免导入本模块时立即加载 typing。"""
+    def __getattr__(self, name: str) -> object:
+        """首次访问属性时导入 typing 并转交属性读取。"""
+        import typing as _t
+        return getattr(_t, name)
+
+typing = _LazyTyping()
+
+
 class SortedSetCommands:
-    def zadd(self, name, mapping, nx=False, xx=False, ch=False, incr=False, gt=False, lt=False):
+    """Redis 有序集合（Sorted Set）命令 mixin，封装 ZADD/ZRANGE 等操作。"""
+    def zadd(
+        self,
+        name: typing.Any,
+        mapping: typing.Mapping[typing.Any, typing.Any],
+        nx: bool = False,
+        xx: bool = False,
+        ch: bool = False,
+        incr: bool = False,
+        gt: bool = False,
+        lt: bool = False,
+    ) -> typing.Any:
+        """向有序集合添加或更新一个或多个成员及其分数。"""
         if not mapping:
             raise DataError('ZADD requires at least one element/score pair')
         if nx and xx:
@@ -34,53 +56,62 @@ class SortedSetCommands:
             pieces.append(key)
         return self.execute_command('ZADD', *pieces, **options)
 
-    def zrem(self, name, *values):
+    def zrem(self, name: typing.Any, *values: typing.Any) -> typing.Any:
+        """从有序集合移除一个或多个成员。"""
         return self.execute_command('ZREM', name, *values)
 
-    def zscore(self, name, value):
+    def zscore(self, name: typing.Any, value: typing.Any) -> typing.Any:
+        """获取有序集合中指定成员的分数。"""
         return self.execute_command('ZSCORE', name, value)
 
-    def zmscore(self, name, values, *args):
+    def zmscore(self, name: typing.Any, values: typing.Any, *args: typing.Any) -> typing.Any:
+        """获取有序集合中一个或多个成员的分数。"""
         if not args and isinstance(values, (list, tuple)):
             values = list(values)
         else:
             values = [values] + list(args)
         return self.execute_command('ZMSCORE', name, *values)
 
-    def zrank(self, name, value, withscore=False):
+    def zrank(self, name: typing.Any, value: typing.Any, withscore: bool = False) -> typing.Any:
+        """获取成员在有序集合中的排名，可选同时返回分数。"""
         options = {'withscore': withscore}
         if withscore is False:
             return self.execute_command('ZRANK', name, value)
         return self.execute_command('ZRANK', name, value, 'WITHSCORE', **options)
 
-    def zrevrank(self, name, value, withscore=False):
+    def zrevrank(self, name: typing.Any, value: typing.Any, withscore: bool = False) -> typing.Any:
+        """获取成员在有序集合中的逆序排名，可选同时返回分数。"""
         options = {'withscore': withscore}
         if withscore is False:
             return self.execute_command('ZREVRANK', name, value)
         return self.execute_command('ZREVRANK', name, value, 'WITHSCORE', **options)
 
-    def zcard(self, name):
+    def zcard(self, name: typing.Any) -> typing.Any:
+        """获取有序集合的成员数量。"""
         return self.execute_command('ZCARD', name)
 
-    def zcount(self, name, min, max):
+    def zcount(self, name: typing.Any, min: typing.Any, max: typing.Any) -> typing.Any:
+        """统计分数在给定区间内的成员数量。"""
         return self.execute_command('ZCOUNT', name, min, max)
 
-    def zincrby(self, name, amount, value):
+    def zincrby(self, name: typing.Any, amount: typing.Any, value: typing.Any) -> typing.Any:
+        """将指定成员的分数增加给定数值。"""
         return self.execute_command('ZINCRBY', name, amount, value)
 
     def zrange(
         self,
-        name,
-        start,
-        end,
-        desc=False,
-        withscores=False,
-        score_cast_func=float,
-        byscore=False,
-        bylex=False,
-        offset=None,
-        num=None,
-    ):
+        name: typing.Any,
+        start: typing.Any,
+        end: typing.Any,
+        desc: bool = False,
+        withscores: bool = False,
+        score_cast_func: typing.Callable = float,
+        byscore: bool = False,
+        bylex: bool = False,
+        offset: typing.Optional[int] = None,
+        num: typing.Optional[int] = None,
+    ) -> typing.Any:
+        """按索引或分数/字典序区间获取有序集合的成员。"""
         pieces = [name, start, end]
         if byscore:
             pieces.append('BYSCORE')
@@ -95,7 +126,15 @@ class SortedSetCommands:
         options = {'withscores': withscores, 'score_cast_func': score_cast_func}
         return self.execute_command('ZRANGE', *pieces, **options)
 
-    def zrevrange(self, name, start, end, withscores=False, score_cast_func=float):
+    def zrevrange(
+        self,
+        name: typing.Any,
+        start: typing.Any,
+        end: typing.Any,
+        withscores: bool = False,
+        score_cast_func: typing.Callable = float,
+    ) -> typing.Any:
+        """按索引降序获取有序集合的成员。"""
         pieces = [name, start, end]
         if withscores:
             pieces.append('WITHSCORES')
@@ -104,14 +143,15 @@ class SortedSetCommands:
 
     def zrangebyscore(
         self,
-        name,
-        min,
-        max,
-        start=None,
-        num=None,
-        withscores=False,
-        score_cast_func=float,
-    ):
+        name: typing.Any,
+        min: typing.Any,
+        max: typing.Any,
+        start: typing.Optional[int] = None,
+        num: typing.Optional[int] = None,
+        withscores: bool = False,
+        score_cast_func: typing.Callable = float,
+    ) -> typing.Any:
+        """按分数区间升序获取有序集合的成员。"""
         pieces = [name, min, max]
         if start is not None or num is not None:
             pieces.extend(['LIMIT', start if start is not None else 0, num if num is not None else -1])
@@ -122,14 +162,15 @@ class SortedSetCommands:
 
     def zrevrangebyscore(
         self,
-        name,
-        max,
-        min,
-        start=None,
-        num=None,
-        withscores=False,
-        score_cast_func=float,
-    ):
+        name: typing.Any,
+        max: typing.Any,
+        min: typing.Any,
+        start: typing.Optional[int] = None,
+        num: typing.Optional[int] = None,
+        withscores: bool = False,
+        score_cast_func: typing.Callable = float,
+    ) -> typing.Any:
+        """按分数区间降序获取有序集合的成员。"""
         pieces = [name, max, min]
         if start is not None or num is not None:
             pieces.extend(['LIMIT', start if start is not None else 0, num if num is not None else -1])
@@ -138,23 +179,45 @@ class SortedSetCommands:
         options = {'withscores': withscores, 'score_cast_func': score_cast_func}
         return self.execute_command('ZREVRANGEBYSCORE', *pieces, **options)
 
-    def zremrangebyrank(self, name, min, max):
+    def zremrangebyrank(self, name: typing.Any, min: typing.Any, max: typing.Any) -> typing.Any:
+        """移除有序集合中排名在给定区间内的成员。"""
         return self.execute_command('ZREMRANGEBYRANK', name, min, max)
 
-    def zremrangebyscore(self, name, min, max):
+    def zremrangebyscore(self, name: typing.Any, min: typing.Any, max: typing.Any) -> typing.Any:
+        """移除有序集合中分数在给定区间内的成员。"""
         return self.execute_command('ZREMRANGEBYSCORE', name, min, max)
 
-    def zpopmax(self, name, count=None, score_cast_func=float):
+    def zpopmax(
+        self,
+        name: typing.Any,
+        count: typing.Optional[int] = None,
+        score_cast_func: typing.Callable = float,
+    ) -> typing.Any:
+        """移除并返回有序集合中分数最高的一个或多个成员。"""
         if count is None:
             return self.execute_command('ZPOPMAX', name, score_cast_func=score_cast_func)
         return self.execute_command('ZPOPMAX', name, count, score_cast_func=score_cast_func)
 
-    def zpopmin(self, name, count=None, score_cast_func=float):
+    def zpopmin(
+        self,
+        name: typing.Any,
+        count: typing.Optional[int] = None,
+        score_cast_func: typing.Callable = float,
+    ) -> typing.Any:
+        """移除并返回有序集合中分数最低的一个或多个成员。"""
         if count is None:
             return self.execute_command('ZPOPMIN', name, score_cast_func=score_cast_func)
         return self.execute_command('ZPOPMIN', name, count, score_cast_func=score_cast_func)
 
-    def zscan(self, name, cursor=0, match=None, count=None, score_cast_func=float):
+    def zscan(
+        self,
+        name: typing.Any,
+        cursor: int = 0,
+        match: typing.Optional[typing.Any] = None,
+        count: typing.Optional[int] = None,
+        score_cast_func: typing.Callable = float,
+    ) -> typing.Any:
+        """增量迭代有序集合中的成员及其分数。"""
         pieces = [name, cursor]
         if match is not None:
             pieces.extend(['MATCH', match])
@@ -162,7 +225,14 @@ class SortedSetCommands:
             pieces.extend(['COUNT', count])
         return self.execute_command('ZSCAN', *pieces, score_cast_func=score_cast_func)
 
-    def zscan_iter(self, name, match=None, count=None, score_cast_func=float):
+    def zscan_iter(
+        self,
+        name: typing.Any,
+        match: typing.Optional[typing.Any] = None,
+        count: typing.Optional[int] = None,
+        score_cast_func: typing.Callable = float,
+    ) -> typing.Iterator[typing.Any]:
+        """以生成器方式迭代有序集合中的所有成员及其分数。"""
         cursor = 0
         while True:
             cursor, data = self.zscan(

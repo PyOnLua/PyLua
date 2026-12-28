@@ -2,21 +2,33 @@
 from redis.exceptions import DataError
 
 
+class _LazyTyping:
+    """按需加载 typing 模块的代理，避免导入本模块时立即加载 typing。"""
+    def __getattr__(self, name: str) -> object:
+        """首次访问属性时导入 typing 并转交属性读取。"""
+        import typing as _t
+        return getattr(_t, name)
+
+typing = _LazyTyping()
+
+
 class StreamCommands:
+    """Redis 流（Stream）命令 mixin，封装 XADD/XRANGE/消费者组等操作。"""
     def xadd(
         self,
-        name,
-        fields,
-        id='*',
-        maxlen=None,
-        approximate=True,
-        nomkstream=False,
-        minid=None,
-        limit=None,
-        ref_policy=None,
-        idmpauto=None,
-        idmp=None,
-    ):
+        name: typing.Any,
+        fields: typing.Dict[typing.Any, typing.Any],
+        id: str = '*',
+        maxlen: typing.Optional[int] = None,
+        approximate: bool = True,
+        nomkstream: bool = False,
+        minid: typing.Optional[typing.Any] = None,
+        limit: typing.Optional[int] = None,
+        ref_policy: typing.Optional[str] = None,
+        idmpauto: typing.Optional[typing.Any] = None,
+        idmp: typing.Optional[typing.Tuple[typing.Any, typing.Any]] = None,
+    ) -> typing.Any:
+        """向流追加一条包含给定字段的新消息条目。"""
         pieces = []
         if maxlen is not None and minid is not None:
             raise DataError('Only one of ```maxlen``` or ```minid``` may be specified')
@@ -57,16 +69,26 @@ class StreamCommands:
             pieces.extend(pair)
         return self.execute_command('XADD', name, *pieces)
 
-    def xlen(self, name):
+    def xlen(self, name: typing.Any) -> typing.Any:
+        """获取流中消息条目的数量。"""
         return self.execute_command('XLEN', name)
 
-    def xack(self, name, groupname, *ids):
+    def xack(self, name: typing.Any, groupname: typing.Any, *ids: typing.Any) -> typing.Any:
+        """将一条或多条消息标记为已处理（从待处理列表中移除）。"""
         return self.execute_command('XACK', name, groupname, *ids)
 
-    def xdel(self, name, *ids):
+    def xdel(self, name: typing.Any, *ids: typing.Any) -> typing.Any:
+        """从流中删除一条或多条指定 ID 的消息。"""
         return self.execute_command('XDEL', name, *ids)
 
-    def xrange(self, name, min='-', max='+', count=None):
+    def xrange(
+        self,
+        name: typing.Any,
+        min: typing.Any = '-',
+        max: typing.Any = '+',
+        count: typing.Optional[int] = None,
+    ) -> typing.Any:
+        """按 ID 区间获取流中的消息，可选限制数量。"""
         pieces = [min, max]
         if count is not None:
             if not isinstance(count, int) or count < 1:
@@ -74,7 +96,14 @@ class StreamCommands:
             pieces.extend(['COUNT', str(count)])
         return self.execute_command('XRANGE', name, *pieces)
 
-    def xrevrange(self, name, max='+', min='-', count=None):
+    def xrevrange(
+        self,
+        name: typing.Any,
+        max: typing.Any = '+',
+        min: typing.Any = '-',
+        count: typing.Optional[int] = None,
+    ) -> typing.Any:
+        """按 ID 区间逆序获取流中的消息，可选限制数量。"""
         pieces = [max, min]
         if count is not None:
             if not isinstance(count, int) or count < 1:
@@ -82,7 +111,15 @@ class StreamCommands:
             pieces.extend(['COUNT', str(count)])
         return self.execute_command('XREVRANGE', name, *pieces)
 
-    def xread(self, streams, count=None, block=None, max_count=None, max_size=None):
+    def xread(
+        self,
+        streams: typing.Dict[typing.Any, typing.Any],
+        count: typing.Optional[int] = None,
+        block: typing.Optional[int] = None,
+        max_count: typing.Optional[int] = None,
+        max_size: typing.Optional[int] = None,
+    ) -> typing.Any:
+        """从一个或多个流中读取消息，支持阻塞与数量限制。"""
         pieces = []
         if block is not None:
             if not isinstance(block, int) or block < 0:
@@ -113,16 +150,17 @@ class StreamCommands:
 
     def xreadgroup(
         self,
-        groupname,
-        consumername,
-        streams,
-        count=None,
-        block=None,
-        noack=False,
-        claim_min_idle_time=None,
-        max_count=None,
-        max_size=None,
-    ):
+        groupname: typing.Any,
+        consumername: typing.Any,
+        streams: typing.Dict[typing.Any, typing.Any],
+        count: typing.Optional[int] = None,
+        block: typing.Optional[int] = None,
+        noack: bool = False,
+        claim_min_idle_time: typing.Optional[int] = None,
+        max_count: typing.Optional[int] = None,
+        max_size: typing.Optional[int] = None,
+    ) -> typing.Any:
+        """以消费者组身份从流中读取消息，可选 NOACK 与认领参数。"""
         options = {}
         pieces = ['GROUP', groupname, consumername]
         if count is not None:
@@ -166,13 +204,14 @@ class StreamCommands:
 
     def xtrim(
         self,
-        name,
-        maxlen=None,
-        approximate=True,
-        minid=None,
-        limit=None,
-        ref_policy=None,
-    ):
+        name: typing.Any,
+        maxlen: typing.Optional[int] = None,
+        approximate: bool = True,
+        minid: typing.Optional[typing.Any] = None,
+        limit: typing.Optional[int] = None,
+        ref_policy: typing.Optional[str] = None,
+    ) -> typing.Any:
+        """按最大长度或最小 ID 裁剪流中的消息。"""
         pieces = []
         if maxlen is not None and minid is not None:
             raise DataError('Only one of ``maxlen`` or ``minid`` may be specified')
@@ -196,7 +235,15 @@ class StreamCommands:
             pieces.append(ref_policy)
         return self.execute_command('XTRIM', name, *pieces)
 
-    def xgroup_create(self, name, groupname, id='$', mkstream=False, entries_read=None):
+    def xgroup_create(
+        self,
+        name: typing.Any,
+        groupname: typing.Any,
+        id: typing.Any = '$',
+        mkstream: bool = False,
+        entries_read: typing.Optional[int] = None,
+    ) -> typing.Any:
+        """创建消费者组，可选自动创建流与设置已读条目数。"""
         pieces = ['XGROUP CREATE', name, groupname, id]
         if mkstream:
             pieces.append('MKSTREAM')
@@ -204,22 +251,43 @@ class StreamCommands:
             pieces.extend(['ENTRIESREAD', entries_read])
         return self.execute_command(*pieces)
 
-    def xgroup_destroy(self, name, groupname):
+    def xgroup_destroy(self, name: typing.Any, groupname: typing.Any) -> typing.Any:
+        """销毁指定的消费者组。"""
         return self.execute_command('XGROUP DESTROY', name, groupname)
 
-    def xgroup_setid(self, name, groupname, id='$', entries_read=None):
+    def xgroup_setid(
+        self,
+        name: typing.Any,
+        groupname: typing.Any,
+        id: typing.Any = '$',
+        entries_read: typing.Optional[int] = None,
+    ) -> typing.Any:
+        """设置消费者组的最后消费 ID。"""
         pieces = ['XGROUP SETID', name, groupname, id]
         if entries_read is not None:
             pieces.extend(['ENTRIESREAD', entries_read])
         return self.execute_command(*pieces)
 
-    def xgroup_createconsumer(self, name, groupname, consumername):
+    def xgroup_createconsumer(
+        self,
+        name: typing.Any,
+        groupname: typing.Any,
+        consumername: typing.Any
+    ) -> typing.Any:
+        """在消费者组中显式创建消费者。"""
         return self.execute_command('XGROUP CREATECONSUMER', name, groupname, consumername)
 
-    def xgroup_delconsumer(self, name, groupname, consumername):
+    def xgroup_delconsumer(
+        self,
+        name: typing.Any,
+        groupname: typing.Any,
+        consumername: typing.Any
+    ) -> typing.Any:
+        """从消费者组中删除消费者。"""
         return self.execute_command('XGROUP DELCONSUMER', name, groupname, consumername)
 
-    def xinfo_stream(self, name, full=False):
+    def xinfo_stream(self, name: typing.Any, full: bool = False) -> typing.Any:
+        """获取流的详细信息，可选返回完整信息。"""
         pieces = [name]
         options = {}
         if full:
@@ -227,25 +295,32 @@ class StreamCommands:
             options = {'full': full}
         return self.execute_command('XINFO STREAM', *pieces, **options)
 
-    def xinfo_groups(self, name):
+    def xinfo_groups(self, name: typing.Any) -> typing.Any:
+        """获取流中所有消费者组的信息。"""
         return self.execute_command('XINFO GROUPS', name)
 
-    def xinfo_consumers(self, name, groupname):
+    def xinfo_consumers(
+        self,
+        name: typing.Any,
+        groupname: typing.Any
+    ) -> typing.Any:
+        """获取指定消费者组中所有消费者的信息。"""
         return self.execute_command('XINFO CONSUMERS', name, groupname)
 
     def xclaim(
         self,
-        name,
-        groupname,
-        consumername,
-        min_idle_time,
-        message_ids,
-        idle=None,
-        time=None,
-        retrycount=None,
-        force=False,
-        justid=False,
-    ):
+        name: typing.Any,
+        groupname: typing.Any,
+        consumername: typing.Any,
+        min_idle_time: int,
+        message_ids: typing.Any,
+        idle: typing.Optional[int] = None,
+        time: typing.Optional[int] = None,
+        retrycount: typing.Optional[int] = None,
+        force: bool = False,
+        justid: bool = False,
+    ) -> typing.Any:
+        """将指定待处理消息的所有权转移给另一个消费者。"""
         if not isinstance(min_idle_time, int) or min_idle_time < 0:
             raise DataError('XCLAIM min_idle_time must be a non negative integer')
         if not isinstance(message_ids, (list, tuple)) or not message_ids:
@@ -280,14 +355,15 @@ class StreamCommands:
 
     def xautoclaim(
         self,
-        name,
-        groupname,
-        consumername,
-        min_idle_time,
-        start_id='0-0',
-        count=None,
-        justid=False,
-    ):
+        name: typing.Any,
+        groupname: typing.Any,
+        consumername: typing.Any,
+        min_idle_time: int,
+        start_id: typing.Any = '0-0',
+        count: typing.Optional[int] = None,
+        justid: bool = False,
+    ) -> typing.Any:
+        """自动认领空闲时间超过阈值的待处理消息。"""
         if not isinstance(min_idle_time, int) or min_idle_time < 0:
             raise DataError('XAUTOCLAIM min_idle_time must be a nonnegative integer')
         kwargs = {}
@@ -301,19 +377,21 @@ class StreamCommands:
             kwargs['parse_justid'] = True
         return self.execute_command('XAUTOCLAIM', *pieces, **kwargs)
 
-    def xpending(self, name, groupname):
+    def xpending(self, name: typing.Any, groupname: typing.Any) -> typing.Any:
+        """获取消费者组待处理消息的摘要信息。"""
         return self.execute_command('XPENDING', name, groupname)
 
     def xpending_range(
         self,
-        name,
-        groupname,
-        min,
-        max,
-        count,
-        consumername=None,
-        idle=None,
-    ):
+        name: typing.Any,
+        groupname: typing.Any,
+        min: typing.Optional[typing.Any],
+        max: typing.Optional[typing.Any],
+        count: typing.Optional[int],
+        consumername: typing.Optional[typing.Any] = None,
+        idle: typing.Optional[int] = None,
+    ) -> typing.Any:
+        """按区间获取消费者组的待处理消息详情。"""
         if min is None and max is None and count is None:
             if idle is not None or consumername is not None:
                 raise DataError(

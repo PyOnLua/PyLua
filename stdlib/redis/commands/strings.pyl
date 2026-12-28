@@ -2,31 +2,44 @@
 from redis.exceptions import DataError
 
 
+class _LazyTyping:
+    """按需加载 typing 模块的代理，避免导入本模块时立即加载 typing。"""
+    def __getattr__(self, name: str) -> object:
+        """首次访问属性时导入 typing 并转交属性读取。"""
+        import typing as _t
+        return getattr(_t, name)
+
+typing = _LazyTyping()
+
+
 def _at_most_one(flags):
     return sum(1 for f in flags if f) <= 1
 
 
 class StringCommands:
-    def get(self, name):
+    """Redis 字符串（String）命令 mixin，封装 GET/SET 等键值操作。"""
+    def get(self, name: typing.Any) -> typing.Any:
+        """获取指定键的字符串值。"""
         return self.execute_command('GET', name)
 
     def set(
         self,
-        name,
-        value,
-        ex=None,
-        px=None,
-        exat=None,
-        pxat=None,
-        nx=False,
-        xx=False,
-        keepttl=False,
-        get=False,
-        ifeq=None,
-        ifne=None,
-        ifdeq=None,
-        ifdne=None,
-    ):
+        name: typing.Any,
+        value: typing.Any,
+        ex: typing.Optional[int] = None,
+        px: typing.Optional[int] = None,
+        exat: typing.Optional[int] = None,
+        pxat: typing.Optional[int] = None,
+        nx: bool = False,
+        xx: bool = False,
+        keepttl: bool = False,
+        get: bool = False,
+        ifeq: typing.Optional[typing.Any] = None,
+        ifne: typing.Optional[typing.Any] = None,
+        ifdeq: typing.Optional[typing.Any] = None,
+        ifdne: typing.Optional[typing.Any] = None,
+    ) -> typing.Any:
+        """设置键的字符串值，可附带过期时间与条件选项。"""
         if not _at_most_one((ex is not None, px is not None, exat is not None, pxat is not None, keepttl)):
             raise DataError(
                 '``ex``, ``px``, ``exat``, ``pxat``, and ``keepttl`` are mutually exclusive.'
@@ -66,22 +79,36 @@ class StringCommands:
             pieces.append('KEEPTTL')
         return self.execute_command('SET', *pieces, **options)
 
-    def setnx(self, name, value):
+    def setnx(self, name: typing.Any, value: typing.Any) -> typing.Any:
+        """仅当键不存在时设置其字符串值。"""
         return self.execute_command('SETNX', name, value)
 
-    def setex(self, name, time, value):
+    def setex(self, name: typing.Any, time: int, value: typing.Any) -> typing.Any:
+        """设置键的字符串值并指定以秒为单位的过期时间。"""
         return self.execute_command('SETEX', name, time, value)
 
-    def psetex(self, name, time_ms, value):
+    def psetex(self, name: typing.Any, time_ms: int, value: typing.Any) -> typing.Any:
+        """设置键的字符串值并指定以毫秒为单位的过期时间。"""
         return self.execute_command('PSETEX', name, time_ms, value)
 
-    def getset(self, name, value):
+    def getset(self, name: typing.Any, value: typing.Any) -> typing.Any:
+        """设置键的新值并返回旧值。"""
         return self.execute_command('GETSET', name, value)
 
-    def getdel(self, name):
+    def getdel(self, name: typing.Any) -> typing.Any:
+        """获取键的值并将其删除。"""
         return self.execute_command('GETDEL', name)
 
-    def getex(self, name, ex=None, px=None, exat=None, pxat=None, persist=False):
+    def getex(
+        self,
+        name: typing.Any,
+        ex: typing.Optional[int] = None,
+        px: typing.Optional[int] = None,
+        exat: typing.Optional[int] = None,
+        pxat: typing.Optional[int] = None,
+        persist: bool = False,
+    ) -> typing.Any:
+        """获取键的值，并可同时更新或移除其过期时间。"""
         if not _at_most_one((ex is not None, px is not None, exat is not None, pxat is not None, persist)):
             raise DataError(
                 '``ex``, ``px``, ``exat``, ``pxat``, and ``persist`` are mutually exclusive.'
@@ -99,7 +126,8 @@ class StringCommands:
             pieces.append('PERSIST')
         return self.execute_command('GETEX', *pieces)
 
-    def mget(self, keys, *args):
+    def mget(self, keys: typing.Any, *args: typing.Any) -> typing.Any:
+        """获取一个或多个键的值。"""
         if not args and isinstance(keys, (list, tuple)):
             keys = list(keys)
         else:
@@ -117,37 +145,56 @@ class StringCommands:
             pieces.append(data[k])
         return pieces
 
-    def mset(self, mapping=None, **kwargs):
+    def mset(
+        self,
+        mapping: typing.Optional[typing.Mapping[typing.Any, typing.Any]] = None,
+        **kwargs: typing.Any
+    ) -> typing.Any:
+        """批量设置多个键值对。"""
         pieces = self._mapping_pieces(mapping, kwargs)
         return self.execute_command('MSET', *pieces)
 
-    def msetnx(self, mapping=None, **kwargs):
+    def msetnx(
+        self,
+        mapping: typing.Optional[typing.Mapping[typing.Any, typing.Any]] = None,
+        **kwargs: typing.Any
+    ) -> typing.Any:
+        """仅当所有键都不存在时批量设置多个键值对。"""
         pieces = self._mapping_pieces(mapping, kwargs)
         return self.execute_command('MSETNX', *pieces)
 
-    def incr(self, name, amount=1):
+    def incr(self, name: typing.Any, amount: int = 1) -> typing.Any:
+        """将键的整数值增加指定量。"""
         return self.execute_command('INCRBY', name, amount)
 
-    def incrby(self, name, amount=1):
+    def incrby(self, name: typing.Any, amount: int = 1) -> typing.Any:
+        """将键的整数值增加指定量。"""
         return self.execute_command('INCRBY', name, amount)
 
-    def incrbyfloat(self, name, amount=1.0):
+    def incrbyfloat(self, name: typing.Any, amount: float = 1.0) -> typing.Any:
+        """将键的浮点数值增加指定量。"""
         return self.execute_command('INCRBYFLOAT', name, amount)
 
-    def decr(self, name, amount=1):
+    def decr(self, name: typing.Any, amount: int = 1) -> typing.Any:
+        """将键的整数值减少指定量。"""
         return self.execute_command('DECRBY', name, amount)
 
-    def decrby(self, name, amount=1):
+    def decrby(self, name: typing.Any, amount: int = 1) -> typing.Any:
+        """将键的整数值减少指定量。"""
         return self.execute_command('DECRBY', name, amount)
 
-    def append(self, name, value):
+    def append(self, name: typing.Any, value: typing.Any) -> typing.Any:
+        """将值追加到键的现有字符串末尾。"""
         return self.execute_command('APPEND', name, value)
 
-    def strlen(self, name):
+    def strlen(self, name: typing.Any) -> typing.Any:
+        """获取键所存储字符串的长度。"""
         return self.execute_command('STRLEN', name)
 
-    def getrange(self, name, start, end):
+    def getrange(self, name: typing.Any, start: int, end: int) -> typing.Any:
+        """获取键字符串值的指定子串。"""
         return self.execute_command('GETRANGE', name, start, end)
 
-    def setrange(self, name, offset, value):
+    def setrange(self, name: typing.Any, offset: int, value: typing.Any) -> typing.Any:
+        """从指定偏移量开始覆盖写入键的字符串值。"""
         return self.execute_command('SETRANGE', name, offset, value)
