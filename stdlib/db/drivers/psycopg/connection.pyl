@@ -36,6 +36,17 @@ _INTERRUPTED = (KeyboardInterrupt, SystemExit)
 logger = logging.getLogger("psycopg")
 
 
+class _LazyTyping:
+    """按需加载 typing 模块的代理，避免导入本模块时立即加载 typing。"""
+    def __getattr__(self, name: str) -> object:
+        """首次访问属性时导入 typing 并转交属性读取。"""
+        import typing as _t
+        return getattr(_t, name)
+
+
+typing = _LazyTyping()
+
+
 class Connection(BaseConnection):
     """Wrapper for a connection to the database."""
 
@@ -49,15 +60,15 @@ class Connection(BaseConnection):
     @classmethod
     def connect(
         cls,
-        conninfo="",
+        conninfo: str = "",
         *,
-        autocommit=False,
-        prepare_threshold=5,
-        context=None,
-        row_factory=None,
-        cursor_factory=None,
-        **kwargs,
-    ):
+        autocommit: bool = False,
+        prepare_threshold: typing.Optional[int] = 5,
+        context: typing.Optional[typing.Any] = None,
+        row_factory: typing.Optional[typing.Any] = None,
+        cursor_factory: typing.Optional[typing.Any] = None,
+        **kwargs: typing.Any,
+    ) -> "Connection":
         """Connect to a database server and return a new Connection instance."""
         params = cls._get_connection_params(conninfo, **kwargs)
         timeout = timeout_from_conninfo(params)
@@ -150,7 +161,7 @@ class Connection(BaseConnection):
         """Manipulate connection parameters before connecting."""
         return conninfo_to_dict(conninfo, **kwargs)
 
-    def close(self):
+    def close(self) -> None:
         """Close the database connection."""
         if self.closed:
             return
@@ -165,13 +176,13 @@ class Connection(BaseConnection):
 
     def cursor(
         self,
-        name="",
+        name: str = "",
         *,
-        binary=False,
-        row_factory=None,
-        scrollable=None,
-        withhold=False,
-    ):
+        binary: bool = False,
+        row_factory: typing.Optional[typing.Any] = None,
+        scrollable: typing.Optional[bool] = None,
+        withhold: bool = False,
+    ) -> typing.Any:
         """Return a new Cursor to send commands and queries to the connection."""
         self._check_connection_ok()
 
@@ -193,7 +204,9 @@ class Connection(BaseConnection):
             cur.format = BINARY
         return cur
 
-    def execute(self, query, params=None, *, prepare=None, binary=False):
+    def execute(self, query: typing.Any, params: typing.Optional[typing.Any] = None,
+                *, prepare: typing.Optional[bool] = None,
+                binary: bool = False) -> typing.Any:
         """Execute a query and return a cursor to read its results."""
         try:
             cur = self.cursor()
@@ -203,17 +216,17 @@ class Connection(BaseConnection):
         except e._NO_TRACEBACK as ex:
             raise ex
 
-    def commit(self):
+    def commit(self) -> None:
         """Commit any pending transaction to the database."""
         with self.lock:
             self.wait(self._commit_gen())
 
-    def rollback(self):
+    def rollback(self) -> None:
         """Roll back to the start of any pending transaction."""
         with self.lock:
             self.wait(self._rollback_gen())
 
-    def cancel_safe(self, *, timeout=30.0):
+    def cancel_safe(self, *, timeout: typing.Optional[float] = 30.0) -> None:
         """Cancel the current operation on the connection (non-blocking)."""
         if not self._should_cancel():
             return
@@ -235,7 +248,8 @@ class Connection(BaseConnection):
             logger.warning("query cancellation failed: %s", ex)
 
     @contextmanager
-    def transaction(self, savepoint_name=None, force_rollback=False):
+    def transaction(self, savepoint_name: typing.Optional[str] = None,
+                    force_rollback: bool = False) -> typing.Iterator[typing.Any]:
         """Start a context block with a new transaction or nested transaction."""
         tx = Transaction(self, savepoint_name, force_rollback)
         if self._pipeline:
@@ -245,7 +259,8 @@ class Connection(BaseConnection):
             with tx:
                 yield tx
 
-    def notifies(self, *, timeout=None, stop_after=None):
+    def notifies(self, *, timeout: typing.Optional[float] = None,
+                 stop_after: typing.Optional[int] = None) -> typing.Iterator[Notify]:
         """Yield Notify objects as soon as they are received from the database."""
         deadline = monotonic() + timeout if timeout is not None else None
         nreceived = 0
@@ -304,7 +319,7 @@ class Connection(BaseConnection):
                 self._notifies_backlog = d
 
     @contextmanager
-    def pipeline(self):
+    def pipeline(self) -> typing.Iterator[Pipeline]:
         """Context manager to switch the connection into pipeline mode."""
         with self.lock:
             self._check_connection_ok()
@@ -330,7 +345,8 @@ class Connection(BaseConnection):
         finally:
             self._pipeline = None
 
-    def wait(self, gen, interval=_WAIT_INTERVAL, timeout=None):
+    def wait(self, gen: typing.Any, interval: float = _WAIT_INTERVAL,
+             timeout: typing.Optional[float] = None) -> typing.Any:
         """Consume a generator operating on the connection; raise _WaitTimeout on timeout."""
         try:
             return waiting.wait(
@@ -365,7 +381,7 @@ class Connection(BaseConnection):
     def _set_autocommit(self, value):
         self.set_autocommit(value)
 
-    def set_autocommit(self, value):
+    def set_autocommit(self, value: bool) -> None:
         """Method version of the autocommit setter."""
         with self.lock:
             self.wait(self._set_autocommit_gen(value))
@@ -373,7 +389,7 @@ class Connection(BaseConnection):
     def _set_isolation_level(self, value):
         self.set_isolation_level(value)
 
-    def set_isolation_level(self, value):
+    def set_isolation_level(self, value: typing.Any) -> None:
         """Method version of the isolation_level setter."""
         with self.lock:
             self.wait(self._set_isolation_level_gen(value))
@@ -381,7 +397,7 @@ class Connection(BaseConnection):
     def _set_read_only(self, value):
         self.set_read_only(value)
 
-    def set_read_only(self, value):
+    def set_read_only(self, value: bool) -> None:
         """Method version of the read_only setter."""
         with self.lock:
             self.wait(self._set_read_only_gen(value))
@@ -389,17 +405,17 @@ class Connection(BaseConnection):
     def _set_deferrable(self, value):
         self.set_deferrable(value)
 
-    def set_deferrable(self, value):
+    def set_deferrable(self, value: bool) -> None:
         """Method version of the deferrable setter."""
         with self.lock:
             self.wait(self._set_deferrable_gen(value))
 
-    def tpc_begin(self, xid):
+    def tpc_begin(self, xid: typing.Any) -> None:
         """Begin a TPC transaction with the given transaction ID xid."""
         with self.lock:
             self.wait(self._tpc_begin_gen(xid))
 
-    def tpc_prepare(self):
+    def tpc_prepare(self) -> None:
         """Perform the first phase of a transaction started with tpc_begin()."""
         try:
             with self.lock:
@@ -407,17 +423,18 @@ class Connection(BaseConnection):
         except e.ObjectNotInPrerequisiteState as ex:
             raise e.NotSupportedError(str(ex)) from None
 
-    def tpc_commit(self, xid=None):
+    def tpc_commit(self, xid: typing.Optional[typing.Any] = None) -> None:
         """Commit a prepared two-phase transaction."""
         with self.lock:
             self.wait(self._tpc_finish_gen("COMMIT", xid))
 
-    def tpc_rollback(self, xid=None):
+    def tpc_rollback(self, xid: typing.Optional[typing.Any] = None) -> None:
         """Roll back a prepared two-phase transaction."""
         with self.lock:
             self.wait(self._tpc_finish_gen("ROLLBACK", xid))
 
-    def tpc_recover(self):
+    def tpc_recover(self) -> typing.Any:
+        """返回数据库服务器上已准备好的两阶段事务 Xid 列表。"""
         self._check_tpc()
         status = self.info.transaction_status
         with self.cursor(row_factory=args_row(Xid._from_record)) as cur:

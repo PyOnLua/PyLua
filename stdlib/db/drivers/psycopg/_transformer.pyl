@@ -11,6 +11,17 @@ from ._oids import INVALID_OID, TEXT_OID
 from ._encodings import conn_encoding
 from .abc import NoneType
 
+
+class _LazyTyping:
+    """按需加载 typing 模块的代理，避免导入本模块时立即加载 typing。"""
+    def __getattr__(self, name: str) -> object:
+        """首次访问属性时导入 typing 并转交属性读取。"""
+        import typing as _t
+        return getattr(_t, name)
+
+
+typing = _LazyTyping()
+
 # 原生调用只收 int 格式（pq.Format 的 IntEnum 成员不能直接当 int 传原生）；formats 存 int
 TEXT = int(pq.Format.TEXT)
 PY_TEXT = PyFormat.TEXT
@@ -52,31 +63,37 @@ class Transformer:
         self._nfields = 0
 
     @classmethod
-    def from_context(cls, context):
+    def from_context(cls, context: typing.Any) -> "Transformer":
         """Return a Transformer from an AdaptContext (identity if already one)."""
         if isinstance(context, Transformer):
             return context
         return cls(context)
 
     @property
-    def connection(self):
+    def connection(self) -> typing.Optional[typing.Any]:
+        """返回所属连接，未绑定连接时为 None。"""
         return self._conn
 
     @property
-    def encoding(self):
+    def encoding(self) -> str:
+        """返回连接使用的客户端编码名称。"""
         if not self._encoding:
             self._encoding = conn_encoding(self.connection)
         return self._encoding
 
     @property
-    def adapters(self):
+    def adapters(self) -> typing.Any:
+        """返回当前使用的适配器映射。"""
         return self._adapters
 
     @property
-    def pgresult(self):
+    def pgresult(self) -> typing.Any:
+        """返回当前绑定的原生 PGresult 对象。"""
         return self._pgresult
 
-    def set_pgresult(self, result, *, set_loaders=True, format=None):
+    def set_pgresult(self, result: typing.Any, *, set_loaders: bool = True,
+                     format: typing.Optional[int] = None) -> None:
+        """设置当前结果集，并按需为各列注册行加载器。"""
         self._pgresult = result
         if not result:
             self._nfields = self._ntuples = 0
@@ -95,15 +112,19 @@ class Transformer:
         fmt = result.fformat(0) if format is None else format
         self._row_loaders = [self.get_loader(result.ftype(i), fmt).load for i in range(nf)]
 
-    def set_dumper_types(self, types, format):
+    def set_dumper_types(self, types: typing.Sequence[int], format: typing.Any) -> None:
+        """按给定 OID 列表和格式预置行转储器。"""
         self._row_dumpers = [self.get_dumper_by_oid(oid, format) for oid in types]
         self.types = tuple(types)
         self.formats = [int(format)] * len(types)
 
-    def set_loader_types(self, types, format):
+    def set_loader_types(self, types: typing.Sequence[int], format: typing.Any) -> None:
+        """按给定 OID 列表和格式预置行加载器。"""
         self._row_loaders = [self.get_loader(oid, format).load for oid in types]
 
-    def dump_sequence(self, params, formats):
+    def dump_sequence(self, params: typing.Sequence[typing.Any],
+                      formats: typing.Sequence[typing.Any]) -> typing.List[typing.Any]:
+        """将参数序列转储为 PostgreSQL 可发送的值列表。"""
         nparams = len(params)
         out = [None] * nparams
 
@@ -136,7 +157,8 @@ class Transformer:
         self.formats = pqformats
         return out
 
-    def as_literal(self, obj):
+    def as_literal(self, obj: typing.Any) -> bytes:
+        """返回对象经转储与转义后的 SQL 字面量字节串。"""
         dumper = self.get_dumper(obj, PY_TEXT)
         rv = dumper.quote(obj)
         oid = dumper.oid
@@ -162,7 +184,7 @@ class Transformer:
             rv = bytes(rv)
         return rv
 
-    def get_dumper(self, obj, format):
+    def get_dumper(self, obj: typing.Any, format: typing.Any) -> typing.Any:
         """Return a Dumper instance to dump obj."""
         key = type(obj)
         cache = self._dumpers[format]
@@ -193,7 +215,7 @@ class Transformer:
                 raise e.InterfaceError("None dumper not found")
         return self._none_oid
 
-    def get_dumper_by_oid(self, oid, format):
+    def get_dumper_by_oid(self, oid: int, format: typing.Any) -> typing.Any:
         """Return a Dumper to dump an object to the type with given oid."""
         if not self._oid_dumpers:
             self._oid_dumpers = ({}, {})
@@ -205,7 +227,9 @@ class Transformer:
             cache[oid] = dumper = dcls(NoneType, self)
         return dumper
 
-    def load_rows(self, row0, row1, make_row):
+    def load_rows(self, row0: int, row1: int,
+                  make_row: typing.Callable[[typing.List[typing.Any]], typing.Any]) -> typing.List[typing.Any]:
+        """加载 [row0, row1) 范围的行，并用 make_row 构造每行结果。"""
         res = self._pgresult
         if not res:
             raise e.InterfaceError("result not set")
@@ -226,7 +250,9 @@ class Transformer:
             records.append(make_row(record))
         return records
 
-    def load_row(self, row, make_row):
+    def load_row(self, row: int,
+                 make_row: typing.Callable[[typing.List[typing.Any]], typing.Any]) -> typing.Any:
+        """加载指定索引的单行，并用 make_row 构造结果。"""
         res = self._pgresult
         if not res:
             raise e.InterfaceError("result not set")
@@ -243,7 +269,8 @@ class Transformer:
                 record[col] = loaders[col](val)
         return make_row(record)
 
-    def load_sequence(self, record):
+    def load_sequence(self, record: typing.Sequence[typing.Any]) -> typing.Tuple[typing.Any, ...]:
+        """按已注册的加载器转换记录序列并返回元组。"""
         if len(self._row_loaders) != len(record):
             raise e.ProgrammingError(
                 f"cannot load sequence of {len(record)} items:"
@@ -255,7 +282,8 @@ class Transformer:
             out.append(self._row_loaders[i](val) if val is not None else None)
         return tuple(out)
 
-    def get_loader(self, oid, format):
+    def get_loader(self, oid: int, format: typing.Any) -> typing.Any:
+        """获取或创建用于指定 OID 与格式的加载器实例。"""
         fi = int(format)
         try:
             return self._loaders[fi][oid]

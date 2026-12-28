@@ -10,6 +10,17 @@ import io
 import os
 import shlex
 
+
+class _LazyTyping:
+    """按需加载 typing 模块的代理，避免导入本模块时立即加载 typing。"""
+    def __getattr__(self, name: str) -> object:
+        """首次访问属性时导入 typing 并转交属性读取。"""
+        import typing as _t
+        return getattr(_t, name)
+
+
+typing = _LazyTyping()
+
 PIPE = -1
 DEVNULL = -3
 STDOUT = -2
@@ -17,6 +28,7 @@ CREATE_NO_WINDOW = 0x08000000
 
 
 class CompletedProcess:
+    """已完成进程的结果，保存返回码、输出与参数。"""
     def __init__(self, rc, out=None, err=None, args=None):
         self.returncode = rc
         self.stdout = out
@@ -26,13 +38,15 @@ class CompletedProcess:
     def __repr__(self):
         return 'CompletedProcess(returncode=' + str(self.returncode) + ')'
 
-    def check_returncode(self):
+    def check_returncode(self) -> None:
+        """若返回码非零则抛出 CalledProcessError。"""
         if self.returncode != 0:
             raise CalledProcessError(self.returncode, self.args,
                                      self.stdout, self.stderr)
 
 
 class CalledProcessError(Exception):
+    """子进程返回非零退出码时抛出的异常。"""
     def __init__(self, returncode, cmd=None, output=None, stderr=None):
         Exception.__init__(self, 'Command %r returned non-zero exit status %d'
                            % (cmd, returncode))
@@ -159,31 +173,39 @@ class Popen:
         self._out = out if self._text else _as_bytes(out)
         self._err = err if self._text else _as_bytes(err)
 
-    def poll(self):
+    def poll(self) -> typing.Optional[int]:
+        """返回进程退出码（本实现中进程已立即结束）。"""
         return self.returncode
 
-    def wait(self, timeout=None):
+    def wait(self, timeout: typing.Optional[float] = None) -> typing.Optional[int]:
+        """等待进程结束并返回退出码（本实现中立即返回）。"""
         return self.returncode
 
-    def communicate(self, input=None, timeout=None):
+    def communicate(self, input: typing.Optional[typing.Any] = None,
+                    timeout: typing.Optional[float] = None) -> typing.Tuple[typing.Optional[typing.Any], typing.Optional[typing.Any]]:
+        """返回 (stdout, stderr) 捕获结果；不支持传入 input。"""
         if input is not None:
             raise NotImplementedError('Popen.communicate(input=...) is not supported')
         out = self._out if self.stdout is not None else None
         err = self._err if self.stderr is not None else None
         return out, err
 
-    def check_returncode(self):
+    def check_returncode(self) -> None:
+        """若返回码非零则抛出 CalledProcessError。"""
         if self.returncode != 0:
             raise CalledProcessError(self.returncode, self.args,
                                      self._out, self._err)
 
-    def send_signal(self, sig):
+    def send_signal(self, sig: typing.Any) -> None:
+        """向进程发送信号（本实现为空操作）。"""
         return None
 
-    def terminate(self):
+    def terminate(self) -> None:
+        """终止进程（本实现为空操作）。"""
         return None
 
-    def kill(self):
+    def kill(self) -> None:
+        """强制杀死进程（本实现为空操作）。"""
         return None
 
     def __enter__(self):
@@ -194,9 +216,15 @@ class Popen:
         return False
 
 
-def run(args, capture_output=False, hide=False, stdout=None, stderr=None,
-        creationflags=0, check=False, encoding=None, errors=None, text=None,
-        shell=False, cwd=None, input=None, timeout=None, **kwargs):
+def run(args: typing.Union[str, typing.Sequence[str]], capture_output: bool = False,
+        hide: bool = False, stdout: typing.Optional[typing.Any] = None,
+        stderr: typing.Optional[typing.Any] = None, creationflags: int = 0,
+        check: bool = False, encoding: typing.Optional[str] = None,
+        errors: typing.Optional[str] = None, text: typing.Optional[bool] = None,
+        shell: bool = False, cwd: typing.Optional[str] = None,
+        input: typing.Optional[typing.Any] = None,
+        timeout: typing.Optional[float] = None,
+        **kwargs: typing.Any) -> CompletedProcess:
     """执行 args（str 或列表）→ CompletedProcess（同步捕获实现）。"""
     if capture_output:
         stdout = PIPE
@@ -217,19 +245,25 @@ def run(args, capture_output=False, hide=False, stdout=None, stderr=None,
     return CompletedProcess(p.returncode, out, err, p.args)
 
 
-def getoutput(cmd, encoding=None, errors=None):
+def getoutput(cmd: str, encoding: typing.Optional[str] = None,
+              errors: typing.Optional[str] = None) -> str:
     """stdout+stderr 合并（shell 2>&1 保交错序）→ str（含尾换行）"""
     return __sub_spawn(cmd + ' 2>&1', 1, encoding, errors)[1]
 
 
-def getstatusoutput(cmd, encoding=None, errors=None):
+def getstatusoutput(cmd: str, encoding: typing.Optional[str] = None,
+                    errors: typing.Optional[str] = None) -> typing.Tuple[int, str]:
     """→ (exit_code, output)；output 去尾换行（CPython 语义）"""
     rc, out, e = __sub_spawn(cmd + ' 2>&1', 1, encoding, errors)
     return (rc, out.rstrip('\n'))
 
 
-def check_output(args, encoding=None, errors=None, text=None, shell=False,
-                 cwd=None, **kwargs):
+def check_output(args: typing.Union[str, typing.Sequence[str]],
+                 encoding: typing.Optional[str] = None,
+                 errors: typing.Optional[str] = None,
+                 text: typing.Optional[bool] = None, shell: bool = False,
+                 cwd: typing.Optional[str] = None,
+                 **kwargs: typing.Any) -> typing.Any:
     """→ stdout；非零退出码抛 CalledProcessError"""
     r = run(args, stdout=PIPE, encoding=encoding, errors=errors, text=text,
             shell=shell, cwd=cwd, **kwargs)

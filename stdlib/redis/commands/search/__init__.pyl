@@ -38,8 +38,21 @@ import redis.pipeline as _sync_pipeline
 import redis.asyncio.pipeline as _async_pipeline
 
 
+class _LazyTyping:
+    """按需加载 typing 模块的代理，避免导入本模块时立即加载 typing。"""
+    def __getattr__(self, name: str) -> object:
+        """首次访问属性时导入 typing 并转交属性读取。"""
+        import typing as _t
+        return getattr(_t, name)
+
+
+typing = _LazyTyping()
+
+
 class Search(SearchCommands):
+    """RediSearch 同步搜索命名空间，提供索引管理、查询与管道支持。"""
     class BatchIndexer:
+        """同步批量索引器，累积文档后按分块提交到管道。"""
         def __init__(self, client, chunk_size=1000):
             self.client = client
             self.execute_command = client.execute_command
@@ -48,8 +61,13 @@ class Search(SearchCommands):
             self.chunk_size = chunk_size
             self.current_chunk = 0
 
-        def add_document(self, doc_id, nosave=False, score=1.0, payload=None,
-                         replace=False, partial=False, no_create=False, **fields):
+        def add_document(self, doc_id: typing.Any, nosave: bool = False,
+                         score: float = 1.0,
+                         payload: typing.Optional[typing.Any] = None,
+                         replace: bool = False, partial: bool = False,
+                         no_create: bool = False,
+                         **fields: typing.Any) -> None:
+            """向当前批次添加一个文档，达到分块大小时自动提交。"""
             self.client._add_document(
                 doc_id, conn=self._pipeline, nosave=nosave, score=score,
                 payload=payload, replace=replace, partial=partial,
@@ -60,7 +78,9 @@ class Search(SearchCommands):
             if self.current_chunk >= self.chunk_size:
                 self.commit()
 
-        def add_document_hash(self, doc_id, score=1.0, replace=False):
+        def add_document_hash(self, doc_id: typing.Any, score: float = 1.0,
+                              replace: bool = False) -> None:
+            """向当前批次添加一个哈希文档，达到分块大小时自动提交。"""
             self.client._add_document_hash(
                 doc_id, conn=self._pipeline, score=score, replace=replace
             )
@@ -69,7 +89,8 @@ class Search(SearchCommands):
             if self.current_chunk >= self.chunk_size:
                 self.commit()
 
-        def commit(self):
+        def commit(self) -> None:
+            """执行管道命令并提交当前批次。"""
             self._pipeline.execute()
             self.current_chunk = 0
 
@@ -80,7 +101,9 @@ class Search(SearchCommands):
         self._pipeline = client.pipeline
         register_search_callbacks(client)
 
-    def pipeline(self, transaction=True, shard_hint=None):
+    def pipeline(self, transaction: bool = True,
+                 shard_hint: typing.Optional[typing.Any] = None) -> "Pipeline":
+        """返回绑定到当前搜索索引的同步管道对象。"""
         p = Pipeline(
             self.client.connection_pool,
             self.client.response_callbacks,
@@ -92,9 +115,16 @@ class Search(SearchCommands):
 
 
 class AsyncSearch(Search):
+    """RediSearch 异步搜索命名空间，提供异步索引、文档加载与管道支持。"""
     class BatchIndexer(Search.BatchIndexer):
-        async def add_document(self, doc_id, nosave=False, score=1.0, payload=None,
-                               replace=False, partial=False, no_create=False, **fields):
+        """异步批量索引器，按分块异步提交文档。"""
+        async def add_document(self, doc_id: typing.Any, nosave: bool = False,
+                               score: float = 1.0,
+                               payload: typing.Optional[typing.Any] = None,
+                               replace: bool = False, partial: bool = False,
+                               no_create: bool = False,
+                               **fields: typing.Any) -> None:
+            """向当前批次添加一个文档，达到分块大小时异步提交。"""
             self.client._add_document(
                 doc_id, conn=self._pipeline, nosave=nosave, score=score,
                 payload=payload, replace=replace, partial=partial,
@@ -105,11 +135,14 @@ class AsyncSearch(Search):
             if self.current_chunk >= self.chunk_size:
                 await self.commit()
 
-        async def commit(self):
+        async def commit(self) -> None:
+            """异步执行管道命令并提交当前批次。"""
             await self._pipeline.execute()
             self.current_chunk = 0
 
-    async def load_document(self, id, field_encodings=None):
+    async def load_document(self, id: typing.Any,
+                            field_encodings: typing.Optional[typing.Dict[str, typing.Any]] = None) -> Document:
+        """从 Redis 哈希读取并解码文档，返回 Document 对象。"""
         fields = await self.client.hgetall(id)
         out = {}
         for k in fields:
@@ -126,7 +159,9 @@ class AsyncSearch(Search):
             del out['id']
         return Document(id=id, **out)
 
-    def pipeline(self, transaction=True, shard_hint=None):
+    def pipeline(self, transaction: bool = True,
+                 shard_hint: typing.Optional[typing.Any] = None) -> "AsyncPipeline":
+        """返回绑定到当前搜索索引的异步管道对象。"""
         p = AsyncPipeline(
             self.client.connection_pool,
             self.client.response_callbacks,
@@ -138,6 +173,7 @@ class AsyncSearch(Search):
 
 
 class Pipeline(SearchCommands, _sync_pipeline.Pipeline):
+    """支持 RediSearch 命令的同步管道。"""
     _is_async_client = False
 
     def __init__(self, connection_pool, response_callbacks, transaction=True, shard_hint=None):
@@ -147,11 +183,13 @@ class Pipeline(SearchCommands, _sync_pipeline.Pipeline):
         self.index_name = 'idx'
 
     @property
-    def client(self):
+    def client(self) -> typing.Any:
+        """返回管道自身作为客户端代理。"""
         return self
 
 
 class AsyncPipeline(SearchCommands, _async_pipeline.Pipeline):
+    """支持 RediSearch 命令的异步管道。"""
     _is_async_client = True
 
     def __init__(self, connection_pool, response_callbacks, transaction=True, shard_hint=None):
@@ -161,5 +199,6 @@ class AsyncPipeline(SearchCommands, _async_pipeline.Pipeline):
         self.index_name = 'idx'
 
     @property
-    def client(self):
+    def client(self) -> typing.Any:
+        """返回管道自身作为客户端代理。"""
         return self
