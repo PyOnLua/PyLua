@@ -5,7 +5,7 @@
 > 口径说明：
 > - 这里的“内置模块”指由 VM 原生注册（`vm_bootstrap` / `rt_lazy_register_native_module`）的 C++ 模块与内核，以及由它们提供底座的同名脚本前端。
 > - 纯脚本标准库（如 `pathlib`、`urllib`、`typing`）不在本目录逐个展开，统一见[标准库说明](../标准库说明.md)。
-> - 外置 `.pil` 插件（`ctypes`、`_socket`、`_sqlite3`、`_redis` 等）属于扩展层；`_base64`、`_csv` 虽以 `.pil` 形式随构建产出，但属于内置标准库的原生内核，故一并收录；`ctypes`、`aes_gcm_siv`、`complex`/`cmath` 作为外置 `.pil` 前端按子模块文档组织，收录于 §1.4。
+> - 外置 `.pil` 插件（`ctypes`、`_socket`、`_sqlite3`、`_redis` 等）属于扩展层；`_base64`、`_csv` 虽以 `.pil` 形式随构建产出，但属于内置标准库的原生内核，故一并收录；`ctypes`、`aes_gcm_siv`、`complex`/`cmath`、`expat` 作为外置 `.pil` 前端按子模块文档组织，收录于 §1.4。
 > - 示例在 `build/pylua.exe` 上实跑验证；不同构建配置（如缺 `.pil`、裸 VM、`PYLUA_NO_PRELUDE=1`）可能导致个别模块不可用，见各文档“限制”一节。
 
 ## 1. 模块清单
@@ -63,6 +63,7 @@
 | 文档 | 原生插件 | 脚本前端 | 说明 |
 |---|---|---|---|
 | [ctypes](ctypes.md) | `_ctypes`（`.pil`，libffi 3.4.8） | `ctypes` | C 动态库调用、结构体/联合体/数组/指针、回调 |
+| [expat](expat.md) | `pyexpat`（`.pil`，vendored expat） | `xml.parsers.expat` | Expat XML 解析器（事件回调、命名空间、DTD） |
 | [aes_gcm_siv](aes_gcm_siv.md) | `_aes_gcm_siv`（`.pil`） | `aes_gcm_siv` | RFC 8452 AES-GCM-SIV AEAD（key 16/32、nonce 12、tag 16） |
 | [complex / cmath](complex.md) | `_complex`（`.pil`） | `complex` / `cmath` | 复数类型（脚本类）与复数数学函数 |
 
