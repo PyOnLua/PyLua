@@ -391,6 +391,7 @@ if pil_want build/Lib/_hashlib.pil; then
     HASH_OBJS="$HASH_OBJS $o"
   done
   "$CXX" $PIL_CXXFLAGS -I$HASHLIB -shared src/ext/hashlib/hashlib_core.cpp $HASH_OBJS \
+    $([ "$MINGW" = 1 ] && echo "" || echo "-ldl") \
     -o build/Lib/_hashlib.pil
 fi
 

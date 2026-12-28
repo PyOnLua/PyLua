@@ -2,7 +2,8 @@
 # ============================================================================
 # 分层：本文件 = 语言层（new/md5/sha*/pbkdf2_hmac/file_digest/算法名集合），
 # 原生底座 _hashlib.pil = MD5/SHA1/SHA224/SHA256/SHA384/SHA512 流式实现
-# （third_party/hashlib/，MANIFEST.sha256 锁定）。
+# （third_party/hashlib/，MANIFEST.sha256 锁定；引用时探测到 libcrypto 则
+# 走 OpenSSL EVP 原生实现，缺失/不可用自动回退内置实现）。
 # 偏差（docs/已知问题.md §3.3）：无 sha3/blake2/shake/scrypt；只收 bytes/
 # bytearray（不接任意 buffer）；usedforsecurity 收参不生效。
 # ============================================================================

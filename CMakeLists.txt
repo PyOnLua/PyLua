@@ -467,6 +467,9 @@ add_library(_hashlib MODULE
   third_party/hashlib/sha512.c)
 pyl_ext_cxx(_hashlib)
 target_include_directories(_hashlib PRIVATE src third_party/hashlib)
+if(NOT WIN32)
+  target_link_libraries(_hashlib PRIVATE dl)
+endif()
 set_target_properties(_hashlib PROPERTIES PREFIX "" SUFFIX ".pil"
   LIBRARY_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/Lib
   RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/Lib)
