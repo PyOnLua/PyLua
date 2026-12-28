@@ -18,6 +18,15 @@
 #     全量字段会重复追加，勿重declared）。
 import _ctypes
 
+class _LazyTyping:
+    """按需加载 typing 模块的代理，避免导入本模块时立即加载 typing。"""
+    def __getattr__(self, name: str) -> object:
+        """首次访问属性时导入 typing 并转交属性读取。"""
+        import typing as _t
+        return getattr(_t, name)
+
+typing = _LazyTyping()
+
 _K_VOID, _K_I8, _K_U8, _K_I16, _K_U16, _K_I32, _K_U32 = 0, 1, 2, 3, 4, 5, 6
 _K_I64, _K_U64, _K_F32, _K_F64, _K_PTR, _K_CP = 7, 8, 9, 10, 11, 12
 _K_WCHAR, _K_WCP = 13, 14
@@ -28,6 +37,7 @@ _NOARG = object()   # 区分省略实参与显式 None（c_int(None) 应报 Type
 
 
 class ArgumentError(Exception):
+    """ctypes 参数类型或调用约定错误时抛出的异常。"""
     pass
 
 
@@ -230,11 +240,13 @@ class c_wchar_p(_Simple):
     _size_ = 8
 
     @property
-    def value(self):
+    def value(self) -> typing.Optional[str]:
+        """字段值：Python str，NULL 指针时为 None。"""
         return _ctypes.getfield(self._addr, 0, _K_WCP)
 
     @value.setter
-    def value(self, v):
+    def value(self, v: typing.Optional[typing.Union[str, int]]) -> None:
+        """设置字段值：str、None（NULL）或整数裸地址。"""
         self._set_value(v)
 
     def _set_value(self, v):
@@ -622,6 +634,7 @@ def _copy_into(dst, src):
 
 
 class Structure(_CData):
+    """C 结构体基类：子类声明 _fields_ 列表即可获得按自然对齐排布的字段访问器。"""
     _fields_ = None
     _size_ = 0
 
@@ -654,6 +667,7 @@ class Structure(_CData):
 
 
 class Union(Structure):
+    """C 联合体基类：所有字段重叠在同一偏移 0，整体尺寸取最大成员对齐后的长度。"""
     def __init__(self, *args, **kw):
         _addr = kw.get("_addr") if kw else None
         _box = kw.get("_box") if kw else None
@@ -1001,7 +1015,8 @@ class _Pointer(_CData):
         _ctypes.setfield(a, 0, rc._kind_, rc._conv_in(v))
 
 
-def POINTER(t):
+def POINTER(t: typing.Any) -> type:
+    """创建（或复用）指向类型 t 的指针类型。"""
     cached = _ptr_cache.get(t)
     if cached is not None:
         return cached
@@ -1013,10 +1028,12 @@ def POINTER(t):
 
 
 class c_void_p_ptr(_Pointer):
+    """void 指针的具体指针类型（对应指向 c_void_p 的指针实例）。"""
     pass
 
 
-def pointer(obj):
+def pointer(obj: _CData) -> _Pointer:
+    """返回指向 ctypes 实例 obj 的指针对象。"""
     p = POINTER(type(obj))(obj)
     return p
 
@@ -1054,13 +1071,15 @@ class _ByRef(object):
         self._obj = obj
 
 
-def byref(obj):
+def byref(obj: _CData) -> _ByRef:
+    """返回指向 ctypes 实例 obj 的轻量引用对象（供传参使用）。"""
     if not isinstance(obj, _CData):
         raise TypeError("byref expects a ctypes instance")
     return _ByRef(obj)
 
 
-def cast(obj, typ):
+def cast(obj: typing.Any, typ: type) -> _CData:
+    """将指针类对象 obj 转为 typ 类型的新实例（共享底层地址并保持存活）。"""
     if not (isinstance(typ, type) and issubclass(typ, _CData)):
         raise TypeError("cast target must be a ctypes type")
     a = _raw_of(obj)
@@ -1269,6 +1288,7 @@ def _wrap_ret(rt, out):
 
 
 class CDLL(object):
+    """动态库句柄：按符号名属性访问导出函数，返回可调用函数对象。"""
     def __init__(self, name):
         self._name = name
         self._h = _ctypes.load_library(name)
@@ -1286,10 +1306,12 @@ class CDLL(object):
 
 
 class WinDLL(CDLL):
+    """Windows 调用约定的动态库句柄（x64 下与 CDLL 等价）。"""
     pass  # x64 下调用约定扁平化（stdcall == cdecl）
 
 
 class PyDLL(CDLL):
+    """以 Python 解释器调用约定加载的动态库句柄（当前与 CDLL 等价）。"""
     pass
 
 
@@ -1349,7 +1371,8 @@ def _mk_cfp_init(specs, rspec, dp):
     return _init
 
 
-def CFUNCTYPE(restype, *argtypes):
+def CFUNCTYPE(restype: typing.Optional[typing.Any], *argtypes: typing.Any) -> type:
+    """创建回调函数类型：包装 Python 可调用对象为 C 可调用的函数指针。"""
     # 🔴 类体是硬作用域边界（方法/默认参均不闭包外层函数局部）——捕获经工厂闭包
     # _mk_cfp_init / _dp 的默认参完成（本仓"默认参绑定法"教训同型）
     def _disp(cb, raw):
@@ -1381,7 +1404,8 @@ WINFUNCTYPE = CFUNCTYPE  # x64 调用约定扁平化
 
 
 # ============================================================ 工具函数
-def sizeof(t):
+def sizeof(t: typing.Any) -> int:
+    """返回 ctypes 类型或实例的字节大小。"""
     if isinstance(t, _CData):
         return type(t)._sizeof_()
     if isinstance(t, type) and issubclass(t, _CData):
@@ -1392,7 +1416,8 @@ def sizeof(t):
     raise TypeError("sizeof expects a ctypes type or instance")
 
 
-def alignmentof(t):
+def alignmentof(t: typing.Any) -> int:
+    """返回 ctypes 类型或实例的对齐字节数。"""
     if isinstance(t, _CData):
         return _type_align(type(t))
     if isinstance(t, type) and issubclass(t, _CData):
@@ -1403,7 +1428,8 @@ def alignmentof(t):
     raise TypeError("alignmentof expects a ctypes type")
 
 
-def addressof(inst):
+def addressof(inst: _CData) -> int:
+    """返回 ctypes 实例底层缓冲区的整数地址。"""
     return inst._addr
 
 
@@ -1416,21 +1442,24 @@ def _addr_of(v):
     return a
 
 
-def string_at(addr, size=-1):
+def string_at(addr: typing.Any, size: int = -1) -> bytes:
+    """读取地址 addr 处的 C 字符串（或指定长度字节），返回 bytes。"""
     addr = _addr_of(addr)
     if size < 0:
         return _ctypes.read_cstr(addr)
     return _ctypes.read_bytes(addr, 0, size)
 
 
-def wstring_at(addr, max=-1):
+def wstring_at(addr: typing.Any, max: int = -1) -> str:
+    """读取地址 addr 处的宽字符串（可选最多 max 个字符），返回 str。"""
     addr = _addr_of(addr)
     if max < 0:
         return _ctypes.read_wstr(addr)
     return _ctypes.read_wstr(addr, max)
 
 
-def memmove(dst, src, n):
+def memmove(dst: typing.Any, src: typing.Any, n: int) -> typing.Any:
+    """将 n 字节从 src 复制到 dst（允许重叠），返回 dst。"""
     d = _raw_of(dst)
     s = _raw_of(src)
     if d is None:
@@ -1441,7 +1470,8 @@ def memmove(dst, src, n):
     return dst
 
 
-def memset(dst, b, n):
+def memset(dst: typing.Any, b: int, n: int) -> typing.Any:
+    """将地址 dst 起的 n 字节填充为字节值 b，返回 dst。"""
     d = _raw_of(dst)
     if d is None:
         raise TypeError("memset dst must be a pointer-like object or int")
@@ -1449,7 +1479,9 @@ def memset(dst, b, n):
     return dst
 
 
-def create_string_buffer(init, size=None):
+def create_string_buffer(init: typing.Union[bytes, bytearray, int],
+                         size: typing.Optional[int] = None) -> _Array:
+    """创建以 NUL 结尾的 c_char 数组缓冲区；init 可为初始字节串或缓冲区长度。"""
     if isinstance(init, int):
         size = init  # CPython：int 形态忽略显式 size，以 init 作为缓冲长度
         init = None
@@ -1479,7 +1511,8 @@ FUNCFLAG_CDECL = 0
 FUNCFLAG_STDCALL = 0
 
 
-def create_unicode_buffer(init, size=None):
+def create_unicode_buffer(init: typing.Union[str, int],
+                          size: typing.Optional[int] = None) -> _Array:
     """c_wchar 数组缓冲（CPython 同名：str/单字符/长度三形态）。"""
     wsz = c_wchar._size_
     if isinstance(init, int):
