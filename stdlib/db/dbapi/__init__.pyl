@@ -31,7 +31,18 @@ PyFormat = 'pyformat'
 _PARAMSTYLES = (QMark, Numeric, Named, Format, PyFormat)
 
 
-def check_paramstyle(style):
+class _LazyTyping:
+    """按需加载 typing 模块的代理，避免导入本模块时立即加载 typing。"""
+    def __getattr__(self, name: str) -> object:
+        """首次访问属性时导入 typing 并转交属性读取。"""
+        import typing as _t
+        return getattr(_t, name)
+
+
+typing = _LazyTyping()
+
+
+def check_paramstyle(style: typing.Any) -> str:
     """校验驱动声明的 paramstyle；非法值抛 ValueError。"""
     if style not in _PARAMSTYLES:
         raise ValueError('unknown paramstyle: ' + repr(style))
@@ -41,42 +52,52 @@ def check_paramstyle(style):
 # ---- 异常层级（PEP 249 §异常） ----
 # 驱动必须把这些类对象原样再导出（同一性相等）；C 侧按 "db.dbapi" 模块名抛错（raise_exception）。
 class Warning(Exception):
+    """DB-API 警告异常（非错误）。"""
     pass
 
 
 class Error(Exception):
+    """所有 DB-API 错误异常的基类。"""
     pass
 
 
 class InterfaceError(Error):
+    """数据库接口本身（而非数据库）相关错误。"""
     pass
 
 
 class DatabaseError(Error):
+    """与数据库操作相关的错误。"""
     pass
 
 
 class DataError(DatabaseError):
+    """因数据值问题导致的错误（如类型/范围异常）。"""
     pass
 
 
 class OperationalError(DatabaseError):
+    """数据库操作错误（如连接/资源/事务问题）。"""
     pass
 
 
 class IntegrityError(DatabaseError):
+    """违反关系完整性约束时抛出的错误。"""
     pass
 
 
 class InternalError(DatabaseError):
+    """数据库内部错误。"""
     pass
 
 
 class ProgrammingError(DatabaseError):
+    """编程错误（如 SQL 语法、参数数量或状态错误）。"""
     pass
 
 
 class NotSupportedError(DatabaseError):
+    """调用了数据库或驱动不支持的操作。"""
     pass
 
 
@@ -89,6 +110,7 @@ _EXCEPTIONS = (Warning, Error, InterfaceError, DatabaseError, DataError,
 # description 的类型码目前恒为 None（SQLite 只填列名），这些对象用于业务侧书写
 # `description[i][1] == dbapi.STRING` 的可移植判断，不参与取值。
 class DBAPITypeObject:
+    """PEP 249 类型对象，用于比较 description 中的类型码。"""
     def __init__(self, *values):
         self.values = values
 
@@ -117,30 +139,37 @@ ROWID = DBAPITypeObject(int)
 
 
 # ---- 日期/时间构造器（PEP 249 §类型构造器；datetime 惰性导入） ----
-def Date(year, month, day):
+def Date(year: int, month: int, day: int) -> typing.Any:
+    """根据年、月、日构造日期对象。"""
     import datetime
     return datetime.date(year, month, day)
 
 
-def Time(hour, minute, second):
+def Time(hour: int, minute: int, second: int) -> typing.Any:
+    """根据时、分、秒构造时间对象。"""
     import datetime
     return datetime.time(hour, minute, second)
 
 
-def Timestamp(year, month, day, hour, minute, second):
+def Timestamp(year: int, month: int, day: int, hour: int, minute: int,
+              second: int) -> typing.Any:
+    """根据日期时间字段构造时间戳对象。"""
     import datetime
     return datetime.datetime(year, month, day, hour, minute, second)
 
 
-def DateFromTicks(ticks):
+def DateFromTicks(ticks: typing.Any) -> typing.Any:
+    """从 Unix 时间戳构造日期对象。"""
     return Date(*_localtime(ticks)[:3])
 
 
-def TimeFromTicks(ticks):
+def TimeFromTicks(ticks: typing.Any) -> typing.Any:
+    """从 Unix 时间戳构造时间对象。"""
     return Time(*_localtime(ticks)[3:6])
 
 
-def TimestampFromTicks(ticks):
+def TimestampFromTicks(ticks: typing.Any) -> typing.Any:
+    """从 Unix 时间戳构造时间戳对象。"""
     return Timestamp(*_localtime(ticks)[:6])
 
 
@@ -149,7 +178,7 @@ def _localtime(ticks):
     return time.localtime(ticks)
 
 
-def Binary(data):
+def Binary(data: typing.Any) -> bytes:
     """bytes 构造器（PEP 249）。驱动可覆盖为 memoryview 等更贴近 CPython 的形态。"""
     if isinstance(data, memoryview):
         return data.tobytes()
@@ -172,6 +201,7 @@ _ExcNotSupportedError = NotSupportedError
 
 
 class ConnectionBase:
+    """PEP 249 连接基类，定义驱动需实现的接口与通用行为。"""
     # 异常类挂到实例/子类上：feed 业务侧 `except con.Error` 写法（PEP 249 扩展惯例）
     Warning = _ExcWarning
     Error = _ExcError
@@ -190,20 +220,25 @@ class ConnectionBase:
     _closed = False
 
     # ---- 驱动实现面 ----
-    def cursor(self, factory=None):
+    def cursor(self, factory: typing.Any = None) -> typing.Any:
+        """创建并返回新游标。"""
         raise NotSupportedError('cursor() is not implemented by this driver')
 
-    def commit(self):
+    def commit(self) -> None:
+        """提交当前事务。"""
         raise NotSupportedError('commit() is not implemented by this driver')
 
-    def rollback(self):
+    def rollback(self) -> None:
+        """回滚当前事务。"""
         raise NotSupportedError('rollback() is not implemented by this driver')
 
-    def transaction(self):
+    def transaction(self) -> typing.Any:
+        """返回当前隐式事务对象（PyOnLua 扩展）。"""
         # PyOnLua 扩展（非 PEP 249）：返回 TransactionBase 形状的事务对象；驱动可选实现。
         raise NotSupportedError('transaction() is not implemented by this driver')
 
-    def close(self):
+    def close(self) -> None:
+        """关闭连接。"""
         raise NotSupportedError('close() is not implemented by this driver')
 
     def _check_open(self):
@@ -212,11 +247,13 @@ class ConnectionBase:
 
     # ---- 公共面 ----
     @property
-    def closed(self):
+    def closed(self) -> bool:
+        """连接是否已关闭。"""
         return self._closed
 
     @property
-    def in_transaction(self):
+    def in_transaction(self) -> bool:
+        """连接当前是否处于事务中。"""
         raise NotSupportedError('in_transaction is not implemented by this driver')
 
     def _do_execute(self, sql, params):
@@ -224,11 +261,13 @@ class ConnectionBase:
         cur.execute(sql, params)
         return cur
 
-    def execute(self, sql, params=None):
+    def execute(self, sql: str, params: typing.Any = None) -> typing.Any:
+        """创建游标执行单条 SQL 并返回该游标。"""
         self._check_open()
         return self._do_execute(sql, params)
 
-    def executemany(self, sql, seq_of_params):
+    def executemany(self, sql: str, seq_of_params: typing.Iterable[typing.Any]) -> typing.Any:
+        """创建游标并对参数序列执行同一条 SQL，返回该游标。"""
         self._check_open()
         cur = self.cursor()
         cur.executemany(sql, seq_of_params)
@@ -248,6 +287,7 @@ class ConnectionBase:
 
 # ---- 游标基类 ----
 class CursorBase:
+    """PEP 249 游标基类，统一状态检查与 fetch* 形状。"""
     arraysize = 1
     description = None
     rowcount = -1
@@ -287,11 +327,13 @@ class CursorBase:
             return rows
         return [f(self, r) for r in rows]
 
-    def execute(self, sql, params=None):
+    def execute(self, sql: str, params: typing.Any = None) -> typing.Any:
+        """执行单条 SQL 语句并返回结果形状（具体由驱动决定）。"""
         self._check_open()
         return self._execute(sql, params)
 
-    def executemany(self, sql, seq_of_params):
+    def executemany(self, sql: str, seq_of_params: typing.Iterable[typing.Any]) -> typing.Any:
+        """对参数序列逐组执行同一条 SQL，并记录受影响行数。"""
         self._check_open()
         n = 0
         for params in seq_of_params:
@@ -300,14 +342,16 @@ class CursorBase:
         self.rowcount = n
         return self
 
-    def fetchone(self):
+    def fetchone(self) -> typing.Any:
+        """获取下一行，无更多数据时返回 None。"""
         self._check_open()
         rows = self._wrap(self._fetchmany(1))
         if not rows:
             return None
         return rows[0]
 
-    def fetchmany(self, size=None):
+    def fetchmany(self, size: typing.Any = None) -> typing.Any:
+        """获取最多 size 行（缺省使用 arraysize）。"""
         self._check_open()
         if size is None:
             size = self.arraysize
@@ -316,11 +360,13 @@ class CursorBase:
             return self.fetchall()
         return self._wrap(self._fetchmany(size))
 
-    def fetchall(self):
+    def fetchall(self) -> typing.Any:
+        """获取剩余的全部行。"""
         self._check_open()
         return self._wrap(self._fetchall())
 
-    def close(self):
+    def close(self) -> None:
+        """关闭游标。"""
         if not getattr(self, '_closed', False):
             self._close()
             self._closed = True
@@ -334,10 +380,12 @@ class CursorBase:
         except Exception:
             pass
 
-    def setinputsizes(self, sizes):
+    def setinputsizes(self, sizes: typing.Any) -> None:
+        """预分配参数大小（PEP 249 接口，本实现为空操作）。"""
         pass
 
-    def setoutputsize(self, size, column=None):
+    def setoutputsize(self, size: typing.Any, column: typing.Any = None) -> None:
+        """预分配结果列大小（PEP 249 接口，本实现为空操作）。"""
         pass
 
     def __iter__(self):

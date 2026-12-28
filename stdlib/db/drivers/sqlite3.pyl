@@ -18,6 +18,17 @@ import _sqlite3
 from db import dbapi
 import datetime as _datetime
 
+
+class _LazyTyping:
+    """按需加载 typing 模块的代理，避免导入本模块时立即加载 typing。"""
+    def __getattr__(self, name: str) -> object:
+        """首次访问属性时导入 typing 并转交属性读取。"""
+        import typing as _t
+        return getattr(_t, name)
+
+
+typing = _LazyTyping()
+
 apilevel = '2.0'
 threadsafety = 1
 paramstyle = 'qmark'
@@ -58,7 +69,8 @@ PARSE_COLNAMES = 2
 _converters = {}
 
 
-def register_converter(typename, converter):
+def register_converter(typename: str, converter: typing.Any) -> None:
+    """注册声明类型名到转换函数的映射（键按小写匹配）。"""
     if not isinstance(typename, str):
         raise TypeError('typename must be str, not ' + type(typename).__name__)
     if not callable(converter):
@@ -105,7 +117,8 @@ def _parse_colname(name):
 _adapters = {}
 
 
-def register_adapter(type_, adapter):
+def register_adapter(type_: typing.Any, adapter: typing.Any) -> None:
+    """为指定 Python 类型注册参数适配器。"""
     if not callable(adapter):
         raise TypeError('adapter must be callable')
     _adapters[type_] = adapter
@@ -131,13 +144,15 @@ register_adapter(_datetime.time, _adapt_time)
 _callback_tracebacks = False
 
 
-def enable_callback_tracebacks(flag):
+def enable_callback_tracebacks(flag: typing.Any) -> None:
+    """设置是否启用回调异常回溯（对应当前实现仅保存标志）。"""
     global _callback_tracebacks
     _callback_tracebacks = bool(flag)
 
 
 # ---- SQL 完整性判定（sqlite3_complete 的脚本近似：字符串/注释感知）----
-def complete_statement(sql):
+def complete_statement(sql: str) -> bool:
+    """判断 SQL 语句是否以分号完整结束（忽略字符串与注释）。"""
     if not isinstance(sql, str):
         raise TypeError('complete_statement() argument must be str, not ' + type(sql).__name__)
     i = 0
@@ -226,7 +241,7 @@ DATETIME = dbapi.DATETIME
 ROWID = dbapi.ROWID
 
 
-def Binary(data):
+def Binary(data: typing.Any) -> memoryview:
     """CPython sqlite3.Binary：返回 memoryview（bytes 缓冲的只读视图）。"""
     return memoryview(bytes(data))
 
@@ -235,6 +250,7 @@ def Binary(data):
 # Row — row_factory 的默认可用实现（CPython sqlite3.Row 形状）
 # ============================================================================
 class Row(dbapi.ext.RowBase):
+    """按列名和索引访问结果行的行对象（对齐 CPython sqlite3.Row）。"""
     def __init__(self, cursor, row):
         self._row = tuple(row)
         keys = {}
@@ -250,7 +266,8 @@ class Row(dbapi.ext.RowBase):
         self._keys = keys
         self._names = names
 
-    def keys(self):
+    def keys(self) -> typing.List[str]:
+        """返回所有列名列表。"""
         return list(self._names)
 
     def __len__(self):
@@ -287,21 +304,25 @@ class Row(dbapi.ext.RowBase):
 # 不提供嵌套/保存点；嵌套语义留给后续 SavepointBase 实现。
 # ============================================================================
 class Transaction(dbapi.ext.TransactionBase):
+    """包装连接当前隐式事务的事务对象（无嵌套/保存点）。"""
     def __init__(self, connection):
         self.connection = connection
         self._active = True
 
     @property
-    def active(self):
+    def active(self) -> bool:
+        """事务是否仍处于活动状态。"""
         return self._active and self.connection.in_transaction
 
-    def commit(self):
+    def commit(self) -> None:
+        """提交事务并关闭该事务对象。"""
         if not self._active:
             raise ProgrammingError('transaction is already closed')
         self.connection.commit()
         self._active = False
 
-    def rollback(self):
+    def rollback(self) -> None:
+        """回滚事务并关闭该事务对象。"""
         if not self._active:
             raise ProgrammingError('transaction is already closed')
         self.connection.rollback()
@@ -378,6 +399,7 @@ def _normalize_isolation(value):
 # Cursor
 # ============================================================================
 class Cursor(dbapi.CursorBase):
+    """SQLite 游标，提供执行与结果获取能力。"""
     def __init__(self, connection):
         self.connection = connection
         self.arraysize = 1
@@ -468,7 +490,8 @@ class Cursor(dbapi.CursorBase):
         self.lastrowid = self._cur.lastrowid()
         return self
 
-    def executemany(self, sql, seq_of_params):
+    def executemany(self, sql: str, seq_of_params: typing.Iterable[typing.Any]) -> typing.Any:
+        """对参数序列中的每组参数执行同一条 SQL。"""
         self._check_open()
         if not isinstance(sql, str):
             raise TypeError('executemany() argument 1 must be str, not ' + type(sql).__name__)
@@ -481,7 +504,8 @@ class Cursor(dbapi.CursorBase):
         self.lastrowid = self._cur.lastrowid()
         return self
 
-    def executescript(self, sql):
+    def executescript(self, sql: str) -> typing.Any:
+        """执行包含多条 SQL 语句的脚本。"""
         self._check_open()
         if not isinstance(sql, str):
             raise TypeError('executescript() argument 1 must be str, not ' + type(sql).__name__)
@@ -546,11 +570,13 @@ class Cursor(dbapi.CursorBase):
 
     # ---- 只读状态 ----
     @property
-    def sqlite_errorcode(self):
+    def sqlite_errorcode(self) -> typing.Any:
+        """最近一次失败操作的 SQLite 扩展错误码。"""
         return self._cur.errorcode()
 
     @property
-    def sqlite_errorname(self):
+    def sqlite_errorname(self) -> typing.Any:
+        """最近一次失败操作的 SQLite 错误名称。"""
         return self.connection.sqlite_errorname
 
 
@@ -558,6 +584,7 @@ class Cursor(dbapi.CursorBase):
 # Connection
 # ============================================================================
 class Connection(dbapi.ConnectionBase):
+    """SQLite 数据库连接（符合 DB-API 2.0，并支持 autocommit 三态等扩展）。"""
     def __init__(self, database, *, timeout=5.0, detect_types=0, isolation_level='',
                  check_same_thread=True, factory=None, cached_statements=128,
                  uri=False, autocommit=LEGACY_TRANSACTION_CONTROL):
@@ -594,14 +621,16 @@ class Connection(dbapi.ConnectionBase):
     def _begin_sql(self):
         return self._begin_sql_str
 
-    def commit(self):
+    def commit(self) -> None:
+        """提交当前事务（若有）。"""
         self._check_open()
         if self._db.autocommit():
             return
         self._db.exec('COMMIT')
         self._rebegin()
 
-    def rollback(self):
+    def rollback(self) -> None:
+        """回滚当前事务（若有）。"""
         self._check_open()
         if self._db.autocommit():
             return
@@ -613,12 +642,14 @@ class Connection(dbapi.ConnectionBase):
         if self._autocommit is False:
             self._db.exec('BEGIN')
 
-    def transaction(self):
+    def transaction(self) -> Transaction:
+        """返回包装当前隐式事务的 Transaction 对象（PyOnLua 扩展）。"""
         # PyOnLua 扩展：包装连接当前的隐式事务；不提供嵌套（保存点留待后续）。
         self._check_open()
         return Transaction(self)
 
-    def close(self):
+    def close(self) -> None:
+        """关闭连接及其持有的全部游标。"""
         if self._closed:
             return
         # CPython 语义：连接关闭时一并收掉其全部游标（底层 sqlite3_close_v2 是延迟关闭——
@@ -634,7 +665,8 @@ class Connection(dbapi.ConnectionBase):
         self._closed = True
 
     # ---- 游标 ----
-    def cursor(self, factory=None):
+    def cursor(self, factory: typing.Any = None) -> typing.Any:
+        """创建并返回新游标，可选自定义游标工厂。"""
         self._check_open()
         if factory is None:
             cur = Cursor(self)
@@ -643,26 +675,30 @@ class Connection(dbapi.ConnectionBase):
         self._cursors.append(cur)
         return cur
 
-    def executescript(self, sql):
+    def executescript(self, sql: str) -> typing.Any:
+        """创建游标并执行包含多条语句的 SQL 脚本。"""
         self._check_open()
         cur = self.cursor()
         cur.executescript(sql)
         return cur
 
     # ---- UDF / 扩展 ----
-    def create_function(self, name, narg, func, *, deterministic=False):
+    def create_function(self, name: str, narg: int, func: typing.Any, *,
+                        deterministic: bool = False) -> typing.Any:
         """注册标量 UDF（CPython 3.8+：narg=-1 可变参数，deterministic 关键字）。"""
         self._check_open()
         return self._db.create_function(name, narg, func, deterministic)
 
     # ---- 属性 ----
     @property
-    def isolation_level(self):
+    def isolation_level(self) -> typing.Optional[str]:
+        """当前事务隔离级别字符串（或 None 表示自动提交）。"""
         self._check_open()
         return self._isolation_level
 
     @isolation_level.setter
-    def isolation_level(self, value):
+    def isolation_level(self, value: typing.Optional[str]) -> None:
+        """设置事务隔离级别并更新 BEGIN 语句。"""
         self._check_open()
         self._isolation_level = _normalize_isolation(value)
         self._begin_sql_str = self._compute_begin_sql()
@@ -670,12 +706,14 @@ class Connection(dbapi.ConnectionBase):
     # CPython 3.12+：autocommit 三态（True / False / LEGACY_TRANSACTION_CONTROL）。
     # 切出 False（PEP 249 模式）前提交当前事务；切入 False 立即开事务。
     @property
-    def autocommit(self):
+    def autocommit(self) -> typing.Any:
+        """当前 autocommit 模式（True / False / LEGACY_TRANSACTION_CONTROL）。"""
         self._check_open()
         return self._autocommit
 
     @autocommit.setter
-    def autocommit(self, value):
+    def autocommit(self, value: typing.Any) -> None:
+        """切换 autocommit 模式，并按 CPython 语义提交或开启事务。"""
         self._check_open()
         if value is not True and value is not False and value != LEGACY_TRANSACTION_CONTROL:
             raise ValueError(
@@ -693,22 +731,26 @@ class Connection(dbapi.ConnectionBase):
             self._db.exec('BEGIN')
 
     @property
-    def in_transaction(self):
+    def in_transaction(self) -> bool:
+        """连接当前是否处于活动事务中。"""
         self._check_open()
         return not self._db.autocommit()
 
     @property
-    def total_changes(self):
+    def total_changes(self) -> int:
+        """自连接打开以来修改的总行数。"""
         self._check_open()
         return self._db.total_changes()
 
     @property
-    def sqlite_errorcode(self):
+    def sqlite_errorcode(self) -> typing.Any:
+        """最近一次失败操作的 SQLite 扩展错误码。"""
         self._check_open()
         return self._db.errorcode()
 
     @property
-    def sqlite_errorname(self):
+    def sqlite_errorname(self) -> typing.Any:
+        """最近一次失败操作的 SQLite 错误名称。"""
         self._check_open()
         return self._db.errorname()
 
@@ -716,9 +758,12 @@ class Connection(dbapi.ConnectionBase):
 # ============================================================================
 # 模块级入口
 # ============================================================================
-def connect(database, *, timeout=5.0, detect_types=0, isolation_level='',
-            check_same_thread=True, factory=None, cached_statements=128,
-            uri=False, autocommit=LEGACY_TRANSACTION_CONTROL):
+def connect(database: str, *, timeout: float = 5.0, detect_types: int = 0,
+            isolation_level: typing.Optional[str] = '',
+            check_same_thread: bool = True, factory: typing.Any = None,
+            cached_statements: int = 128, uri: bool = False,
+            autocommit: typing.Any = LEGACY_TRANSACTION_CONTROL) -> typing.Any:
+    """打开 SQLite 数据库并返回连接对象（对齐 CPython sqlite3.connect）。"""
     # CPython 语义：factory 是连接类本身（缺省 Connection），直接实例化；
     # 游标的 factory 才是 "callable(类) → 子类"（见 Connection.cursor）。
     if factory is None:

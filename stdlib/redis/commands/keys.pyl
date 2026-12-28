@@ -2,21 +2,37 @@
 from redis.exceptions import DataError
 
 
+class _LazyTyping:
+    """按需加载 typing 模块的代理，避免导入本模块时立即加载 typing。"""
+    def __getattr__(self, name: str) -> object:
+        """首次访问属性时导入 typing 并转交属性读取。"""
+        import typing as _t
+        return getattr(_t, name)
+
+
+typing = _LazyTyping()
+
+
 def _expire_pieces(expire_flags):
     return list(expire_flags)
 
 
 class KeysCommands:
-    def exists(self, *names):
+    """Redis Key 通用命令 mixin。"""
+    def exists(self, *names: typing.Any) -> typing.Any:
+        """判断一个或多个 key 是否存在。"""
         return self.execute_command('EXISTS', *names)
 
-    def delete(self, *names):
+    def delete(self, *names: typing.Any) -> typing.Any:
+        """删除一个或多个 key。"""
         return self.execute_command('DEL', *names)
 
-    def unlink(self, *names):
+    def unlink(self, *names: typing.Any) -> typing.Any:
+        """异步删除一个或多个 key。"""
         return self.execute_command('UNLINK', *names)
 
-    def type(self, name):
+    def type(self, name: typing.Any) -> typing.Any:
+        """返回 key 的数据类型。"""
         return self.execute_command('TYPE', name)
 
     def _expire_cmd(self, cmd, name, time, nx=False, xx=False, gt=False, lt=False):
@@ -33,46 +49,66 @@ class KeysCommands:
             pieces.append('LT')
         return self.execute_command(cmd, *pieces)
 
-    def expire(self, name, time, nx=False, xx=False, gt=False, lt=False):
+    def expire(self, name: typing.Any, time: typing.Any, nx: bool = False,
+               xx: bool = False, gt: bool = False, lt: bool = False) -> typing.Any:
+        """设置 key 的过期时间（秒）。"""
         return self._expire_cmd('EXPIRE', name, time, nx, xx, gt, lt)
 
-    def pexpire(self, name, time, nx=False, xx=False, gt=False, lt=False):
+    def pexpire(self, name: typing.Any, time: typing.Any, nx: bool = False,
+                xx: bool = False, gt: bool = False, lt: bool = False) -> typing.Any:
+        """设置 key 的过期时间（毫秒）。"""
         return self._expire_cmd('PEXPIRE', name, time, nx, xx, gt, lt)
 
-    def expireat(self, name, when, nx=False, xx=False, gt=False, lt=False):
+    def expireat(self, name: typing.Any, when: typing.Any, nx: bool = False,
+                 xx: bool = False, gt: bool = False, lt: bool = False) -> typing.Any:
+        """设置 key 在指定 Unix 时间戳（秒）过期。"""
         return self._expire_cmd('EXPIREAT', name, when, nx, xx, gt, lt)
 
-    def pexpireat(self, name, when, nx=False, xx=False, gt=False, lt=False):
+    def pexpireat(self, name: typing.Any, when: typing.Any, nx: bool = False,
+                  xx: bool = False, gt: bool = False, lt: bool = False) -> typing.Any:
+        """设置 key 在指定 Unix 时间戳（毫秒）过期。"""
         return self._expire_cmd('PEXPIREAT', name, when, nx, xx, gt, lt)
 
-    def ttl(self, name):
+    def ttl(self, name: typing.Any) -> typing.Any:
+        """返回 key 的剩余过期时间（秒）。"""
         return self.execute_command('TTL', name)
 
-    def pttl(self, name):
+    def pttl(self, name: typing.Any) -> typing.Any:
+        """返回 key 的剩余过期时间（毫秒）。"""
         return self.execute_command('PTTL', name)
 
-    def persist(self, name):
+    def persist(self, name: typing.Any) -> typing.Any:
+        """移除 key 的过期时间，使其永久有效。"""
         return self.execute_command('PERSIST', name)
 
-    def rename(self, src, dst):
+    def rename(self, src: typing.Any, dst: typing.Any) -> typing.Any:
+        """将 key 重命名为新名称。"""
         return self.execute_command('RENAME', src, dst)
 
-    def renamenx(self, src, dst):
+    def renamenx(self, src: typing.Any, dst: typing.Any) -> typing.Any:
+        """当目标 key 不存在时将 key 重命名。"""
         return self.execute_command('RENAMENX', src, dst)
 
-    def keys(self, pattern='*', **kwargs):
+    def keys(self, pattern: typing.Any = '*', **kwargs: typing.Any) -> typing.Any:
+        """按模式查找匹配的 key。"""
         return self.execute_command('KEYS', pattern, **kwargs)
 
-    def randomkey(self):
+    def randomkey(self) -> typing.Any:
+        """随机返回一个 key。"""
         return self.execute_command('RANDOMKEY')
 
-    def touch(self, *names):
+    def touch(self, *names: typing.Any) -> typing.Any:
+        """更新一个或多个 key 的最近访问时间。"""
         return self.execute_command('TOUCH', *names)
 
-    def dbsize(self):
+    def dbsize(self) -> typing.Any:
+        """返回当前数据库中的 key 数量。"""
         return self.execute_command('DBSIZE')
 
-    def scan(self, cursor=0, match=None, count=None, _type=None, **kwargs):
+    def scan(self, cursor: int = 0, match: typing.Any = None,
+             count: typing.Any = None, _type: typing.Any = None,
+             **kwargs: typing.Any) -> typing.Any:
+        """增量迭代数据库中的 key，返回新的游标与 key 列表。"""
         pieces = [cursor]
         if match is not None:
             pieces.extend(['MATCH', match])
@@ -82,7 +118,9 @@ class KeysCommands:
             pieces.extend(['TYPE', _type])
         return self.execute_command('SCAN', *pieces, **kwargs)
 
-    def scan_iter(self, match=None, count=None, _type=None, **kwargs):
+    def scan_iter(self, match: typing.Any = None, count: typing.Any = None,
+                  _type: typing.Any = None, **kwargs: typing.Any) -> typing.Iterator[typing.Any]:
+        """增量扫描并逐个产出匹配的 key。"""
         cursor = 0
         while True:
             cursor, keys = self.scan(cursor=cursor, match=match, count=count, _type=_type, **kwargs)

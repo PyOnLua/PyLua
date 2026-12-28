@@ -3,6 +3,17 @@
 import xml.sax
 import xml.sax.handler
 
+
+class _LazyTyping:
+    """按需加载 typing 模块的代理，避免导入本模块时立即加载 typing。"""
+    def __getattr__(self, name: str) -> object:
+        """首次访问属性时导入 typing 并转交属性读取。"""
+        import typing as _t
+        return getattr(_t, name)
+
+
+typing = _LazyTyping()
+
 START_ELEMENT = "START_ELEMENT"
 END_ELEMENT = "END_ELEMENT"
 COMMENT = "COMMENT"
@@ -36,25 +47,31 @@ class PullDOM(xml.sax.ContentHandler):
         self._current_context = self._ns_contexts[-1]
         self.pending_events = []
 
-    def pop(self):
+    def pop(self) -> typing.Any:
+        """弹出并返回元素栈顶节点。"""
         result = self.elementStack[-1]
         del self.elementStack[-1]
         return result
 
-    def setDocumentLocator(self, locator):
+    def setDocumentLocator(self, locator: typing.Any) -> None:
+        """设置 SAX 文档定位器。"""
         self._locator = locator
 
-    def startPrefixMapping(self, prefix, uri):
+    def startPrefixMapping(self, prefix: typing.Any, uri: str) -> None:
+        """记录命名空间前缀映射并压入新的命名空间上下文。"""
         if not hasattr(self, '_xmlns_attrs'):
             self._xmlns_attrs = []
         self._xmlns_attrs.append((prefix or 'xmlns', uri))
         self._ns_contexts.append(self._current_context.copy())
         self._current_context[uri] = prefix or None
 
-    def endPrefixMapping(self, prefix):
+    def endPrefixMapping(self, prefix: typing.Any) -> None:
+        """弹出当前命名空间上下文。"""
         self._current_context = self._ns_contexts.pop()
 
-    def startElementNS(self, name, tagName , attrs):
+    def startElementNS(self, name: typing.Any, tagName: typing.Any,
+                       attrs: typing.Any) -> None:
+        """处理带命名空间的开始元素事件并生成对应节点。"""
         # Retrieve xml namespace declaration attributes.
         xmlns_uri = 'http://www.w3.org/2000/xmlns/'
         xmlns_attrs = getattr(self, '_xmlns_attrs', None)
@@ -111,11 +128,13 @@ class PullDOM(xml.sax.ContentHandler):
         self.lastEvent = self.lastEvent[1]
         self.push(node)
 
-    def endElementNS(self, name, tagName):
+    def endElementNS(self, name: typing.Any, tagName: typing.Any) -> None:
+        """处理带命名空间的结束元素事件。"""
         self.lastEvent[1] = [(END_ELEMENT, self.pop()), None]
         self.lastEvent = self.lastEvent[1]
 
-    def startElement(self, name, attrs):
+    def startElement(self, name: str, attrs: typing.Any) -> None:
+        """处理不带命名空间的开始元素事件并生成对应节点。"""
         if self.document:
             node = self.document.createElement(name)
         else:
@@ -130,11 +149,13 @@ class PullDOM(xml.sax.ContentHandler):
         self.lastEvent = self.lastEvent[1]
         self.push(node)
 
-    def endElement(self, name):
+    def endElement(self, name: str) -> None:
+        """处理结束元素事件。"""
         self.lastEvent[1] = [(END_ELEMENT, self.pop()), None]
         self.lastEvent = self.lastEvent[1]
 
-    def comment(self, s):
+    def comment(self, s: str) -> None:
+        """处理注释事件。"""
         if self.document:
             node = self.document.createComment(s)
             self.lastEvent[1] = [(COMMENT, node), None]
@@ -143,7 +164,8 @@ class PullDOM(xml.sax.ContentHandler):
             event = [(COMMENT, s), None]
             self.pending_events.append(event)
 
-    def processingInstruction(self, target, data):
+    def processingInstruction(self, target: str, data: str) -> None:
+        """处理处理指令事件。"""
         if self.document:
             node = self.document.createProcessingInstruction(target, data)
             self.lastEvent[1] = [(PROCESSING_INSTRUCTION, node), None]
@@ -152,22 +174,26 @@ class PullDOM(xml.sax.ContentHandler):
             event = [(PROCESSING_INSTRUCTION, target, data), None]
             self.pending_events.append(event)
 
-    def ignorableWhitespace(self, chars):
+    def ignorableWhitespace(self, chars: str) -> None:
+        """处理可忽略空白事件。"""
         node = self.document.createTextNode(chars)
         self.lastEvent[1] = [(IGNORABLE_WHITESPACE, node), None]
         self.lastEvent = self.lastEvent[1]
 
-    def characters(self, chars):
+    def characters(self, chars: str) -> None:
+        """处理字符数据事件。"""
         node = self.document.createTextNode(chars)
         self.lastEvent[1] = [(CHARACTERS, node), None]
         self.lastEvent = self.lastEvent[1]
 
-    def startDocument(self):
+    def startDocument(self) -> None:
+        """开始文档时准备默认的文档工厂。"""
         if self.documentFactory is None:
             import xml.dom.minidom
             self.documentFactory = xml.dom.minidom.Document.implementation
 
-    def buildDocument(self, uri, tagname):
+    def buildDocument(self, uri: typing.Any, tagname: str) -> typing.Any:
+        """创建文档节点，并补入此前缓存的待处理事件。"""
         # Can't do that in startDocument, since we need the tagname
         # XXX: obtain DocumentType
         node = self.documentFactory.createDocument(uri, tagname, None)
@@ -191,20 +217,25 @@ class PullDOM(xml.sax.ContentHandler):
         self.pending_events = None
         return node.firstChild
 
-    def endDocument(self):
+    def endDocument(self) -> None:
+        """处理文档结束事件。"""
         self.lastEvent[1] = [(END_DOCUMENT, self.document), None]
         self.pop()
 
-    def clear(self):
-        "clear(): Explicitly release parsing structures"
+    def clear(self) -> None:
+        """释放解析过程持有的文档结构。"""
         self.document = None
 
 class ErrorHandler:
-    def warning(self, exception):
+    """SAX 错误处理器：告警输出、错误与致命错误直接抛出。"""
+    def warning(self, exception: typing.Any) -> None:
+        """输出告警异常。"""
         print(exception)
-    def error(self, exception):
+    def error(self, exception: typing.Any) -> typing.Any:
+        """重新抛出一般错误异常。"""
         raise exception
-    def fatalError(self, exception):
+    def fatalError(self, exception: typing.Any) -> typing.Any:
+        """重新抛出致命错误异常。"""
         raise exception
 
 class DOMEventStream:
@@ -218,7 +249,7 @@ class DOMEventStream:
             self.getEvent = self._slurp
         self.reset()
 
-    def reset(self):
+    def reset(self) -> None:
         """Discard unread events and prepare for parsing a new document."""
         self.pulldom = PullDOM()
         # This content handler relies on namespace support
@@ -234,7 +265,7 @@ class DOMEventStream:
     def __iter__(self):
         return self
 
-    def expandNode(self, node):
+    def expandNode(self, node: typing.Any) -> None:
         """Expand all children of the node into the node."""
         event = self.getEvent()
         parents = [node]
@@ -250,7 +281,7 @@ class DOMEventStream:
                 del parents[-1]
             event = self.getEvent()
 
-    def getEvent(self):
+    def getEvent(self) -> typing.Any:
         """Return the next (event, node) tuple, or None at the end."""
         # use IncrementalParser interface, so we get the desired
         # pull effect
@@ -284,7 +315,7 @@ class DOMEventStream:
         self.pulldom.firstEvent[1] = self.pulldom.firstEvent[1][1]
         return rc
 
-    def clear(self):
+    def clear(self) -> None:
         """Release the parser and the document."""
         self.pulldom.clear()
         del self.pulldom
@@ -294,31 +325,37 @@ class DOMEventStream:
 class SAX2DOM(PullDOM):
     """PullDOM which also adds every created node to the tree."""
 
-    def startElementNS(self, name, tagName , attrs):
+    def startElementNS(self, name: typing.Any, tagName: typing.Any,
+                       attrs: typing.Any) -> None:
+        """处理带命名空间的开始元素，并将新节点挂到父节点下。"""
         PullDOM.startElementNS(self, name, tagName, attrs)
         curNode = self.elementStack[-1]
         parentNode = self.elementStack[-2]
         parentNode.appendChild(curNode)
 
-    def startElement(self, name, attrs):
+    def startElement(self, name: str, attrs: typing.Any) -> None:
+        """处理开始元素，并将新节点挂到父节点下。"""
         PullDOM.startElement(self, name, attrs)
         curNode = self.elementStack[-1]
         parentNode = self.elementStack[-2]
         parentNode.appendChild(curNode)
 
-    def processingInstruction(self, target, data):
+    def processingInstruction(self, target: str, data: str) -> None:
+        """处理处理指令，并将对应节点挂到当前父节点下。"""
         PullDOM.processingInstruction(self, target, data)
         node = self.lastEvent[0][1]
         parentNode = self.elementStack[-1]
         parentNode.appendChild(node)
 
-    def ignorableWhitespace(self, chars):
+    def ignorableWhitespace(self, chars: str) -> None:
+        """处理可忽略空白，并将文本节点挂到当前父节点下。"""
         PullDOM.ignorableWhitespace(self, chars)
         node = self.lastEvent[0][1]
         parentNode = self.elementStack[-1]
         parentNode.appendChild(node)
 
-    def characters(self, chars):
+    def characters(self, chars: str) -> None:
+        """处理字符数据，并将文本节点挂到当前父节点下。"""
         PullDOM.characters(self, chars)
         node = self.lastEvent[0][1]
         parentNode = self.elementStack[-1]
@@ -327,7 +364,8 @@ class SAX2DOM(PullDOM):
 
 default_bufsize = (2 ** 14) - 20
 
-def parse(stream_or_string, parser=None, bufsize=None):
+def parse(stream_or_string: typing.Any, parser: typing.Any = None,
+          bufsize: typing.Any = None) -> DOMEventStream:
     """Return a DOMEventStream for the given file name or file object."""
     if bufsize is None:
         bufsize = default_bufsize
@@ -339,7 +377,7 @@ def parse(stream_or_string, parser=None, bufsize=None):
         parser = xml.sax.make_parser()
     return DOMEventStream(stream, parser, bufsize)
 
-def parseString(string, parser=None):
+def parseString(string: str, parser: typing.Any = None) -> DOMEventStream:
     """Return a DOMEventStream for the given string."""
     from io import StringIO
 

@@ -10,6 +10,17 @@ from redis._parsers.helpers import (
     get_protocol_version,
 )
 
+
+class _LazyTyping:
+    """按需加载 typing 模块的代理，避免导入本模块时立即加载 typing。"""
+    def __getattr__(self, name: str) -> object:
+        """首次访问属性时导入 typing 并转交属性读取。"""
+        import typing as _t
+        return getattr(_t, name)
+
+
+typing = _LazyTyping()
+
 VADD_CMD = 'VADD'
 VSIM_CMD = 'VSIM'
 VREM_CMD = 'VREM'
@@ -25,12 +36,14 @@ VRANGE_CMD = 'VRANGE'
 
 
 class QuantizationOptions(Enum):
+    """VectorSet 向量量化选项枚举。"""
     NOQUANT = 'NOQUANT'
     BIN = 'BIN'
     Q8 = 'Q8'
 
 
 class CallbacksOptions:
+    """VectorSet 响应回调选项常量。"""
     RAW = 'RAW'
     WITHSCORES = 'WITHSCORES'
     WITHATTRIBS = 'WITHATTRIBS'
@@ -38,7 +51,8 @@ class CallbacksOptions:
     RESP3 = 'RESP3'
 
 
-def parse_vemb_result(response, **options):
+def parse_vemb_result(response: typing.Any, **options: typing.Any) -> typing.Any:
+    """解析 VEMB 命令响应（支持 RAW 与 RESP3 形态）。"""
     if response is None:
         return response
     if options.get('RAW'):
@@ -58,13 +72,15 @@ def parse_vemb_result(response, **options):
     return result
 
 
-def parse_vemb_result_unified(response, **options):
+def parse_vemb_result_unified(response: typing.Any, **options: typing.Any) -> typing.Any:
+    """统一形态的 VEMB 响应解析（非 RAW 时返回浮点列表）。"""
     if response is None or options.get('RAW'):
         return parse_vemb_result(response, **options)
     return [float(value) for value in response]
 
 
-def parse_vlinks_result(response, **options):
+def parse_vlinks_result(response: typing.Any, **options: typing.Any) -> typing.Any:
+    """解析 VLINKS 命令响应（WITHSCORES 时转换为分数字典列表）。"""
     if response is None:
         return response
     if options.get('WITHSCORES'):
@@ -79,7 +95,8 @@ def parse_vlinks_result(response, **options):
     return response
 
 
-def parse_vsim_result(response, **options):
+def parse_vsim_result(response: typing.Any, **options: typing.Any) -> typing.Any:
+    """解析 VSIM 命令响应（按 WITHSCORES/WITHATTRIBS/RESP3 组合转换）。"""
     if response is None:
         return response
     withscores = bool(options.get('WITHSCORES'))
@@ -118,18 +135,20 @@ def parse_vsim_result(response, **options):
 
 
 class VectorSetCommands:
+    """Redis VectorSet 命令 mixin（VADD/VSIM/VEMB/VLINKS/VINFO 等）。"""
     def vadd(
         self,
-        key,
-        vector,
-        element,
-        reduce_dim=None,
-        cas=False,
-        quantization=None,
-        ef=None,
-        attributes=None,
-        numlinks=None,
-    ):
+        key: typing.Any,
+        vector: typing.Any,
+        element: typing.Any,
+        reduce_dim: typing.Any = None,
+        cas: bool = False,
+        quantization: typing.Any = None,
+        ef: typing.Any = None,
+        attributes: typing.Any = None,
+        numlinks: typing.Any = None,
+    ) -> typing.Any:
+        """向 VectorSet 添加元素及其向量。"""
         if not vector or element is None:
             raise DataError('Both vector and element must be provided')
         pieces = []
@@ -157,18 +176,19 @@ class VectorSetCommands:
 
     def vsim(
         self,
-        key,
-        input,
-        with_scores=False,
-        with_attribs=False,
-        count=None,
-        ef=None,
-        filter=None,
-        filter_ef=None,
-        truth=False,
-        no_thread=False,
-        epsilon=None,
-    ):
+        key: typing.Any,
+        input: typing.Any,
+        with_scores: bool = False,
+        with_attribs: bool = False,
+        count: typing.Any = None,
+        ef: typing.Any = None,
+        filter: typing.Any = None,
+        filter_ef: typing.Any = None,
+        truth: bool = False,
+        no_thread: bool = False,
+        epsilon: typing.Any = None,
+    ) -> typing.Any:
+        """在 VectorSet 中按向量或元素相似度检索。"""
         if not input and not isinstance(input, str):
             raise DataError("'input' should be provided")
         pieces = []
@@ -205,16 +225,21 @@ class VectorSetCommands:
             pieces.append('NOTHREAD')
         return self.execute_command(VSIM_CMD, key, *pieces, **options)
 
-    def vdim(self, key):
+    def vdim(self, key: typing.Any) -> typing.Any:
+        """返回 VectorSet 的向量维度。"""
         return self.execute_command(VDIM_CMD, key)
 
-    def vcard(self, key):
+    def vcard(self, key: typing.Any) -> typing.Any:
+        """返回 VectorSet 的元素数量。"""
         return self.execute_command(VCARD_CMD, key)
 
-    def vrem(self, key, element):
+    def vrem(self, key: typing.Any, element: typing.Any) -> typing.Any:
+        """从 VectorSet 中移除元素。"""
         return self.execute_command(VREM_CMD, key, element)
 
-    def vemb(self, key, element, raw=False):
+    def vemb(self, key: typing.Any, element: typing.Any,
+             raw: bool = False) -> typing.Any:
+        """返回指定元素的向量表示。"""
         options = {}
         pieces = [key, element]
         if get_protocol_version(self.client) in (3, '3'):
@@ -224,7 +249,9 @@ class VectorSetCommands:
             options['RAW'] = True
         return self.execute_command(VEMB_CMD, *pieces, **options)
 
-    def vlinks(self, key, element, with_scores=False):
+    def vlinks(self, key: typing.Any, element: typing.Any,
+               with_scores: bool = False) -> typing.Any:
+        """返回元素在 VectorSet 中的链接关系。"""
         options = {}
         pieces = [key, element]
         if with_scores:
@@ -232,10 +259,13 @@ class VectorSetCommands:
             options['WITHSCORES'] = True
         return self.execute_command(VLINKS_CMD, *pieces, **options)
 
-    def vinfo(self, key):
+    def vinfo(self, key: typing.Any) -> typing.Any:
+        """返回 VectorSet 的基础信息。"""
         return self.execute_command(VINFO_CMD, key)
 
-    def vsetattr(self, key, element, attributes=None):
+    def vsetattr(self, key: typing.Any, element: typing.Any,
+                 attributes: typing.Any = None) -> typing.Any:
+        """设置元素的属性。"""
         if attributes is None:
             attrs = '{}'
         elif isinstance(attributes, dict):
@@ -244,16 +274,20 @@ class VectorSetCommands:
             attrs = attributes
         return self.execute_command(VSETATTR_CMD, key, element, attrs)
 
-    def vgetattr(self, key, element):
+    def vgetattr(self, key: typing.Any, element: typing.Any) -> typing.Any:
+        """获取元素的属性。"""
         return self.execute_command(VGETATTR_CMD, key, element)
 
-    def vrandmember(self, key, count=None):
+    def vrandmember(self, key: typing.Any, count: typing.Any = None) -> typing.Any:
+        """随机返回 VectorSet 中的一个或多个元素。"""
         pieces = [key]
         if count is not None:
             pieces.append(count)
         return self.execute_command(VRANDMEMBER_CMD, *pieces)
 
-    def vrange(self, key, start, end, count=None):
+    def vrange(self, key: typing.Any, start: typing.Any, end: typing.Any,
+               count: typing.Any = None) -> typing.Any:
+        """按字典序范围返回 VectorSet 中的元素。"""
         pieces = [key, start, end]
         if count is not None:
             pieces.extend(['COUNT', count])
@@ -298,8 +332,10 @@ class _VectorSetBase(VectorSetCommands):
 
 
 class VectorSet(_VectorSetBase):
+    """同步 VectorSet 命令集。"""
     _is_async_client = False
 
 
 class AsyncVectorSet(_VectorSetBase):
+    """异步 VectorSet 命令集。"""
     _is_async_client = True
