@@ -38,7 +38,7 @@
 | [csv](csv.md) | `_csv`（`.pil`） | `csv` | CSV 状态机 + 方言/字典读写前端 |
 | [locale](locale.md) | `_locale` | `locale` | 系统首选编码 |
 | [functools](functools.md) | `_functools`（含 `_lru` 节点） | `functools` | `reduce` / `partial` / `cmp_to_key` / `lru_cache` |
-| [collections](collections.md) | `_collections` | `collections` | `deque` / `defaultdict` 原生类型与计数内核 |
+| [collections](collections.md) | `_collections`（`deque` / `defaultdict` / 计数原语） | `collections`（`Counter` / `namedtuple` / `OrderedDict` / `ChainMap` / `abc`） | 双端队列、默认字典、计数器、命名元组、链式映射、有序字典与 `collections.abc` |
 | [cProfile](cProfile.md) | `_cProfile` | `cProfile` + `pstats` | 安全点采样剖析器 |
 | [io](io.md) | `_io` | `io` | `StringIO` / `BytesIO` 原生缓冲 |
 | [binascii](binascii.md) | `_binascii` | `binascii` | hex / quoted-printable 热路径与二进制转换 |
