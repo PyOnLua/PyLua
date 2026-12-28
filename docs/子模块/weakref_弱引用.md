@@ -1,4 +1,4 @@
-# weakref 模块设计与使用说明
+# weakref 弱引用模块设计与使用说明
 
 > 模块名：`weakref`（公开原生模块，启动期注册）
 > 源码：`src/core/gc.cpp`（`WeakRef` 类型与清理/回调 drain）、`src/runtime/stdlib_sys.cpp`（`ref` 入口）

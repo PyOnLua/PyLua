@@ -1,4 +1,4 @@
-# _cachestore 模块设计与使用说明（`cache` 装饰器存储内核）
+# _cachestore 内置缓存注解 模块设计与使用说明（`cache` 装饰器存储内核）
 
 > 模块名：`_cachestore`（私有原生内核，惰性注册）
 > 源码：`src/runtime/cachestore_mod.cpp`

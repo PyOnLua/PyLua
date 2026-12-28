@@ -1,4 +1,4 @@
-# serialize 模块设计与使用说明
+# serialize 序列化模块设计与使用说明
 
 > 模块名：`serialize`（公开原生模块，启动期注册）
 > 源码：`src/core/serialize.cpp`、`src/runtime/stdlib_sys.cpp`
