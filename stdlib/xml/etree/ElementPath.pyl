@@ -58,6 +58,17 @@
 
 import re
 
+
+class _LazyTyping:
+    """按需加载 typing 模块的代理，避免导入本模块时立即加载 typing。"""
+    def __getattr__(self, name: str) -> object:
+        """首次访问属性时导入 typing 并转交属性读取。"""
+        import typing as _t
+        return getattr(_t, name)
+
+
+typing = _LazyTyping()
+
 _PYLUA_NEXT = next  # 本仓迭代器无 __next__；先捕获内建 next（下方局部名会遮蔽）
 
 xpath_tokenizer_re = re.compile(
@@ -73,7 +84,8 @@ xpath_tokenizer_re = re.compile(
     r"\s+"
     )
 
-def xpath_tokenizer(pattern, namespaces=None):
+def xpath_tokenizer(pattern: str, namespaces: typing.Optional[typing.Mapping[str, str]] = None) -> typing.Iterator[typing.Tuple[str, str]]:
+    """按 XPath 模式切分记号并展开命名空间前缀。"""
     default_namespace = namespaces.get('') if namespaces else None
     parsing_attribute = False
     for token in xpath_tokenizer_re.findall(pattern):
@@ -97,7 +109,8 @@ def xpath_tokenizer(pattern, namespaces=None):
             parsing_attribute = ttype == '@'
 
 
-def get_parent_map(context):
+def get_parent_map(context: typing.Any) -> typing.Dict[typing.Any, typing.Any]:
+    """获取元素到父元素的映射，必要时缓存到 context。"""
     parent_map = context.parent_map
     if parent_map is None:
         context.parent_map = parent_map = {}
@@ -152,37 +165,46 @@ def _prepare_tag(tag):
     return select
 
 
-def prepare_child(next, token):
+def prepare_child(next: typing.Callable[[], typing.Tuple[str, str]], token: typing.Tuple[str, str]) -> typing.Callable[[typing.Any, typing.Iterable[typing.Any]], typing.Iterator[typing.Any]]:
+    """构造匹配直接子元素的路径选择器。"""
     tag = token[1]
     if _is_wildcard_tag(tag):
         select_tag = _prepare_tag(tag)
-        def select(context, result):
-            def select_child(result):
+        def select(context: typing.Any, result: typing.Iterable[typing.Any]) -> typing.Iterator[typing.Any]:
+            """选择结果集合中各元素的直接子元素。"""
+            def select_child(result: typing.Iterable[typing.Any]) -> typing.Iterator[typing.Any]:
+                """展开结果集合中各元素的子元素。"""
                 for elem in result:
                     yield from elem
             return select_tag(context, select_child(result))
     else:
         if tag[:2] == '{}':
             tag = tag[2:]  # '{}tag' == 'tag'
-        def select(context, result):
+        def select(context: typing.Any, result: typing.Iterable[typing.Any]) -> typing.Iterator[typing.Any]:
+            """选择标签与指定名称匹配的直接子元素。"""
             for elem in result:
                 for e in elem:
                     if e.tag == tag:
                         yield e
     return select
 
-def prepare_star(next, token):
-    def select(context, result):
+def prepare_star(next: typing.Callable[[], typing.Tuple[str, str]], token: typing.Tuple[str, str]) -> typing.Callable[[typing.Any, typing.Iterable[typing.Any]], typing.Iterator[typing.Any]]:
+    """构造匹配所有直接子元素的选择器。"""
+    def select(context: typing.Any, result: typing.Iterable[typing.Any]) -> typing.Iterator[typing.Any]:
+        """产出结果集合中各元素的全部子元素。"""
         for elem in result:
             yield from elem
     return select
 
-def prepare_self(next, token):
-    def select(context, result):
+def prepare_self(next: typing.Callable[[], typing.Tuple[str, str]], token: typing.Tuple[str, str]) -> typing.Callable[[typing.Any, typing.Iterable[typing.Any]], typing.Iterator[typing.Any]]:
+    """构造匹配当前元素自身的选择器。"""
+    def select(context: typing.Any, result: typing.Iterable[typing.Any]) -> typing.Iterator[typing.Any]:
+        """原样产出结果集合中的元素。"""
         yield from result
     return select
 
-def prepare_descendant(next, token):
+def prepare_descendant(next: typing.Callable[[], typing.Tuple[str, str]], token: typing.Tuple[str, str]) -> typing.Optional[typing.Callable[[typing.Any, typing.Iterable[typing.Any]], typing.Iterator[typing.Any]]]:
+    """构造匹配所有后代元素的选择器。"""
     try:
         token = next()
     except StopIteration:
@@ -196,8 +218,10 @@ def prepare_descendant(next, token):
 
     if _is_wildcard_tag(tag):
         select_tag = _prepare_tag(tag)
-        def select(context, result):
-            def select_child(result):
+        def select(context: typing.Any, result: typing.Iterable[typing.Any]) -> typing.Iterator[typing.Any]:
+            """选择结果集合中各元素的全部后代元素。"""
+            def select_child(result: typing.Iterable[typing.Any]) -> typing.Iterator[typing.Any]:
+                """展开结果集合中各元素的全部后代元素。"""
                 for elem in result:
                     for e in elem.iter():
                         if e is not elem:
@@ -206,15 +230,18 @@ def prepare_descendant(next, token):
     else:
         if tag[:2] == '{}':
             tag = tag[2:]  # '{}tag' == 'tag'
-        def select(context, result):
+        def select(context: typing.Any, result: typing.Iterable[typing.Any]) -> typing.Iterator[typing.Any]:
+            """选择标签匹配的指定后代元素。"""
             for elem in result:
                 for e in elem.iter(tag):
                     if e is not elem:
                         yield e
     return select
 
-def prepare_parent(next, token):
-    def select(context, result):
+def prepare_parent(next: typing.Callable[[], typing.Tuple[str, str]], token: typing.Tuple[str, str]) -> typing.Callable[[typing.Any, typing.Iterable[typing.Any]], typing.Iterator[typing.Any]]:
+    """构造匹配父元素的选择器。"""
+    def select(context: typing.Any, result: typing.Iterable[typing.Any]) -> typing.Iterator[typing.Any]:
+        """产出结果集合中各元素的父元素。"""
         # FIXME: raise error if .. is applied at toplevel?
         parent_map = get_parent_map(context)
         result_map = {}
@@ -226,7 +253,8 @@ def prepare_parent(next, token):
                     yield parent
     return select
 
-def prepare_predicate(next, token):
+def prepare_predicate(next: typing.Callable[[], typing.Tuple[str, str]], token: typing.Tuple[str, str]) -> typing.Optional[typing.Callable[[typing.Any, typing.Iterable[typing.Any]], typing.Iterator[typing.Any]]]:
+    """构造处理 XPath 谓词的选择器。"""
     # FIXME: replace with real parser!!! refs:
     # http://javascript.crockford.com/tdop/tdop.html
     signature = []
@@ -250,7 +278,8 @@ def prepare_predicate(next, token):
     if signature == "@-":
         # [@attribute] predicate
         key = predicate[1]
-        def select(context, result):
+        def select(context: typing.Any, result: typing.Iterable[typing.Any]) -> typing.Iterator[typing.Any]:
+            """选择包含指定属性的元素。"""
             for elem in result:
                 if elem.get(key) is not None:
                     yield elem
@@ -259,11 +288,13 @@ def prepare_predicate(next, token):
         # [@attribute='value'] or [@attribute!='value']
         key = predicate[1]
         value = predicate[-1]
-        def select(context, result):
+        def select(context: typing.Any, result: typing.Iterable[typing.Any]) -> typing.Iterator[typing.Any]:
+            """选择属性等于指定值的元素。"""
             for elem in result:
                 if elem.get(key) == value:
                     yield elem
-        def select_negated(context, result):
+        def select_negated(context: typing.Any, result: typing.Iterable[typing.Any]) -> typing.Iterator[typing.Any]:
+            """选择属性存在且不等于指定值的元素。"""
             for elem in result:
                 if (attr_value := elem.get(key)) is not None and attr_value != value:
                     yield elem
@@ -271,7 +302,8 @@ def prepare_predicate(next, token):
     if signature == "-" and not re.match(r"\-?\d+$", predicate[0]):
         # [tag]
         tag = predicate[0]
-        def select(context, result):
+        def select(context: typing.Any, result: typing.Iterable[typing.Any]) -> typing.Iterator[typing.Any]:
+            """选择包含指定子元素的元素。"""
             for elem in result:
                 if elem.find(tag) is not None:
                     yield elem
@@ -283,24 +315,28 @@ def prepare_predicate(next, token):
         tag = predicate[0]
         value = predicate[-1]
         if tag:
-            def select(context, result):
+            def select(context: typing.Any, result: typing.Iterable[typing.Any]) -> typing.Iterator[typing.Any]:
+                """选择指定子元素的文本等于给定值的元素。"""
                 for elem in result:
                     for e in elem.findall(tag):
                         if "".join(e.itertext()) == value:
                             yield elem
                             break
-            def select_negated(context, result):
+            def select_negated(context: typing.Any, result: typing.Iterable[typing.Any]) -> typing.Iterator[typing.Any]:
+                """选择指定子元素的文本不等于给定值的元素。"""
                 for elem in result:
                     for e in elem.iterfind(tag):
                         if "".join(e.itertext()) != value:
                             yield elem
                             break
         else:
-            def select(context, result):
+            def select(context: typing.Any, result: typing.Iterable[typing.Any]) -> typing.Iterator[typing.Any]:
+                """选择自身文本等于给定值的元素。"""
                 for elem in result:
                     if "".join(elem.itertext()) == value:
                         yield elem
-            def select_negated(context, result):
+            def select_negated(context: typing.Any, result: typing.Iterable[typing.Any]) -> typing.Iterator[typing.Any]:
+                """选择自身文本不等于给定值的元素。"""
                 for elem in result:
                     if "".join(elem.itertext()) != value:
                         yield elem
@@ -324,7 +360,8 @@ def prepare_predicate(next, token):
                     raise SyntaxError("XPath offset from last() must be negative")
             else:
                 index = -1
-        def select(context, result):
+        def select(context: typing.Any, result: typing.Iterable[typing.Any]) -> typing.Iterator[typing.Any]:
+            """按位置索引选择同级元素。"""
             parent_map = get_parent_map(context)
             cache = {}
             for elem in result:
@@ -366,7 +403,8 @@ class _SelectorContext:
 ##
 # Generate all matching objects.
 
-def iterfind(elem, path, namespaces=None):
+def iterfind(elem: typing.Any, path: str, namespaces: typing.Optional[typing.Mapping[str, str]] = None) -> typing.Iterator[typing.Any]:
+    """按 XPath 路径迭代匹配的元素。"""
     # compile selector pattern
     if path[-1:] == "/":
         path = path + "*" # implicit all (FIXME: keep this?)
@@ -384,7 +422,8 @@ def iterfind(elem, path, namespaces=None):
             raise SyntaxError("cannot use absolute path on element")
         _tok = iter(xpath_tokenizer(path, namespaces))
 
-        def next():
+        def next() -> typing.Tuple[str, str]:
+            """返回路径记号流中的下一个记号。"""
             return _PYLUA_NEXT(_tok)
         try:
             token = next()
@@ -413,19 +452,22 @@ def iterfind(elem, path, namespaces=None):
 ##
 # Find first matching object.
 
-def find(elem, path, namespaces=None):
+def find(elem: typing.Any, path: str, namespaces: typing.Optional[typing.Mapping[str, str]] = None) -> typing.Optional[typing.Any]:
+    """查找并返回第一个匹配的元素，未找到时返回 None。"""
     return next(iterfind(elem, path, namespaces), None)
 
 ##
 # Find all matching objects.
 
-def findall(elem, path, namespaces=None):
+def findall(elem: typing.Any, path: str, namespaces: typing.Optional[typing.Mapping[str, str]] = None) -> typing.List[typing.Any]:
+    """查找并返回所有匹配元素组成的列表。"""
     return list(iterfind(elem, path, namespaces))
 
 ##
 # Find text for first matching object.
 
-def findtext(elem, path, default=None, namespaces=None):
+def findtext(elem: typing.Any, path: str, default: typing.Optional[str] = None, namespaces: typing.Optional[typing.Mapping[str, str]] = None) -> typing.Optional[str]:
+    """查找第一个匹配元素并返回其文本内容。"""
     try:
         elem = next(iterfind(elem, path, namespaces))
         if elem.text is None:

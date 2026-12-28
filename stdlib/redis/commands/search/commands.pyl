@@ -13,6 +13,17 @@ from redis.commands.search.aggregation import (
 )
 from redis.commands.search.suggestion import SuggestionParser
 
+
+class _LazyTyping:
+    """按需加载 typing 模块的代理，避免导入本模块时立即加载 typing。"""
+    def __getattr__(self, name: str) -> object:
+        """首次访问属性时导入 typing 并转交属性读取。"""
+        import typing as _t
+        return getattr(_t, name)
+
+
+typing = _LazyTyping()
+
 CREATE_CMD = 'FT.CREATE'
 ALTER_CMD = 'FT.ALTER'
 SEARCH_CMD = 'FT.SEARCH'
@@ -157,7 +168,8 @@ def _parse_sugget(res, **kwargs):
     return results
 
 
-def register_search_callbacks(client):
+def register_search_callbacks(client: typing.Any) -> None:
+    """为客户端注册 RediSearch 命令的响应解析回调。"""
     callbacks = {
         INFO_CMD: _parse_info,
         SEARCH_CMD: _parse_search,
@@ -173,6 +185,8 @@ def register_search_callbacks(client):
 
 
 class SearchCommands:
+    """RediSearch 命令 mixin，提供索引、文档、搜索及配置等操作。"""
+
     def _mk_query_args(self, query, query_params=None):
         args = [self.index_name]
         if isinstance(query, str):
@@ -183,7 +197,8 @@ class SearchCommands:
         args += self.get_params_args(query_params)
         return args, query
 
-    def get_params_args(self, query_params):
+    def get_params_args(self, query_params: typing.Optional[typing.Mapping[str, typing.Any]]) -> typing.List[typing.Any]:
+        """把查询参数映射转换为 PARAMS 命令参数列表。"""
         if query_params is None:
             return []
         args = []
@@ -197,17 +212,18 @@ class SearchCommands:
 
     def create_index(
         self,
-        fields,
-        no_term_offsets=False,
-        no_field_flags=False,
-        stopwords=None,
-        definition=None,
-        max_text_fields=False,
-        temporary=None,
-        no_highlight=False,
-        no_term_frequencies=False,
-        skip_initial_scan=False,
-    ):
+        fields: typing.Union[Field, typing.Sequence[Field]],
+        no_term_offsets: bool = False,
+        no_field_flags: bool = False,
+        stopwords: typing.Optional[typing.Collection[str]] = None,
+        definition: typing.Optional[IndexDefinition] = None,
+        max_text_fields: bool = False,
+        temporary: typing.Optional[int] = None,
+        no_highlight: bool = False,
+        no_term_frequencies: bool = False,
+        skip_initial_scan: bool = False,
+    ) -> typing.Any:
+        """创建 RediSearch 索引并返回命令响应。"""
         args = [CREATE_CMD, self.index_name]
         if definition is not None:
             args += definition.args
@@ -238,7 +254,8 @@ class SearchCommands:
             args += fields.redis_args()
         return self.execute_command(*args)
 
-    def alter_schema_add(self, fields):
+    def alter_schema_add(self, fields: typing.Union[Field, typing.Sequence[Field]]) -> typing.Any:
+        """向现有索引模式添加字段。"""
         args = [ALTER_CMD, self.index_name, 'SCHEMA', 'ADD']
         if isinstance(fields, (list, tuple)):
             for f in fields:
@@ -247,7 +264,8 @@ class SearchCommands:
             args += fields.redis_args()
         return self.execute_command(*args)
 
-    def dropindex(self, delete_documents=False):
+    def dropindex(self, delete_documents: bool = False) -> typing.Any:
+        """删除当前索引，可选择同时删除关联文档。"""
         args = [DROPINDEX_CMD, self.index_name]
         if delete_documents is True:
             args.append('DD')
@@ -287,20 +305,29 @@ class SearchCommands:
             return conn.execute_command(*args)
         return self.execute_command(*args)
 
-    def add_document(self, doc_id, nosave=False, score=1.0, payload=None,
-                     replace=False, partial=False, language=None, no_create=False, **fields):
+    def add_document(self, doc_id: str, nosave: bool = False, score: float = 1.0,
+                     payload: typing.Optional[typing.Any] = None,
+                     replace: bool = False, partial: bool = False,
+                     language: typing.Optional[str] = None, no_create: bool = False,
+                     **fields: typing.Any) -> typing.Any:
+        """添加或替换指定 ID 的文档。"""
         return self._add_document(
             doc_id, conn=None, nosave=nosave, score=score, payload=payload,
             replace=replace, partial=partial, language=language,
             no_create=no_create, **fields
         )
 
-    def add_document_hash(self, doc_id, score=1.0, language=None, replace=False):
+    def add_document_hash(self, doc_id: str, score: float = 1.0,
+                          language: typing.Optional[str] = None,
+                          replace: bool = False) -> typing.Any:
+        """将哈希文档添加到索引。"""
         return self._add_document_hash(
             doc_id, conn=None, score=score, language=language, replace=replace
         )
 
-    def delete_document(self, doc_id, conn=None, delete_actual_document=False):
+    def delete_document(self, doc_id: str, conn: typing.Any = None,
+                        delete_actual_document: bool = False) -> typing.Any:
+        """从索引中删除文档，可选择同时删除原文档。"""
         args = [DEL_CMD, self.index_name, doc_id]
         if delete_actual_document:
             args.append('DD')
@@ -308,7 +335,9 @@ class SearchCommands:
             return conn.execute_command(*args)
         return self.execute_command(*args)
 
-    def load_document(self, id, field_encodings=None):
+    def load_document(self, id: str,
+                      field_encodings: typing.Optional[typing.Mapping[str, typing.Any]] = None) -> typing.Any:
+        """读取哈希文档内容并构造 Document 对象。"""
         fields = self.client.hgetall(id)
         out = {}
         for k in fields:
@@ -327,22 +356,30 @@ class SearchCommands:
 
         return Document(id=id, **out)
 
-    def get(self, *ids):
+    def get(self, *ids: str) -> typing.Any:
+        """按文档 ID 获取文档内容。"""
         return self.execute_command(MGET_CMD, self.index_name, *ids)
 
-    def info(self):
+    def info(self) -> typing.Any:
+        """返回索引的元数据与统计信息。"""
         return self.execute_command(INFO_CMD, self.index_name)
 
-    def search(self, query, query_params=None):
+    def search(self, query: typing.Union[str, Query],
+               query_params: typing.Optional[typing.Mapping[str, typing.Any]] = None) -> typing.Any:
+        """执行全文搜索查询并返回结果。"""
         args, query = self._mk_query_args(query, query_params)
         options = {NEVER_DECODE: True, 'query': query, 'duration': 0}
         return self.execute_command(SEARCH_CMD, *args, **options)
 
-    def explain(self, query, query_params=None):
+    def explain(self, query: typing.Union[str, Query],
+                query_params: typing.Optional[typing.Mapping[str, typing.Any]] = None) -> typing.Any:
+        """返回查询的详细执行计划。"""
         args, query = self._mk_query_args(query, query_params)
         return self.execute_command(EXPLAIN_CMD, *args)
 
-    def aggregate(self, query, query_params=None):
+    def aggregate(self, query: typing.Union[AggregateRequest, Cursor],
+                  query_params: typing.Optional[typing.Mapping[str, typing.Any]] = None) -> typing.Any:
+        """执行聚合查询并返回聚合结果。"""
         if isinstance(query, AggregateRequest):
             has_cursor = bool(query._cursor)
             cmd = [AGGREGATE_CMD, self.index_name] + query.build_args()
@@ -354,7 +391,10 @@ class SearchCommands:
         cmd += self.get_params_args(query_params)
         return self.execute_command(*cmd, query=query, has_cursor=has_cursor)
 
-    def profile(self, query, limited=False, query_params=None):
+    def profile(self, query: typing.Union[AggregateRequest, Query],
+                limited: bool = False,
+                query_params: typing.Optional[typing.Mapping[str, typing.Any]] = None) -> typing.Any:
+        """对搜索或聚合查询执行性能分析。"""
         cmd = [PROFILE_CMD, self.index_name, '']
         if limited:
             cmd.append('LIMITED')
@@ -370,7 +410,10 @@ class SearchCommands:
         cmd += self.get_params_args(query_params)
         return self.execute_command(*cmd, query=query, duration=0)
 
-    def spellcheck(self, query, distance=None, include=None, exclude=None):
+    def spellcheck(self, query: str, distance: typing.Optional[int] = None,
+                   include: typing.Optional[typing.Iterable[str]] = None,
+                   exclude: typing.Optional[typing.Iterable[str]] = None) -> typing.Any:
+        """对查询执行拼写检查。"""
         cmd = [SPELLCHECK_CMD, self.index_name, query]
         if distance:
             cmd += ['DISTANCE', distance]
@@ -380,37 +423,48 @@ class SearchCommands:
             cmd += ['TERMS', 'EXCLUDE', exclude]
         return self.execute_command(*cmd)
 
-    def dict_add(self, name, *terms):
+    def dict_add(self, name: str, *terms: str) -> typing.Any:
+        """向自定义词典添加词条。"""
         return self.execute_command(DICT_ADD_CMD, name, *terms)
 
-    def dict_del(self, name, *terms):
+    def dict_del(self, name: str, *terms: str) -> typing.Any:
+        """从自定义词典删除词条。"""
         return self.execute_command(DICT_DEL_CMD, name, *terms)
 
-    def dict_dump(self, name):
+    def dict_dump(self, name: str) -> typing.Any:
+        """导出词典中的全部词条。"""
         return self.execute_command(DICT_DUMP_CMD, name)
 
-    def config_set(self, option, value):
+    def config_set(self, option: str, value: typing.Any) -> typing.Any:
+        """设置 RediSearch 配置项。"""
         return self.execute_command(CONFIG_CMD, 'SET', option, value)
 
-    def config_get(self, option):
+    def config_get(self, option: str) -> typing.Any:
+        """获取 RediSearch 配置项的值。"""
         return self.execute_command(CONFIG_CMD, 'GET', option)
 
-    def tagvals(self, tagfield):
+    def tagvals(self, tagfield: str) -> typing.Any:
+        """返回标签字段的全部取值。"""
         return self.execute_command(TAGVALS_CMD, self.index_name, tagfield)
 
-    def aliasadd(self, alias):
+    def aliasadd(self, alias: str) -> typing.Any:
+        """为当前索引添加别名。"""
         return self.execute_command(ALIAS_ADD_CMD, alias, self.index_name)
 
-    def aliasupdate(self, alias):
+    def aliasupdate(self, alias: str) -> typing.Any:
+        """更新别名指向的索引。"""
         return self.execute_command(ALIAS_UPDATE_CMD, alias, self.index_name)
 
-    def aliasdel(self, alias):
+    def aliasdel(self, alias: str) -> typing.Any:
+        """删除索引别名。"""
         return self.execute_command(ALIAS_DEL_CMD, alias)
 
-    def aliaslist(self):
+    def aliaslist(self) -> typing.Any:
+        """列出全部索引别名。"""
         return self.execute_command(ALIAS_LIST_CMD, self.index_name)
 
-    def sugadd(self, key, *suggestions, **kwargs):
+    def sugadd(self, key: str, *suggestions: typing.Any, **kwargs: typing.Any) -> typing.Any:
+        """向自动补全词典添加建议词。"""
         result = True
         for sug in suggestions:
             args = [SUGADD_COMMAND, key, sug.string, sug.score]
@@ -421,13 +475,17 @@ class SearchCommands:
             result = self.execute_command(*args)
         return result
 
-    def suglen(self, key):
+    def suglen(self, key: str) -> typing.Any:
+        """返回自动补全词典的词条数量。"""
         return self.execute_command(SUGLEN_COMMAND, key)
 
-    def sugdel(self, key, string):
+    def sugdel(self, key: str, string: str) -> typing.Any:
+        """从自动补全词典删除词条。"""
         return self.execute_command(SUGDEL_COMMAND, key, string)
 
-    def sugget(self, key, prefix, fuzzy=False, num=10, with_scores=False, with_payloads=False):
+    def sugget(self, key: str, prefix: str, fuzzy: bool = False, num: int = 10,
+               with_scores: bool = False, with_payloads: bool = False) -> typing.Any:
+        """获取自动补全建议词。"""
         args = [SUGGET_COMMAND, key, prefix, 'MAX', num]
         if fuzzy:
             args.append(FUZZY)
@@ -439,12 +497,14 @@ class SearchCommands:
             *args, with_scores=with_scores, with_payloads=with_payloads
         )
 
-    def synupdate(self, groupid, skipinitial=False, *terms):
+    def synupdate(self, groupid: str, skipinitial: bool = False, *terms: str) -> typing.Any:
+        """更新同义词组及其关联词条。"""
         cmd = [SYNUPDATE_CMD, self.index_name, groupid]
         if skipinitial:
             cmd.append('SKIPINITIALSCAN')
         cmd.extend(terms)
         return self.execute_command(*cmd)
 
-    def syndump(self):
+    def syndump(self) -> typing.Any:
+        """导出索引的同义词映射。"""
         return self.execute_command(SYNDUMP_CMD, self.index_name)

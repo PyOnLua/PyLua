@@ -7,10 +7,27 @@ import sys
 from debugger import bdb
 import cmd
 
+
+class _LazyTyping:
+    """按需加载 typing 模块的代理，避免导入本模块时立即加载 typing。"""
+    def __getattr__(self, name: str) -> object:
+        """首次访问属性时导入 typing 并转交属性读取。"""
+        import typing as _t
+        return getattr(_t, name)
+
+
+typing = _LazyTyping()
+
+
 class Restart(Exception):
+    """调试器请求重启时抛出的异常。"""
+
     pass
 
+
 class Pdb(bdb.Bdb, cmd.Cmd):
+    """交互式 Python 调试器，结合断点跟踪与命令循环。"""
+
     prompt = '(Pdb) '
 
     def __init__(self, completekey='tab', stdin=None, stdout=None, skip=None,
@@ -31,7 +48,8 @@ class Pdb(bdb.Bdb, cmd.Cmd):
         self._started = False
 
     # ---- 停止点 ----
-    def setup(self, frame):
+    def setup(self, frame: typing.Any) -> None:
+        """记录当前帧并重建调用栈。"""
         self.curframe = frame
         self.stack = []
         f = frame
@@ -41,7 +59,8 @@ class Pdb(bdb.Bdb, cmd.Cmd):
         self.stack.reverse()
         self.curindex = len(self.stack) - 1
 
-    def user_line(self, frame):
+    def user_line(self, frame: typing.Any) -> None:
+        """命中断点或单步时进入调试交互。"""
         self.setup(frame)
         bp = self._last_hit
         self._last_hit = None
@@ -59,12 +78,14 @@ class Pdb(bdb.Bdb, cmd.Cmd):
                 self.stdout.write('%s = <error: %s>\n' % (expr, e))
         self._interaction()
 
-    def user_return(self, frame, retval):
+    def user_return(self, frame: typing.Any, retval: typing.Any) -> None:
+        """处理函数返回事件并进入调试交互。"""
         self.stdout.write('--Return--\n')
         self.setup(frame)
         self._interaction()
 
-    def user_exception(self, frame, arg):
+    def user_exception(self, frame: typing.Any, arg: typing.Any) -> None:
+        """处理异常事件并进入调试交互。"""
         self.setup(frame)
         self.stdout.write('Exception: %s\n' % repr(arg[1]) if len(arg) > 1 else 'Exception\n')
         self._interaction()
@@ -82,7 +103,8 @@ class Pdb(bdb.Bdb, cmd.Cmd):
                 return
 
     # ---- 命令分发（别名替换） ----
-    def onecmd(self, line):
+    def onecmd(self, line: str) -> bool:
+        """执行一行调试命令，返回是否需要停止交互。"""
         s = line.lstrip()
         if s:
             i = 0
@@ -93,10 +115,12 @@ class Pdb(bdb.Bdb, cmd.Cmd):
                 line = self.aliases[head] + s[i:]
         return cmd.Cmd.onecmd(self, line)
 
-    def emptyline(self):
+    def emptyline(self) -> bool:
+        """空行时执行继续命令。"""
         return self.do_continue('')
 
-    def parseline(self, line):
+    def parseline(self, line: str) -> typing.Tuple[typing.Optional[str], str, str]:
+        """解析命令行并将常见缩写展开为完整命令名。"""
         cmdname, arg, rest = cmd.Cmd.parseline(self, line)
         if cmdname == 'b':
             cmdname = 'break'
@@ -133,14 +157,16 @@ class Pdb(bdb.Bdb, cmd.Cmd):
         return cmdname, arg, rest
 
     # ---- 帮助 ----
-    def do_help(self, arg):
+    def do_help(self, arg: str) -> None:
+        """显示可用命令列表。"""
         self.stdout.write(
             'Documented commands (type help <topic>):\n'
             '========================================\n'
             'a b c clear condition continue d disable display down enable ignore l ll n p pp q r s\n'
             'tbreak u undisplay until w whatis\n')
 
-    def do_h(self, arg):
+    def do_h(self, arg: str) -> None:
+        """do_help 命令的别名。"""
         self.do_help(arg)
 
     # ---- 栈 ----
@@ -151,11 +177,13 @@ class Pdb(bdb.Bdb, cmd.Cmd):
         self.stdout.write('%s%s(%s:%d)\n' % (prefix, '<module>' if name == '<module>' else name + '()',
                                             frame.f_code.co_filename, lineno))
 
-    def do_where(self, arg):
+    def do_where(self, arg: str) -> None:
+        """打印当前调用栈。"""
         for i in range(len(self.stack)):
             self._print_stack_entry(i)
 
-    def do_up(self, arg):
+    def do_up(self, arg: str) -> bool:
+        """切换到上一层栈帧。"""
         if self.curindex <= 0:
             self.stdout.write('*** Oldest frame\n')
             return False
@@ -164,7 +192,8 @@ class Pdb(bdb.Bdb, cmd.Cmd):
         self._print_stack_entry(self.curindex)
         return False
 
-    def do_down(self, arg):
+    def do_down(self, arg: str) -> bool:
+        """切换到下一层栈帧。"""
         if self.curindex + 1 >= len(self.stack):
             self.stdout.write('*** Newest frame\n')
             return False
@@ -188,7 +217,8 @@ class Pdb(bdb.Bdb, cmd.Cmd):
         except ValueError:
             return fn, None
 
-    def do_break(self, arg):
+    def do_break(self, arg: str) -> bool:
+        """设置断点或列出所有断点。"""
         if not arg.strip():
             n = 0
             for fn, bps in self.breaks.items():
@@ -217,7 +247,8 @@ class Pdb(bdb.Bdb, cmd.Cmd):
         self.stdout.write('Breakpoint %d at %s:%d\n' % (bp.number, fn, lineno))
         return False
 
-    def do_tbreak(self, arg):
+    def do_tbreak(self, arg: str) -> bool:
+        """设置一次性临时断点。"""
         fn, lineno = self._parse_spec(arg)
         if lineno is None:
             self.stdout.write('*** tbreak expects file:line\n')
@@ -227,7 +258,8 @@ class Pdb(bdb.Bdb, cmd.Cmd):
         self.stdout.write('Temporary breakpoint at %s:%d\n' % (fn, lineno))
         return False
 
-    def do_clear(self, arg):
+    def do_clear(self, arg: str) -> bool:
+        """删除指定位置或编号的断点。"""
         if not arg.strip():
             fn = self.curframe.f_code.co_filename if self.curframe is not None else ''
             lineno = self.curframe.f_lineno if self.curframe is not None else 0
@@ -264,7 +296,8 @@ class Pdb(bdb.Bdb, cmd.Cmd):
                     return bp
         return self._last_bp
 
-    def do_disable(self, arg):
+    def do_disable(self, arg: str) -> bool:
+        """禁用指定断点。"""
         bp = self._bp_arg(arg)
         if bp is None:
             self.stdout.write('*** No breakpoint\n')
@@ -273,7 +306,8 @@ class Pdb(bdb.Bdb, cmd.Cmd):
         self.stdout.write('Disabled %r\n' % bp)
         return False
 
-    def do_enable(self, arg):
+    def do_enable(self, arg: str) -> bool:
+        """启用指定断点。"""
         bp = self._bp_arg(arg)
         if bp is None:
             self.stdout.write('*** No breakpoint\n')
@@ -282,7 +316,8 @@ class Pdb(bdb.Bdb, cmd.Cmd):
         self.stdout.write('Enabled %r\n' % bp)
         return False
 
-    def do_ignore(self, arg):
+    def do_ignore(self, arg: str) -> bool:
+        """设置断点的忽略次数。"""
         bp = self._bp_arg(arg)
         if bp is None:
             self.stdout.write('*** No breakpoint\n')
@@ -294,7 +329,8 @@ class Pdb(bdb.Bdb, cmd.Cmd):
             return False
         return False
 
-    def do_condition(self, arg):
+    def do_condition(self, arg: str) -> bool:
+        """设置断点的条件表达式。"""
         bp = self._bp_arg('')
         if bp is None:
             self.stdout.write('*** No breakpoint\n')
@@ -303,7 +339,8 @@ class Pdb(bdb.Bdb, cmd.Cmd):
         self.stdout.write('Breakpoint condition: %r\n' % bp.cond)
         return False
 
-    def do_commands(self, arg):
+    def do_commands(self, arg: str) -> bool:
+        """为断点录入自动执行的命令序列。"""
         bp = self._bp_arg(arg)
         if bp is None:
             self.stdout.write('*** No breakpoint\n')
@@ -320,19 +357,23 @@ class Pdb(bdb.Bdb, cmd.Cmd):
         return False
 
     # ---- 运行控制 ----
-    def do_continue(self, arg):
+    def do_continue(self, arg: str) -> bool:
+        """继续运行程序。"""
         self.set_continue()
         return True
 
-    def do_step(self, arg):
+    def do_step(self, arg: str) -> bool:
+        """单步执行并进入函数调用。"""
         self.set_step()
         return True
 
-    def do_next(self, arg):
+    def do_next(self, arg: str) -> bool:
+        """单步执行并跳过函数调用。"""
         self.set_next(self.curframe)
         return True
 
-    def do_until(self, arg):
+    def do_until(self, arg: str) -> bool:
+        """运行到指定行号或当前行的下一行。"""
         lineno = self.curframe.f_lineno + 1
         if arg.strip():
             try:
@@ -342,42 +383,52 @@ class Pdb(bdb.Bdb, cmd.Cmd):
         self.set_until(self.curframe, lineno)
         return True
 
-    def do_return(self, arg):
+    def do_return(self, arg: str) -> bool:
+        """继续运行直到当前函数返回。"""
         self.set_return(self.curframe)
         return True
 
-    def do_quit(self, arg):
+    def do_quit(self, arg: str) -> bool:
+        """退出调试器。"""
         self.set_quit()
         return True
 
-    def do_EOF(self, arg):
+    def do_EOF(self, arg: str) -> bool:
+        """处理输入结束并退出调试器。"""
         return self.do_quit(arg)
 
-    def do_jump(self, arg):
+    def do_jump(self, arg: str) -> bool:
+        """提示当前虚拟机不支持跳转命令。"""
         self.stdout.write('*** jump is not supported (f_lineno is read-only in this VM)\n')
         return False
 
-    def do_debug(self, arg):
+    def do_debug(self, arg: str) -> bool:
+        """提示不支持 debug 命令。"""
         self.stdout.write('*** debug is not supported; use "interact" (also limited)\n')
         return False
 
-    def do_run(self, arg):
+    def do_run(self, arg: str) -> bool:
+        """提示调试器内不支持 run 命令。"""
         self.stdout.write('*** run/restart are not supported inside the debugger\n')
         return False
 
-    def do_restart(self, arg):
+    def do_restart(self, arg: str) -> bool:
+        """提示调试器内不支持 restart 命令。"""
         self.stdout.write('*** run/restart are not supported inside the debugger\n')
         return False
 
-    def do_pm(self, arg):
+    def do_pm(self, arg: str) -> bool:
+        """提示不支持事后调试命令。"""
         self.stdout.write('*** post-mortem is not supported (text traceback only)\n')
         return False
 
-    def do_post_mortem(self, arg):
+    def do_post_mortem(self, arg: str) -> bool:
+        """do_pm 命令的别名。"""
         self.do_pm(arg)
         return False
 
-    def do_interact(self, arg):
+    def do_interact(self, arg: str) -> bool:
+        """提示交互式执行受限于只读局部变量快照。"""
         self.stdout.write('*** interact is limited: f_locals is a register snapshot\n')
         return False
 
@@ -395,7 +446,8 @@ class Pdb(bdb.Bdb, cmd.Cmd):
         self._src_cache[filename] = lines
         return lines
 
-    def do_list(self, arg):
+    def do_list(self, arg: str) -> bool:
+        """列出当前栈帧附近的源码。"""
         frame = self.curframe
         lines = self._source_lines(frame.f_code.co_filename)
         if not lines:
@@ -413,7 +465,8 @@ class Pdb(bdb.Bdb, cmd.Cmd):
             self.stdout.write('%s %4d %s\n' % (mark, i, lines[i - 1]))
         return False
 
-    def do_ll(self, arg):
+    def do_ll(self, arg: str) -> bool:
+        """列出更多源码上下文。"""
         return self.do_list(arg)
 
     # ---- 求值 ----
@@ -427,7 +480,8 @@ class Pdb(bdb.Bdb, cmd.Cmd):
         g.update(self.curframe.f_locals)
         return g
 
-    def do_p(self, arg):
+    def do_p(self, arg: str) -> bool:
+        """求值并打印表达式。"""
         if not arg.strip():
             return self.do_pp(arg)
         try:
@@ -436,14 +490,16 @@ class Pdb(bdb.Bdb, cmd.Cmd):
             self.stdout.write('*** %s: %s\n' % (type(e).__name__, e))
         return False
 
-    def do_pp(self, arg):
+    def do_pp(self, arg: str) -> bool:
+        """求值并打印表达式的值。"""
         try:
             self.stdout.write('%r\n' % self._eval(arg))
         except Exception as e:
             self.stdout.write('*** %s: %s\n' % (type(e).__name__, e))
         return False
 
-    def do_whatis(self, arg):
+    def do_whatis(self, arg: str) -> bool:
+        """显示表达式的类型名。"""
         try:
             v = self._eval(arg)
             self.stdout.write('%s\n' % type(v).__name__)
@@ -451,7 +507,8 @@ class Pdb(bdb.Bdb, cmd.Cmd):
             self.stdout.write('*** %s: %s\n' % (type(e).__name__, e))
         return False
 
-    def do_args(self, arg):
+    def do_args(self, arg: str) -> bool:
+        """显示当前函数的参数值。"""
         code = self.curframe.f_code
         loc = self.curframe.f_locals
         names = code.co_varnames[:code.co_argcount]
@@ -460,14 +517,16 @@ class Pdb(bdb.Bdb, cmd.Cmd):
                 self.stdout.write('%s = %r\n' % (nm, loc[nm]))
         return False
 
-    def do_display(self, arg):
+    def do_display(self, arg: str) -> bool:
+        """添加在停止时自动显示的表达式。"""
         expr = arg.strip()
         if expr and expr not in self.displaying:
             self.displaying.append(expr)
             self.stdout.write('Added display %s\n' % expr)
         return False
 
-    def do_undisplay(self, arg):
+    def do_undisplay(self, arg: str) -> bool:
+        """移除自动显示的表达式。"""
         expr = arg.strip()
         if expr in self.displaying:
             self.displaying.remove(expr)
@@ -475,7 +534,8 @@ class Pdb(bdb.Bdb, cmd.Cmd):
             self.displaying = []
         return False
 
-    def do_alias(self, arg):
+    def do_alias(self, arg: str) -> bool:
+        """查看或定义命令别名。"""
         parts = arg.split(None, 1)
         if len(parts) != 2:
             if self.aliases:
@@ -485,13 +545,15 @@ class Pdb(bdb.Bdb, cmd.Cmd):
         self.aliases[parts[0]] = parts[1]
         return False
 
-    def do_unalias(self, arg):
+    def do_unalias(self, arg: str) -> bool:
+        """删除命令别名。"""
         name = arg.strip()
         if name in self.aliases:
             del self.aliases[name]
         return False
 
-    def default(self, line):
+    def default(self, line: str) -> bool:
+        """处理未识别命令，按 Python 表达式或 ! 语句执行。"""
         if line.startswith('!'):
             try:
                 exec(line[1:], self._frame_env())
@@ -507,14 +569,18 @@ class Pdb(bdb.Bdb, cmd.Cmd):
         return False
 
 
-def set_trace():
+def set_trace() -> None:
+    """在调用处启动调试器。"""
     Pdb().set_trace()
 
-def pm():
+def pm() -> None:
+    """提示暂不支持事后调试。"""
     sys.stderr.write('*** post-mortem is not supported (text traceback only)\n')
 
-def run(statement, globals=None, locals=None):
+def run(statement: str, globals: typing.Optional[typing.Dict[str, typing.Any]] = None, locals: typing.Optional[typing.Dict[str, typing.Any]] = None) -> None:
+    """在调试器中运行指定的 Python 语句。"""
     Pdb().run(statement, globals, locals)
 
-def runcall(func, *args, **kwds):
+def runcall(func: typing.Callable[..., typing.Any], *args: typing.Any, **kwds: typing.Any) -> typing.Any:
+    """在调试器中调用函数并返回其返回值。"""
     return Pdb().runcall(func, *args, **kwds)

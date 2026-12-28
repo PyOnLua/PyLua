@@ -15,6 +15,17 @@ from ..adapt import PyFormat, RecursiveDumper, RecursiveLoader
 from .._struct import pack_len, unpack_len
 from .._typeinfo import TypeInfo
 
+
+class _LazyTyping:
+    """按需加载 typing 模块的代理，避免导入本模块时立即加载 typing。"""
+    def __getattr__(self, name: str) -> object:
+        """首次访问属性时导入 typing 并转交属性读取。"""
+        import typing as _t
+        return getattr(_t, name)
+
+
+typing = _LazyTyping()
+
 RANGE_EMPTY = 0x01  # range is empty
 RANGE_LB_INC = 0x02  # lower bound is inclusive
 RANGE_UB_INC = 0x04  # upper bound is inclusive
@@ -89,48 +100,48 @@ class Range:
         return "".join(items)
 
     @property
-    def lower(self):
+    def lower(self) -> typing.Any:
         """The lower bound of the range. None if empty or unbound."""
         return self._lower
 
     @property
-    def upper(self):
+    def upper(self) -> typing.Any:
         """The upper bound of the range. None if empty or unbound."""
         return self._upper
 
     @property
-    def bounds(self):
+    def bounds(self) -> str:
         """The bounds string (two characters from '[', '(', ']', ')')."""
         return self._bounds
 
     @property
-    def isempty(self):
+    def isempty(self) -> bool:
         """True if the range is empty."""
         return not self._bounds
 
     @property
-    def lower_inf(self):
+    def lower_inf(self) -> bool:
         """True if the range doesn't have a lower bound."""
         if not self._bounds:
             return False
         return self._lower is None
 
     @property
-    def upper_inf(self):
+    def upper_inf(self) -> bool:
         """True if the range doesn't have an upper bound."""
         if not self._bounds:
             return False
         return self._upper is None
 
     @property
-    def lower_inc(self):
+    def lower_inc(self) -> bool:
         """True if the lower bound is included in the range."""
         if not self._bounds or self._lower is None:
             return False
         return self._bounds[0] == "["
 
     @property
-    def upper_inc(self):
+    def upper_inc(self) -> bool:
         """True if the upper bound is included in the range."""
         if not self._bounds or self._upper is None:
             return False
@@ -214,26 +225,38 @@ class Range:
 # Subclasses to specify a specific subtype.
 
 class Int4Range(Range):
+    """PostgreSQL int4range 类型的 Python 表示。"""
+
     pass
 
 
 class Int8Range(Range):
+    """PostgreSQL int8range 类型的 Python 表示。"""
+
     pass
 
 
 class NumericRange(Range):
+    """PostgreSQL numrange 类型的 Python 表示。"""
+
     pass
 
 
 class DateRange(Range):
+    """PostgreSQL daterange 类型的 Python 表示。"""
+
     pass
 
 
 class TimestampRange(Range):
+    """PostgreSQL tsrange 类型的 Python 表示。"""
+
     pass
 
 
 class TimestamptzRange(Range):
+    """PostgreSQL tstzrange 类型的 Python 表示。"""
+
     pass
 
 
@@ -260,6 +283,8 @@ def _undouble(data):
 
 
 class BaseRangeDumper(RecursiveDumper):
+    """范围类型转储器的基类，负责解析子类型并准备边界转储函数。"""
+
     subtype_oid = INVALID_OID
 
     def __init__(self, cls, context=None):
@@ -272,7 +297,8 @@ class BaseRangeDumper(RecursiveDumper):
         if self.subtype_oid != INVALID_OID:
             self._dump_bound = make_bound_dump(self._tx, self.subtype_oid, self.format)
 
-    def get_key(self, obj, format):
+    def get_key(self, obj: typing.Any, format: PyFormat) -> typing.Any:
+        """返回用于区分范围元素类型的缓存键。"""
         # If we are a subclass whose oid is specified we don't need upgrade
         if self.cls is not Range:
             return self.cls
@@ -282,7 +308,8 @@ class BaseRangeDumper(RecursiveDumper):
             return (self.cls, sd.get_key(item, format))
         return (self.cls,)
 
-    def upgrade(self, obj, format):
+    def upgrade(self, obj: typing.Any, format: PyFormat) -> "BaseRangeDumper":
+        """根据元素实际类型返回适配后的范围转储器。"""
         # If we are a subclass whose oid is specified we don't need upgrade
         if self.cls is not Range:
             return self
@@ -329,17 +356,20 @@ class BaseRangeDumper(RecursiveDumper):
 class RangeDumper(BaseRangeDumper):
     """Dumper for range types."""
 
-    def dump(self, obj):
+    def dump(self, obj: typing.Any) -> bytes:
+        """将范围对象转储为 PostgreSQL 文本字面量字节串。"""
         return dump_range_text(obj, self._get_dump_bound(obj))
 
 
-def dump_range_text(obj, dump):
+def dump_range_text(obj: typing.Any, dump: typing.Callable[[typing.Any], typing.Any]) -> bytes:
+    """将范围对象转储为 PostgreSQL 文本格式字节串。"""
     if obj.isempty:
         return b"empty"
 
     parts = [b"[" if obj.lower_inc else b"("]
 
-    def dump_item(item):
+    def dump_item(item: typing.Any) -> bytes:
+        """转储单个边界值并按需添加引号转义。"""
         ad = dump(item)
         if ad is None:
             return b""
@@ -367,13 +397,17 @@ _re_needs_quotes = re.compile(rb'[",\\\s()\[\]]')
 
 
 class RangeBinaryDumper(BaseRangeDumper):
+    """以二进制格式转储范围对象的转储器。"""
+
     format = Format.BINARY
 
-    def dump(self, obj):
+    def dump(self, obj: typing.Any) -> bytes:
+        """将范围对象转储为 PostgreSQL 二进制格式字节串。"""
         return dump_range_binary(obj, self._get_dump_bound(obj))
 
 
-def dump_range_binary(obj, dump):
+def dump_range_binary(obj: typing.Any, dump: typing.Callable[[typing.Any], typing.Any]) -> bytes:
+    """将范围对象转储为 PostgreSQL 二进制格式字节串。"""
     if not obj:
         return _EMPTY_HEAD
 
@@ -409,7 +443,7 @@ def dump_range_binary(obj, dump):
     return bytes([head]) + b"".join(parts)
 
 
-def make_bound_dump(tx, subtype_oid, format):
+def make_bound_dump(tx: typing.Any, subtype_oid: int, format: PyFormat) -> typing.Callable[[typing.Any], typing.Any]:
     """Return the function to dump the bounds of a range with a known subtype."""
     dcls = tx.adapters.get_dumper_by_oid(subtype_oid, format)
     dump = dcls(object, tx).dump
@@ -420,7 +454,8 @@ def make_bound_dump(tx, subtype_oid, format):
     # the server: convert it as Postgres would do with its text representation.
     if subtype_oid == _oids.TIMESTAMP_OID:
 
-        def dump_naive(item):
+        def dump_naive(item: typing.Any) -> typing.Any:
+            """转储不带时区的 timestamp 边界值。"""
             if item.tzinfo is not None:
                 item = item.replace(tzinfo=None)
             return dump(item)
@@ -430,7 +465,8 @@ def make_bound_dump(tx, subtype_oid, format):
     elif subtype_oid == _oids.TIMESTAMPTZ_OID:
         conn = tx.connection
 
-        def dump_aware(item):
+        def dump_aware(item: typing.Any) -> typing.Any:
+            """转储带时区的 timestamptz 边界值。"""
             if item.tzinfo is None:
                 item = item.replace(tzinfo=get_tzinfo(conn.pgconn if conn else None))
             return dump(item)
@@ -440,7 +476,8 @@ def make_bound_dump(tx, subtype_oid, format):
     return dump
 
 
-def fail_dump(obj):
+def fail_dump(obj: typing.Any) -> typing.NoReturn:
+    """在缺少范围元素转储信息时抛出内部错误。"""
     raise e.InternalError("trying to dump a range element without information")
 
 
@@ -455,11 +492,15 @@ class BaseRangeLoader(RecursiveLoader):
 
 
 class RangeLoader(BaseRangeLoader):
-    def load(self, data):
+    """将 PostgreSQL 文本范围数据加载为 Range 对象。"""
+
+    def load(self, data: typing.Any) -> Range:
+        """解析文本格式的范围数据并返回 Range 实例。"""
         return load_range_text(data, self._load)[0]
 
 
-def load_range_text(data, load):
+def load_range_text(data: typing.Any, load: typing.Callable[[typing.Any], typing.Any]) -> typing.Tuple[Range, int]:
+    """从文本数据解析范围对象，并返回对象及已消费的字节数。"""
     if not isinstance(data, bytes):
         data = bytes(data)
     if data == b"empty":
@@ -498,13 +539,17 @@ _re_range = re.compile(
 
 
 class RangeBinaryLoader(BaseRangeLoader):
+    """将 PostgreSQL 二进制范围数据加载为 Range 对象。"""
+
     format = Format.BINARY
 
-    def load(self, data):
+    def load(self, data: typing.Any) -> Range:
+        """解析二进制格式的范围数据并返回 Range 实例。"""
         return load_range_binary(data, self._load)
 
 
-def load_range_binary(data, load):
+def load_range_binary(data: typing.Any, load: typing.Callable[[typing.Any], typing.Any]) -> Range:
+    """从二进制数据解析范围对象。"""
     if not isinstance(data, bytes):
         data = bytes(data)
     head = data[0]
@@ -534,7 +579,7 @@ def load_range_binary(data, load):
     return Range(minv, maxv, lb + ub)
 
 
-def register_range(info, context=None):
+def register_range(info: RangeInfo, context: typing.Any = None) -> None:
     """Register the adapters to load and dump a range type."""
     if not info:
         raise TypeError("no info passed. Is the requested range available?")
@@ -565,114 +610,163 @@ def _make_binary_loader(name, oid):
 
 
 class Int4RangeDumper(RangeDumper):
+    """int4range 类型的文本转储器。"""
+
     oid = _oids.INT4RANGE_OID
     subtype_oid = _oids.INT4_OID
 
 
 class Int8RangeDumper(RangeDumper):
+    """int8range 类型的文本转储器。"""
+
     oid = _oids.INT8RANGE_OID
     subtype_oid = _oids.INT8_OID
 
 
 class NumericRangeDumper(RangeDumper):
+    """numrange 类型的文本转储器。"""
+
     oid = _oids.NUMRANGE_OID
     subtype_oid = _oids.NUMERIC_OID
 
 
 class DateRangeDumper(RangeDumper):
+    """daterange 类型的文本转储器。"""
+
     oid = _oids.DATERANGE_OID
     subtype_oid = _oids.DATE_OID
 
 
 class TimestampRangeDumper(RangeDumper):
+    """tsrange 类型的文本转储器。"""
+
     oid = _oids.TSRANGE_OID
     subtype_oid = _oids.TIMESTAMP_OID
 
 
 class TimestamptzRangeDumper(RangeDumper):
+    """tstzrange 类型的文本转储器。"""
+
     oid = _oids.TSTZRANGE_OID
     subtype_oid = _oids.TIMESTAMPTZ_OID
 
 
 class Int4RangeBinaryDumper(RangeBinaryDumper):
+    """int4range 类型的二进制转储器。"""
+
     oid = _oids.INT4RANGE_OID
     subtype_oid = _oids.INT4_OID
 
 
 class Int8RangeBinaryDumper(RangeBinaryDumper):
+    """int8range 类型的二进制转储器。"""
+
     oid = _oids.INT8RANGE_OID
     subtype_oid = _oids.INT8_OID
 
 
 class NumericRangeBinaryDumper(RangeBinaryDumper):
+    """numrange 类型的二进制转储器。"""
+
     oid = _oids.NUMRANGE_OID
     subtype_oid = _oids.NUMERIC_OID
 
 
 class DateRangeBinaryDumper(RangeBinaryDumper):
+    """daterange 类型的二进制转储器。"""
+
     oid = _oids.DATERANGE_OID
     subtype_oid = _oids.DATE_OID
 
 
 class TimestampRangeBinaryDumper(RangeBinaryDumper):
+    """tsrange 类型的二进制转储器。"""
+
     oid = _oids.TSRANGE_OID
     subtype_oid = _oids.TIMESTAMP_OID
 
 
 class TimestamptzRangeBinaryDumper(RangeBinaryDumper):
+    """tstzrange 类型的二进制转储器。"""
+
     oid = _oids.TSTZRANGE_OID
     subtype_oid = _oids.TIMESTAMPTZ_OID
 
 
 class Int4RangeLoader(RangeLoader):
+    """int4range 类型的文本加载器。"""
+
     subtype_oid = _oids.INT4_OID
 
 
 class Int8RangeLoader(RangeLoader):
+    """int8range 类型的文本加载器。"""
+
     subtype_oid = _oids.INT8_OID
 
 
 class NumericRangeLoader(RangeLoader):
+    """numrange 类型的文本加载器。"""
+
     subtype_oid = _oids.NUMERIC_OID
 
 
 class DateRangeLoader(RangeLoader):
+    """daterange 类型的文本加载器。"""
+
     subtype_oid = _oids.DATE_OID
 
 
 class TimestampRangeLoader(RangeLoader):
+    """tsrange 类型的文本加载器。"""
+
     subtype_oid = _oids.TIMESTAMP_OID
 
 
 class TimestampTZRangeLoader(RangeLoader):
+    """tstzrange 类型的文本加载器。"""
+
     subtype_oid = _oids.TIMESTAMPTZ_OID
 
 
 class Int4RangeBinaryLoader(RangeBinaryLoader):
+    """int4range 类型的二进制加载器。"""
+
     subtype_oid = _oids.INT4_OID
 
 
 class Int8RangeBinaryLoader(RangeBinaryLoader):
+    """int8range 类型的二进制加载器。"""
+
     subtype_oid = _oids.INT8_OID
 
 
 class NumericRangeBinaryLoader(RangeBinaryLoader):
+    """numrange 类型的二进制加载器。"""
+
     subtype_oid = _oids.NUMERIC_OID
 
 
 class DateRangeBinaryLoader(RangeBinaryLoader):
+    """daterange 类型的二进制加载器。"""
+
     subtype_oid = _oids.DATE_OID
 
 
 class TimestampRangeBinaryLoader(RangeBinaryLoader):
+    """tsrange 类型的二进制加载器。"""
+
     subtype_oid = _oids.TIMESTAMP_OID
 
 
 class TimestampTZRangeBinaryLoader(RangeBinaryLoader):
+    """tstzrange 类型的二进制加载器。"""
+
     subtype_oid = _oids.TIMESTAMPTZ_OID
 
 
-def register_default_adapters(context):
+def register_default_adapters(context: typing.Any) -> None:
+    """为上下文注册所有内置范围类型及子类型的适配器。"""
     adapters = context.adapters
     adapters.register_dumper(Range, RangeBinaryDumper)
     adapters.register_dumper(Range, RangeDumper)
