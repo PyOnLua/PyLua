@@ -38,6 +38,17 @@ import http.client  # only for the default HTTP port
 from calendar import timegm
 
 
+class _LazyTyping:
+    """按需加载 typing 模块的代理，避免导入本模块时立即加载 typing。"""
+    def __getattr__(self, name: str) -> object:
+        """首次访问属性时导入 typing 并转交属性读取。"""
+        import typing as _t
+        return getattr(_t, name)
+
+
+typing = _LazyTyping()
+
+
 class _DummyLock:
     """本仓无线程：CookieJar 的锁退化为空实现。"""
     def acquire(self, *a):
@@ -106,7 +117,7 @@ MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun",
           "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
 MONTHS_LOWER = [month.lower() for month in MONTHS]
 
-def time2isoz(t=None):
+def time2isoz(t: typing.Optional[float] = None) -> str:
     """Return a string representing time in seconds since epoch, t.
 
     If the function is called without an argument, it will use the current
@@ -125,7 +136,7 @@ def time2isoz(t=None):
     return "%04d-%02d-%02d %02d:%02d:%02dZ" % (
         dt.year, dt.month, dt.day, dt.hour, dt.minute, dt.second)
 
-def time2netscape(t=None):
+def time2netscape(t: typing.Optional[float] = None) -> str:
     """Return a string representing time in seconds since epoch, t.
 
     If the function is called without an argument, it will use the current
@@ -148,7 +159,8 @@ def time2netscape(t=None):
 UTC_ZONES = {"GMT": None, "UTC": None, "UT": None, "Z": None}
 
 TIMEZONE_RE = re.compile(r"^([-+])?(\d\d?):?(\d\d)?$", re.ASCII)
-def offset_from_tz_string(tz):
+def offset_from_tz_string(tz: str) -> typing.Optional[int]:
+    """将时区字符串解析为相对 UTC 的秒偏移量，无法识别时返回 None。"""
     offset = None
     if tz in UTC_ZONES:
         offset = 0
@@ -244,7 +256,7 @@ LOOSE_HTTP_DATE_RE = re.compile(
        \(\w+\)         # ASCII representation of timezone in parens.
        \s*
     )?$""", re.X | re.ASCII)
-def http2time(text):
+def http2time(text: str) -> typing.Optional[int]:
     """Returns time in seconds since epoch of time represented by a string.
 
     Return value is an integer.
@@ -318,7 +330,7 @@ ISO_DATE_RE = re.compile(
        |Z|z)             # timezone  (Z is "zero meridian", i.e. GMT)
       \s*
    )?$""", re.X | re. ASCII)
-def iso2time(text):
+def iso2time(text: str) -> typing.Optional[int]:
     """
     As for http2time, but parses the ISO 8601 formats:
 
@@ -351,7 +363,7 @@ def iso2time(text):
 # Header parsing
 # -----------------------------------------------------------------------------
 
-def unmatched(match, text):
+def unmatched(match: typing.Any, text: str) -> str:
     """Return unmatched part of re.Match object."""
     start, end = match.span(0)
     return text[:start] + text[end:]
@@ -360,7 +372,7 @@ HEADER_TOKEN_RE =        re.compile(r"^\s*([^=\s;,]+)")
 HEADER_QUOTED_VALUE_RE = re.compile(r"^\s*=\s*\"([^\"\\]*(?:\\.[^\"\\]*)*)\"")
 HEADER_VALUE_RE =        re.compile(r"^\s*=\s*([^\s;,]*)")
 HEADER_ESCAPE_RE = re.compile(r"\\(.)")
-def split_header_words(header_values):
+def split_header_words(header_values: typing.Iterable[str]) -> typing.List[typing.List[typing.Tuple[str, typing.Optional[str]]]]:
     r"""Parse header values into a list of lists containing key,value pairs.
 
     The function knows how to deal with ",", ";" and "=" as well as quoted
@@ -447,7 +459,7 @@ def split_header_words(header_values):
 
 HEADER_JOIN_TOKEN_RE = re.compile(r"[!#$%&'*+\-.^_`|~0-9A-Za-z]+")
 HEADER_JOIN_ESCAPE_RE = re.compile(r"([\"\\])")
-def join_header_words(lists):
+def join_header_words(lists: typing.List[typing.List[typing.Tuple[str, typing.Optional[str]]]]) -> str:
     """Do the inverse (almost) of the conversion done by split_header_words.
 
     Takes a list of lists of (key, value) pairs and produces a single header
@@ -472,14 +484,15 @@ def join_header_words(lists):
         if attr: headers.append("; ".join(attr))
     return ", ".join(headers)
 
-def strip_quotes(text):
+def strip_quotes(text: str) -> str:
+    """去掉字符串首尾成对的双引号字符。"""
     if text.startswith('"'):
         text = text[1:]
     if text.endswith('"'):
         text = text[:-1]
     return text
 
-def parse_ns_headers(ns_headers):
+def parse_ns_headers(ns_headers: typing.Iterable[str]) -> typing.List[typing.List[typing.Tuple[str, typing.Optional[str]]]]:
     """Ad-hoc parser for Netscape protocol cookie-attributes.
 
     The old Netscape cookie format for Set-Cookie can for instance contain
@@ -548,7 +561,7 @@ def parse_ns_headers(ns_headers):
 
 
 IPV4_RE = re.compile(r"\.\d+$", re.ASCII)
-def is_HDN(text):
+def is_HDN(text: str) -> bool:
     """Return True if text is a host domain name."""
     # XXX
     # This may well be wrong.  Which RFC is HDN defined in, if any (for
@@ -563,7 +576,7 @@ def is_HDN(text):
         return False
     return True
 
-def domain_match(A, B):
+def domain_match(A: str, B: str) -> bool:
     """Return True if domain A domain-matches domain B, according to RFC 2965.
 
     A and B may be host domain names or IP addresses.
@@ -602,7 +615,7 @@ def domain_match(A, B):
         return False
     return True
 
-def liberal_is_HDN(text):
+def liberal_is_HDN(text: str) -> bool:
     """Return True if text is a sort-of-like a host domain name.
 
     For accepting/blocking domains.
@@ -612,7 +625,7 @@ def liberal_is_HDN(text):
         return False
     return True
 
-def user_domain_match(A, B):
+def user_domain_match(A: str, B: str) -> bool:
     """For blocking/accepting domains.
 
     A and B may be host domain names or IP addresses.
@@ -633,7 +646,7 @@ def user_domain_match(A, B):
     return False
 
 cut_port_re = re.compile(r":\d+$", re.ASCII)
-def request_host(request):
+def request_host(request: typing.Any) -> str:
     """Return request-host, as defined by RFC 2965.
 
     Variation from RFC: returned value is lowercased, for convenient
@@ -649,7 +662,7 @@ def request_host(request):
     host = cut_port_re.sub("", host, 1)
     return host.lower()
 
-def eff_request_host(request):
+def eff_request_host(request: typing.Any) -> typing.Tuple[str, str]:
     """Return a tuple (request-host, effective request-host name).
 
     As defined by RFC 2965, except both are lowercased.
@@ -660,7 +673,7 @@ def eff_request_host(request):
         erhn = req_host + ".local"
     return req_host, erhn
 
-def request_path(request):
+def request_path(request: typing.Any) -> str:
     """Path component of request-URI, as defined by RFC 2965."""
     url = request.get_full_url()
     parts = urllib.parse.urlsplit(url)
@@ -670,7 +683,8 @@ def request_path(request):
         path = "/" + path
     return path
 
-def request_port(request):
+def request_port(request: typing.Any) -> typing.Optional[str]:
+    """返回请求的端口号字符串，未显式指定时返回默认 HTTP 端口，非数字端口返回 None。"""
     host = request.host
     i = host.find(':')
     if i >= 0:
@@ -688,9 +702,10 @@ def request_port(request):
 # need to be escaped to form a valid HTTP URL (RFCs 2396 and 1738).
 HTTP_PATH_SAFE = "%/;:@&=+$,!~*'()"
 ESCAPED_CHAR_RE = re.compile(r"%([0-9a-fA-F][0-9a-fA-F])")
-def uppercase_escaped_char(match):
+def uppercase_escaped_char(match: typing.Any) -> str:
+    """将匹配到的百分号转义十六进制字符统一转为大写。"""
     return "%%%s" % match.group(1).upper()
-def escape_path(path):
+def escape_path(path: str) -> str:
     """Escape any invalid characters in HTTP URL, and uppercase all escapes."""
     # There's no knowing what character encoding was used to create URLs
     # containing %-escapes, but since we have to pick one to escape invalid
@@ -704,7 +719,7 @@ def escape_path(path):
     path = ESCAPED_CHAR_RE.sub(uppercase_escaped_char, path)
     return path
 
-def reach(h):
+def reach(h: str) -> str:
     """Return reach of host h, as defined by RFC 2965, section 1.
 
     The reach R of a host name H is defined as follows:
@@ -739,7 +754,7 @@ def reach(h):
             return "."+b
     return h
 
-def is_third_party(request):
+def is_third_party(request: typing.Any) -> bool:
     """
 
     RFC 2965, section 3.3.6:
@@ -816,14 +831,18 @@ class Cookie:
 
         self._rest = copy.copy(rest)
 
-    def has_nonstandard_attr(self, name):
+    def has_nonstandard_attr(self, name: str) -> bool:
+        """判断是否包含指定名称的非标准 cookie 属性。"""
         return name in self._rest
-    def get_nonstandard_attr(self, name, default=None):
+    def get_nonstandard_attr(self, name: str, default: typing.Any = None) -> typing.Any:
+        """返回指定非标准 cookie 属性的值，不存在时返回默认值。"""
         return self._rest.get(name, default)
-    def set_nonstandard_attr(self, name, value):
+    def set_nonstandard_attr(self, name: str, value: typing.Any) -> None:
+        """设置指定非标准 cookie 属性的值。"""
         self._rest[name] = value
 
-    def is_expired(self, now=None):
+    def is_expired(self, now: typing.Optional[float] = None) -> bool:
+        """判断 cookie 在给定时间（默认为当前时间）是否已过期。"""
         if now is None: now = time.time()
         if (self.expires is not None) and (self.expires <= now):
             return True
@@ -863,7 +882,7 @@ class CookiePolicy:
     and RFC 2965 cookies -- override that if you want a customized policy.
 
     """
-    def set_ok(self, cookie, request):
+    def set_ok(self, cookie: Cookie, request: typing.Any) -> bool:
         """Return true if (and only if) cookie should be accepted from server.
 
         Currently, pre-expired cookies never get this far -- the CookieJar
@@ -872,16 +891,16 @@ class CookiePolicy:
         """
         raise NotImplementedError()
 
-    def return_ok(self, cookie, request):
+    def return_ok(self, cookie: Cookie, request: typing.Any) -> bool:
         """Return true if (and only if) cookie should be returned to server."""
         raise NotImplementedError()
 
-    def domain_return_ok(self, domain, request):
+    def domain_return_ok(self, domain: str, request: typing.Any) -> bool:
         """Return false if cookies should not be returned, given cookie domain.
         """
         return True
 
-    def path_return_ok(self, path, request):
+    def path_return_ok(self, path: str, request: typing.Any) -> bool:
         """Return false if cookies should not be returned, given cookie path.
         """
         return True
@@ -932,29 +951,31 @@ class DefaultCookiePolicy(CookiePolicy):
             allowed_domains = tuple(allowed_domains)
         self._allowed_domains = allowed_domains
 
-    def blocked_domains(self):
+    def blocked_domains(self) -> typing.Tuple[str, ...]:
         """Return the sequence of blocked domains (as a tuple)."""
         return self._blocked_domains
-    def set_blocked_domains(self, blocked_domains):
+    def set_blocked_domains(self, blocked_domains: typing.Iterable[str]) -> None:
         """Set the sequence of blocked domains."""
         self._blocked_domains = tuple(blocked_domains)
 
-    def is_blocked(self, domain):
+    def is_blocked(self, domain: str) -> bool:
+        """判断域名是否匹配用户阻止列表中的任一模式。"""
         for blocked_domain in self._blocked_domains:
             if user_domain_match(domain, blocked_domain):
                 return True
         return False
 
-    def allowed_domains(self):
+    def allowed_domains(self) -> typing.Optional[typing.Tuple[str, ...]]:
         """Return None, or the sequence of allowed domains (as a tuple)."""
         return self._allowed_domains
-    def set_allowed_domains(self, allowed_domains):
+    def set_allowed_domains(self, allowed_domains: typing.Optional[typing.Iterable[str]]) -> None:
         """Set the sequence of allowed domains, or None."""
         if allowed_domains is not None:
             allowed_domains = tuple(allowed_domains)
         self._allowed_domains = allowed_domains
 
-    def is_not_allowed(self, domain):
+    def is_not_allowed(self, domain: str) -> bool:
+        """判断域名是否不在用户允许列表中（未设置允许列表时返回 False）。"""
         if self._allowed_domains is None:
             return False
         for allowed_domain in self._allowed_domains:
@@ -962,7 +983,7 @@ class DefaultCookiePolicy(CookiePolicy):
                 return False
         return True
 
-    def set_ok(self, cookie, request):
+    def set_ok(self, cookie: Cookie, request: typing.Any) -> bool:
         """
         If you override .set_ok(), be sure to call this method.  If it returns
         false, so should your subclass (assuming your subclass wants to be more
@@ -981,7 +1002,8 @@ class DefaultCookiePolicy(CookiePolicy):
 
         return True
 
-    def set_ok_version(self, cookie, request):
+    def set_ok_version(self, cookie: Cookie, request: typing.Any) -> bool:
+        """检查 cookie 版本的合法性以及对应协议规则是否已启用。"""
         if cookie.version is None:
             # Version is always set to 0 by parse_ns_headers if it's a Netscape
             # cookie, so this must be an invalid RFC 2965 cookie.
@@ -1002,7 +1024,8 @@ class DefaultCookiePolicy(CookiePolicy):
             return False
         return True
 
-    def set_ok_verifiability(self, cookie, request):
+    def set_ok_verifiability(self, cookie: Cookie, request: typing.Any) -> bool:
+        """在不可验证事务中拒绝来自第三方的严格检查 cookie。"""
         if request.unverifiable and is_third_party(request):
             if cookie.version > 0 and self.strict_rfc2965_unverifiable:
                 _debug("   third-party RFC 2965 cookie during "
@@ -1014,7 +1037,8 @@ class DefaultCookiePolicy(CookiePolicy):
                 return False
         return True
 
-    def set_ok_name(self, cookie, request):
+    def set_ok_name(self, cookie: Cookie, request: typing.Any) -> bool:
+        """按策略检查 cookie 名称（例如严格模式下拒绝以 $ 开头的 V0 名称）。"""
         # Try and stop servers setting V0 cookies designed to hack other
         # servers that know both V0 and V1 protocols.
         if (cookie.version == 0 and self.strict_ns_set_initial_dollar and
@@ -1023,7 +1047,8 @@ class DefaultCookiePolicy(CookiePolicy):
             return False
         return True
 
-    def set_ok_path(self, cookie, request):
+    def set_ok_path(self, cookie: Cookie, request: typing.Any) -> bool:
+        """按策略检查 cookie 的 Path 属性是否为请求路径的前缀。"""
         if cookie.path_specified:
             req_path = request_path(request)
             if ((cookie.version > 0 or
@@ -1034,7 +1059,8 @@ class DefaultCookiePolicy(CookiePolicy):
                 return False
         return True
 
-    def set_ok_domain(self, cookie, request):
+    def set_ok_domain(self, cookie: Cookie, request: typing.Any) -> bool:
+        """按策略检查 cookie 的 Domain 属性是否允许被当前请求接受。"""
         if self.is_blocked(cookie.domain):
             _debug("   domain %s is in user block-list", cookie.domain)
             return False
@@ -1097,7 +1123,8 @@ class DefaultCookiePolicy(CookiePolicy):
                     return False
         return True
 
-    def set_ok_port(self, cookie, request):
+    def set_ok_port(self, cookie: Cookie, request: typing.Any) -> bool:
+        """按策略检查 cookie 的 Port 属性是否包含当前请求端口。"""
         if cookie.port_specified:
             req_port = request_port(request)
             if req_port is None:
@@ -1118,7 +1145,7 @@ class DefaultCookiePolicy(CookiePolicy):
                 return False
         return True
 
-    def return_ok(self, cookie, request):
+    def return_ok(self, cookie: Cookie, request: typing.Any) -> bool:
         """
         If you override .return_ok(), be sure to call this method.  If it
         returns false, so should your subclass (assuming your subclass wants to
@@ -1136,7 +1163,8 @@ class DefaultCookiePolicy(CookiePolicy):
                 return False
         return True
 
-    def return_ok_version(self, cookie, request):
+    def return_ok_version(self, cookie: Cookie, request: typing.Any) -> bool:
+        """检查 cookie 版本是否有效且对应协议规则已启用。"""
         if cookie.version < 0:
             _debug("   negative version attribute")
             return False
@@ -1148,7 +1176,8 @@ class DefaultCookiePolicy(CookiePolicy):
             return False
         return True
 
-    def return_ok_verifiability(self, cookie, request):
+    def return_ok_verifiability(self, cookie: Cookie, request: typing.Any) -> bool:
+        """在不可验证事务中拒绝回传来自第三方的严格检查 cookie。"""
         if request.unverifiable and is_third_party(request):
             if cookie.version > 0 and self.strict_rfc2965_unverifiable:
                 _debug("   third-party RFC 2965 cookie during unverifiable "
@@ -1160,19 +1189,22 @@ class DefaultCookiePolicy(CookiePolicy):
                 return False
         return True
 
-    def return_ok_secure(self, cookie, request):
+    def return_ok_secure(self, cookie: Cookie, request: typing.Any) -> bool:
+        """检查 secure cookie 是否只通过安全协议回传。"""
         if cookie.secure and request.type not in self.secure_protocols:
             _debug("   secure cookie with non-secure request")
             return False
         return True
 
-    def return_ok_expires(self, cookie, request):
+    def return_ok_expires(self, cookie: Cookie, request: typing.Any) -> bool:
+        """检查 cookie 在策略记录的时间点是否尚未过期。"""
         if cookie.is_expired(self._now):
             _debug("   cookie expired")
             return False
         return True
 
-    def return_ok_port(self, cookie, request):
+    def return_ok_port(self, cookie: Cookie, request: typing.Any) -> bool:
+        """检查请求端口是否匹配 cookie 指定的端口列表。"""
         if cookie.port:
             req_port = request_port(request)
             if req_port is None:
@@ -1186,7 +1218,8 @@ class DefaultCookiePolicy(CookiePolicy):
                 return False
         return True
 
-    def return_ok_domain(self, cookie, request):
+    def return_ok_domain(self, cookie: Cookie, request: typing.Any) -> bool:
+        """检查 cookie 的 Domain 属性是否匹配请求主机名。"""
         req_host, erhn = eff_request_host(request)
         domain = cookie.domain
 
@@ -1213,7 +1246,8 @@ class DefaultCookiePolicy(CookiePolicy):
             return False
         return True
 
-    def domain_return_ok(self, domain, request):
+    def domain_return_ok(self, domain: str, request: typing.Any) -> bool:
+        """对域名做宽松预检查，判断是否继续查找该域名下的 cookie。"""
         # Liberal check of.  This is here as an optimization to avoid
         # having to load lots of MSIE cookie files unless necessary.
         req_host, erhn = eff_request_host(request)
@@ -1239,7 +1273,8 @@ class DefaultCookiePolicy(CookiePolicy):
 
         return True
 
-    def path_return_ok(self, path, request):
+    def path_return_ok(self, path: str, request: typing.Any) -> bool:
+        """检查 cookie 路径是否为请求路径的路径匹配前缀。"""
         _debug("- checking cookie path=%s", path)
         req_path = request_path(request)
         pathlen = len(path)
@@ -1252,7 +1287,7 @@ class DefaultCookiePolicy(CookiePolicy):
         _debug("  %s does not path-match %s", req_path, path)
         return False
 
-def deepvalues(mapping):
+def deepvalues(mapping: typing.Any) -> typing.Iterator[typing.Any]:
     """Iterates over nested mapping, depth-first"""
     for obj in list(mapping.values()):
         mapping = False
@@ -1269,7 +1304,9 @@ def deepvalues(mapping):
 
 # Used as second parameter to dict.get() method, to distinguish absent
 # dict key from one with a None value.
-class Absent: pass
+class Absent:
+    """用于在 dict.get() 中区分缺失键与值为 None 的哨兵类。"""
+    pass
 
 class CookieJar:
     """Collection of HTTP cookies.
@@ -1294,7 +1331,8 @@ class CookieJar:
         self._cookies_lock = _DummyLock()
         self._cookies = {}
 
-    def set_policy(self, policy):
+    def set_policy(self, policy: CookiePolicy) -> None:
+        """设置用于决定 cookie 接受与回传规则的策略对象。"""
         self._policy = policy
 
     def _cookies_for_domain(self, domain, request):
@@ -1381,7 +1419,7 @@ class CookieJar:
 
         return attrs
 
-    def add_cookie_header(self, request):
+    def add_cookie_header(self, request: typing.Any) -> None:
         """Add correct Cookie: header to request (urllib.request.Request object).
 
         The Cookie2 header is also added unless policy.hide_cookie2 is true.
@@ -1626,7 +1664,7 @@ class CookieJar:
                     # as RFC2965 cookies
                     cookie.version = 0
 
-    def make_cookies(self, response, request):
+    def make_cookies(self, response: typing.Any, request: typing.Any) -> typing.List[Cookie]:
         """Return sequence of Cookie objects extracted from response object."""
         # get cookie-attributes for RFC 2965 and Netscape protocols
         headers = response.info()
@@ -1671,7 +1709,8 @@ class CookieJar:
                 for cookie in cookies:
                     lookup[(cookie.domain, cookie.path, cookie.name)] = None
 
-                def no_matching_rfc2965(ns_cookie, lookup=lookup):
+                def no_matching_rfc2965(ns_cookie: Cookie, lookup: typing.Dict[typing.Tuple[str, str, str], typing.Any] = lookup) -> bool:
+                    """过滤掉已被 RFC 2965 cookie 覆盖的同名 Netscape cookie。"""
                     key = ns_cookie.domain, ns_cookie.path, ns_cookie.name
                     return key not in lookup
                 ns_cookies = filter(no_matching_rfc2965, ns_cookies)
@@ -1681,7 +1720,7 @@ class CookieJar:
 
         return cookies
 
-    def set_cookie_if_ok(self, cookie, request):
+    def set_cookie_if_ok(self, cookie: Cookie, request: typing.Any) -> None:
         """Set a cookie if policy says it's OK to do so."""
         self._cookies_lock.acquire()
         try:
@@ -1694,7 +1733,7 @@ class CookieJar:
         finally:
             self._cookies_lock.release()
 
-    def set_cookie(self, cookie):
+    def set_cookie(self, cookie: Cookie) -> None:
         """Set a cookie, without checking whether or not it should be set."""
         c = self._cookies
         self._cookies_lock.acquire()
@@ -1707,7 +1746,7 @@ class CookieJar:
         finally:
             self._cookies_lock.release()
 
-    def extract_cookies(self, response, request):
+    def extract_cookies(self, response: typing.Any, request: typing.Any) -> None:
         """Extract cookies from response, where allowable given the request."""
         _debug("extract_cookies: %s", response.info())
         self._cookies_lock.acquire()
@@ -1719,7 +1758,7 @@ class CookieJar:
         finally:
             self._cookies_lock.release()
 
-    def clear(self, domain=None, path=None, name=None):
+    def clear(self, domain: typing.Optional[str] = None, path: typing.Optional[str] = None, name: typing.Optional[str] = None) -> None:
         """Clear some cookies.
 
         Invoking this method without arguments will clear all cookies.  If
@@ -1746,7 +1785,7 @@ class CookieJar:
         else:
             self._cookies = {}
 
-    def clear_session_cookies(self):
+    def clear_session_cookies(self) -> None:
         """Discard all session cookies.
 
         Note that the .save() method won't save session cookies anyway, unless
@@ -1761,7 +1800,7 @@ class CookieJar:
         finally:
             self._cookies_lock.release()
 
-    def clear_expired_cookies(self):
+    def clear_expired_cookies(self) -> None:
         """Discard all expired cookies.
 
         You probably don't need to call this method: expired cookies are never
@@ -1801,7 +1840,9 @@ class CookieJar:
 
 
 # derives from OSError for backwards-compatibility with Python 2.4.0
-class LoadError(OSError): pass
+class LoadError(OSError):
+    """加载 cookie 文件失败时抛出的异常。"""
+    pass
 
 class FileCookieJar(CookieJar):
     """CookieJar that can be loaded from and saved to a file."""
@@ -1818,11 +1859,11 @@ class FileCookieJar(CookieJar):
         self.filename = filename
         self.delayload = bool(delayload)
 
-    def save(self, filename=None, ignore_discard=False, ignore_expires=False):
+    def save(self, filename: typing.Any = None, ignore_discard: bool = False, ignore_expires: bool = False) -> None:
         """Save cookies to a file."""
         raise NotImplementedError()
 
-    def load(self, filename=None, ignore_discard=False, ignore_expires=False):
+    def load(self, filename: typing.Any = None, ignore_discard: bool = False, ignore_expires: bool = False) -> None:
         """Load cookies from a file."""
         if filename is None:
             if self.filename is not None: filename = self.filename
@@ -1831,8 +1872,8 @@ class FileCookieJar(CookieJar):
         with open(filename) as f:
             self._really_load(f, filename, ignore_discard, ignore_expires)
 
-    def revert(self, filename=None,
-               ignore_discard=False, ignore_expires=False):
+    def revert(self, filename: typing.Any = None,
+               ignore_discard: bool = False, ignore_expires: bool = False) -> None:
         """Clear all cookies and reload cookies from a saved file.
 
         Raises LoadError (or OSError) if reversion is not successful; the
@@ -1858,7 +1899,7 @@ class FileCookieJar(CookieJar):
             self._cookies_lock.release()
 
 
-def lwp_cookie_str(cookie):
+def lwp_cookie_str(cookie: Cookie) -> str:
     """Return string representation of Cookie in the LWP cookie file format.
 
     Actually, the format is extended a bit -- see module docstring.
@@ -1899,7 +1940,7 @@ class LWPCookieJar(FileCookieJar):
 
     """
 
-    def as_lwp_str(self, ignore_discard=True, ignore_expires=True):
+    def as_lwp_str(self, ignore_discard: bool = True, ignore_expires: bool = True) -> str:
         """Return cookies as a string of "\\n"-separated "Set-Cookie3" headers.
 
         ignore_discard and ignore_expires: see docstring for FileCookieJar.save
@@ -1915,7 +1956,8 @@ class LWPCookieJar(FileCookieJar):
             r.append("Set-Cookie3: %s" % lwp_cookie_str(cookie))
         return "\n".join(r+[""])
 
-    def save(self, filename=None, ignore_discard=False, ignore_expires=False):
+    def save(self, filename: typing.Any = None, ignore_discard: bool = False, ignore_expires: bool = False) -> None:
+        """将 cookie 以 LWP Set-Cookie3 格式写入文件。"""
         if filename is None:
             if self.filename is not None: filename = self.filename
             else: raise ValueError(MISSING_FILENAME_TEXT)
@@ -2110,7 +2152,8 @@ class MozillaCookieJar(FileCookieJar):
             raise LoadError("invalid Netscape format cookies file %r: %r" %
                             (filename, line))
 
-    def save(self, filename=None, ignore_discard=False, ignore_expires=False):
+    def save(self, filename: typing.Any = None, ignore_discard: bool = False, ignore_expires: bool = False) -> None:
+        """将 cookie 以 Netscape/Mozilla cookies.txt 格式写入文件。"""
         if filename is None:
             if self.filename is not None: filename = self.filename
             else: raise ValueError(MISSING_FILENAME_TEXT)
