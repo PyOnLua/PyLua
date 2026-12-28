@@ -16,6 +16,15 @@ import time
 import heapq
 import contextvars
 
+class _LazyTyping:
+    """按需加载 typing 模块的代理，避免导入本模块时立即加载 typing。"""
+    def __getattr__(self, name: str) -> object:
+        """首次访问属性时导入 typing 并转交属性读取。"""
+        import typing as _t
+        return getattr(_t, name)
+
+typing = _LazyTyping()
+
 
 def _stop_value(e):
     """StopIteration.value = 协程 return 值（生成器 send/throw 耗尽时携带）。"""
@@ -30,6 +39,7 @@ def _stop_value(e):
 
 # ---------- events.py：Handle / TimerHandle（回调抽象；cancel 后静默跳过）----------
 class Handle:
+    """回调句柄：封装待执行回调、参数与所属事件循环，取消后静默跳过。"""
     def __init__(self, callback, args, loop, context=None):
         self._callback = callback
         self._args = args
@@ -38,7 +48,8 @@ class Handle:
         self._when = None          # TimerHandle 置到期时刻（epoch 秒）
         # CPython：Handle 在调度时捕获当前 context，执行时切回（回调间互不污染）
         self._context = context if context is not None else contextvars.copy_context()
-    def cancel(self):
+    def cancel(self) -> None:
+        """取消该句柄，取消后回调不会被执行。"""
         self._cancelled = True
     def _run(self):
         if not self._cancelled:
@@ -50,6 +61,7 @@ class Handle:
 
 # ---------- futures.py：Future（loop-attached；完成回调经 loop.call_soon 派发）----------
 class Future:
+    """事件循环上的异步结果占位对象，完成时经 loop.call_soon 派发回调。"""
     def __init__(self, *, loop=None):
         self._loop = loop if loop is not None else get_event_loop()
         self._done = False
@@ -57,40 +69,47 @@ class Future:
         self._exc = None
         self._cancelled = False  # C12：显式状态位（原按异常类型判定——正常失败
         self._callbacks = []     # set_exception(CancelledError()) 会被误判为已取消）
-    def get_loop(self):
+    def get_loop(self) -> typing.Any:
+        """返回绑定的事件循环。"""
         return self._loop
-    def done(self):
+    def done(self) -> bool:
+        """返回 Future 是否已完成、失败或取消。"""
         return self._done
-    def set_result(self, v):
+    def set_result(self, v: typing.Any) -> None:
+        """设置成功结果并调度完成回调。"""
         if self._done:
             raise RuntimeError('future already done')
         self._result = v
         self._done = True
         self._schedule_callbacks()
-    def set_exception(self, e):
+    def set_exception(self, e: BaseException) -> None:
+        """设置异常结果并调度完成回调。"""
         if self._done:
             raise RuntimeError('future already done')
         self._exc = e
         self._done = True
         self._schedule_callbacks()
-    def result(self):
+    def result(self) -> typing.Any:
+        """返回成功结果；未完成抛 RuntimeError，异常则重新抛出。"""
         if not self._done:
             raise RuntimeError('future not done')
         if self._exc is not None:
             raise self._exc
         return self._result
-    def exception(self):
+    def exception(self) -> typing.Optional[BaseException]:
+        """返回异常；未完成抛 RuntimeError，无异常返回 None。"""
         if not self._done:
             raise RuntimeError('future not done')
         return self._exc
-    def add_done_callback(self, fn, *, context=None):
+    def add_done_callback(self, fn: typing.Callable[..., typing.Any], *, context: typing.Any = None) -> None:
+        """添加完成回调，已完成时立即调度。"""
         if context is None:
             context = contextvars.copy_context()
         if self._done:
             self._loop.call_soon(fn, self, context=context)
         else:
             self._callbacks.append((fn, context))
-    def cancel(self):
+    def cancel(self) -> bool:
         """PENDING -> CANCELLED（_exc 持 CancelledError 实例）；已 done 返回 False。
         set_result/set_exception 的 already-done 防御天然拦截取消后的写入"""
         if self._done:
@@ -100,7 +119,8 @@ class Future:
         self._done = True
         self._schedule_callbacks()
         return True
-    def cancelled(self):
+    def cancelled(self) -> bool:
+        """返回 Future 是否已被取消。"""
         return self._cancelled
     def _schedule_callbacks(self):
         # C13：整批换出（原 pop(0) 逐个——每回调 O(n)）
@@ -126,6 +146,7 @@ def _set_result_unless_cancelled(fut, res):
 
 # ---------- tasks.py：Task（无栈协程驱动器；__step/__wakeup）----------
 class Task(Future):
+    """无栈协程驱动器：驱动协程状态机并在挂起 Future 完成时恢复执行。"""
     def __init__(self, coro, *, loop=None, context=None):
         Future.__init__(self, loop=loop)
         self._coro = coro
@@ -144,15 +165,18 @@ class Task(Future):
         tasks = getattr(self._loop, '_tasks', None)
         if tasks is not None:
             tasks.discard(self)
-    def get_context(self):
+    def get_context(self) -> typing.Any:
+        """返回任务创建时捕获的 contextvars 上下文。"""
         return self._context
-    def get_name(self):
+    def get_name(self) -> str:
+        """返回任务名称，未显式设置时返回默认的 Task-xxx。"""
         if self._task_name is not None:
             return self._task_name
         return 'Task-%x' % (id(self),)
-    def set_name(self, name):
+    def set_name(self, name: typing.Any) -> None:
+        """设置任务名称（转为字符串保存）。"""
         self._task_name = str(name)
-    def cancel(self):
+    def cancel(self) -> bool:
         """请求取消。挂起中 → 取消其 fut_waiter（__wakeup 走取消路径注入 CancelledError
         于 await 点）；就绪中 → 置 _must_cancel 延迟到下一 __step。返回 False 仅当已终结"""
         if self._done:
@@ -454,21 +478,25 @@ try:
 except NameError:
     _drain_posts = None
 
-def get_event_loop():
+def get_event_loop() -> typing.Any:
+    """返回当前事件循环；尚未创建时创建一个新循环。"""
     global _loop
     if _loop is None:
         _loop = _EventLoop()
     return _loop
 
-def new_event_loop():
+def new_event_loop() -> typing.Any:
+    """创建一个新的事件循环对象。"""
     return _EventLoop()
 
-def get_running_loop():
+def get_running_loop() -> typing.Any:
+    """返回正在运行的事件循环；没有运行中的循环时抛 RuntimeError。"""
     if _running_loop is None:
         raise RuntimeError('no running event loop')
     return _running_loop
 
-def run(coro):
+def run(coro: typing.Any) -> typing.Any:
+    """在新的独立事件循环中运行协程直至完成，返回其结果。"""
     # 3.12 Runner：每次新循环；running 标记供 get_running_loop（体内 Task 挂此循环）
     global _loop, _running_loop
     if _running_loop is not None:
@@ -502,7 +530,8 @@ def run(coro):
             _loop = None
     return r
 
-def create_task(coro, *, name=None, context=None):
+def create_task(coro: typing.Any, *, name: typing.Optional[str] = None, context: typing.Any = None) -> typing.Any:
+    """在当前运行中的事件循环里创建并调度一个 Task。"""
     loop = _running_loop
     if loop is None:
         loop = _loop
@@ -517,14 +546,17 @@ def create_task(coro, *, name=None, context=None):
 # 本 VM 的 asyncio 是单线程协作调度；这些原语是事件循环内的同步/排队语义
 # （不是 OS 线程锁——跨 VM 线程请用 threads.channel）。
 class Event:
+    """单线程协作式事件标志，可被一个或多个任务等待。"""
     def __init__(self):
         self._value = False
         self._waiters = []
 
-    def is_set(self):
+    def is_set(self) -> bool:
+        """返回事件是否已置位。"""
         return self._value
 
-    def set(self):
+    def set(self) -> None:
+        """置位事件并唤醒所有等待者。"""
         if self._value:
             return
         self._value = True
@@ -534,10 +566,12 @@ class Event:
             if not f.done():
                 f.set_result(True)
 
-    def clear(self):
+    def clear(self) -> None:
+        """清除事件标志。"""
         self._value = False
 
-    async def wait(self):
+    async def wait(self) -> bool:
+        """等待事件置位；已置位时立即返回 True。"""
         if self._value:
             return True
         fut = get_event_loop().create_future()
@@ -553,14 +587,17 @@ class Event:
 
 
 class Lock:
+    """单线程协作式互斥锁。"""
     def __init__(self):
         self._locked = False
         self._waiters = []
 
-    def locked(self):
+    def locked(self) -> bool:
+        """返回锁是否已被持有。"""
         return self._locked
 
-    async def acquire(self):
+    async def acquire(self) -> bool:
+        """获取锁，必要时挂起等待；成功返回 True。"""
         if not self._locked:
             self._locked = True
             return True
@@ -579,7 +616,8 @@ class Lock:
             raise
         return True
 
-    def release(self):
+    def release(self) -> None:
+        """释放锁并唤醒一个等待者。"""
         if not self._locked:
             raise RuntimeError('Lock is not acquired.')
         while self._waiters:
@@ -600,13 +638,15 @@ class Lock:
 
 
 class Semaphore:
+    """单线程协作式信号量。"""
     def __init__(self, value=1):
         if value < 0:
             raise ValueError('Semaphore initial value must be >= 0')
         self._value = value
         self._waiters = []
 
-    def locked(self):
+    def locked(self) -> bool:
+        """返回信号量计数是否为 0。"""
         return self._value == 0
 
     def _wake_next(self):
@@ -618,7 +658,8 @@ class Semaphore:
                 return True
         return False
 
-    async def acquire(self):
+    async def acquire(self) -> bool:
+        """获取一个许可，计数不足时挂起等待。"""
         while self._value <= 0:
             fut = get_event_loop().create_future()
             self._waiters.append(fut)
@@ -638,7 +679,8 @@ class Semaphore:
         self._value -= 1
         return True
 
-    def release(self):
+    def release(self) -> None:
+        """释放一个许可并唤醒等待者。"""
         self._value += 1
         self._wake_next()
 
@@ -652,28 +694,34 @@ class Semaphore:
 
 
 class BoundedSemaphore(Semaphore):
+    """有上界的信号量：释放次数超过初始值时报错。"""
     def __init__(self, value=1):
         Semaphore.__init__(self, value)
         self._initial = value
 
-    def release(self):
+    def release(self) -> None:
+        """释放许可；释放次数超过初始值时抛 ValueError。"""
         if self._value >= self._initial:
             raise ValueError('BoundedSemaphore released too many times')
         Semaphore.release(self)
 
 
 class Condition:
+    """条件变量：在共享锁上等待通知。"""
     def __init__(self, lock=None):
         self._lock = lock if lock is not None else Lock()
         self._waiters = []
 
-    def locked(self):
+    def locked(self) -> bool:
+        """返回底层锁是否已被持有。"""
         return self._lock.locked()
 
-    async def acquire(self):
+    async def acquire(self) -> bool:
+        """获取底层锁，必要时挂起等待。"""
         return await self._lock.acquire()
 
-    def release(self):
+    def release(self) -> None:
+        """释放底层锁。"""
         self._lock.release()
 
     async def __aenter__(self):
@@ -684,7 +732,8 @@ class Condition:
         self.release()
         return False
 
-    async def wait(self):
+    async def wait(self) -> bool:
+        """释放锁并等待通知，被唤醒后重新获取锁并返回 True。"""
         fut = get_event_loop().create_future()
         self.release()
         self._waiters.append(fut)
@@ -706,7 +755,8 @@ class Condition:
                 raise CancelledError()
         return True
 
-    def notify(self, n=1):
+    def notify(self, n: int = 1) -> None:
+        """唤醒至多 n 个等待者。"""
         count = 0
         while self._waiters and count < n:
             fut = self._waiters.pop(0)
@@ -714,19 +764,21 @@ class Condition:
                 fut.set_result(True)
                 count += 1
 
-    def notify_all(self):
+    def notify_all(self) -> None:
+        """唤醒全部等待者。"""
         self.notify(len(self._waiters))
 
 
 class QueueEmpty(Exception):
-    pass
+    """队列为空时抛出的异常。"""
 
 
 class QueueFull(Exception):
-    pass
+    """队列已满时抛出的异常。"""
 
 
 class Queue:
+    """单线程协作式 FIFO 队列。"""
     def __init__(self, maxsize=0):
         self._maxsize = maxsize
         self._queue = []
@@ -735,13 +787,16 @@ class Queue:
         self._unfinished = 0
         self._joiners = []
 
-    def qsize(self):
+    def qsize(self) -> int:
+        """返回队列中当前元素数量。"""
         return len(self._queue)
 
-    def empty(self):
+    def empty(self) -> bool:
+        """返回队列是否为空。"""
         return not self._queue
 
-    def full(self):
+    def full(self) -> bool:
+        """返回队列是否已达到最大容量。"""
         return self._maxsize > 0 and len(self._queue) >= self._maxsize
 
     def _wake(self, waiters):
@@ -751,14 +806,16 @@ class Queue:
                 fut.set_result(True)
                 return
 
-    def put_nowait(self, item):
+    def put_nowait(self, item: typing.Any) -> None:
+        """非阻塞放入元素；队列已满时抛 QueueFull。"""
         if self.full():
             raise QueueFull
         self._put(item)
         self._unfinished += 1
         self._wake(self._getters)
 
-    async def put(self, item):
+    async def put(self, item: typing.Any) -> None:
+        """放入元素；队列已满时挂起等待。"""
         while self.full():
             fut = get_event_loop().create_future()
             self._putters.append(fut)
@@ -774,14 +831,16 @@ class Queue:
                 raise
         self.put_nowait(item)
 
-    def get_nowait(self):
+    def get_nowait(self) -> typing.Any:
+        """非阻塞取出元素；队列为空时抛 QueueEmpty。"""
         if not self._queue:
             raise QueueEmpty
         item = self._get()
         self._wake(self._putters)
         return item
 
-    async def get(self):
+    async def get(self) -> typing.Any:
+        """取出元素；队列为空时挂起等待。"""
         while not self._queue:
             fut = get_event_loop().create_future()
             self._getters.append(fut)
@@ -797,7 +856,8 @@ class Queue:
                 raise
         return self.get_nowait()
 
-    def task_done(self):
+    def task_done(self) -> None:
+        """标记一个已取出的元素处理完成，并唤醒 join 等待者。"""
         if self._unfinished <= 0:
             raise ValueError('task_done() called too many times')
         self._unfinished -= 1
@@ -807,7 +867,8 @@ class Queue:
                     f.set_result(True)
             self._joiners = []
 
-    async def join(self):
+    async def join(self) -> None:
+        """等待队列中所有已入队元素都被处理完成。"""
         if self._unfinished == 0:
             return
         fut = get_event_loop().create_future()
@@ -833,6 +894,7 @@ class Queue:
 
 
 class LifoQueue(Queue):
+    """单线程协作式 LIFO 队列。"""
     def _put(self, item):
         self._queue.append(item)
 
@@ -841,6 +903,7 @@ class LifoQueue(Queue):
 
 
 class PriorityQueue(Queue):
+    """单线程协作式优先队列（基于 heapq，最小元素先出）。"""
     def _put(self, item):
         heapq.heappush(self._queue, item)
 
@@ -849,7 +912,8 @@ class PriorityQueue(Queue):
 
 
 # ---------- tasks.sleep（3.12 同构：timer → _set_result_unless_cancelled）----------
-async def sleep(delay, result=None):
+async def sleep(delay: typing.Union[int, float], result: typing.Any = None) -> typing.Any:
+    """挂起当前任务 delay 秒，到期后返回 result。"""
     loop = get_event_loop()
     future = loop.create_future()
     if delay <= 0:
@@ -875,7 +939,8 @@ class _GatherFuture(Future):
         return r
 
 # ---------- tasks.gather（返回值列表；首异常传播）----------
-def gather(*aws):
+def gather(*aws: typing.Any) -> typing.Any:
+    """并发等待多个可等待对象，返回结果列表；任一失败则传播首个异常。"""
     fs = []
     for a in aws:
         fs.append(ensure_future(a))
@@ -901,7 +966,8 @@ def gather(*aws):
         gf.set_result([])
     return gf
 
-def ensure_future(aw):
+def ensure_future(aw: typing.Any) -> typing.Any:
+    """把可等待对象包装为 Future 或 Task 并返回。"""
     if isinstance(aw, Future):
         return aw
     if not (hasattr(aw, 'send') and hasattr(aw, 'throw')) and hasattr(aw, '__await__'):
@@ -909,7 +975,7 @@ def ensure_future(aw):
     return Task(aw)
 
 # ---------- tasks.wait_for / shield（v0.12 取消基建之上；3.10 语义子集）----------
-async def wait_for(aw, timeout):
+async def wait_for(aw: typing.Any, timeout: typing.Optional[typing.Union[int, float]]) -> typing.Any:
     """等待 aw 至多 timeout 秒：超时 → task.cancel() 并 raise TimeoutError（若取消
     生效）；任务先行完成/失败 → 结果/异常原样透传（取消与完成的赛跑以任务终态裁决）"""
     loop = get_event_loop()
@@ -955,7 +1021,7 @@ async def wait_for(aw, timeout):
         raise TimeoutError()
     return task.result()               # 完成先于取消 → 原结果；失败 → 原异常在此抛
 
-async def shield(aw):
+async def shield(aw: typing.Any) -> typing.Any:
     """外层取消不传染内层任务：shield 自身被 cancel 时内层继续跑完（结果弃置），
     正常完成/失败照常透传"""
     inner = ensure_future(aw)
@@ -1022,7 +1088,8 @@ def _aio_dispatch(ev):
     else:
         fut.set_result(payload)               # connect:b'' / recv:bytes（v0.10）
 
-def sock_close(fd):
+def sock_close(fd: int) -> None:
+    """关闭异步套接字并清理其残留接收缓存。"""
     _RECV_LEFT.pop(fd, None)
     _RECV_EOF.discard(fd)
     __net_close(fd)
@@ -1034,7 +1101,7 @@ def _aio_wait(tok, kind, fd=None):
     _AIO_REG[tok] = (fut, kind, fd)
     return fut
 
-async def open_connection(host, port):
+async def open_connection(host: str, port: int) -> int:
     """TCP 连接（底层 ConnectEx/非阻塞 connect）；返回 sock（int fd）"""
     sfd = __net_socket()
     try:
@@ -1045,7 +1112,7 @@ async def open_connection(host, port):
         raise
     return sfd
 
-async def sock_recv(fd, maxlen=65536):
+async def sock_recv(fd: int, maxlen: int = 65536) -> bytes:
     """接收一次（完成时返回 bytes；EOF 返回 b''）"""
     buf = _RECV_LEFT.get(fd)
     if buf:
@@ -1059,26 +1126,27 @@ async def sock_recv(fd, maxlen=65536):
     tok = __net_recv(fd, maxlen)
     return await _aio_wait(tok, 'recv', fd)
 
-async def sock_sendall(fd, data):
+async def sock_sendall(fd: int, data: typing.Any) -> int:
     """全部发出（IOCP WSASend 全量重叠 / POSIX 先同步试发+残余 watch）；
     data: str|bytes（str 按 UTF-8 字节原样发）"""
     tok = __net_send(fd, data)
     return await _aio_wait(tok, 'send')
 
-def start_server(port=0):
+def start_server(port: int = 0) -> typing.Tuple[int, int]:
     """环回监听（安全默认：仅 127.0.0.1）；返回 (listener_fd, 实际端口)"""
     lfd = __net_listen(port)
     if lfd < 0:
         raise OSError('cannot listen on port ' + str(port))
     return lfd, __net_port(lfd)
 
-async def sock_accept(lfd):
+async def sock_accept(lfd: int) -> int:
     """接受一个连接；返回 conn fd"""
     tok = __net_accept(lfd)
     return await _aio_wait(tok, 'accept')
 
 # ---- streams（v0.11）：fd 的文本/字节流封装（CPython StreamReader/Writer 形状子集）----
 class StreamReader:
+    """异步套接字上的字节/文本流读取器。"""
     def __init__(self, fd, encoding=None, errors='strict'):
         self._fd = fd
         self._enc = encoding
@@ -1087,7 +1155,7 @@ class StreamReader:
         self._pos = 0             # 已消费前缀游标（均摊压缩，避免逐行 del _buf[:i+1] 的 O(N²) 搬移）
         self._scan = 0            # 已扫描到换行的位置（旧版每次 readline 从 0 重扫）
         self._eof = False
-    async def read(self, n=-1):
+    async def read(self, n: int = -1) -> typing.Union[bytes, str]:
         """读至 EOF 全量（n 忽略，简化）；encoding 非空产 str"""
         out = self._buf[self._pos:] if self._pos else self._buf
         self._buf = bytearray()
@@ -1103,7 +1171,7 @@ class StreamReader:
         if self._enc is not None:
             return data.decode(self._enc, self._err)
         return data
-    async def readline(self):
+    async def readline(self) -> typing.Union[bytes, str]:
         """行读（多字节编码 trail 域不含 0x0A，字节行界安全；utf-16/32 不适用）"""
         while self._buf.find(b'\n', self._scan) < 0 and not self._eof:
             b = await sock_recv(self._fd)
@@ -1131,21 +1199,24 @@ class StreamReader:
         return bytes(line)
 
 class StreamWriter:
+    """异步套接字上的字节/文本流写入器。"""
     def __init__(self, fd, encoding=None, errors='strict'):
         self._fd = fd
         self._enc = encoding
         self._err = errors
-    async def write(self, data):
+    async def write(self, data: typing.Any) -> None:
         """发出全部（encoding 非空收 str；bytes 族直发）；drain 语义并入（sendall 即全量）"""
         if self._enc is not None and not isinstance(data, (bytes, bytearray)):
             data = data.encode(self._enc, self._err)
         await sock_sendall(self._fd, data)
-    async def drain(self):
+    async def drain(self) -> None:
+        """无缓冲可冲，立即返回 None。"""
         return None  # sock_sendall 已等待全部完成，无缓冲可冲
-    def close(self):
+    def close(self) -> None:
+        """关闭底层套接字。"""
         sock_close(self._fd)
 
-async def open_stream(host, port, encoding=None, errors='strict'):
+async def open_stream(host: str, port: int, encoding: typing.Optional[str] = None, errors: str = 'strict') -> typing.Tuple[StreamReader, StreamWriter]:
     """TCP 文本/字节流（v0.11）→ (StreamReader, StreamWriter)；
     encoding 非空（如 'gbk'）时 read/readline 产 str、write 收 str。
     open_connection 保持返回裸 fd 不变（既有契约）"""
@@ -1161,6 +1232,7 @@ async def open_stream(host, port, encoding=None, errors='strict'):
 # 同口径；旧注"失败不中断兄弟"为取消基建落地前的陈迹）
 _BuiltinExceptionGroup = ExceptionGroup
 class ExceptionGroup(_BuiltinExceptionGroup):
+    """包含多个子异常的组合异常。"""
     def __init__(self, message, exceptions):
         _BuiltinExceptionGroup.__init__(self, message, exceptions)
         self.message = message
@@ -1172,17 +1244,18 @@ class ExceptionGroup(_BuiltinExceptionGroup):
         return '<ExceptionGroup(' + repr(self.message) + ', ' + repr(self.exceptions) + ')>'
 
 class TaskGroup:
+    """结构化并发任务组：统一创建子任务并等待全部完成。"""
     def __init__(self, loop=None):
         self._loop = loop if loop is not None else get_event_loop()
         self._tasks = []
         self._errors = []
         self._joined = False
-    def create_task(self, coro):
+    def create_task(self, coro: typing.Any) -> typing.Any:
         """登记并启动子任务（未 join 前至少创建一个，否则 join 为空转）"""
         t = self._loop.create_task(coro) if hasattr(self._loop, 'create_task') else Task(coro, loop=self._loop)
         self._tasks.append(t)
         return t
-    async def join(self):
+    async def join(self) -> None:
         """等待全部子任务（回调驱动：任一失败 → 立即取消其余——顺序 await 会把
         后位任务的失败延迟到前位结束才感知，v0.12 首版即此缺陷）；全部终结后抛
         ExceptionGroup（≥1 即抛；因组内传播被取消的 CancelledError 不入组）"""
