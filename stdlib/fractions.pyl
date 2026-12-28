@@ -7,13 +7,15 @@
 # ============================================================================
 import math
 import numbers
+from typing import Any
 
 __all__ = ['Fraction', 'gcd']
 
 _P = None
 
 
-def gcd(a, b):
+def gcd(a: int, b: int) -> int:
+    """计算两个整数的最大公约数（取绝对值）。"""
     a = abs(a)
     b = abs(b)
     while b:
@@ -112,6 +114,8 @@ def _round_half_even(n, d):
 
 
 class Fraction(numbers.Rational):
+    """有理数类，以约分后的分子/分母表示，支持精确算术与比较。"""
+
     __slots__ = ('_n', '_d')
 
     def __init__(self, numerator=0, denominator=None):
@@ -169,7 +173,8 @@ class Fraction(numbers.Rational):
         self._d = d
 
     @classmethod
-    def from_number(cls, number):
+    def from_number(cls, number: Any) -> 'Fraction':
+        """由有理数、整数或浮点数构造 Fraction 实例。"""
         if isinstance(number, cls):
             return number
         if isinstance(number, numbers.Rational):
@@ -179,7 +184,8 @@ class Fraction(numbers.Rational):
         raise TypeError("argument should be a string or a Rational instance")
 
     @classmethod
-    def from_float(cls, f):
+    def from_float(cls, f: float) -> 'Fraction':
+        """由浮点数精确构造对应的 Fraction 实例。"""
         if not isinstance(f, float):
             raise TypeError('Fraction.from_float() only takes floats')
         if f != f:
@@ -196,20 +202,25 @@ class Fraction(numbers.Rational):
         return cls(sign * n0, 1 << (53 - e))
 
     @property
-    def numerator(self):
+    def numerator(self) -> int:
+        """约分后最简分数的分子。"""
         return self._n
 
     @property
-    def denominator(self):
+    def denominator(self) -> int:
+        """约分后最简分数的分母（恒为正）。"""
         return self._d
 
-    def is_integer(self):
+    def is_integer(self) -> bool:
+        """判断该分数是否为整数。"""
         return self._d == 1
 
-    def as_integer_ratio(self):
+    def as_integer_ratio(self) -> tuple[int, int]:
+        """返回最简整数比 (分子, 分母)。"""
         return (self._n, self._d)
 
-    def limit_denominator(self, max_denominator=1000000):
+    def limit_denominator(self, max_denominator: int = 1000000) -> 'Fraction':
+        """返回分母不超过 max_denominator 且与本分数最接近的 Fraction。"""
         if max_denominator < 1:
             raise ValueError("max_denominator should be at least 1")
         if self._d <= max_denominator:

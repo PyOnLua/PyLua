@@ -9,6 +9,8 @@
 # 1j 字面量不支持；实例可自由赋属性；无 __format__。
 # ============================================================================
 
+from typing import Any
+
 _INF = float('inf')
 _NAN = float('nan')
 _LN2 = 0.6931471805599453094
@@ -210,21 +212,25 @@ class complex:
         self._im = ire
 
     @classmethod
-    def from_number(cls, number):
+    def from_number(cls, number: Any) -> 'complex':
+        """由数字或字符串构造 complex 实例。"""
         return complex(number)
 
     @property
-    def real(self):
+    def real(self) -> float:
+        """实部。"""
         return self._re
 
     @property
-    def imag(self):
+    def imag(self) -> float:
+        """虚部。"""
         return self._im
 
     def __complex__(self):
         return self
 
-    def conjugate(self):
+    def conjugate(self) -> 'complex':
+        """返回该复数的共轭复数。"""
         return complex(self._re, -self._im)
 
     def __repr__(self):

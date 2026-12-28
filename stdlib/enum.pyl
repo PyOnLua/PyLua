@@ -10,13 +10,17 @@
 # · serialization 走通用实例路径
 # member 转换用 type.__setattr__ 直写（绕开 EnumMeta.__setattr__ 的成员拦截）
 
+from typing import Any
+
+
 class _Auto:
     """auto() 哨兵实例（转换期由 _generate_next_value_ 换真值——CPython auto 同型）。"""
 
 _auto_sentinel = _Auto()
 
 
-def auto():
+def auto() -> Any:
+    """返回 auto 哨兵，用于让枚举自动生成成员值。"""
     return _auto_sentinel
 
 
@@ -29,6 +33,8 @@ def _hashable(v):
 
 
 class EnumMeta(type):
+    """枚举元类：负责成员反查、迭代、赋值拦截及函数式 API 建类。"""
+
     # 成员值反查（Color(1)）+ 成员透传（Color.RED is Color.RED 自然成立——单例）
     def __call__(cls, value, *args, **kwds):
         if not cls._member_map_:
@@ -118,6 +124,8 @@ class EnumMeta(type):
 
 
 class Enum(metaclass=EnumMeta):
+    """枚举基类：成员为具名常量单例，支持按值或按名查找。"""
+
     _member_names_ = []           # 规范成员名（定义序）
     _member_map_ = {}             # 名 → 成员（含别名）
     _value2member_map_ = {}       # 值 → 成员（反查缓存）
@@ -213,11 +221,13 @@ class Enum(metaclass=EnumMeta):
         return newcls
 
     @property
-    def name(self):
+    def name(self) -> Any:
+        """成员名称。"""
         return self._name_
 
     @property
-    def value(self):
+    def value(self) -> Any:
+        """成员值。"""
         return self._value_
 
     def __str__(self):
@@ -276,6 +286,8 @@ class Enum(metaclass=EnumMeta):
 
 
 class IntEnum(Enum):
+    """可与整数比较并进行整数运算的枚举基类（默认按 int 语义）。"""
+
     # int 兼容层（非 int 载荷——dunder 补齐；比较/算术转 _value_，与 CPython IntEnum 同结果）
     @staticmethod
     def _generate_next_value_(name, start, count, last_values):
@@ -433,6 +445,8 @@ class IntEnum(Enum):
 
 
 class StrEnum(Enum):
+    """可与字符串比较并支持字符串运算的枚举基类。"""
+
     @staticmethod
     def _generate_next_value_(name, start, count, last_values):
         return name.lower()  # CPython StrEnum auto/函数式 API 值 = 小写成员名
@@ -488,6 +502,8 @@ class StrEnum(Enum):
 
 
 class Flag(Enum):
+    """位标志枚举基类，支持按位组合成员。"""
+
     @staticmethod
     def _generate_next_value_(name, start, count, last_values):
         last = 0
@@ -597,13 +613,16 @@ class Flag(Enum):
 
 
 class IntFlag(Flag, IntEnum):
+    """兼有整数语义与位标志组合能力的枚举基类。"""
+
     # int 语义层（str/int/eq/序/算术 → int）承 IntEnum；位运算复合形态承 Flag。
     # str 覆写为 int 形（MRO 上 Flag.__str__ 在前——CPython IntFlag str = int str 实测同型）
     def __str__(self):
         return str(self._value_)
 
 
-def unique(cls):
+def unique(cls: Any) -> Any:
+    """检查枚举中是否存在重复值（别名），存在则抛 ValueError，否则返回该枚举类。"""
     # 别名检查（CPython unique 同型文案）：'duplicate values found in <enum 'Y'>: Q -> P'。
     # 转换后重复值已折叠成别名（在 _member_map_ 但不在 _member_names_）——扫别名得 dup->canonical
     dups = []

@@ -8,13 +8,16 @@
 
 import serialize
 import _fiber_executor as _ex
+from typing import Any
 
 
 class ExecutorBusy(RuntimeError):
-    pass
+    """执行器任务队列已满时抛出的异常。"""
 
 
 class RemoteTaskError(RuntimeError):
+    """远程 worker 任务执行失败时抛出的异常。"""
+
     def __init__(self, remote_type, remote_message, tb, task_id=0):
         self.remote_type = str(remote_type)
         self.remote_message = str(remote_message)
@@ -124,6 +127,8 @@ def _exec_local_entry(fut, fn, args, kwargs):
 
 
 class Executor:
+    """任务执行器：workers=0 时本地执行，workers>0 时使用常驻 worker 线程池。"""
+
     def __init__(self, workers=0, max_pending=256, slot_size=65536):
         self.workers = int(workers)
         self.max_pending = int(max_pending)
@@ -156,7 +161,8 @@ class Executor:
             self._pump_started = False
             self._released = False
 
-    def is_remote(self):
+    def is_remote(self) -> bool:
+        """返回该执行器是否使用远程 worker 线程执行任务。"""
         return self._exec_id != 0
 
     def _start_pump(self):
@@ -329,7 +335,8 @@ class Executor:
             _exec_local_entry(fut, fn, args, kwargs)
         return fut
 
-    def submit(self, fn, *args, **kwargs):
+    def submit(self, fn: Any, *args: Any, **kwargs: Any) -> Any:
+        """提交任务 fn(*args, **kwargs)，返回可等待结果的 Future。"""
         if self._stopping:
             raise RuntimeError('executor is shut down')
         if self._exec_id == 0:
@@ -362,7 +369,8 @@ class Executor:
             self._futures[tid] = fut
         return fut
 
-    def shutdown(self, wait=True):
+    def shutdown(self, wait: bool = True) -> None:
+        """关闭执行器；wait 为真时等待已提交任务完成并释放资源。"""
         if self._exec_id == 0:
             self._stopping = True
             return
