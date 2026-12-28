@@ -7,7 +7,7 @@
 - **内嵌三方依赖**（vendored，SHA256 锁定）：`yyjson 0.13.0`（JSON）、`miniz 3.1.2`（zlib / `.plz` 归档）、`libmpdec 2.5.1`（decimal）、`libffi 3.4.8`（`_ctypes.pil`）、`expat`（`pyexpat.pil`，源自 CPython 3.15.2）、`hashlib` 算法底座、`aes-gcm-siv 1.6.0`、`hiredis 1.5.1`；可选全进程分配器覆盖 `mimalloc 3.7.2`（见构建档位）。
 - **运行期动态加载的运行库**：`_ssl.pil` 加载 OpenSSL 3.x；`_mariadb.pil` / `_psycopg.pil` / `_mysqlclient.pil` / `_sqlite3.pil` 分别加载 MariaDB Connector/C、libpq、MySQL 客户端库与系统 SQLite（Windows 运行库置于 `tools/`，构建时按架构复制到 `build/Lib/`）。
 
-> **文档**：[使用说明](docs/使用说明.md) · [语言规范](docs/语言规范.md) · [标准库说明](docs/标准库说明.md) · [字节码规范](docs/字节码规范.md) · [内存管理](docs/内存管理.md) · [精确根与safepoint](docs/精确根与safepoint.md) · [编码规范](docs/编码规范.md) · [嵌入指南](docs/嵌入指南.md) · [插件开发](docs/插件开发.md) · [调试支持](docs/调试支持.md) · [线程共享数据结构](docs/线程共享数据结构.md) · [Fiber任务执行框架设计](docs/Fiber任务执行框架设计_2026-12-20.md) · [psycopg驱动设计](docs/psycopg驱动设计.md) · [已知问题](docs/已知问题.md) · [代码审查遗留问题与后续建议](docs/代码审查遗留问题与后续建议_2026-12-26.md)
+> **文档**：[使用说明](docs/使用说明.md) · [语言规范](docs/语言规范.md) · [标准库说明](docs/标准库说明.md) · [字节码规范](docs/字节码规范.md) · [内存管理](docs/内存管理.md) · [mimalloc 使用说明](docs/mimalloc使用说明.md) · [精确根与safepoint](docs/精确根与safepoint.md) · [编码规范](docs/编码规范.md) · [嵌入指南](docs/嵌入指南.md) · [插件开发](docs/插件开发.md) · [调试支持](docs/调试支持.md) · [线程共享数据结构](docs/线程共享数据结构.md) · [Fiber任务执行框架设计](docs/Fiber任务执行框架设计_2026-12-20.md) · [psycopg驱动设计](docs/psycopg驱动设计.md) · [已知问题](docs/已知问题.md) · [代码审查遗留问题与后续建议](docs/代码审查遗留问题与后续建议_2026-12-26.md)
 
 ## 快速开始
 
