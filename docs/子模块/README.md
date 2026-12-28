@@ -47,6 +47,7 @@
 | [xml](xml.md) | `pyexpat`（`.pil`，vendored expat） | `xml.etree` / `xml.dom` / `xml.parsers` | ElementTree / minidom / expat 上层（纯脚本；SAX 未移植；依赖外置 `pyexpat.pil`） |
 | [http](http.md) | `_socket` / `_ssl`（`.pil`，经 `socket`/`ssl` 前端） | `http`（`client` / `server` / `cookies` / `cookiejar`） | HTTP/1.1 客户端/服务端、Cookie、HTTPS；纯脚本上层，依赖外置 `_socket.pil`/`_ssl.pil` |
 | [email](email.md) | —（纯脚本标准库包；编码路径使用 `base64`/`quopri`） | `email`（`message` / `parser` / `policy` / `mime` / `header` 等） | 邮件消息解析/生成、MIME、策略与头部工具；编码路径依赖外置 `_base64.pil`，embed 未内嵌 |
+| [urllib](urllib.md) | `http.client`（经 `http` 包；`_socket`/`_ssl` `.pil`） | `urllib`（`parse` / `request` / `response` / `error` / `robotparser`） | URL 解析与请求、重定向/代理/Cookie 处理器、`file:`/`data:`、robots.txt；纯脚本，网络路径依赖外置 `.pil` |
 | [datetime](datetime.md) | `_datetime` | `datetime` | `date`/`time`/`datetime`/`timedelta`/`timezone`、ISO/`strftime`/`strptime`、算术与时区 |
 | [bisect](bisect.md) | `_bisect` | `bisect` | 二分查找与有序插入 |
 | [heapq](heapq.md) | `_heapq` | `heapq` | 原地堆与有界 Top-N |
