@@ -18,6 +18,16 @@ import sys
 import time
 import types as _types
 
+class _LazyTyping:
+    """按需加载 typing 模块的代理，避免导入本模块时立即加载 typing 与 collections。"""
+    def __getattr__(self, name: str) -> object:
+        """首次访问属性时导入 typing 并转交属性读取。"""
+        import typing as _t
+        return getattr(_t, name)
+
+typing = _LazyTyping()
+
+
 __all__ = ['TestResult', 'TestCase', 'TestSuite', 'TextTestRunner',
            'TextTestResult', 'TestLoader', 'FunctionTestCase', 'main',
            'defaultTestLoader', 'SkipTest', 'skip', 'skipIf', 'skipUnless',
@@ -25,34 +35,40 @@ __all__ = ['TestResult', 'TestCase', 'TestSuite', 'TextTestRunner',
 
 
 class SkipTest(Exception):
-    pass
+    """当测试被跳过时抛出的异常。"""
 
 
 class _UnexpectedSuccess(Exception):
     pass
 
 
-def skip(reason):
-    def deco(obj):
+def skip(reason: str) -> typing.Any:
+    """返回一个装饰器，将目标测试标记为跳过并记录跳过原因。"""
+    def deco(obj: typing.Any) -> typing.Any:
+        """给目标对象打上跳过标记并原样返回。"""
         setattr(obj, '__unittest_skip__', True)
         setattr(obj, '__unittest_skip_why__', reason)
         return obj
     return deco
 
 
-def skipIf(condition, reason):
+def skipIf(condition: bool, reason: str) -> typing.Any:
+    """条件为真时返回跳过装饰器，否则返回原样返回对象的装饰器。"""
     if condition:
         return skip(reason)
-    def ident(obj):
+    def ident(obj: typing.Any) -> typing.Any:
+        """原样返回传入的对象。"""
         return obj
     return ident
 
 
-def skipUnless(condition, reason):
+def skipUnless(condition: bool, reason: str) -> typing.Any:
+    """条件为假时返回跳过装饰器，否则返回原样返回对象的装饰器。"""
     return skipIf(not condition, reason)
 
 
-def expectedFailure(func):
+def expectedFailure(func: typing.Any) -> typing.Any:
+    """标记测试函数为预期失败并原样返回。"""
     setattr(func, '__unittest_expecting_failure__', True)
     return func
 
@@ -113,6 +129,7 @@ class _AssertWarnsContext:
 
 
 class TestResult:
+    """收集并汇总测试执行结果的类。"""
     def __init__(self):
         self.failures = []
         self.errors = []
@@ -124,40 +141,50 @@ class TestResult:
         self.failfast = False
         self._class_done = {}
 
-    def startTest(self, test):
+    def startTest(self, test: typing.Any) -> None:
+        """在单个测试开始执行时调用，递增已运行测试计数。"""
         self.testsRun += 1
 
-    def stopTest(self, test):
+    def stopTest(self, test: typing.Any) -> None:
+        """在单个测试执行结束时调用。"""
         pass
 
-    def addSuccess(self, test):
+    def addSuccess(self, test: typing.Any) -> None:
+        """记录一个成功通过的测试。"""
         pass
 
-    def addFailure(self, test, err):
+    def addFailure(self, test: typing.Any, err: typing.Any) -> None:
+        """记录一个断言失败的测试及其错误信息。"""
         self.failures.append((test, err))
         if self.failfast:
             self.stop()
 
-    def addError(self, test, err):
+    def addError(self, test: typing.Any, err: typing.Any) -> None:
+        """记录一个发生异常错误的测试及其错误信息。"""
         self.errors.append((test, err))
         if self.failfast:
             self.stop()
 
-    def addSkip(self, test, reason):
+    def addSkip(self, test: typing.Any, reason: str) -> None:
+        """记录一个被跳过的测试及跳过原因。"""
         self.skipped.append((test, reason))
 
-    def addExpectedFailure(self, test, err):
+    def addExpectedFailure(self, test: typing.Any, err: typing.Any) -> None:
+        """记录一个预期失败的测试及其错误信息。"""
         self.expectedFailures.append((test, err))
 
-    def addUnexpectedSuccess(self, test):
+    def addUnexpectedSuccess(self, test: typing.Any) -> None:
+        """记录一个意外成功的测试。"""
         self.unexpectedSuccesses.append(test)
         if self.failfast:
             self.stop()
 
-    def stop(self):
+    def stop(self) -> None:
+        """标记测试运行应当立即停止。"""
         self.shouldStop = True
 
-    def wasSuccessful(self):
+    def wasSuccessful(self) -> bool:
+        """判断本次测试运行是否全部成功。"""
         return (not self.failures and not self.errors and
                 not self.unexpectedSuccesses)
 
@@ -173,6 +200,7 @@ def _safe_repr(obj):
 
 
 class TestCase:
+    """测试用例基类，提供测试夹具与常用断言方法。"""
     failureException = AssertionError
     longMessage = True
     maxDiff = 80 * 8
@@ -182,13 +210,16 @@ class TestCase:
         self._cleanups = []
 
     # ---- fixtures ----
-    def setUp(self):
+    def setUp(self) -> None:
+        """在测试方法执行前运行，用于准备测试环境。"""
         pass
 
-    def tearDown(self):
+    def tearDown(self) -> None:
+        """在测试方法执行后运行，用于清理测试环境。"""
         pass
 
-    def addCleanup(self, function, *args, **kwargs):
+    def addCleanup(self, function: typing.Callable[..., typing.Any], *args: typing.Any, **kwargs: typing.Any) -> None:
+        """注册一个在测试结束时调用的清理函数及其参数。"""
         self._cleanups.append((function, args, kwargs))
 
     def _run_cleanups(self, result):
@@ -202,13 +233,16 @@ class TestCase:
                 if result is not None:
                     result.addError(self, sys.exc_info())
 
-    def doCleanups(self):
+    def doCleanups(self) -> None:
+        """立即按倒序执行所有已注册的清理函数。"""
         self._run_cleanups(None)
 
-    def skipTest(self, reason):
+    def skipTest(self, reason: str) -> None:
+        """跳过当前测试并给出跳过原因。"""
         raise SkipTest(reason)
 
-    def id(self):
+    def id(self) -> str:
+        """返回当前测试的唯一标识字符串。"""
         return '%s.%s' % (type(self).__name__, self._testMethodName)
 
     def __str__(self):
@@ -218,7 +252,8 @@ class TestCase:
         return '<%s testMethod=%s>' % (type(self).__name__, self._testMethodName)
 
     # ---- runner ----
-    def run(self, result=None):
+    def run(self, result: typing.Optional[TestResult] = None) -> TestResult:
+        """执行当前测试用例并把结果记录到 result 中。"""
         if result is None:
             result = TestResult()
         result.startTest(self)
@@ -277,7 +312,8 @@ class TestCase:
     def __call__(self, result=None):
         return self.run(result)
 
-    def countTestCases(self):
+    def countTestCases(self) -> int:
+        """返回当前测试用例包含的测试数量（固定为 1）。"""
         return 1
 
     def _formatMessage(self, msg, standardMsg):
@@ -285,18 +321,22 @@ class TestCase:
             return standardMsg
         return '%s : %s' % (standardMsg, msg)
 
-    def fail(self, msg=None):
+    def fail(self, msg: typing.Optional[str] = None) -> None:
+        """以给定消息立即抛出版本对应的失败异常。"""
         raise self.failureException(msg)
 
-    def assertTrue(self, expr, msg=None):
+    def assertTrue(self, expr: typing.Any, msg: typing.Optional[str] = None) -> None:
+        """断言表达式为真。"""
         if not expr:
             self.fail(self._formatMessage(msg, '%r is not true' % (expr,)))
 
-    def assertFalse(self, expr, msg=None):
+    def assertFalse(self, expr: typing.Any, msg: typing.Optional[str] = None) -> None:
+        """断言表达式为假。"""
         if expr:
             self.fail(self._formatMessage(msg, '%r is not false' % (expr,)))
 
-    def assertEqual(self, first, second, msg=None):
+    def assertEqual(self, first: typing.Any, second: typing.Any, msg: typing.Optional[str] = None) -> None:
+        """断言两个值相等。"""
         if first == second:
             return
         if isinstance(first, str) and isinstance(second, str):
@@ -305,44 +345,54 @@ class TestCase:
             self.fail(self._formatMessage(msg, 'strings differ\n' + diff))
         self.fail(self._formatMessage(msg, '%r != %r' % (first, second)))
 
-    def assertNotEqual(self, first, second, msg=None):
+    def assertNotEqual(self, first: typing.Any, second: typing.Any, msg: typing.Optional[str] = None) -> None:
+        """断言两个值不相等。"""
         if first != second:
             return
         self.fail(self._formatMessage(msg, '%r == %r' % (first, second)))
 
-    def assertIs(self, expr1, expr2, msg=None):
+    def assertIs(self, expr1: typing.Any, expr2: typing.Any, msg: typing.Optional[str] = None) -> None:
+        """断言两个对象是同一个对象。"""
         if expr1 is not expr2:
             self.fail(self._formatMessage(msg, '%r is not %r' % (expr1, expr2)))
 
-    def assertIsNot(self, expr1, expr2, msg=None):
+    def assertIsNot(self, expr1: typing.Any, expr2: typing.Any, msg: typing.Optional[str] = None) -> None:
+        """断言两个对象不是同一个对象。"""
         if expr1 is expr2:
             self.fail(self._formatMessage(msg, '%r is %r' % (expr1, expr2)))
 
-    def assertIsNone(self, obj, msg=None):
+    def assertIsNone(self, obj: typing.Any, msg: typing.Optional[str] = None) -> None:
+        """断言对象为 None。"""
         if obj is not None:
             self.fail(self._formatMessage(msg, '%r is not None' % (obj,)))
 
-    def assertIsNotNone(self, obj, msg=None):
+    def assertIsNotNone(self, obj: typing.Any, msg: typing.Optional[str] = None) -> None:
+        """断言对象不为 None。"""
         if obj is None:
             self.fail(self._formatMessage(msg, 'unexpectedly None'))
 
-    def assertIn(self, member, container, msg=None):
+    def assertIn(self, member: typing.Any, container: typing.Any, msg: typing.Optional[str] = None) -> None:
+        """断言成员存在于容器中。"""
         if member not in container:
             self.fail(self._formatMessage(msg, '%r not in %r' % (member, container)))
 
-    def assertNotIn(self, member, container, msg=None):
+    def assertNotIn(self, member: typing.Any, container: typing.Any, msg: typing.Optional[str] = None) -> None:
+        """断言成员不存在于容器中。"""
         if member in container:
             self.fail(self._formatMessage(msg, '%r unexpectedly in %r' % (member, container)))
 
-    def assertIsInstance(self, obj, cls, msg=None):
+    def assertIsInstance(self, obj: typing.Any, cls, msg: typing.Optional[str] = None) -> None:
+        """断言对象是指定类型的实例。"""
         if not isinstance(obj, cls):
             self.fail(self._formatMessage(msg, '%r is not an instance of %r' % (obj, cls)))
 
-    def assertNotIsInstance(self, obj, cls, msg=None):
+    def assertNotIsInstance(self, obj: typing.Any, cls, msg: typing.Optional[str] = None) -> None:
+        """断言对象不是指定类型的实例。"""
         if isinstance(obj, cls):
             self.fail(self._formatMessage(msg, '%r is an instance of %r' % (obj, cls)))
 
-    def assertAlmostEqual(self, first, second, places=7, msg=None, delta=None):
+    def assertAlmostEqual(self, first: typing.Any, second: typing.Any, places: int = 7, msg: typing.Optional[str] = None, delta: typing.Optional[float] = None) -> None:
+        """断言两个数值在指定精度或容差范围内近似相等。"""
         if delta is not None:
             ok = abs(first - second) <= delta
         else:
@@ -351,23 +401,28 @@ class TestCase:
             self.fail(self._formatMessage(msg, '%r != %r within %r places' %
                                          (first, second, places)))
 
-    def assertGreater(self, a, b, msg=None):
+    def assertGreater(self, a: typing.Any, b: typing.Any, msg: typing.Optional[str] = None) -> None:
+        """断言 a 大于 b。"""
         if not a > b:
             self.fail(self._formatMessage(msg, '%r not greater than %r' % (a, b)))
 
-    def assertGreaterEqual(self, a, b, msg=None):
+    def assertGreaterEqual(self, a: typing.Any, b: typing.Any, msg: typing.Optional[str] = None) -> None:
+        """断言 a 大于等于 b。"""
         if not a >= b:
             self.fail(self._formatMessage(msg, '%r not >= %r' % (a, b)))
 
-    def assertLess(self, a, b, msg=None):
+    def assertLess(self, a: typing.Any, b: typing.Any, msg: typing.Optional[str] = None) -> None:
+        """断言 a 小于 b。"""
         if not a < b:
             self.fail(self._formatMessage(msg, '%r not less than %r' % (a, b)))
 
-    def assertLessEqual(self, a, b, msg=None):
+    def assertLessEqual(self, a: typing.Any, b: typing.Any, msg: typing.Optional[str] = None) -> None:
+        """断言 a 小于等于 b。"""
         if not a <= b:
             self.fail(self._formatMessage(msg, '%r not <= %r' % (a, b)))
 
-    def assertRaises(self, excClass, callableObj=None, *args, **kwargs):
+    def assertRaises(self, excClass: typing.Any, callableObj: typing.Optional[typing.Callable[..., typing.Any]] = None, *args: typing.Any, **kwargs: typing.Any) -> typing.Any:
+        """断言指定异常被抛出，可用作上下文管理器或直接传入可调用对象。"""
         ctx = _AssertRaisesContext(excClass, self)
         if callableObj is None:
             return ctx
@@ -378,22 +433,25 @@ class TestCase:
             return ctx
         raise AssertionError('%r not raised' % (excClass,))
 
-    def assertRegex(self, text, expected_regex, msg=None):
+    def assertRegex(self, text: str, expected_regex: typing.Any, msg: typing.Optional[str] = None) -> None:
+        """断言文本匹配给定正则表达式。"""
         if isinstance(expected_regex, str):
             expected_regex = re.compile(expected_regex)
         if not expected_regex.search(text):
             self.fail(self._formatMessage(msg, 'regex %r not found in %r' %
                                          (expected_regex.pattern, text)))
 
-    def assertNotRegex(self, text, unexpected_regex, msg=None):
+    def assertNotRegex(self, text: str, unexpected_regex: typing.Any, msg: typing.Optional[str] = None) -> None:
+        """断言文本不匹配给定正则表达式。"""
         if isinstance(unexpected_regex, str):
             unexpected_regex = re.compile(unexpected_regex)
         if unexpected_regex.search(text):
             self.fail(self._formatMessage(msg, 'regex %r found in %r' %
                                          (unexpected_regex.pattern, text)))
 
-    def assertRaisesRegex(self, expected_exception, expected_regex,
-                          callableObj=None, *args, **kwargs):
+    def assertRaisesRegex(self, expected_exception: typing.Any, expected_regex: typing.Any,
+                          callableObj: typing.Optional[typing.Callable[..., typing.Any]] = None, *args: typing.Any, **kwargs: typing.Any) -> typing.Any:
+        """断言抛出指定异常且异常消息匹配给定正则表达式。"""
         if isinstance(expected_regex, str):
             expected_regex = re.compile(expected_regex)
         ctx = _AssertRaisesContext(expected_exception, self, regex=expected_regex)
@@ -411,7 +469,8 @@ class TestCase:
 
     assertRaisesRegexp = assertRaisesRegex
 
-    def assertWarns(self, expected_warning, callableObj=None, *args, **kwargs):
+    def assertWarns(self, expected_warning: typing.Any, callableObj: typing.Optional[typing.Callable[..., typing.Any]] = None, *args: typing.Any, **kwargs: typing.Any) -> typing.Any:
+        """断言指定警告被触发，可用作上下文管理器或直接传入可调用对象。"""
         ctx = _AssertWarnsContext(expected_warning, self)
         if callableObj is None:
             return ctx
@@ -419,8 +478,9 @@ class TestCase:
             callableObj(*args, **kwargs)
         return ctx
 
-    def assertWarnsRegex(self, expected_warning, expected_regex,
-                         callableObj=None, *args, **kwargs):
+    def assertWarnsRegex(self, expected_warning: typing.Any, expected_regex: typing.Any,
+                         callableObj: typing.Optional[typing.Callable[..., typing.Any]] = None, *args: typing.Any, **kwargs: typing.Any) -> typing.Any:
+        """断言指定警告被触发且警告消息匹配给定正则表达式。"""
         if isinstance(expected_regex, str):
             expected_regex = re.compile(expected_regex)
         ctx = _AssertWarnsContext(expected_warning, self, regex=expected_regex)
@@ -430,7 +490,8 @@ class TestCase:
             callableObj(*args, **kwargs)
         return ctx
 
-    def assertCountEqual(self, first, second, msg=None):
+    def assertCountEqual(self, first: typing.Iterable[typing.Any], second: typing.Iterable[typing.Any], msg: typing.Optional[str] = None) -> None:
+        """断言两个可迭代对象包含的元素及其数量相同，忽略顺序。"""
         a = list(first)
         b = list(second)
         if len(a) != len(b):
@@ -448,30 +509,37 @@ class TestCase:
             if not found:
                 self.fail(self._formatMessage(msg, '%r not found in second' % (x,)))
 
-    def assertSetEqual(self, set1, set2, msg=None):
+    def assertSetEqual(self, set1: typing.Iterable[typing.Any], set2: typing.Iterable[typing.Any], msg: typing.Optional[str] = None) -> None:
+        """断言两个集合包含相同元素。"""
         if set(set1) != set(set2):
             self.fail(self._formatMessage(msg, '%r != %r' % (set1, set2)))
 
-    def assertListEqual(self, list1, list2, msg=None):
+    def assertListEqual(self, list1: typing.Any, list2: typing.Any, msg: typing.Optional[str] = None) -> None:
+        """断言两个列表相等。"""
         self.assertSequenceEqual(list1, list2, msg, list)
 
-    def assertTupleEqual(self, tuple1, tuple2, msg=None):
+    def assertTupleEqual(self, tuple1: typing.Any, tuple2: typing.Any, msg: typing.Optional[str] = None) -> None:
+        """断言两个元组相等。"""
         self.assertSequenceEqual(tuple1, tuple2, msg, tuple)
 
-    def assertIsSubclass(self, cls, class_or_tuple, msg=None):
+    def assertIsSubclass(self, cls, class_or_tuple: typing.Any, msg: typing.Optional[str] = None) -> None:
+        """断言 cls 是指定类或类元组中某个类的子类。"""
         if not issubclass(cls, class_or_tuple):
             self.fail(self._formatMessage(msg, '%r is not a subclass of %r' %
                                          (cls, class_or_tuple)))
 
-    def assertNotIsSubclass(self, cls, class_or_tuple, msg=None):
+    def assertNotIsSubclass(self, cls, class_or_tuple: typing.Any, msg: typing.Optional[str] = None) -> None:
+        """断言 cls 不是指定类或类元组中任何类的子类。"""
         if issubclass(cls, class_or_tuple):
             self.fail(self._formatMessage(msg, '%r is a subclass of %r' %
                                          (cls, class_or_tuple)))
 
-    def assertMultiLineEqual(self, first, second, msg=None):
+    def assertMultiLineEqual(self, first: str, second: str, msg: typing.Optional[str] = None) -> None:
+        """断言两个多行字符串相等。"""
         self.assertEqual(first, second, msg)
 
-    def assertSequenceEqual(self, seq1, seq2, msg=None, seq_type=None):
+    def assertSequenceEqual(self, seq1: typing.Any, seq2: typing.Any, msg: typing.Optional[str] = None, seq_type: typing.Optional[type] = None) -> None:
+        """断言两个序列相等，可选校验其具体序列类型。"""
         if seq_type is not None:
             nm = seq_type.__name__
             if not isinstance(seq1, seq_type):
@@ -483,12 +551,14 @@ class TestCase:
         if list(seq1) != list(seq2):
             self.fail(self._formatMessage(msg, '%r != %r' % (seq1, seq2)))
 
-    def assertDictEqual(self, d1, d2, msg=None):
+    def assertDictEqual(self, d1: typing.Mapping[typing.Any, typing.Any], d2: typing.Mapping[typing.Any, typing.Any], msg: typing.Optional[str] = None) -> None:
+        """断言两个字典相等。"""
         if d1 != d2:
             self.fail(self._formatMessage(msg, '%r != %r' % (d1, d2)))
 
 
 class FunctionTestCase(TestCase):
+    """用函数及其可选夹具函数构造的测试用例。"""
     def __init__(self, testFunc, setUp=None, tearDown=None, description=None):
         TestCase.__init__(self, 'runTest')
         self._testFunc = testFunc
@@ -496,15 +566,18 @@ class FunctionTestCase(TestCase):
         self._tearDownFunc = tearDown
         self._description = description
 
-    def setUp(self):
+    def setUp(self) -> None:
+        """调用构造时传入的 setUp 函数（若存在）。"""
         if self._setUpFunc is not None:
             self._setUpFunc()
 
-    def tearDown(self):
+    def tearDown(self) -> None:
+        """调用构造时传入的 tearDown 函数（若存在）。"""
         if self._tearDownFunc is not None:
             self._tearDownFunc()
 
-    def runTest(self):
+    def runTest(self) -> None:
+        """调用构造时传入的测试函数。"""
         self._testFunc()
 
 
@@ -551,16 +624,19 @@ class _FailedTest(TestCase):
 
 
 class TestSuite:
+    """一组测试用例或测试套件的集合。"""
     def __init__(self, tests=()):
         self._tests = []
         self.addTests(tests)
 
-    def addTest(self, test):
+    def addTest(self, test: typing.Callable[..., typing.Any]) -> None:
+        """向套件中添加一个可调用的测试对象。"""
         if not callable(test):
             raise TypeError('%r is not callable' % (test,))
         self._tests.append(test)
 
-    def addTests(self, tests):
+    def addTests(self, tests: typing.Iterable[typing.Any]) -> None:
+        """批量向套件中添加测试对象。"""
         if isinstance(tests, str):
             raise TypeError('tests must be an iterable of tests, not a string')
         for test in tests:
@@ -575,10 +651,12 @@ class TestSuite:
     def __repr__(self):
         return '<TestSuite tests=%r>' % (self._tests,)
 
-    def countTestCases(self):
+    def countTestCases(self) -> int:
+        """返回套件内所有测试对象的测试总数。"""
         return sum(t.countTestCases() for t in self._tests)
 
-    def run(self, result=None):
+    def run(self, result: typing.Optional[TestResult] = None) -> TestResult:
+        """依次运行套件中的测试，并按类调用 setUpClass/tearDownClass。"""
         if result is None:
             result = TestResult()
         current = None
@@ -624,10 +702,12 @@ class TestSuite:
 
 
 class TestLoader:
+    """按测试类、模块、名称或目录发现并加载测试的加载器。"""
     testMethodPrefix = 'test'
     suiteClass = TestSuite
 
-    def getTestCaseNames(self, testCaseClass):
+    def getTestCaseNames(self, testCaseClass: type) -> typing.List[str]:
+        """获取测试类中以测试前缀开头的可调用方法名列表（已排序）。"""
         names = []
         for name in dir(testCaseClass):
             if not name.startswith(self.testMethodPrefix):
@@ -637,11 +717,13 @@ class TestLoader:
                 names.append(name)
         return sorted(names)
 
-    def loadTestsFromTestCase(self, testCaseClass):
+    def loadTestsFromTestCase(self, testCaseClass: type) -> TestSuite:
+        """从测试类加载其全部测试方法并返回测试套件。"""
         return self.suiteClass([testCaseClass(name)
                                 for name in self.getTestCaseNames(testCaseClass)])
 
-    def loadTestsFromModule(self, module):
+    def loadTestsFromModule(self, module: typing.Any) -> TestSuite:
+        """从模块中查找并加载所有 TestCase 子类对应的测试。"""
         tests = []
         for name in dir(module):
             obj = getattr(module, name, None)
@@ -649,7 +731,8 @@ class TestLoader:
                 tests.append(self.loadTestsFromTestCase(obj))
         return self.suiteClass(tests)
 
-    def loadTestsFromName(self, name, module=None):
+    def loadTestsFromName(self, name: str, module: typing.Any = None) -> typing.Any:
+        """按点分路径名称加载对应测试并返回测试套件。"""
         if module is None:
             module = sys.modules.get('__main__', None)
         parts = [p for p in name.split('.') if p]
@@ -692,10 +775,12 @@ class TestLoader:
             return self.suiteClass([obj])
         raise TypeError('cannot load %r' % (name,))
 
-    def loadTestsFromNames(self, names, module=None):
+    def loadTestsFromNames(self, names: typing.Iterable[str], module: typing.Any = None) -> TestSuite:
+        """按多个点分路径名称分别加载测试并合并为测试套件。"""
         return self.suiteClass([self.loadTestsFromName(n, module) for n in names])
 
-    def discover(self, start_dir, pattern='test*.py', top_level_dir=None):
+    def discover(self, start_dir: str, pattern: str = 'test*.py', top_level_dir: typing.Optional[str] = None) -> TestSuite:
+        """递归发现 start_dir 下匹配模式的测试模块并加载其测试。"""
         if top_level_dir is None:
             top_level_dir = start_dir
         if top_level_dir not in sys.path:
@@ -726,32 +811,38 @@ defaultTestLoader = TestLoader()
 
 
 class TextTestResult(TestResult):
+    """以文本形式输出测试结果的 TestResult 子类。"""
     def __init__(self, stream=None, descriptions=True, verbosity=1):
         TestResult.__init__(self)
         self.stream = stream if stream is not None else sys.stderr
         self.descriptions = descriptions
         self.verbosity = verbosity
 
-    def addSuccess(self, test):
+    def addSuccess(self, test: typing.Any) -> None:
+        """记录成功测试并向输出流写入进度标记。"""
         TestResult.addSuccess(self, test)
         if self.verbosity > 1:
             self.stream.write(str(test) + ' ... ok\n')
         elif self.verbosity > 0:
             self.stream.write('.')
 
-    def addFailure(self, test, err):
+    def addFailure(self, test: typing.Any, err: typing.Any) -> None:
+        """记录失败测试并向输出流写入失败标记。"""
         TestResult.addFailure(self, test, err)
         self.stream.write('F')
 
-    def addError(self, test, err):
+    def addError(self, test: typing.Any, err: typing.Any) -> None:
+        """记录错误测试并向输出流写入错误标记。"""
         TestResult.addError(self, test, err)
         self.stream.write('E')
 
-    def addSkip(self, test, reason):
+    def addSkip(self, test: typing.Any, reason: str) -> None:
+        """记录跳过测试并向输出流写入跳过标记。"""
         TestResult.addSkip(self, test, reason)
         self.stream.write('s')
 
-    def printErrors(self):
+    def printErrors(self) -> None:
+        """向输出流打印所有错误、失败与意外成功的详情。"""
         self.stream.write('\n')
         self._print_list('ERROR', self.errors)
         self._print_list('FAIL', self.failures)
@@ -766,6 +857,7 @@ class TextTestResult(TestResult):
 
 
 class TextTestRunner:
+    """以文本形式运行测试并打印测试报告的运行器。"""
     separator1 = '=' * 70
     separator2 = '-' * 70
 
@@ -776,7 +868,8 @@ class TextTestRunner:
         self.verbosity = verbosity
         self.failfast = failfast
 
-    def run(self, test):
+    def run(self, test: typing.Callable[..., typing.Any]) -> TextTestResult:
+        """运行指定测试并输出结果摘要，返回文本测试结果对象。"""
         result = TextTestResult(self.stream, self.descriptions, self.verbosity)
         result.failfast = self.failfast
         start = time.monotonic()
@@ -802,7 +895,8 @@ class TextTestRunner:
         return result
 
 
-def main(module=None, argv=None, verbosity=1, exit=True, failfast=False):
+def main(module: typing.Any = None, argv: typing.Optional[typing.Sequence[str]] = None, verbosity: int = 1, exit: bool = True, failfast: bool = False) -> typing.Any:
+    """按命令行参数加载并运行测试，返回测试结果或按需退出进程。"""
     if module is None:
         module = sys.modules.get('__main__', None)
     if argv is None:
@@ -904,6 +998,7 @@ call = _CallFactory()
 
 
 class Mock:
+    """可记录调用并自定义返回行为的模拟对象。"""
     def __init__(self, spec=None, return_value=_DEFAULT, side_effect=None, **kwargs):
         self._mock_children = {}
         self._mock_name = None
@@ -939,21 +1034,25 @@ class Mock:
         return self._get_child(name)
 
     @property
-    def return_value(self):
+    def return_value(self) -> typing.Any:
+        """获取调用模拟对象时返回的值，未设置时惰性创建子 Mock。"""
         if self._mock_return_value is _DEFAULT:
             self._mock_return_value = type(self)()
         return self._mock_return_value
 
     @return_value.setter
-    def return_value(self, value):
+    def return_value(self, value: typing.Any) -> None:
+        """设置调用模拟对象时返回的值。"""
         self._mock_return_value = value
 
     @property
-    def side_effect(self):
+    def side_effect(self) -> typing.Any:
+        """获取模拟对象的副作用（异常、可调用对象或可迭代结果序列）。"""
         return self._mock_side_effect
 
     @side_effect.setter
-    def side_effect(self, value):
+    def side_effect(self, value: typing.Any) -> None:
+        """设置模拟对象的副作用并重置副作用迭代状态。"""
         self._mock_side_effect = value
         self._mock_side_effect_iter = None
         self._mock_side_effect_src = None
@@ -996,30 +1095,36 @@ class Mock:
                     return r
         return self.return_value
 
-    def assert_called(self):
+    def assert_called(self) -> None:
+        """断言模拟对象至少被调用过一次。"""
         if not self.called:
             raise AssertionError('Expected mock to have been called.')
 
-    def assert_not_called(self):
+    def assert_not_called(self) -> None:
+        """断言模拟对象从未被调用过。"""
         if self.called:
             raise AssertionError('Expected mock not to have been called.')
 
-    def assert_called_once(self):
+    def assert_called_once(self) -> None:
+        """断言模拟对象恰好被调用过一次。"""
         self.assert_called()
         if self.call_count != 1:
             raise AssertionError('Expected mock to have been called once. Called %d times.'
                                  % self.call_count)
 
-    def assert_called_with(self, *args, **kwargs):
+    def assert_called_with(self, *args: typing.Any, **kwargs: typing.Any) -> None:
+        """断言模拟对象最后一次调用使用了给定参数。"""
         if self.call_args != _Call('', args, kwargs):
             raise AssertionError('Expected call %r, got %r'
                                  % (_Call('', args, kwargs), self.call_args))
 
-    def assert_called_once_with(self, *args, **kwargs):
+    def assert_called_once_with(self, *args: typing.Any, **kwargs: typing.Any) -> None:
+        """断言模拟对象恰好被调用过一次且使用了给定参数。"""
         self.assert_called_once()
         self.assert_called_with(*args, **kwargs)
 
-    def assert_has_calls(self, calls, any_order=False):
+    def assert_has_calls(self, calls: typing.Iterable[typing.Any], any_order: bool = False) -> None:
+        """断言模拟对象包含给定的一系列调用记录。"""
         expected = list(calls)
         seq = self.mock_calls  # 含子调用链（CPython mock_calls 同型）
         if any_order:
@@ -1034,12 +1139,14 @@ class Mock:
         if i != len(expected):
             raise AssertionError('Expected calls %r not found in order' % (calls,))
 
-    def assert_any_call(self, *args, **kwargs):
+    def assert_any_call(self, *args: typing.Any, **kwargs: typing.Any) -> None:
+        """断言模拟对象曾以给定参数被调用过至少一次。"""
         want = _Call('', args, kwargs)
         if want not in self.call_args_list:
             raise AssertionError('Expected call %r not found' % (want,))
 
-    def reset_mock(self, visited=None):
+    def reset_mock(self, visited: typing.Optional[typing.List[typing.Any]] = None) -> None:
+        """重置模拟对象及其子 Mock 的调用记录。"""
         self.called = False
         self.call_count = 0
         self.call_args = None
@@ -1054,6 +1161,7 @@ class Mock:
 
 
 class MagicMock(Mock):
+    """支持常见魔术方法（长度、迭代、下标等）的 Mock 子类。"""
     def __len__(self):
         return 0
 
@@ -1153,7 +1261,8 @@ def _resolve(target):
     return obj, parts[-1]
 
 
-def patch(target, new=_DEFAULT, **kwargs):
+def patch(target: str, new: typing.Any = _DEFAULT, **kwargs: typing.Any) -> typing.Any:
+    """按点分路径临时替换目标属性，返回可用于上下文或装饰器的补丁对象。"""
     create = kwargs.pop('create', False)
     obj, attr = _resolve(target)
     return _Patch(obj, attr, new, kwargs, create)
@@ -1223,7 +1332,8 @@ class _MockOpenHandle(MagicMock):
         return line
 
 
-def mock_open(read_data=''):
+def mock_open(read_data: str = '') -> typing.Any:
+    """创建一个可替代 open() 的 Mock，其句柄支持 read/readline/readlines。"""
     handle = _MockOpenHandle()
     state = [read_data]
 
