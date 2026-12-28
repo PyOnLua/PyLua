@@ -136,6 +136,17 @@ import warnings
 
 __all__ = ["CookieError", "BaseCookie", "SimpleCookie"]
 
+
+class _LazyTyping:
+    """按需加载 typing 模块的代理，避免导入本模块时立即加载 typing。"""
+    def __getattr__(self, name: str) -> object:
+        """首次访问属性时导入 typing 并转交属性读取。"""
+        import typing as _t
+        return getattr(_t, name)
+
+
+typing = _LazyTyping()
+
 _nulljoin = ''.join
 _semispacejoin = '; '.join
 _spacejoin = ' '.join
@@ -144,6 +155,7 @@ _spacejoin = ' '.join
 # Define an exception visible to External modules
 #
 class CookieError(Exception):
+    """表示处理 HTTP cookie 时发生的错误。"""
     pass
 
 
@@ -298,15 +310,18 @@ class Morsel(dict):
         dict.update(self, self._reserved_defaults)
 
     @property
-    def key(self):
+    def key(self) -> typing.Any:
+        """返回该 cookie 的名称。"""
         return self._key
 
     @property
-    def value(self):
+    def value(self) -> typing.Any:
+        """返回该 cookie 的原始值。"""
         return self._value
 
     @property
-    def coded_value(self):
+    def coded_value(self) -> typing.Any:
+        """返回该 cookie 的网络编码值。"""
         return self._coded_value
 
     def __setitem__(self, K, V):
@@ -317,7 +332,8 @@ class Morsel(dict):
             raise CookieError(f"Control characters are not allowed in cookies {K!r} {V!r}")
         dict.__setitem__(self, K, V)
 
-    def setdefault(self, key, val=None):
+    def setdefault(self, key: str, val: typing.Any = None) -> typing.Any:
+        """设置并返回指定属性的默认值，属性名无效或含控制字符时抛出异常。"""
         key = key.lower()
         if key not in self._reserved:
             raise CookieError("Invalid attribute %r" % (key,))
@@ -339,13 +355,15 @@ class Morsel(dict):
             return NotImplemented
         return not eq
 
-    def copy(self):
+    def copy(self) -> "Morsel":
+        """返回该 Morsel 的浅拷贝。"""
         morsel = Morsel()
         dict.update(morsel, self)
         morsel.__dict__.update(self.__dict__)
         return morsel
 
-    def update(self, values):
+    def update(self, values: typing.Any) -> None:
+        """批量更新 cookie 属性，并校验属性名与控制字符。"""
         data = {}
         for key, val in dict(values).items():
             key = key.lower()
@@ -361,10 +379,12 @@ class Morsel(dict):
         self.update(values)
         return self
 
-    def isReservedKey(self, K):
+    def isReservedKey(self, K: str) -> bool:
+        """判断给定属性名是否为保留的 cookie 属性。"""
         return K.lower() in self._reserved
 
-    def set(self, key, val, coded_val):
+    def set(self, key: str, val: typing.Any, coded_val: typing.Any) -> None:
+        """设置 cookie 的名称、原始值与编码值，并校验合法性。"""
         if key.lower() in self._reserved:
             raise CookieError('Attempt to set a reserved key %r' % (key,))
         if not _is_legal_key(key):
@@ -396,7 +416,8 @@ class Morsel(dict):
         self._value = value
         self._coded_value = coded_value
 
-    def output(self, attrs=None, header="Set-Cookie:"):
+    def output(self, attrs: typing.Optional[typing.Any] = None, header: str = "Set-Cookie:") -> str:
+        """返回适合放入 HTTP 响应头的 cookie 字符串。"""
         return "%s %s" % (header, self.OutputString(attrs))
 
     __str__ = output
@@ -422,12 +443,14 @@ class Morsel(dict):
         </script>
         """ % (output_encoded,)
 
-    def js_output(self, attrs=None):
+    def js_output(self, attrs: typing.Optional[typing.Any] = None) -> str:
+        """已弃用：返回一段用于在浏览器中设置该 cookie 的 JavaScript 代码。"""
         warnings._deprecated("http.cookies.Morsel.js_output",
                              alternative='output()')
         return self._js_output(attrs)
 
-    def OutputString(self, attrs=None):
+    def OutputString(self, attrs: typing.Optional[typing.Any] = None) -> str:
+        """返回该 cookie 的字符串表示，可按 attrs 过滤输出属性。"""
         # Build up our result
         #
         result = []
@@ -502,7 +525,7 @@ _CookiePattern = re.compile(r"""
 class BaseCookie(dict):
     """A container class for a set of Morsels."""
 
-    def value_decode(self, val):
+    def value_decode(self, val: typing.Any) -> typing.Tuple[typing.Any, typing.Any]:
         """real_value, coded_value = value_decode(STRING)
         Called prior to setting a cookie's value from the network
         representation.  The VALUE is the value read from HTTP
@@ -511,7 +534,7 @@ class BaseCookie(dict):
         """
         return val, val
 
-    def value_encode(self, val):
+    def value_encode(self, val: typing.Any) -> typing.Tuple[str, str]:
         """real_value, coded_value = value_encode(VALUE)
         Called prior to setting a cookie's value from the dictionary
         representation.  The VALUE is the value being assigned.
@@ -539,7 +562,7 @@ class BaseCookie(dict):
             rval, cval = self.value_encode(value)
             self.__set(key, rval, cval)
 
-    def output(self, attrs=None, header="Set-Cookie:", sep="\015\012"):
+    def output(self, attrs: typing.Optional[typing.Any] = None, header: str = "Set-Cookie:", sep: str = "\015\012") -> str:
         """Return a string suitable for HTTP."""
         result = []
         items = sorted(self.items())
@@ -559,7 +582,7 @@ class BaseCookie(dict):
             l.append('%s=%s' % (key, repr(value.value)))
         return '<%s: %s>' % (self.__class__.__name__, _spacejoin(l))
 
-    def js_output(self, attrs=None):
+    def js_output(self, attrs: typing.Optional[typing.Any] = None) -> str:
         """Return a string suitable for JavaScript."""
         warnings._deprecated(
             "http.cookies.BaseCookie.js_output",
@@ -572,7 +595,7 @@ class BaseCookie(dict):
             result.append(value._js_output(attrs))
         return _nulljoin(result)
 
-    def load(self, rawdata):
+    def load(self, rawdata: typing.Any) -> None:
         """Load cookies from a string (presumably HTTP_COOKIE) or
         from a dictionary.  Loading cookies from a dictionary 'd'
         is equivalent to calling:
@@ -656,9 +679,11 @@ class SimpleCookie(BaseCookie):
     calls the builtin str() to convert the value to a string.  Values
     received from HTTP are kept as strings.
     """
-    def value_decode(self, val):
+    def value_decode(self, val: typing.Any) -> typing.Tuple[typing.Any, typing.Any]:
+        """解码来自 HTTP 头的 cookie 值，返回原始值与编码值。"""
         return _unquote(val), val
 
-    def value_encode(self, val):
+    def value_encode(self, val: typing.Any) -> typing.Tuple[str, str]:
+        """将值转换为字符串并返回其 HTTP 编码形式。"""
         strval = str(val)
         return strval, _quote(strval)

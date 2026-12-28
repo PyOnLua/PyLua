@@ -6,10 +6,22 @@ import asyncio
 import redis.exceptions as rexc
 from redis.utils import str_if_bytes
 
+
+class _LazyTyping:
+    """按需加载 typing 模块的代理，避免导入本模块时立即加载 typing。"""
+    def __getattr__(self, name: str) -> object:
+        """首次访问属性时导入 typing 并转交属性读取。"""
+        import typing as _t
+        return getattr(_t, name)
+
+
+typing = _LazyTyping()
+
 HEALTH_CHECK_MESSAGE = 'redis-py-health-check'
 
 
 class PubSub:
+    """异步 Redis 发布/订阅客户端，管理订阅频道并接收消息。"""
     PUBLISH_MESSAGE_TYPES = ('message', 'pmessage', 'smessage')
     UNSUBSCRIBE_MESSAGE_TYPES = ('unsubscribe', 'punsubscribe', 'sunsubscribe')
 
@@ -37,7 +49,8 @@ class PubSub:
         self.health_check_response_counter = 0
 
     @property
-    def subscribed(self):
+    def subscribed(self) -> bool:
+        """返回当前是否订阅了任意频道、模式或分片频道。"""
         return bool(self.channels or self.patterns or self.shard_channels)
 
     async def __aenter__(self):
@@ -146,17 +159,20 @@ class PubSub:
 
     # ---- 命令发送 ----
 
-    async def execute_command(self, *args):
+    async def execute_command(self, *args: typing.Any) -> None:
+        """向 PubSub 连接发送一条原始命令。"""
         conn = await self._ensure_connection()
         conn.send_pubsub_command(*args)
 
-    async def ping(self, message=None):
+    async def ping(self, message: typing.Optional[str] = None) -> None:
+        """向 Redis 服务器发送 PING 命令，可选携带自定义消息。"""
         if message is None:
             await self.execute_command('PING')
         else:
             await self.execute_command('PING', message)
 
-    def is_health_check_response(self, response):
+    def is_health_check_response(self, response: typing.Any) -> bool:
+        """判断响应是否为 PubSub 健康检查的应答。"""
         if self.encoder.decode_responses:
             return (
                 response == self.health_check_response
@@ -167,7 +183,8 @@ class PubSub:
             or response == self.health_check_message_b
         )
 
-    def check_health(self):
+    def check_health(self) -> None:
+        """在达到健康检查间隔时向连接发送 PING。"""
         conn = self.connection
         if conn is None:
             return
@@ -177,7 +194,8 @@ class PubSub:
             self.health_check_response_counter += 1
             conn.next_health_check = time.time() + interval
 
-    async def subscribe(self, *args, **kwargs):
+    async def subscribe(self, *args: typing.Any, **kwargs: typing.Any) -> None:
+        """订阅一个或多个频道，可为每个频道指定消息处理回调。"""
         names = self._flatten(args)
         handlers = {}
         for k in kwargs:
@@ -193,7 +211,8 @@ class PubSub:
             self.pending_unsubscribe_channels.discard(k)
         return None
 
-    async def psubscribe(self, *args, **kwargs):
+    async def psubscribe(self, *args: typing.Any, **kwargs: typing.Any) -> None:
+        """按模式订阅一个或多个频道，并可选指定回调。"""
         names = self._flatten(args)
         handlers = {}
         for k in kwargs:
@@ -209,7 +228,8 @@ class PubSub:
             self.pending_unsubscribe_patterns.discard(k)
         return None
 
-    async def unsubscribe(self, *args):
+    async def unsubscribe(self, *args: typing.Any) -> None:
+        """取消订阅指定频道；未指定时取消订阅全部频道。"""
         names = self._flatten(args)
         if names:
             keys = [self._key(a) for a in names]
@@ -222,7 +242,8 @@ class PubSub:
         await self._ensure_connection()
         self.connection.send_pubsub_command('UNSUBSCRIBE', *names)
 
-    async def ssubscribe(self, *args, **kwargs):
+    async def ssubscribe(self, *args: typing.Any, **kwargs: typing.Any) -> None:
+        """订阅一个或多个分片（sharded）频道，并可选指定回调。"""
         names = self._flatten(args)
         handlers = {}
         for k in kwargs:
@@ -238,7 +259,8 @@ class PubSub:
             self.pending_unsubscribe_shard_channels.discard(k)
         return None
 
-    async def sunsubscribe(self, *args):
+    async def sunsubscribe(self, *args: typing.Any) -> None:
+        """取消订阅指定分片频道；未指定时取消订阅全部分片频道。"""
         names = self._flatten(args)
         if names:
             keys = [self._key(a) for a in names]
@@ -251,7 +273,8 @@ class PubSub:
         await self._ensure_connection()
         self.connection.send_pubsub_command('SUNSUBSCRIBE', *names)
 
-    async def punsubscribe(self, *args):
+    async def punsubscribe(self, *args: typing.Any) -> None:
+        """取消按模式订阅指定频道；未指定时取消订阅全部模式。"""
         names = self._flatten(args)
         if names:
             keys = [self._key(a) for a in names]
@@ -266,7 +289,8 @@ class PubSub:
 
     # ---- 读取与归一化 ----
 
-    async def parse_response(self, block=True, timeout=0):
+    async def parse_response(self, block: bool = True, timeout: float = 0) -> typing.Optional[typing.Any]:
+        """从 PubSub 连接读取并返回下一条响应帧。"""
         if self.connection is None:
             raise RuntimeError(
                 'pubsub connection not set: did you forget to call subscribe() or psubscribe()?'
@@ -301,7 +325,8 @@ class PubSub:
                 continue
             return frame
 
-    async def get_message(self, ignore_subscribe_messages=False, timeout=0.0):
+    async def get_message(self, ignore_subscribe_messages: bool = False, timeout: typing.Optional[float] = 0.0) -> typing.Optional[typing.Dict[str, typing.Any]]:
+        """读取并归一化下一条 PubSub 消息；无消息时返回 None。"""
         if not self.subscribed and self.connection is None:
             return None
         response = await self.parse_response(
@@ -311,7 +336,8 @@ class PubSub:
             return await self.handle_message(response, ignore_subscribe_messages)
         return None
 
-    async def handle_message(self, response, ignore_subscribe_messages=False):
+    async def handle_message(self, response: typing.Any, ignore_subscribe_messages: bool = False) -> typing.Optional[typing.Dict[str, typing.Any]]:
+        """将原始响应转换为消息字典，并分发到已注册的回调。"""
         if response is None:
             return None
         if isinstance(response, (bytes, bytearray)):
@@ -374,7 +400,8 @@ class PubSub:
                 return None
         return message
 
-    async def listen(self):
+    async def listen(self) -> typing.AsyncIterator[typing.Dict[str, typing.Any]]:
+        """持续监听并异步生成订阅频道收到的消息。"""
         while self.subscribed:
             response = await self.parse_response(block=True)
             if response is None:
@@ -387,7 +414,8 @@ class PubSub:
 
     # ---- 关闭/复位 ----
 
-    async def reset(self):
+    async def reset(self) -> None:
+        """重置 PubSub 状态并断开当前订阅连接。"""
         self._frames = []
         self._error = None
         waiters = self._waiters
@@ -413,8 +441,10 @@ class PubSub:
         self.pending_unsubscribe_shard_channels = set()
         self.health_check_response_counter = 0
 
-    async def aclose(self):
+    async def aclose(self) -> None:
+        """关闭异步 PubSub 并释放底层连接。"""
         await self.reset()
 
-    async def close(self):
+    async def close(self) -> None:
+        """关闭 PubSub 并释放底层连接。"""
         await self.reset()

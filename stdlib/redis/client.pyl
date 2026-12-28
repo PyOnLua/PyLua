@@ -27,6 +27,17 @@ from redis.commands.scripting import ScriptingCommands
 from redis.commands.streams import StreamCommands
 from redis.commands.sentinel import SentinelCommands
 
+
+class _LazyTyping:
+    """按需加载 typing 模块的代理，避免导入本模块时立即加载 typing。"""
+    def __getattr__(self, name: str) -> object:
+        """首次访问属性时导入 typing 并转交属性读取。"""
+        import typing as _t
+        return getattr(_t, name)
+
+
+typing = _LazyTyping()
+
 EMPTY_RESPONSE = 'EMPTY_RESPONSE'
 NEVER_DECODE = 'NEVER_DECODE'
 
@@ -47,6 +58,7 @@ class Redis(
     StreamCommands,
     SentinelCommands,
 ):
+    """同步 Redis 客户端，提供连接池、命令执行与扩展接口访问。"""
     def __init__(
         self,
         host='localhost',
@@ -133,22 +145,26 @@ class Redis(
 
     # ---- 配置访问 ----
 
-    def get_encoder(self):
+    def get_encoder(self) -> typing.Any:
+        """返回连接池使用的编码器。"""
         return self.connection_pool.get_encoder()
 
-    def get_connection_kwargs(self):
+    def get_connection_kwargs(self) -> typing.Dict[str, typing.Any]:
+        """返回创建连接时使用的关键字参数字典。"""
         return dict(self.connection_pool.connection_kwargs)
 
-    def set_response_callback(self, command, callback):
+    def set_response_callback(self, command: str, callback: typing.Callable[..., typing.Any]) -> None:
         '覆盖客户端私有响应回调表（不影响其他客户端/全局表）'
         self.response_callbacks[command] = callback
 
-    def get_response_callbacks(self):
+    def get_response_callbacks(self) -> typing.Any:
+        """返回当前客户端的响应回调映射表。"""
         return self.response_callbacks
 
     # ---- 执行 ----
 
-    def parse_response(self, connection, command_name, **options):
+    def parse_response(self, connection: typing.Any, command_name: str, **options: typing.Any) -> typing.Any:
+        """读取连接响应并按命令对应的回调进行转换。"""
         try:
             never_decode = options.pop(NEVER_DECODE, False)
             if never_decode:
@@ -173,7 +189,8 @@ class Redis(
             return callback(response, **options)
         return response
 
-    def execute_command(self, *args, **options):
+    def execute_command(self, *args: typing.Any, **options: typing.Any) -> typing.Any:
+        """从连接池获取连接，发送命令并返回解析后的结果。"""
         if not args:
             raise ValueError('execute_command requires at least one argument')
         conn = self.connection_pool.get_connection(args[0])
@@ -189,17 +206,20 @@ class Redis(
         self.connection_pool.release(conn)
         return res
 
-    def pipeline(self, transaction=True, shard_hint=None):
+    def pipeline(self, transaction: bool = True, shard_hint: typing.Any = None) -> typing.Any:
+        """创建与该客户端共享连接池的 Pipeline 对象。"""
         from redis.pipeline import Pipeline
 
         return Pipeline(self.connection_pool, self.response_callbacks, transaction, shard_hint)
 
-    def pubsub(self, **kwargs):
+    def pubsub(self, **kwargs: typing.Any) -> typing.Any:
+        """创建与该客户端共享连接池的 PubSub 对象。"""
         from redis.pubsub import PubSub
 
         return PubSub(self.connection_pool, **kwargs)
 
-    def json(self, encoder=None, decoder=None):
+    def json(self, encoder: typing.Any = None, decoder: typing.Any = None) -> typing.Any:
+        """返回用于执行 RedisJSON 命令的 JSON 客户端接口。"""
         from json import JSONDecoder, JSONEncoder
         from redis.commands.json import JSON
 
@@ -209,42 +229,50 @@ class Redis(
             decoder = JSONDecoder()
         return JSON(self, encoder=encoder, decoder=decoder)
 
-    def ft(self, index_name='idx'):
+    def ft(self, index_name: str = 'idx') -> typing.Any:
+        """返回用于执行 RediSearch 命令的搜索接口。"""
         from redis.commands.search import Search
 
         return Search(self, index_name=index_name)
 
-    def ts(self):
+    def ts(self) -> typing.Any:
+        """返回用于执行 RedisTimeSeries 命令的接口。"""
         from redis.commands.timeseries import TimeSeries
 
         return TimeSeries(self)
 
-    def bf(self):
+    def bf(self) -> typing.Any:
+        """返回用于执行 RedisBloom 布隆过滤器命令的接口。"""
         from redis.commands.bf import BFBloom
 
         return BFBloom(self)
 
-    def cf(self):
+    def cf(self) -> typing.Any:
+        """返回用于执行 RedisBloom 布谷鸟过滤器命令的接口。"""
         from redis.commands.bf import CFBloom
 
         return CFBloom(self)
 
-    def cms(self):
+    def cms(self) -> typing.Any:
+        """返回用于执行 RedisBloom Count-Min Sketch 命令的接口。"""
         from redis.commands.bf import CMSBloom
 
         return CMSBloom(self)
 
-    def topk(self):
+    def topk(self) -> typing.Any:
+        """返回用于执行 RedisBloom Top-K 命令的接口。"""
         from redis.commands.bf import TOPKBloom
 
         return TOPKBloom(self)
 
-    def tdigest(self):
+    def tdigest(self) -> typing.Any:
+        """返回用于执行 RedisBloom T-Digest 命令的接口。"""
         from redis.commands.bf import TDigestBloom
 
         return TDigestBloom(self)
 
-    def vset(self):
+    def vset(self) -> typing.Any:
+        """返回用于执行 Redis 向量集合命令的接口。"""
         from redis.commands.vectorset import VectorSet
 
         return VectorSet(self)
@@ -252,7 +280,8 @@ class Redis(
     # ---- 构造/生命周期 ----
 
     @classmethod
-    def from_pool(cls, connection_pool):
+    def from_pool(cls, connection_pool: typing.Any) -> "Redis":
+        """基于已有连接池构造 Redis 客户端。"""
         kw = getattr(connection_pool, 'connection_kwargs', {}) or {}
         return cls(
             connection_pool=connection_pool,
@@ -261,7 +290,8 @@ class Redis(
         )
 
     @classmethod
-    def from_url(cls, url, **kwargs):
+    def from_url(cls, url: str, **kwargs: typing.Any) -> "Redis":
+        """根据 Redis URL 构造客户端，合并查询参数与关键字参数。"""
         params = parse_url(url)
         keep = dict(kwargs)
         cc = keep.pop('connection_class', None)
@@ -281,7 +311,8 @@ class Redis(
             cc = SSLConnection
         return cls(connection_class=cc, **merged)
 
-    def close(self):
+    def close(self) -> None:
+        """关闭客户端连接并断开连接池中的所有连接。"""
         if self.connection is not None:
             try:
                 self.connection.disconnect()

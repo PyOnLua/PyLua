@@ -6,6 +6,16 @@ import xml.dom
 from xml.dom.NodeFilter import NodeFilter
 
 
+class _LazyTyping:
+    """按需加载 typing 模块的代理，避免导入本模块时立即加载 typing。"""
+    def __getattr__(self, name: str) -> object:
+        """首次访问属性时导入 typing 并转交属性读取。"""
+        import typing as _t
+        return getattr(_t, name)
+
+
+typing = _LazyTyping()
+
 __all__ = ["DOMBuilder", "DOMEntityResolver", "DOMInputSource"]
 
 
@@ -42,6 +52,7 @@ class Options:
 
 
 class DOMBuilder:
+    """DOM Level 3 LS-Load 的文档构建器。"""
     entityResolver = None
     errorHandler = None
     filter = None
@@ -72,7 +83,8 @@ class DOMBuilder:
     def _set_filter(self, filter):
         self.filter = filter
 
-    def setFeature(self, name, state):
+    def setFeature(self, name: str, state: bool) -> None:
+        """设置构建器是否启用指定 DOM 特性。"""
         if self.supportsFeature(name):
             state = state and 1 or 0
             try:
@@ -86,10 +98,12 @@ class DOMBuilder:
         else:
             raise xml.dom.NotFoundErr("unknown feature: " + repr(name))
 
-    def supportsFeature(self, name):
+    def supportsFeature(self, name: str) -> bool:
+        """判断构建器是否支持指定 DOM 特性。"""
         return hasattr(self._options, _name_xform(name))
 
-    def canSetFeature(self, name, state):
+    def canSetFeature(self, name: str, state: bool) -> bool:
+        """判断指定 DOM 特性能否被设置为给定状态。"""
         key = (_name_xform(name), state and 1 or 0)
         return key in self._settings
 
@@ -159,7 +173,8 @@ class DOMBuilder:
             ("namespaces", 1)],
     }
 
-    def getFeature(self, name):
+    def getFeature(self, name: str) -> typing.Any:
+        """返回指定 DOM 特性的当前状态。"""
         xname = _name_xform(name)
         try:
             return getattr(self._options, xname)
@@ -177,14 +192,16 @@ class DOMBuilder:
                                  or options.cdata_sections))
             raise xml.dom.NotFoundErr("feature %s not known" % repr(name))
 
-    def parseURI(self, uri):
+    def parseURI(self, uri: str) -> typing.Any:
+        """解析指定 URI 指向的 XML 文档并返回其 DOM 节点。"""
         if self.entityResolver:
             input = self.entityResolver.resolveEntity(None, uri)
         else:
             input = DOMEntityResolver().resolveEntity(None, uri)
         return self.parse(input)
 
-    def parse(self, input):
+    def parse(self, input: typing.Any) -> typing.Any:
+        """解析给定的 DOMInputSource 并返回构建后的文档节点。"""
         options = copy.copy(self._options)
         options.filter = self.filter
         options.errorHandler = self.errorHandler
@@ -194,7 +211,8 @@ class DOMBuilder:
             fp = urllib.request.urlopen(input.systemId)
         return self._parse_bytestream(fp, options)
 
-    def parseWithContext(self, input, cnode, action):
+    def parseWithContext(self, input: typing.Any, cnode: typing.Any, action: int) -> typing.Any:
+        """在指定上下文节点中按 action 解析输入（当前未实现）。"""
         if action not in self._legal_actions:
             raise ValueError("not a legal action")
         raise NotImplementedError("Haven't written this yet...")
@@ -210,9 +228,11 @@ def _name_xform(name):
 
 
 class DOMEntityResolver(object):
+    """用于解析 XML 外部实体 URI 的实体解析器。"""
     __slots__ = '_opener',
 
-    def resolveEntity(self, publicId, systemId):
+    def resolveEntity(self, publicId: typing.Optional[str], systemId: str) -> "DOMInputSource":
+        """将外部实体的公共标识符与系统标识符解析为输入源。"""
         assert systemId is not None
         source = DOMInputSource()
         source.publicId = publicId
@@ -256,6 +276,7 @@ class DOMEntityResolver(object):
 
 
 class DOMInputSource(object):
+    """表示 XML 解析器可读取的输入源。"""
     __slots__ = ('byteStream', 'characterStream', 'stringData',
                  'encoding', 'publicId', 'systemId', 'baseURI')
 
@@ -324,10 +345,12 @@ class DOMBuilderFilter:
     def _get_whatToShow(self):
         return self.whatToShow
 
-    def acceptNode(self, element):
+    def acceptNode(self, element: typing.Any) -> int:
+        """判断是否接受指定元素，返回过滤器动作常量。"""
         return self.FILTER_ACCEPT
 
-    def startContainer(self, element):
+    def startContainer(self, element: typing.Any) -> int:
+        """处理元素容器的开始事件，返回过滤器动作常量。"""
         return self.FILTER_ACCEPT
 
 del NodeFilter
@@ -346,19 +369,23 @@ class DocumentLS:
             raise xml.dom.NotSupportedErr(
                 "asynchronous document loading is not supported")
 
-    def abort(self):
+    def abort(self) -> None:
+        """中止文档加载（当前未实现）。"""
         # What does it mean to "clear" a document?  Does the
         # documentElement disappear?
         raise NotImplementedError(
             "haven't figured out what this means yet")
 
-    def load(self, uri):
+    def load(self, uri: str) -> typing.Any:
+        """从指定 URI 加载文档（当前未实现）。"""
         raise NotImplementedError("haven't written this yet")
 
-    def loadXML(self, source):
+    def loadXML(self, source: str) -> typing.Any:
+        """从 XML 字符串加载文档（当前未实现）。"""
         raise NotImplementedError("haven't written this yet")
 
-    def saveXML(self, snode):
+    def saveXML(self, snode: typing.Any) -> str:
+        """将文档或指定节点序列化为 XML 字符串。"""
         if snode is None:
             snode = self
         elif snode.ownerDocument is not self:
@@ -367,10 +394,12 @@ class DocumentLS:
 
 
 class DOMImplementationLS:
+    """DOM Level 3 LS-Load/Save 的实现入口。"""
     MODE_SYNCHRONOUS = 1
     MODE_ASYNCHRONOUS = 2
 
-    def createDOMBuilder(self, mode, schemaType):
+    def createDOMBuilder(self, mode: int, schemaType: typing.Any) -> DOMBuilder:
+        """按指定模式创建 DOM 构建器。"""
         if schemaType is not None:
             raise xml.dom.NotSupportedErr(
                 "schemaType not yet supported")
@@ -381,9 +410,11 @@ class DOMImplementationLS:
                 "asynchronous builders are not supported")
         raise ValueError("unknown value for mode")
 
-    def createDOMWriter(self):
+    def createDOMWriter(self) -> typing.Any:
+        """创建 DOM 写入器（当前未实现）。"""
         raise NotImplementedError(
             "the writer interface hasn't been written yet!")
 
-    def createDOMInputSource(self):
+    def createDOMInputSource(self) -> DOMInputSource:
+        """创建一个新的 DOM 输入源对象。"""
         return DOMInputSource()

@@ -1,18 +1,32 @@
 from redis.commands.search.dialect import DEFAULT_DIALECT
 
+
+class _LazyTyping:
+    """按需加载 typing 模块的代理，避免导入本模块时立即加载 typing。"""
+    def __getattr__(self, name: str) -> object:
+        """首次访问属性时导入 typing 并转交属性读取。"""
+        import typing as _t
+        return getattr(_t, name)
+
+
+typing = _LazyTyping()
+
 FIELDNAME = object()
 
 
 class Limit:
+    """表示聚合查询中的 LIMIT 分页子句。"""
     def __init__(self, offset=0, count=0):
         self.offset = offset
         self.count = count
 
-    def build_args(self):
+    def build_args(self) -> typing.List[str]:
+        """返回 LIMIT 子句对应的命令参数列表。"""
         return ['LIMIT', str(self.offset), str(self.count)]
 
 
 class Reducer:
+    """表示聚合查询中用于归约值的函数。"""
     NAME = None
 
     def __init__(self, *args):
@@ -20,7 +34,8 @@ class Reducer:
         self._field = None
         self._alias = None
 
-    def alias(self, alias):
+    def alias(self, alias: typing.Any) -> "Reducer":
+        """为归约结果设置输出别名并返回自身。"""
         if alias is FIELDNAME:
             if not self._field:
                 raise ValueError('Cannot use FIELDNAME alias with no field')
@@ -29,11 +44,13 @@ class Reducer:
         return self
 
     @property
-    def args(self):
+    def args(self) -> typing.Tuple[typing.Any, ...]:
+        """返回初始化该归约器时传入的参数元组。"""
         return self._args
 
 
 class SortDirection:
+    """表示聚合查询排序方向的基类。"""
     DIRSTRING = None
 
     def __init__(self, field):
@@ -41,14 +58,17 @@ class SortDirection:
 
 
 class Asc(SortDirection):
+    """表示升序排序方向。"""
     DIRSTRING = 'ASC'
 
 
 class Desc(SortDirection):
+    """表示降序排序方向。"""
     DIRSTRING = 'DESC'
 
 
 class AggregateRequest:
+    """表示一条 RediSearch 聚合查询请求。"""
     def __init__(self, query='*'):
         self._query = query
         self._aggregateplan = []
@@ -62,14 +82,16 @@ class AggregateRequest:
         self._add_scores = False
         self._scorer = 'TFIDF'
 
-    def load(self, *fields):
+    def load(self, *fields: typing.Any) -> "AggregateRequest":
+        """指定需要加载的字段，或加载全部字段。"""
         if fields:
             self._loadfields.extend(fields)
         else:
             self._loadall = True
         return self
 
-    def group_by(self, fields, *reducers):
+    def group_by(self, fields: typing.Any, *reducers: typing.Any) -> "AggregateRequest":
+        """添加按指定字段分组并应用归约器的 GROUPBY 子句。"""
         if isinstance(fields, str):
             fields = [fields]
         else:
@@ -84,7 +106,8 @@ class AggregateRequest:
         self._aggregateplan.extend(ret)
         return self
 
-    def apply(self, **kwexpr):
+    def apply(self, **kwexpr: typing.Any) -> "AggregateRequest":
+        """添加用于计算表达式并设置别名的 APPLY 子句。"""
         for alias in kwexpr:
             ret = ['APPLY', kwexpr[alias]]
             if alias is not None:
@@ -92,11 +115,13 @@ class AggregateRequest:
             self._aggregateplan.extend(ret)
         return self
 
-    def limit(self, offset, num):
+    def limit(self, offset: int, num: int) -> "AggregateRequest":
+        """添加限制返回结果范围与数量的 LIMIT 子句。"""
         self._aggregateplan.extend(['LIMIT', str(offset), str(num)])
         return self
 
-    def sort_by(self, *fields, **kwargs):
+    def sort_by(self, *fields: typing.Any, **kwargs: typing.Any) -> "AggregateRequest":
+        """添加按一个或多个字段排序的 SORTBY 子句。"""
         fields_args = []
         for f in fields:
             if isinstance(f, (Asc, Desc)):
@@ -111,30 +136,36 @@ class AggregateRequest:
         self._aggregateplan.extend(ret)
         return self
 
-    def filter(self, expressions):
+    def filter(self, expressions: typing.Any) -> "AggregateRequest":
+        """添加按表达式过滤聚合结果的 FILTER 子句。"""
         if isinstance(expressions, str):
             expressions = [expressions]
         for expression in expressions:
             self._aggregateplan.extend(['FILTER', expression])
         return self
 
-    def with_schema(self):
+    def with_schema(self) -> "AggregateRequest":
+        """在结果中附带聚合模式信息（WITHSCHEMA）。"""
         self._with_schema = True
         return self
 
-    def add_scores(self):
+    def add_scores(self) -> "AggregateRequest":
+        """在聚合结果中添加文档评分（ADDSCORES）。"""
         self._add_scores = True
         return self
 
-    def scorer(self, scorer):
+    def scorer(self, scorer: str) -> "AggregateRequest":
+        """指定用于计算评分的评分器。"""
         self._scorer = scorer
         return self
 
-    def verbatim(self):
+    def verbatim(self) -> "AggregateRequest":
+        """启用 VERBATIM 模式以保留原始查询语义。"""
         self._verbatim = True
         return self
 
-    def cursor(self, count=0, max_idle=0.0):
+    def cursor(self, count: int = 0, max_idle: float = 0.0) -> "AggregateRequest":
+        """配置聚合查询使用游标结果（WITHCURSOR）。"""
         args = ['WITHCURSOR']
         if count:
             args += ['COUNT', str(count)]
@@ -143,11 +174,13 @@ class AggregateRequest:
         self._cursor = args
         return self
 
-    def dialect(self, dialect):
+    def dialect(self, dialect: int) -> "AggregateRequest":
+        """设置查询使用的 RediSearch 方言版本。"""
         self._dialect = dialect
         return self
 
-    def build_args(self):
+    def build_args(self) -> typing.List[typing.Any]:
+        """构建该聚合请求对应的命令参数列表。"""
         ret = [self._query]
         if self._with_schema:
             ret.append('WITHSCHEMA')
@@ -172,12 +205,14 @@ class AggregateRequest:
 
 
 class Cursor:
+    """表示聚合查询返回的游标标识及读取参数。"""
     def __init__(self, cid):
         self.cid = cid
         self.max_idle = 0
         self.count = 0
 
-    def build_args(self):
+    def build_args(self) -> typing.List[str]:
+        """返回该游标对应的命令参数列表。"""
         args = [str(self.cid)]
         if self.max_idle:
             args += ['MAXIDLE', str(self.max_idle)]
@@ -187,6 +222,7 @@ class Cursor:
 
 
 class AggregateResult:
+    """表示聚合查询的返回结果，包含行、游标与模式信息。"""
     def __init__(self, rows, cursor, schema, total=0, warnings=None):
         self.rows = rows
         self.cursor = cursor

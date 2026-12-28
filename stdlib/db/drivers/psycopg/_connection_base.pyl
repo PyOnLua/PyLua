@@ -19,6 +19,17 @@ from ._preparing import PrepareManager
 from ._capabilities import capabilities
 from ._connection_info import ConnectionInfo
 
+
+class _LazyTyping:
+    """按需加载 typing 模块的代理，避免导入本模块时立即加载 typing。"""
+    def __getattr__(self, name: str) -> object:
+        """首次访问属性时导入 typing 并转交属性读取。"""
+        import typing as _t
+        return getattr(_t, name)
+
+
+typing = _LazyTyping()
+
 TEXT = pq.Format.TEXT
 BINARY = pq.Format.BINARY
 
@@ -142,21 +153,23 @@ class BaseConnection:
         return f"<{cls} {info} at 0x{id(self):x}>"
 
     @property
-    def closed(self):
+    def closed(self) -> bool:
         """True if the connection is closed."""
         return self.pgconn.status == BAD
 
     @property
-    def broken(self):
+    def broken(self) -> bool:
         """True if the connection was interrupted (closed but not via close())."""
         return self.pgconn.status == BAD and not self._closed
 
     @property
-    def autocommit(self):
+    def autocommit(self) -> bool:
+        """返回连接是否处于自动提交模式。"""
         return self._autocommit
 
     @autocommit.setter
-    def autocommit(self, value):
+    def autocommit(self, value: bool) -> None:
+        """设置连接的自动提交模式。"""
         self._set_autocommit(value)
 
     def _set_autocommit(self, value):
@@ -167,11 +180,13 @@ class BaseConnection:
         self._autocommit = bool(value)
 
     @property
-    def isolation_level(self):
+    def isolation_level(self) -> typing.Optional[IsolationLevel]:
+        """返回当前事务隔离级别。"""
         return self._isolation_level
 
     @isolation_level.setter
-    def isolation_level(self, value):
+    def isolation_level(self, value: typing.Optional[typing.Union[IsolationLevel, int, str]]) -> None:
+        """设置事务隔离级别。"""
         self._set_isolation_level(value)
 
     def _set_isolation_level(self, value):
@@ -183,11 +198,13 @@ class BaseConnection:
         self._begin_statement = b""
 
     @property
-    def read_only(self):
+    def read_only(self) -> typing.Optional[bool]:
+        """返回连接是否以只读事务模式运行。"""
         return self._read_only
 
     @read_only.setter
-    def read_only(self, value):
+    def read_only(self, value: typing.Optional[bool]) -> None:
+        """设置只读事务模式。"""
         self._set_read_only(value)
 
     def _set_read_only(self, value):
@@ -199,11 +216,13 @@ class BaseConnection:
         self._begin_statement = b""
 
     @property
-    def deferrable(self):
+    def deferrable(self) -> typing.Optional[bool]:
+        """返回当前事务是否可延迟。"""
         return self._deferrable
 
     @deferrable.setter
-    def deferrable(self, value):
+    def deferrable(self, value: typing.Optional[bool]) -> None:
+        """设置事务的 DEFERRABLE 属性。"""
         self._set_deferrable(value)
 
     def _set_deferrable(self, value):
@@ -235,25 +254,27 @@ class BaseConnection:
         yield  # keep the generator protocol shape
 
     @property
-    def info(self):
+    def info(self) -> ConnectionInfo:
         """A ConnectionInfo attribute to inspect connection properties."""
         return ConnectionInfo(self.pgconn)
 
     @property
-    def adapters(self):
+    def adapters(self) -> AdaptersMap:
+        """返回该连接使用的适配器映射。"""
         if not self._adapters:
             self._adapters = AdaptersMap(postgres.adapters)
         return self._adapters
 
     @property
-    def connection(self):
+    def connection(self) -> "BaseConnection":
+        """返回连接对象自身，便于兼容 DBAPI 接口。"""
         return self
 
-    def fileno(self):
+    def fileno(self) -> int:
         """Return the file descriptor of the connection."""
         return self.pgconn.socket
 
-    def cancel(self):
+    def cancel(self) -> None:
         """Cancel the current operation on the connection."""
         if self._should_cancel():
             c = self.pgconn.get_cancel()
@@ -274,33 +295,41 @@ class BaseConnection:
         cancel_conn.start()
         yield from generators.cancel(cancel_conn)
 
-    def add_notice_handler(self, callback):
+    def add_notice_handler(self, callback: typing.Callable[..., typing.Any]) -> None:
+        """注册连接通知消息的回调。"""
         self._notice_handlers.append(callback)
 
-    def remove_notice_handler(self, callback):
+    def remove_notice_handler(self, callback: typing.Callable[..., typing.Any]) -> None:
+        """移除已注册的连接通知回调。"""
         self._notice_handlers.remove(callback)
 
-    def add_notify_handler(self, callback):
+    def add_notify_handler(self, callback: typing.Callable[..., typing.Any]) -> None:
+        """注册异步通知（LISTEN/NOTIFY）的回调。"""
         self._notify_handlers.append(callback)
 
-    def remove_notify_handler(self, callback):
+    def remove_notify_handler(self, callback: typing.Callable[..., typing.Any]) -> None:
+        """移除已注册的异步通知回调。"""
         self._notify_handlers.remove(callback)
 
     @property
-    def prepare_threshold(self):
+    def prepare_threshold(self) -> typing.Optional[int]:
+        """返回语句自动准备前的执行次数阈值。"""
         return self._prepared.prepare_threshold
 
     @prepare_threshold.setter
-    def prepare_threshold(self, value):
+    def prepare_threshold(self, value: typing.Optional[int]) -> None:
+        """设置语句自动准备前的执行次数阈值。"""
         self._prepared.prepare_threshold = value
 
     @property
-    def prepared_max(self):
+    def prepared_max(self) -> typing.Optional[int]:
+        """返回连接上保留的最大预处理语句数量。"""
         rv = self._prepared.prepared_max
         return rv if rv != sys.maxsize else None
 
     @prepared_max.setter
-    def prepared_max(self, value):
+    def prepared_max(self, value: typing.Optional[int]) -> None:
+        """设置连接上保留的最大预处理语句数量。"""
         if value is None:
             value = sys.maxsize
         self._prepared.prepared_max = value
@@ -471,7 +500,7 @@ class BaseConnection:
         if self._pipeline:
             yield from self._pipeline._sync_gen()
 
-    def xid(self, format_id, gtrid, bqual):
+    def xid(self, format_id: int, gtrid: str, bqual: str) -> Xid:
         """Returns an Xid to pass to the tpc_*() methods of this connection."""
         self._check_tpc()
         return Xid.from_parts(format_id, gtrid, bqual)
