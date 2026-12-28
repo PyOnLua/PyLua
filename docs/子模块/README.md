@@ -1,0 +1,138 @@
+# 内置模块设计、使用说明与示例（索引）
+
+本目录按“一个内置模块（或一组内核 + 前端）一个文档”组织，说明 PyOnLua 内置原生模块的**设计定位、注册方式、接口、使用示例与限制**。
+
+> 口径说明：
+> - 这里的“内置模块”指由 VM 原生注册（`vm_bootstrap` / `rt_lazy_register_native_module`）的 C++ 模块与内核，以及由它们提供底座的同名脚本前端。
+> - 纯脚本标准库（如 `pathlib`、`urllib`、`typing`）不在本目录逐个展开，统一见[标准库说明](../标准库说明.md)。
+> - 外置 `.pil` 插件（`ctypes`、`_socket`、`_sqlite3`、`_redis` 等）属于扩展层；`_base64`、`_csv` 虽以 `.pil` 形式随构建产出，但属于内置标准库的原生内核，故一并收录。
+> - 示例在 `build/pylua.exe` 上实跑验证；不同构建配置（如缺 `.pil`、裸 VM、`PYLUA_NO_PRELUDE=1`）可能导致个别模块不可用，见各文档“限制”一节。
+
+## 1. 模块清单
+
+### 1.1 公开原生模块
+
+| 文档 | 导入名 | 原生实现 | 说明 |
+|---|---|---|---|
+| [math](math.md) | `math` | `src/runtime/stdlib_math.cpp` | 实数数学函数与常量 |
+| [sys](sys.md) | `sys` | `src/runtime/stdlib_sys.cpp` + `monitoring.cpp` | 解释器元信息、路径、模块表、递归/帧接口 |
+| [gc](gc.md) | `gc` | `src/core/gc.cpp` + `stdlib_sys.cpp` | 分代 GC 控制、统计与压力开关 |
+| [serialize](serialize.md) | `serialize` | `src/core/serialize.cpp` | v4 二进制对象序列化 |
+| [weakref](weakref.md) | `weakref` | `src/core/gc.cpp` + `stdlib_sys.cpp` | 弱引用、弱键/弱值字典与 finalize |
+| [zlib](zlib.md) | `zlib` | `src/runtime/zlib_mod.cpp` | miniz 压缩、解压与校验和 |
+| [array](array.md) | `array` | `src/runtime/array_mod.cpp` | 连续原生数值数组 |
+| [builtins](builtins.md) | `builtins` | `src/runtime/prelude.cpp` / `rt_lifecycle.cpp` | 内建命名空间模块（`vm.builtins` 的模块视图） |
+| [loadlib](loadlib.md) | 内建函数 `loadlib` | `src/runtime/loadlib.cpp` | `.pil` 动态插件装载原语 |
+
+### 1.2 原生内核 + 脚本前端
+
+| 文档 | 原生内核 | 脚本前端 | 说明 |
+|---|---|---|---|
+| [time](time.md) | `_time` | `time` | 系统时钟、时区拆分与格式化 |
+| [json](json.md) | `_json` | `json` | yyjson 编解码 + 流式/钩子前端 |
+| [os](os.md) | `_os` | `os` | 系统调用、环境变量、fd 与路径底座 |
+| [random](random.md) | `_random` | `random` | xorshift64* 内核 + 分布函数前端 |
+| [re](re.md) | `_re` | `re` | 回溯正则引擎 + 编译缓存前端 |
+| [decimal](decimal.md) | `_decimal` | `decimal` | libmpdec 十进制运算 + 异常/格式前端 |
+| [base64](base64.md) | `_base64`（`.pil`） | `base64` | RFC 4648 / Ascii85 编解码 |
+| [csv](csv.md) | `_csv`（`.pil`） | `csv` | CSV 状态机 + 方言/字典读写前端 |
+| [locale](locale.md) | `_locale` | `locale` | 系统首选编码 |
+| [functools](functools.md) | `_functools`（含 `_lru` 节点） | `functools` | `reduce` / `partial` / `cmp_to_key` / `lru_cache` |
+| [collections](collections.md) | `_collections` | `collections` | `deque` / `defaultdict` 原生类型与计数内核 |
+| [cProfile](cProfile.md) | `_cProfile` | `cProfile` + `pstats` | 安全点采样剖析器 |
+| [io](io.md) | `_io` | `io` | `StringIO` / `BytesIO` 原生缓冲 |
+| [binascii](binascii.md) | `_binascii` | `binascii` | hex / quoted-printable 热路径与二进制转换 |
+| [datetime](datetime.md) | `_datetime` | `datetime` | 日期/时间算术与 ISO 解析热路径 |
+| [bisect](bisect.md) | `_bisect` | `bisect` | 二分查找与有序插入 |
+| [heapq](heapq.md) | `_heapq` | `heapq` | 原地堆与有界 Top-N |
+| [struct](struct.md) | `_struct` | `struct` | 二进制打包/解包 |
+| [itertools](itertools.md) | `_itertools` | `itertools` | 迭代器组合热路径 |
+| [thread_shared](thread_shared.md) | `_thread_shared` | `thread_shared` | 进程内共享内存、队列、映射与同步原语 |
+| [executor](executor.md) | `_fiber_executor` | `executor` | 常驻 worker VM 线程池 |
+| [blocking](blocking.md) | `_blocking` | `blocking` | 阻塞 Worker 池与 Future 适配 |
+
+### 1.3 纯原生内部模块 / 类型底座
+
+| 文档 | 导入名 | 实现 | 说明 |
+|---|---|---|---|
+| [_cachestore](_cachestore.md) | `_cachestore` | `src/runtime/cachestore_mod.cpp` | `cache` 装饰器前端的 LRU/TTL 存储内核 |
+| [fiber](fiber.md) | `fiber` | `src/runtime/fiber_mod.cpp` | 用户态 Fiber、调度器、等待队列与事件内核 |
+
+## 2. 注册与加载架构
+
+### 2.1 启动期（eager）与惰性（lazy）
+
+`vm_bootstrap`（`src/runtime/rt_lifecycle.cpp`）按以下顺序装配 VM：
+
+```
+rt_register_methods        → 内置类型方法表（str/list/dict/bytes/memoryview/array/thread_shared 等）
+rt_register_stdlib         → sys / serialize / _locale / _functools / _collections / _io / gc / weakref / _cProfile
+rt_register_import         → import 机制
+rt_register_loadlib        → builtins.loadlib
+rt_run_prelude             → _prelude.pyl（异常层级、NotImplemented、WeakKeyDictionary、gc.paused 等）
+rt_register_lru            → _functools.lru_cache
+rt_run_script_modules      → 预留钩子（当前为空）
+```
+
+其余原生模块按 `rt_lazy_register_native_module` 的表在**首次 import 时**注册，避免子线程 VM / 短生命周期 VM 构造未用模块的开销：
+
+```
+_bisect / _heapq / _struct / _itertools / _datetime / _re / zlib / _decimal / _binascii /
+_cachestore / array / fiber / _blocking / _fiber_executor / _thread_shared /
+_os / _json / _time / math / _random
+```
+
+`_base64`、`_csv` 由 `stdlib/base64.pyl`、`stdlib/csv.pyl` 在导入时加载构建产物 `build/Lib/_base64.pil`、`build/Lib/_csv.pil`（C ABI 插件），不编译进宿主。
+
+### 2.2 模块对象与根
+
+原生模块统一由 `native_register_module(vm, name)` 创建：
+
+- 分配 `T_MODULE` 对象并注册进 `vm.modules`（`sys.modules` 同一张表）；
+- `globals` 为普通 `Dict`，写入 `__name__`；
+- 模块对象本身由 `vm.modules` 强根持有；模块内原生函数以 `Native` 对象挂在 `globals` 中；
+- 构造窗口内遵守 GC 冻结/挂根纪律：`vm.gc.freeze++`（惰性注册由 `LazyNativeFreezeGuard` 负责）或显式 `Root`/`Handle`，不在未挂根时触发搬迁。
+
+### 2.3 内核 + 前端的分层原则
+
+多数模块采用两层：
+
+1. **原生内核（`_xxx` 或公开原生名）**：只保留高频、需要 C/C++ 库或必须贴近内存布局的原语；参数校验尽量薄，错误统一抛 Python 异常。
+2. **脚本前端（`stdlib/xxx.pyl`）**：补齐 CPython 兼容 API 形状、参数适配、缓存、异常层级、`Encoder/Decoder` 等；通过 `from _xxx import ...` 复用内核函数对象。
+
+这样既避免把大量边缘 API 写进 C++，又保证热路径不经过脚本封装。`os`/`random`/`re` 等模块的 `from _xxx import ...` 是**同一函数对象的再绑定**，调用开销与直用内核一致。
+
+### 2.4 状态归属与线程模型
+
+| 状态 | 归属 | 说明 |
+|---|---|---|
+| 模块表、`globals`、原生函数对象 | 每 VM | 每个线程独立 VM，互不共享 |
+| `_random` 生成器状态 | 每 VM | 同一 VM 内多个 `Random` 实例共享状态 |
+| `gc` 堆/统计/阈值 | 每 VM | 每 VM 独立 GC |
+| `_thread_shared` region / 命名表 | 进程级 | 进程内 malloc，GC 堆外；句柄按引用计数管理 |
+| `_fiber_executor` 线程池/完成表 | 源 VM 属主 + 进程级注册表 | worker 为独立 VM 线程，跨线程只传序列化字节 |
+| `_blocking` Worker 池 | 每 VM（惰性建立） | worker 只回传立即数，不把 GC 指针带回 VM |
+| `_cachestore` store | 每 VM 的普通容器 | store/node 是普通 list/dict，不新增 GC 类型 |
+
+原生函数默认在 VM 线程执行，**不得在原生调用内部再次进入 VM 执行脚本**，除非显式走 `pyl_call`/`pyl_call_status` 并遵守重入守卫与根规则；跨线程不得直接传递 `Value`/`GCObject*`，只能通过 `serialize` 字节或 `thread_shared` 原生区域。详见[VM整体架构与程序流程](../VM整体架构与程序流程.md)与[GC内存管理机制](../GC内存管理机制.md)。
+
+## 3. 阅读方式
+
+每个模块文档统一包含：
+
+1. **定位与设计**：为什么存在、原生/脚本如何分层、状态与 GC 关系；
+2. **接口**：常用函数/类/常量与返回/异常语义；
+3. **示例**：可直接运行的 PyLua 代码；
+4. **限制与注意事项**：与 CPython 的偏差、线程/重入/性能边界；
+5. **相关文档**：指向标准库说明、专题文档与源码。
+
+## 4. 相关文档
+
+- [标准库说明](../标准库说明.md)：三层架构与全量模块清单
+- [使用说明](../使用说明.md)：安装、CLI、标准库速查
+- [VM整体架构与程序流程](../VM整体架构与程序流程.md)：执行流程、重入限制
+- [GC内存管理机制](../GC内存管理机制.md)：分配、回收与 C++ RAII
+- [多线程使用说明与示例](../多线程使用说明与示例.md)：`threads` / `thread_shared` / 锁
+- [executor使用说明与示例](../executor使用说明与示例.md)：Fiber / 跨线程任务执行
+- [asyncio使用说明与示例](../asyncio使用说明与示例.md)：无栈协程与事件循环
+- [缓存注解使用说明](../缓存注解使用说明.md)：`cache` 前端与 `_cachestore`
