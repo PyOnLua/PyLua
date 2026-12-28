@@ -46,6 +46,7 @@
 | [setuptools](setuptools.md) | —（纯脚本工具） | `setuptools` | C 扩展构建子集：编译器探测、编译 `.pil`、mtime 增量、`build_ext --inplace` |
 | [xml](xml.md) | `pyexpat`（`.pil`，vendored expat） | `xml.etree` / `xml.dom` / `xml.parsers` | ElementTree / minidom / expat 上层（纯脚本；SAX 未移植；依赖外置 `pyexpat.pil`） |
 | [http](http.md) | `_socket` / `_ssl`（`.pil`，经 `socket`/`ssl` 前端） | `http`（`client` / `server` / `cookies` / `cookiejar`） | HTTP/1.1 客户端/服务端、Cookie、HTTPS；纯脚本上层，依赖外置 `_socket.pil`/`_ssl.pil` |
+| [email](email.md) | —（纯脚本标准库包；编码路径使用 `base64`/`quopri`） | `email`（`message` / `parser` / `policy` / `mime` / `header` 等） | 邮件消息解析/生成、MIME、策略与头部工具；编码路径依赖外置 `_base64.pil`，embed 未内嵌 |
 | [datetime](datetime.md) | `_datetime` | `datetime` | `date`/`time`/`datetime`/`timedelta`/`timezone`、ISO/`strftime`/`strptime`、算术与时区 |
 | [bisect](bisect.md) | `_bisect` | `bisect` | 二分查找与有序插入 |
 | [heapq](heapq.md) | `_heapq` | `heapq` | 原地堆与有界 Top-N |
