@@ -11,6 +11,15 @@ import functools
 import time as _time
 import _datetime as _ndt
 
+class _LazyTyping:
+    """按需加载 typing 模块的代理，避免导入本模块时立即加载 typing。"""
+    def __getattr__(self, name: str) -> object:
+        """首次访问属性时导入 typing 并转交属性读取。"""
+        import typing as _t
+        return getattr(_t, name)
+
+typing = _LazyTyping()
+
 _US_DAY = 86400000 * 1000  # 一日微秒数（int64，精确）
 _TD_MIN_US = -999999999 * _US_DAY              # datetime.timedelta.min（-999999999 天）
 _TD_MAX_US = 1000000000 * _US_DAY - 1          # 999999999 天 23:59:59.999999
@@ -252,17 +261,21 @@ class timedelta:
             raise OverflowError('days=%d; must have magnitude <= 999999999' % (us // _US_DAY,))
         self._us = us
     @property
-    def days(self):
+    def days(self) -> int:
+        """返回该时间差的天数分量。"""
         return self._us // _US_DAY
     @property
-    def seconds(self):
+    def seconds(self) -> int:
+        """返回该时间差的秒数分量（0..86399）。"""
         return (self._us // 1000000) % 86400
     @property
-    def microseconds(self):
+    def microseconds(self) -> int:
+        """返回该时间差的微秒分量（0..999999）。"""
         return self._us % 1000000
     def __bool__(self):
         return self._us != 0
-    def total_seconds(self):
+    def total_seconds(self) -> float:
+        """返回该时间差的总秒数。"""
         return self._us / 1000000
     @staticmethod
     def _mk(us):
@@ -365,13 +378,17 @@ _ndt._set_attr(timedelta, 'resolution', timedelta(microseconds=1))
 
 class tzinfo:
     """时区基类（CPython 同形：子类覆写 utcoffset/dst/tzname）"""
-    def utcoffset(self, dt):
+    def utcoffset(self, dt: typing.Optional["datetime"]) -> typing.Optional[timedelta]:
+        """返回给定时钟时间对应的 UTC 偏移量。"""
         raise NotImplementedError('tzinfo.utcoffset')
-    def dst(self, dt):
+    def dst(self, dt: typing.Optional["datetime"]) -> typing.Optional[timedelta]:
+        """返回给定时间对应的夏令时偏移量。"""
         raise NotImplementedError('tzinfo.dst')
-    def tzname(self, dt):
+    def tzname(self, dt: typing.Optional["datetime"]) -> typing.Optional[str]:
+        """返回给定时间对应的时区名称。"""
         raise NotImplementedError('tzinfo.tzname')
-    def fromutc(self, dt):
+    def fromutc(self, dt: "datetime") -> "datetime":
+        """将 UTC 时间转换为本地时间。"""
         if dt.tzinfo is not self:
             raise ValueError('fromutc: dt.tzinfo is not self')
         return dt + self.utcoffset(dt)
@@ -388,11 +405,14 @@ class timezone(tzinfo):
             raise TypeError('name must be a string')
         self._offset = offset._us
         self._name = name
-    def utcoffset(self, dt=None):
+    def utcoffset(self, dt: typing.Optional["datetime"] = None) -> typing.Optional[timedelta]:
+        """返回固定偏移量，不受传入时间影响。"""
         return timedelta(microseconds=self._offset)
-    def dst(self, dt=None):
+    def dst(self, dt: typing.Optional["datetime"] = None) -> typing.Optional[timedelta]:
+        """固定偏移时区没有夏令时，恒返回 None。"""
         return None
-    def tzname(self, dt=None):
+    def tzname(self, dt: typing.Optional["datetime"] = None) -> typing.Optional[str]:
+        """返回时区名称，未显式指定时使用 UTC 偏移字符串。"""
         if self._name is not None:
             return self._name
         return str(self)
@@ -536,54 +556,70 @@ class date:
         # 读取属性/内部换算免多次属性写与 property 回调。
         object.__setattr__(self, '_t', (year, month, day, 0, 0, 0, 0, None, 0))
     @property
-    def year(self):
+    def year(self) -> int:
+        """返回日期中的年份。"""
         return self._t[0]
     @property
-    def month(self):
+    def month(self) -> int:
+        """返回日期中的月份。"""
         return self._t[1]
     @property
-    def day(self):
+    def day(self) -> int:
+        """返回日期中的日。"""
         return self._t[2]
     @classmethod
-    def today(cls):
+    def today(cls) -> "date":
+        """返回当前本地日期。"""
         return cls.fromtimestamp(_time.time())
     @classmethod
-    def fromtimestamp(cls, ts):
+    def fromtimestamp(cls, ts: float) -> "date":
+        """根据 Unix 时间戳返回本地日期。"""
         return datetime.fromtimestamp(ts).date()
     @classmethod
-    def fromordinal(cls, n):
+    def fromordinal(cls, n: int) -> "date":
+        """根据格里高利序数返回日期（公元 1 年 1 月 1 日为 1）。"""
         if n < 1 or n > 3652059:
             raise ValueError('ordinal must be >= 1')
         y, mo, d = _civil_from_days(n - _ORD_EPOCH)
         return cls(y, mo, d)
     @classmethod
-    def fromisoformat(cls, s):
+    def fromisoformat(cls, s: str) -> "date":
+        """从 ISO 8601 日期字符串构造日期对象。"""
         if not isinstance(s, str):
             raise TypeError('fromisoformat: argument must be str')
         y, mo, d = _parse_iso_date(s)
         return cls(y, mo, d)
     @classmethod
-    def strptime(cls, s, fmt):
+    def strptime(cls, s: str, fmt: str) -> "date":
+        """按指定时间格式解析字符串并构造日期对象。"""
         f = _time._strptime_fields(s, fmt)
         _check_date(f[0], f[1], f[2])
         return cls(f[0], f[1], f[2])
-    def replace(self, year=None, month=None, day=None):
+    def replace(self, year: typing.Optional[int] = None,
+                month: typing.Optional[int] = None,
+                day: typing.Optional[int] = None) -> "date":
+        """返回替换指定年/月/日字段后的新日期对象。"""
         y = self.year if year is None else year
         m = self.month if month is None else month
         d = self.day if day is None else day
         return date(y, m, d)
-    def timetuple(self):
+    def timetuple(self) -> _time.struct_time:
+        """返回对应的时间元组（时分秒为 0）。"""
         days = _days_from_civil(self.year, self.month, self.day)
         return _time.struct_time((self.year, self.month, self.day, 0, 0, 0,
                                   (days + 3) % 7,
                                   days - _days_from_civil(self.year, 1, 1) + 1, -1))
-    def toordinal(self):
+    def toordinal(self) -> int:
+        """返回该日期对应的格里高利序数。"""
         return _days_from_civil(self.year, self.month, self.day) + _ORD_EPOCH
-    def weekday(self):
+    def weekday(self) -> int:
+        """返回星期几（周一为 0，周日为 6）。"""
         return (_days_from_civil(self.year, self.month, self.day) + 3) % 7
-    def isoweekday(self):
+    def isoweekday(self) -> int:
+        """返回 ISO 星期几（周一为 1，周日为 7）。"""
         return self.weekday() + 1
-    def isocalendar(self):
+    def isocalendar(self) -> IsoCalendarDate:
+        """返回 ISO 年/周/星期元组。"""
         o = self.toordinal()
         wd = self.isoweekday()
         iso_y = _civil_from_days(o - wd + 4 - _ORD_EPOCH)[0]
@@ -591,11 +627,14 @@ class date:
         week1_mon = jan4 - ((jan4 - 1) % 7)
         week = (o - week1_mon) // 7 + 1
         return IsoCalendarDate(iso_y, week, wd)
-    def isoformat(self):
+    def isoformat(self) -> str:
+        """返回 YYYY-MM-DD 形式的 ISO 日期字符串。"""
         return '%04d-%02d-%02d' % (self.year, self.month, self.day)
-    def ctime(self):
+    def ctime(self) -> str:
+        """返回 C 风格日期时间字符串。"""
         return _time.asctime(self.timetuple())
-    def strftime(self, fmt):
+    def strftime(self, fmt: str) -> str:
+        """按指定格式字符串格式化该日期。"""
         return _strftime(fmt, self.year, self.month, self.day, 0, 0, 0, 0, None)
     def __add__(self, other):
         if isinstance(other, timedelta):
@@ -661,55 +700,73 @@ class time:
         object.__setattr__(self, '_tzinfo', tzinfo)
         object.__setattr__(self, '_fold', fold)
     @property
-    def hour(self):
+    def hour(self) -> int:
+        """返回小时分量（0..23）。"""
         return self._hour
     @property
-    def minute(self):
+    def minute(self) -> int:
+        """返回分钟分量（0..59）。"""
         return self._minute
     @property
-    def second(self):
+    def second(self) -> int:
+        """返回秒分量（0..59）。"""
         return self._second
     @property
-    def microsecond(self):
+    def microsecond(self) -> int:
+        """返回微秒分量（0..999999）。"""
         return self._microsecond
     @property
-    def tzinfo(self):
+    def tzinfo(self) -> typing.Optional["tzinfo"]:
+        """返回关联的时区信息，naive 时间为 None。"""
         return self._tzinfo
     @property
-    def fold(self):
+    def fold(self) -> int:
+        """返回 fold 标志（0 或 1）。"""
         return self._fold
     @classmethod
-    def fromisoformat(cls, s):
+    def fromisoformat(cls, s: str) -> "time":
+        """从 ISO 8601 时间字符串构造时间对象。"""
         if not isinstance(s, str):
             raise TypeError('fromisoformat: argument must be str')
         h, mi, ss, us, tz = _parse_iso_time(s)
         return cls(h, mi, ss, us, tz)
     @classmethod
-    def strptime(cls, s, fmt):
+    def strptime(cls, s: str, fmt: str) -> "time":
+        """按指定时间格式解析字符串并构造时间对象。"""
         f = _time._strptime_fields(s, fmt)
         _check_time(f[3], f[4], f[5], f[6])
         tz = timezone(timedelta(seconds=f[7])) if f[8] else None
         return cls(f[3], f[4], f[5], f[6], tz)
-    def isoformat(self, timespec='auto'):
+    def isoformat(self, timespec: str = 'auto') -> str:
+        """返回 ISO 8601 格式的时间字符串。"""
         return _iso_time(self.hour, self.minute, self.second,
                          self.microsecond, self.tzinfo, timespec)
-    def strftime(self, fmt):
+    def strftime(self, fmt: str) -> str:
+        """按指定格式字符串格式化该时间。"""
         return _strftime(fmt, 1900, 1, 1, self.hour, self.minute,
                          self.second, self.microsecond, self.tzinfo)
-    def utcoffset(self):
+    def utcoffset(self) -> typing.Optional[timedelta]:
+        """返回该时间对应的 UTC 偏移量。"""
         if self.tzinfo is None:
             return None
         return self.tzinfo.utcoffset(None)
-    def dst(self):
+    def dst(self) -> typing.Optional[timedelta]:
+        """返回该时间对应的夏令时偏移量。"""
         if self.tzinfo is None:
             return None
         return self.tzinfo.dst(None)
-    def tzname(self):
+    def tzname(self) -> typing.Optional[str]:
+        """返回该时间对应的时区名称。"""
         if self.tzinfo is None:
             return None
         return self.tzinfo.tzname(None)
-    def replace(self, hour=None, minute=None, second=None, microsecond=None,
-                tzinfo=_MISSING, *, fold=None):
+    def replace(self, hour: typing.Optional[int] = None,
+                minute: typing.Optional[int] = None,
+                second: typing.Optional[int] = None,
+                microsecond: typing.Optional[int] = None,
+                tzinfo: typing.Any = _MISSING, *,
+                fold: typing.Optional[int] = None) -> "time":
+        """返回替换指定字段后的新时间对象。"""
         h = self.hour if hour is None else hour
         mi = self.minute if minute is None else minute
         s = self.second if second is None else second
@@ -761,11 +818,13 @@ class time:
         return 'datetime.time(' + args + ')'
 
 
-def now(tz=None):
+def now(tz: typing.Optional["tzinfo"] = None) -> "datetime":
+    """返回当前本地时间；指定时区时返回该时区的当前时间。"""
     return datetime.now(tz)
 
 
-def fromtimestamp(ts, tz=None):
+def fromtimestamp(ts: float, tz: typing.Optional["tzinfo"] = None) -> "datetime":
+    """根据 Unix 时间戳返回本地或指定时区的时间。"""
     return datetime.fromtimestamp(ts, tz)
 
 
@@ -784,22 +843,28 @@ class datetime(date):
     def _mk_t(cls, t):
         return _ndt._mk_datetime(t[0], t[1], t[2], t[3], t[4], t[5], t[6], t[7], t[8])
     @property
-    def hour(self):
+    def hour(self) -> int:
+        """返回小时分量（0..23）。"""
         return self._t[3]
     @property
-    def minute(self):
+    def minute(self) -> int:
+        """返回分钟分量（0..59）。"""
         return self._t[4]
     @property
-    def second(self):
+    def second(self) -> int:
+        """返回秒分量（0..59）。"""
         return self._t[5]
     @property
-    def microsecond(self):
+    def microsecond(self) -> int:
+        """返回微秒分量（0..999999）。"""
         return self._t[6]
     @property
-    def tzinfo(self):
+    def tzinfo(self) -> typing.Optional["tzinfo"]:
+        """返回关联的时区信息，naive 时间为 None。"""
         return self._t[7]
     @property
-    def fold(self):
+    def fold(self) -> int:
+        """返回 fold 标志（0 或 1）。"""
         return self._t[8]
     # ---------- 换算核心 ----------
     def _total_us(self):
@@ -831,17 +896,21 @@ class datetime(date):
                               mus, tz, fold))
     # ---------- 类方法构造 ----------
     @classmethod
-    def now(cls, tz=None):
+    def now(cls, tz: typing.Optional["tzinfo"] = None) -> "datetime":
+        """返回当前本地时间；指定时区时返回该时区的当前时间。"""
         return cls.fromtimestamp(_time.time(), tz)
     @classmethod
-    def today(cls):
+    def today(cls) -> "datetime":
+        """返回当前本地时间。"""
         return cls.fromtimestamp(_time.time())
     @classmethod
-    def utcnow(cls):
+    def utcnow(cls) -> "datetime":
+        """返回当前 UTC 时间（naive）。"""
         u = cls.fromtimestamp(_time.time(), timezone.utc)
         return cls(u.year, u.month, u.day, u.hour, u.minute, u.second, u.microsecond)
     @classmethod
-    def fromtimestamp(cls, ts, tz=None):
+    def fromtimestamp(cls, ts: float, tz: typing.Optional["tzinfo"] = None) -> "datetime":
+        """根据 Unix 时间戳返回本地或指定时区的时间。"""
         whole = int(ts)
         mus = int((ts - whole) * 1000000 + (0.5 if ts >= 0 else -0.5))
         if mus >= 1000000:
@@ -862,7 +931,9 @@ class datetime(date):
         base = cls(y, mo, d, secs // 3600, (secs // 60) % 60, secs % 60, mus2, tz)
         return tz.fromutc(base)
     @classmethod
-    def combine(cls, d, t, tzinfo=None):
+    def combine(cls, d: "date", t: "time",
+                tzinfo: typing.Optional["tzinfo"] = None) -> "datetime":
+        """合并日期与时间对象构造 datetime。"""
         if not isinstance(d, date):
             raise TypeError('date argument must be a date instance')
         if not isinstance(t, time):
@@ -871,7 +942,8 @@ class datetime(date):
         return cls(d.year, d.month, d.day, t.hour, t.minute, t.second,
                    t.microsecond, tz)
     @classmethod
-    def fromisoformat(cls, s):
+    def fromisoformat(cls, s: str) -> "datetime":
+        """从 ISO 8601 日期时间字符串构造 datetime 对象。"""
         if not isinstance(s, str):
             raise TypeError('fromisoformat: argument must be str')
         r = _ndt.parse_iso19(s)
@@ -907,22 +979,34 @@ class datetime(date):
         h, mi, ss, us, tz = _parse_iso_time(rest[1:])
         return cls(y, mo, d, h, mi, ss, us, tz)
     @classmethod
-    def strptime(cls, s, fmt):
+    def strptime(cls, s: str, fmt: str) -> "datetime":
+        """按指定格式解析字符串并构造 datetime 对象。"""
         f = _time._strptime_fields(s, fmt)
         _check_date(f[0], f[1], f[2])
         _check_time(f[3], f[4], f[5], f[6])
         tz = timezone(timedelta(seconds=f[7])) if f[8] else None
         return cls(f[0], f[1], f[2], f[3], f[4], f[5], f[6], tz)
     # ---------- 实例协议 ----------
-    def date(self):
+    def date(self) -> "date":
+        """返回忽略时间部分后的 date 对象。"""
         return date(self.year, self.month, self.day)
-    def time(self):
+    def time(self) -> "time":
+        """返回忽略时区信息的 time 对象。"""
         return time(self.hour, self.minute, self.second, self.microsecond)
-    def timetz(self):
+    def timetz(self) -> "time":
+        """返回包含时区信息的 time 对象。"""
         return time(self.hour, self.minute, self.second, self.microsecond,
                     self.tzinfo, fold=self.fold)
-    def replace(self, year=None, month=None, day=None, hour=None, minute=None,
-                second=None, microsecond=None, tzinfo=_MISSING, *, fold=None):
+    def replace(self, year: typing.Optional[int] = None,
+                month: typing.Optional[int] = None,
+                day: typing.Optional[int] = None,
+                hour: typing.Optional[int] = None,
+                minute: typing.Optional[int] = None,
+                second: typing.Optional[int] = None,
+                microsecond: typing.Optional[int] = None,
+                tzinfo: typing.Any = _MISSING, *,
+                fold: typing.Optional[int] = None) -> "datetime":
+        """返回替换指定字段后的新 datetime 对象。"""
         y = self.year if year is None else year
         mo = self.month if month is None else month
         d = self.day if day is None else day
@@ -933,7 +1017,8 @@ class datetime(date):
         tz = self.tzinfo if tzinfo is _MISSING else tzinfo
         f = self.fold if fold is None else fold
         return datetime(y, mo, d, h, mi, s, us, tz, fold=f)
-    def isoformat(self, sep='T', timespec='auto'):
+    def isoformat(self, sep: str = 'T', timespec: str = 'auto') -> str:
+        """返回 ISO 8601 格式的日期时间字符串。"""
         t = self._t
         if timespec == 'auto' and t[7] is None:
             r = _ndt.fmt_iso(t[0], t[1], t[2], t[3], t[4], t[5], t[6], sep)
@@ -945,10 +1030,12 @@ class datetime(date):
                 return s + sep + '%02d:%02d:%02d.%06d' % (t[3], t[4], t[5], t[6])
             return s + sep + '%02d:%02d:%02d' % (t[3], t[4], t[5])
         return s + sep + _iso_time(t[3], t[4], t[5], t[6], t[7], timespec)
-    def strftime(self, fmt):
+    def strftime(self, fmt: str) -> str:
+        """按指定格式字符串格式化该日期时间。"""
         return _strftime(fmt, self.year, self.month, self.day, self.hour,
                          self.minute, self.second, self.microsecond, self.tzinfo)
-    def utcoffset(self):
+    def utcoffset(self) -> typing.Optional[timedelta]:
+        """返回该时间对应的 UTC 偏移量。"""
         if self.tzinfo is None:
             return None
         off = self.tzinfo.utcoffset(self)
@@ -961,28 +1048,34 @@ class datetime(date):
             raise ValueError('utcoffset() must be strictly between '
                              '-timedelta(hours=24) and timedelta(hours=24)')
         return off
-    def dst(self):
+    def dst(self) -> typing.Optional[timedelta]:
+        """返回该时间对应的夏令时偏移量。"""
         if self.tzinfo is None:
             return None
         return self.tzinfo.dst(self)
-    def tzname(self):
+    def tzname(self) -> typing.Optional[str]:
+        """返回该时间对应的时区名称。"""
         if self.tzinfo is None:
             return None
         return self.tzinfo.tzname(self)
-    def timetuple(self):
+    def timetuple(self) -> _time.struct_time:
+        """返回对应的时间元组。"""
         days = _days_from_civil(self.year, self.month, self.day)
         return _time.struct_time((self.year, self.month, self.day, self.hour,
                                   self.minute, self.second, (days + 3) % 7,
                                   days - _days_from_civil(self.year, 1, 1) + 1, -1))
-    def ctime(self):
+    def ctime(self) -> str:
+        """返回 C 风格日期时间字符串。"""
         return _time.asctime(self.timetuple())
-    def timestamp(self):
+    def timestamp(self) -> float:
+        """返回对应的 Unix 时间戳。"""
         if self.tzinfo is None:
             return _time.mktime((self.year, self.month, self.day,
                                  self.hour, self.minute, self.second,
                                  0, 1, -1)) + self.microsecond / 1000000
         return self._total_us() / 1000000
-    def astimezone(self, tz=None):
+    def astimezone(self, tz: typing.Optional["tzinfo"] = None) -> "datetime":
+        """转换为指定时区的时间；未指定时转换为本地时区。"""
         if tz is None:
             ts = self.timestamp()
             lt = _time.localtime(ts)

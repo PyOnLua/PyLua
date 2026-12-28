@@ -5,6 +5,17 @@ import datetime
 from redis.utils import str_if_bytes
 
 
+class _LazyTyping:
+    """按需加载 typing 模块的代理，避免导入本模块时立即加载 typing。"""
+    def __getattr__(self, name: str) -> object:
+        """首次访问属性时导入 typing 并转交属性读取。"""
+        import typing as _t
+        return getattr(_t, name)
+
+
+typing = _LazyTyping()
+
+
 def _as_text(value):
     if isinstance(value, (bytes, bytearray)):
         return bytes(value).decode('utf-8', 'replace')
@@ -19,11 +30,13 @@ def _to_float(value):
     return float(_as_text(value))
 
 
-def string_keys_to_dict(key_string, callback):
+def string_keys_to_dict(key_string: str, callback: typing.Any) -> typing.Dict[str, typing.Any]:
+    """将空格分隔的命令名映射到同一回调函数。"""
     return dict.fromkeys(key_string.split(), callback)
 
 
-def timestamp_to_datetime(response):
+def timestamp_to_datetime(response: typing.Any) -> typing.Optional[datetime.datetime]:
+    """将时间戳响应转换为本地 datetime，无法解析时返回 None。"""
     if not response:
         return None
     try:
@@ -33,7 +46,9 @@ def timestamp_to_datetime(response):
     return datetime.datetime.fromtimestamp(response)
 
 
-def pairs_to_dict(response, decode_keys=False, decode_string_values=False):
+def pairs_to_dict(response: typing.Any, decode_keys: bool = False,
+                  decode_string_values: bool = False) -> typing.Dict[typing.Any, typing.Any]:
+    """将扁平键值序列转换为字典，可选解码键和字符串值。"""
     if response is None:
         return {}
     if isinstance(response, dict):
@@ -52,23 +67,27 @@ def pairs_to_dict(response, decode_keys=False, decode_string_values=False):
     return dict(zip(it, it))
 
 
-def float_or_none(response):
+def float_or_none(response: typing.Any) -> typing.Optional[float]:
+    """将响应转换为 float，None 时返回 None。"""
     if response is None:
         return None
     return _to_float(response)
 
 
-def bool_ok(response, **options):
+def bool_ok(response: typing.Any, **options: typing.Any) -> bool:
+    """判断响应文本是否为 OK。"""
     return str_if_bytes(response) == 'OK'
 
 
-def parse_set_result(response, **options):
+def parse_set_result(response: typing.Any, **options: typing.Any) -> typing.Any:
+    """解析 SET 命令结果；GET 选项下直接返回原响应。"""
     if options.get('get'):
         return response
     return response and str_if_bytes(response) == 'OK'
 
 
-def parse_zadd(response, **options):
+def parse_zadd(response: typing.Any, **options: typing.Any) -> typing.Any:
+    """解析 ZADD 响应，可按 as_score 返回分数或整数。"""
     if response is None:
         return None
     if options.get('as_score'):
@@ -76,7 +95,8 @@ def parse_zadd(response, **options):
     return _to_int(response)
 
 
-def parse_zmscore(response, **options):
+def parse_zmscore(response: typing.Any, **options: typing.Any) -> typing.List[typing.Optional[float]]:
+    """解析 ZMSCORE 响应为浮点分数列表。"""
     return [_to_float(s) if s is not None else None for s in response]
 
 
@@ -105,7 +125,7 @@ def _flat_pairs(response, cast, as_tuple):
     return out
 
 
-def zset_score_pairs(response, **options):
+def zset_score_pairs(response: typing.Any, **options: typing.Any) -> typing.Any:
     'RESP2 flat [member, score, ...] + withscores → list[(member, score)]'
     if not response or not options.get('withscores'):
         return response
@@ -113,14 +133,16 @@ def zset_score_pairs(response, **options):
     return _flat_pairs(response, cast, True)
 
 
-def zpop_score_pairs(response, **options):
+def zpop_score_pairs(response: typing.Any, **options: typing.Any) -> typing.Any:
+    """解析 ZPOP 扁平响应为 (成员, 分数) 对列表。"""
     if not response:
         return response
     cast = _wrap_score_cast_func(options.get('score_cast_func', float))
     return _flat_pairs(response, cast, True)
 
 
-def zset_score_for_rank(response, **options):
+def zset_score_for_rank(response: typing.Any, **options: typing.Any) -> typing.Any:
+    """解析按排名查询的响应，withscore 时转换分数字段。"""
     if not response or not options.get('withscore'):
         return response
     cast = _wrap_score_cast_func(options.get('score_cast_func', float))
@@ -131,7 +153,7 @@ def _is_nested_pairs(response):
     return bool(response) and isinstance(response[0], (list, tuple))
 
 
-def zset_score_pairs_resp3(response, **options):
+def zset_score_pairs_resp3(response: typing.Any, **options: typing.Any) -> typing.Any:
     'RESP3 nested [[member, score], ...] + withscores → list[[member, score]]'
     if not response or not options.get('withscores'):
         return response
@@ -141,7 +163,7 @@ def zset_score_pairs_resp3(response, **options):
     return _flat_pairs(response, cast, False)
 
 
-def zset_score_pairs_resp3_to_resp2_legacy(response, **options):
+def zset_score_pairs_resp3_to_resp2_legacy(response: typing.Any, **options: typing.Any) -> typing.Any:
     'RESP3 nested + withscores → legacy RESP2 list[(member, score)]'
     if not response or not options.get('withscores'):
         return response
@@ -151,7 +173,8 @@ def zset_score_pairs_resp3_to_resp2_legacy(response, **options):
     return _flat_pairs(response, cast, True)
 
 
-def zset_score_pairs_resp3_to_resp2_legacy_flat(response, **options):
+def zset_score_pairs_resp3_to_resp2_legacy_flat(response: typing.Any, **options: typing.Any) -> typing.Any:
+    """将 RESP3 嵌套分数对转换为扁平 legacy 列表。"""
     if not response or not options.get('withscores'):
         return response
     cast = _wrap_score_cast_func(options.get('score_cast_func', float))
@@ -164,21 +187,24 @@ def zset_score_pairs_resp3_to_resp2_legacy_flat(response, **options):
     return response
 
 
-def zset_score_for_rank_resp3(response, **options):
+def zset_score_for_rank_resp3(response: typing.Any, **options: typing.Any) -> typing.Any:
+    """解析 RESP3 按排名查询响应并转换分数。"""
     if not response or not options.get('withscore'):
         return response
     cast = _wrap_score_cast_func(options.get('score_cast_func', float))
     return [response[0], cast(response[1])]
 
 
-def zset_score_for_rank_resp3_to_resp2_legacy(response, **options):
+def zset_score_for_rank_resp3_to_resp2_legacy(response: typing.Any, **options: typing.Any) -> typing.Any:
+    """解析 RESP3 按排名查询响应为 legacy 格式并转换分数。"""
     if not response or not options.get('withscore'):
         return response
     cast = _wrap_score_cast_func(options.get('score_cast_func', float))
     return [response[0], cast(response[1])]
 
 
-def zset_score_pairs_unified(response, **options):
+def zset_score_pairs_unified(response: typing.Any, **options: typing.Any) -> typing.Any:
+    """统一解析 RESP2/RESP3 的成员分数对响应。"""
     if not response or not options.get('withscores'):
         return response
     cast = _wrap_score_cast_func(options.get('score_cast_func', float))
@@ -187,14 +213,16 @@ def zset_score_pairs_unified(response, **options):
     return _flat_pairs(response, cast, False)
 
 
-def zset_score_for_rank_unified(response, **options):
+def zset_score_for_rank_unified(response: typing.Any, **options: typing.Any) -> typing.Any:
+    """统一解析按排名查询响应并转换分数。"""
     if not response or not options.get('withscore'):
         return response
     cast = _wrap_score_cast_func(options.get('score_cast_func', float))
     return [response[0], cast(response[1])]
 
 
-def zpop_score_pairs_unified(response, **options):
+def zpop_score_pairs_unified(response: typing.Any, **options: typing.Any) -> typing.Any:
+    """统一解析 ZPOP 的成员分数对响应。"""
     if not response:
         return response
     cast = _wrap_score_cast_func(options.get('score_cast_func', float))
@@ -203,7 +231,8 @@ def zpop_score_pairs_unified(response, **options):
     return _flat_pairs(response, cast, False)
 
 
-def zpop_score_pairs_resp3_unified(response, **options):
+def zpop_score_pairs_resp3_unified(response: typing.Any, **options: typing.Any) -> typing.Any:
+    """解析 RESP3 统一格式的 ZPOP 响应并转换分数。"""
     if not response:
         return response
     cast = options.get('score_cast_func', float)
@@ -212,7 +241,8 @@ def zpop_score_pairs_resp3_unified(response, **options):
     return [[response[0], cast(response[1])]]
 
 
-def zpop_score_pairs_resp3_to_resp2_legacy(response, **options):
+def zpop_score_pairs_resp3_to_resp2_legacy(response: typing.Any, **options: typing.Any) -> typing.Any:
+    """将 RESP3 ZPOP 响应转换为 legacy 元组对列表。"""
     if not response:
         return response
     cast = _wrap_score_cast_func(options.get('score_cast_func', float))
@@ -221,12 +251,14 @@ def zpop_score_pairs_resp3_to_resp2_legacy(response, **options):
     return [(response[0], cast(response[1]))]
 
 
-def parse_scan(response, **options):
+def parse_scan(response: typing.Any, **options: typing.Any) -> typing.Tuple[int, typing.Any]:
+    """解析 SCAN 响应为 (游标, 结果列表)。"""
     cursor, r = response
     return _to_int(cursor), r
 
 
-def parse_hscan(response, **options):
+def parse_hscan(response: typing.Any, **options: typing.Any) -> typing.Tuple[int, typing.Any]:
+    """解析 HSCAN 响应为 (游标, 字典或键列表)。"""
     cursor, r = response
     no_values = options.get('no_values', False)
     if no_values:
@@ -236,7 +268,8 @@ def parse_hscan(response, **options):
     return _to_int(cursor), payload
 
 
-def parse_zscan(response, **options):
+def parse_zscan(response: typing.Any, **options: typing.Any) -> typing.Tuple[int, typing.Any]:
+    """解析 ZSCAN 响应为 (游标, 成员分数对列表)。"""
     cast = _wrap_score_cast_func(options.get('score_cast_func', float))
     cursor, r = response
     if r and isinstance(r[0], (list, tuple)):
@@ -244,7 +277,8 @@ def parse_zscan(response, **options):
     return _to_int(cursor), _flat_pairs(r, cast, True)
 
 
-def parse_zscan_unified(response, **options):
+def parse_zscan_unified(response: typing.Any, **options: typing.Any) -> typing.Tuple[int, typing.Any]:
+    """统一解析 ZSCAN 响应为 (游标, 成员分数列表)。"""
     cast = _wrap_score_cast_func(options.get('score_cast_func', float))
     cursor, r = response
     if r and isinstance(r[0], (list, tuple)):
@@ -252,11 +286,13 @@ def parse_zscan_unified(response, **options):
     return _to_int(cursor), _flat_pairs(r, cast, False)
 
 
-def parse_info(response, **options):
+def parse_info(response: typing.Any, **options: typing.Any) -> typing.Dict[str, typing.Any]:
+    """解析 INFO 响应文本为键值字典。"""
     info = {}
     response = str_if_bytes(response)
 
-    def get_value(value):
+    def get_value(value: str) -> typing.Any:
+        """将 INFO 字段文本解析为整数、浮点数、列表或子字典。"""
         if ',' not in value and '=' not in value:
             try:
                 if '.' in value:
@@ -292,14 +328,16 @@ def parse_info(response, **options):
     return info
 
 
-def parse_config_get(response, **options):
+def parse_config_get(response: typing.Any, **options: typing.Any) -> typing.Dict[typing.Any, typing.Any]:
+    """解析 CONFIG GET 响应为配置字典。"""
     if isinstance(response, dict):
         return response
     response = [str_if_bytes(i) if i is not None else None for i in response]
     return pairs_to_dict(response) if response else {}
 
 
-def parse_config_get_resp3_to_resp2_legacy(response, **options):
+def parse_config_get_resp3_to_resp2_legacy(response: typing.Any, **options: typing.Any) -> typing.Dict[typing.Any, typing.Any]:
+    """将 CONFIG GET 的 RESP3 响应转换为 legacy 字典。"""
     if not response:
         return {}
     if isinstance(response, dict):
@@ -325,7 +363,8 @@ def _parse_client_info_fields(value):
     return fields
 
 
-def parse_client_list(response, **options):
+def parse_client_list(response: typing.Any, **options: typing.Any) -> typing.List[typing.Dict[str, str]]:
+    """解析 CLIENT LIST 响应为客户端信息字典列表。"""
     text = str_if_bytes(response)
     out = []
     for line in text.splitlines():
@@ -339,23 +378,27 @@ def parse_client_list(response, **options):
     return out
 
 
-def parse_client_info(value):
+def parse_client_info(value: typing.Any) -> typing.Dict[str, str]:
+    """解析 CLIENT INFO 响应为单个客户端信息字典。"""
     return _parse_client_info_fields(str_if_bytes(value))
 
 
-def parse_client_kill(response, **options):
+def parse_client_kill(response: typing.Any, **options: typing.Any) -> typing.Union[int, bool]:
+    """解析 CLIENT KILL 响应为整数或布尔值。"""
     if isinstance(response, int):
         return response
     return str_if_bytes(response) == 'OK'
 
 
-def parse_pubsub_numsub(response, **options):
+def parse_pubsub_numsub(response: typing.Any, **options: typing.Any) -> typing.List[typing.Any]:
+    """解析 PUBSUB NUMSUB 响应为频道与订阅数对列表。"""
     if isinstance(response, dict):
         return list(response.items())
     return list(zip(response[0::2], response[1::2]))
 
 
-def parse_geopos_response(response, unified=False):
+def parse_geopos_response(response: typing.Any, unified: bool = False) -> typing.List[typing.Any]:
+    """解析 GEOPOS 响应为经纬度列表，可选列表或元组形态。"""
     out = []
     for ll in response:
         if ll is None:
@@ -369,7 +412,8 @@ def parse_geopos_response(response, unified=False):
 
 # ---- Streams 响应辅助（对齐 redis-py 8.2.1 _parsers/helpers.py） ----
 
-def parse_stream_list(response, **options):
+def parse_stream_list(response: typing.Any, **options: typing.Any) -> typing.Any:
+    """解析流条目列表，将字段对转换为字典。"""
     if response is None:
         return None
     data = []
@@ -384,15 +428,18 @@ def parse_stream_list(response, **options):
     return data
 
 
-def pairs_to_dict_with_str_keys(response):
+def pairs_to_dict_with_str_keys(response: typing.Any) -> typing.Dict[str, typing.Any]:
+    """将扁平键值序列转换为字符串键字典。"""
     return pairs_to_dict(response, decode_keys=True)
 
 
-def parse_list_of_dicts(response, **options):
+def parse_list_of_dicts(response: typing.Any, **options: typing.Any) -> typing.List[typing.Dict[str, typing.Any]]:
+    """解析字典列表响应，将每个条目转换为字符串键字典。"""
     return [pairs_to_dict_with_str_keys(x) for x in response]
 
 
-def parse_list_of_dicts_resp3(response, **options):
+def parse_list_of_dicts_resp3(response: typing.Any, **options: typing.Any) -> typing.List[typing.Dict[str, typing.Any]]:
+    """解析 RESP3 字典列表响应并统一键为字符串。"""
     out = []
     for x in response:
         if isinstance(x, dict):
@@ -402,20 +449,23 @@ def parse_list_of_dicts_resp3(response, **options):
     return out
 
 
-def parse_xclaim(response, **options):
+def parse_xclaim(response: typing.Any, **options: typing.Any) -> typing.Any:
+    """解析 XCLAIM 响应；parse_justid 时直接返回原响应。"""
     if options.get('parse_justid', False):
         return response
     return parse_stream_list(response, **options)
 
 
-def parse_xautoclaim(response, **options):
+def parse_xautoclaim(response: typing.Any, **options: typing.Any) -> typing.Any:
+    """解析 XAUTOCLAIM 响应并转换其中的条目字段。"""
     if options.get('parse_justid', False):
         return response[1]
     response[1] = parse_stream_list(response[1], **options)
     return response
 
 
-def parse_xinfo_stream(response, **options):
+def parse_xinfo_stream(response: typing.Any, **options: typing.Any) -> typing.Dict[str, typing.Any]:
+    """解析 XINFO STREAM 响应为流信息字典。"""
     if isinstance(response, list):
         data = pairs_to_dict(response, decode_keys=True)
     else:
@@ -449,13 +499,15 @@ def parse_xinfo_stream(response, **options):
     return data
 
 
-def parse_xread(response, **options):
+def parse_xread(response: typing.Any, **options: typing.Any) -> typing.List[typing.Any]:
+    """解析 XREAD 响应为流名与条目列表的配对。"""
     if response is None:
         return []
     return [[r[0], parse_stream_list(r[1], **options)] for r in response]
 
 
-def parse_xread_resp3(response, **options):
+def parse_xread_resp3(response: typing.Any, **options: typing.Any) -> typing.Dict[typing.Any, typing.Any]:
+    """解析 RESP3 XREAD 响应为流名到条目列表的映射。"""
     if response is None:
         return {}
     out = {}
@@ -464,7 +516,8 @@ def parse_xread_resp3(response, **options):
     return out
 
 
-def parse_xread_unified(response, **options):
+def parse_xread_unified(response: typing.Any, **options: typing.Any) -> typing.Dict[typing.Any, typing.Any]:
+    """统一解析 RESP2/RESP3 XREAD 响应为字典。"""
     if not response:
         return {}
     if isinstance(response, dict):
@@ -478,7 +531,8 @@ def parse_xread_unified(response, **options):
     return out
 
 
-def parse_xread_resp3_to_resp2_legacy(response, **options):
+def parse_xread_resp3_to_resp2_legacy(response: typing.Any, **options: typing.Any) -> typing.List[typing.Any]:
+    """将 RESP3 XREAD 响应转换为 legacy 配对列表。"""
     if not response:
         return []
     out = []
@@ -487,7 +541,8 @@ def parse_xread_resp3_to_resp2_legacy(response, **options):
     return out
 
 
-def parse_xpending(response, **options):
+def parse_xpending(response: typing.Any, **options: typing.Any) -> typing.Any:
+    """解析 XPENDING 摘要或明细响应。"""
     if options.get('parse_detail', False):
         return parse_xpending_range(response)
     consumers = []
@@ -501,12 +556,14 @@ def parse_xpending(response, **options):
     }
 
 
-def parse_xpending_range(response, **options):
+def parse_xpending_range(response: typing.Any, **options: typing.Any) -> typing.List[typing.Dict[str, typing.Any]]:
+    """解析 XPENDING 明细范围为字典列表。"""
     keys = ('message_id', 'consumer', 'time_since_delivered', 'times_delivered')
     return [dict(zip(keys, row)) for row in response]
 
 
-def parse_geosearch_generic(response, **options):
+def parse_geosearch_generic(response: typing.Any, **options: typing.Any) -> typing.Any:
+    """解析 GEOSEARCH 响应，按 with* 选项转换距离、哈希和坐标。"""
     if options.get('store') or options.get('store_dist'):
         return response
     if response is None:
@@ -563,7 +620,8 @@ _SENTINEL_DERIVED_BOOLEANS = (
 )
 
 
-def pairs_to_dict_typed(response, type_info):
+def pairs_to_dict_typed(response: typing.Any, type_info: typing.Dict[str, typing.Any]) -> typing.Dict[str, typing.Any]:
+    """将扁平键值序列按类型映射转换后构造字符串键字典。"""
     it = iter(response)
     result = {}
     for key, value in zip(it, it):
@@ -599,7 +657,8 @@ def _sentinel_state_from_dict(source):
     return result
 
 
-def parse_sentinel_state(item):
+def parse_sentinel_state(item: typing.Any) -> typing.Dict[str, typing.Any]:
+    """解析 Sentinel 实例状态并附加派生的布尔标志。"""
     if isinstance(item, dict):
         return _sentinel_state_from_dict(item)
     result = pairs_to_dict_typed(item, SENTINEL_STATE_TYPES)
@@ -610,11 +669,13 @@ def parse_sentinel_state(item):
     return result
 
 
-def parse_sentinel_state_resp3(response, **options):
+def parse_sentinel_state_resp3(response: typing.Any, **options: typing.Any) -> typing.Dict[str, typing.Any]:
+    """解析 RESP3 格式的 Sentinel 实例状态。"""
     return _sentinel_state_from_dict(response)
 
 
-def parse_sentinel_masters(response, **options):
+def parse_sentinel_masters(response: typing.Any, **options: typing.Any) -> typing.Dict[typing.Any, typing.Any]:
+    """解析 Sentinel 主节点列表响应为名称到状态的字典。"""
     result = {}
     for item in response:
         state = parse_sentinel_state(item)
@@ -626,7 +687,8 @@ parse_sentinel_masters_unified = parse_sentinel_masters
 parse_sentinel_masters_resp3_to_resp2_legacy = parse_sentinel_masters
 
 
-def parse_sentinel_masters_resp3(response, **options):
+def parse_sentinel_masters_resp3(response: typing.Any, **options: typing.Any) -> typing.Dict[typing.Any, typing.Any]:
+    """解析 RESP3 格式的 Sentinel 主节点列表响应。"""
     result = {}
     for item in response:
         state = parse_sentinel_state_resp3(item)
@@ -637,7 +699,8 @@ def parse_sentinel_masters_resp3(response, **options):
 parse_sentinel_masters_unified_resp3 = parse_sentinel_masters_resp3
 
 
-def parse_sentinel_master(response, **options):
+def parse_sentinel_master(response: typing.Any, **options: typing.Any) -> typing.Dict[str, typing.Any]:
+    """解析 Sentinel 主节点状态响应。"""
     return parse_sentinel_state(response)
 
 
@@ -646,13 +709,15 @@ parse_sentinel_master_unified_resp3 = parse_sentinel_master
 parse_sentinel_master_resp3_to_resp2_legacy = parse_sentinel_master
 
 
-def parse_sentinel_get_master(response, **options):
+def parse_sentinel_get_master(response: typing.Any, **options: typing.Any) -> typing.Optional[typing.Tuple[typing.Any, int]]:
+    """解析 SENTINEL GET-MASTER-ADDR-BY-NAME 响应为主机与端口。"""
     if response and len(response) >= 2:
         return (response[0], _to_int(response[1]))
     return None
 
 
-def parse_sentinel_slaves_and_sentinels(response, **options):
+def parse_sentinel_slaves_and_sentinels(response: typing.Any, **options: typing.Any) -> typing.List[typing.Dict[str, typing.Any]]:
+    """解析 Sentinel 从节点或哨兵列表响应为状态字典列表。"""
     return [parse_sentinel_state(item) for item in response]
 
 
@@ -660,7 +725,8 @@ parse_sentinel_slaves_and_sentinels_unified = parse_sentinel_slaves_and_sentinel
 parse_sentinel_slaves_and_sentinels_resp3_to_resp2_legacy = parse_sentinel_slaves_and_sentinels
 
 
-def parse_sentinel_slaves_and_sentinels_resp3(response, **options):
+def parse_sentinel_slaves_and_sentinels_resp3(response: typing.Any, **options: typing.Any) -> typing.List[typing.Dict[str, typing.Any]]:
+    """解析 RESP3 格式的 Sentinel 从节点或哨兵列表响应。"""
     return [parse_sentinel_state_resp3(item) for item in response]
 
 
@@ -669,21 +735,24 @@ parse_sentinel_slaves_and_sentinels_unified_resp3 = parse_sentinel_slaves_and_se
 
 # ---- 模块回调/工具（redis-py 模块命令兼容） ----
 
-def nativestr(x):
+def nativestr(x: typing.Any) -> typing.Optional[str]:
+    """将响应值转换为字符串，'null' 返回 None。"""
     r = str_if_bytes(x)
     if r == 'null':
         return None
     return r
 
 
-def get_protocol_version(client):
+def get_protocol_version(client: typing.Any) -> typing.Any:
+    """读取客户端配置的 RESP 协议版本。"""
     v = getattr(client, '_protocol', None)
     if v is None:
         v = getattr(client, 'protocol', None)
     return v
 
 
-def get_legacy_responses(client):
+def get_legacy_responses(client: typing.Any) -> bool:
+    """读取客户端是否使用 legacy 兼容响应模式。"""
     v = getattr(client, '_legacy_responses', None)
     if v is None:
         v = getattr(client, 'legacy_responses', True)
@@ -691,15 +760,16 @@ def get_legacy_responses(client):
 
 
 def apply_module_callbacks(
-    user_protocol,
-    legacy_responses,
-    common=None,
-    resp2=None,
-    resp3=None,
-    resp2_unified=None,
-    resp3_unified=None,
-    resp3_to_resp2_legacy=None,
-):
+    user_protocol: typing.Any,
+    legacy_responses: bool,
+    common: typing.Optional[typing.Dict[typing.Any, typing.Any]] = None,
+    resp2: typing.Optional[typing.Dict[typing.Any, typing.Any]] = None,
+    resp3: typing.Optional[typing.Dict[typing.Any, typing.Any]] = None,
+    resp2_unified: typing.Optional[typing.Dict[typing.Any, typing.Any]] = None,
+    resp3_unified: typing.Optional[typing.Dict[typing.Any, typing.Any]] = None,
+    resp3_to_resp2_legacy: typing.Optional[typing.Dict[typing.Any, typing.Any]] = None,
+) -> typing.Dict[typing.Any, typing.Any]:
+    """按协议版本与 legacy 模式合并模块响应回调映射。"""
     callbacks = dict(common or {})
     if legacy_responses:
         if user_protocol is None:

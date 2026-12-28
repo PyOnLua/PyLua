@@ -8,6 +8,17 @@ from redis._parsers.helpers import (
 )
 from redis.utils import str_if_bytes
 
+
+class _LazyTyping:
+    """按需加载 typing 模块的代理，避免导入本模块时立即加载 typing。"""
+    def __getattr__(self, name: str) -> object:
+        """首次访问属性时导入 typing 并转交属性读取。"""
+        import typing as _t
+        return getattr(_t, name)
+
+
+typing = _LazyTyping()
+
 BF_RESERVE = 'BF.RESERVE'
 BF_ADD = 'BF.ADD'
 BF_MADD = 'BF.MADD'
@@ -119,6 +130,7 @@ def _parse_info_args(args):
 
 
 class BFInfo:
+    """布隆过滤器信息对象（BF.INFO 响应）。"""
     def __init__(self, args):
         r = _parse_info_args(args)
         self.capacity = r.get('Capacity')
@@ -127,7 +139,8 @@ class BFInfo:
         self.insertedNum = r.get('Number of items inserted')
         self.expansionRate = r.get('Expansion rate')
 
-    def get(self, item):
+    def get(self, item: str) -> typing.Any:
+        """返回指定字段的值，不存在时返回 None。"""
         return getattr(self, item, None)
 
     def __getitem__(self, item):
@@ -135,6 +148,7 @@ class BFInfo:
 
 
 class CFInfo:
+    """布谷鸟过滤器信息对象（CF.INFO 响应）。"""
     def __init__(self, args):
         r = _parse_info_args(args)
         self.size = r.get('Size')
@@ -146,7 +160,8 @@ class CFInfo:
         self.expansionRate = r.get('Expansion rate')
         self.maxIteration = r.get('Max iterations')
 
-    def get(self, item):
+    def get(self, item: str) -> typing.Any:
+        """返回指定字段的值，不存在时返回 None。"""
         return getattr(self, item, None)
 
     def __getitem__(self, item):
@@ -154,6 +169,7 @@ class CFInfo:
 
 
 class CMSInfo:
+    """计数最小草图信息对象（CMS.INFO 响应）。"""
     def __init__(self, args):
         r = _parse_info_args(args)
         self.width = r.get('width')
@@ -161,7 +177,8 @@ class CMSInfo:
         self.count = r.get('count')
         self.cell_size = r.get('cell_size')
 
-    def get(self, item):
+    def get(self, item: str) -> typing.Any:
+        """返回指定字段的值，不存在时返回 None。"""
         return getattr(self, item, None)
 
     def __getitem__(self, item):
@@ -169,6 +186,7 @@ class CMSInfo:
 
 
 class TopKInfo:
+    """Top-K 信息对象（TOPK.INFO 响应）。"""
     def __init__(self, args):
         r = _parse_info_args(args)
         self.k = r.get('k')
@@ -176,7 +194,8 @@ class TopKInfo:
         self.depth = r.get('depth')
         self.decay = r.get('decay')
 
-    def get(self, item):
+    def get(self, item: str) -> typing.Any:
+        """返回指定字段的值，不存在时返回 None。"""
         return getattr(self, item, None)
 
     def __getitem__(self, item):
@@ -184,6 +203,7 @@ class TopKInfo:
 
 
 class TDigestInfo:
+    """T-Digest 信息对象（TDIGEST.INFO 响应）。"""
     def __init__(self, args):
         r = _parse_info_args(args)
         self.compression = r.get('Compression')
@@ -195,7 +215,8 @@ class TDigestInfo:
         self.total_compressions = r.get('Total compressions')
         self.memory_usage = r.get('Memory usage')
 
-    def get(self, item):
+    def get(self, item: str) -> typing.Any:
+        """返回指定字段的值，不存在时返回 None。"""
         return getattr(self, item, None)
 
     def __getitem__(self, item):
@@ -203,55 +224,69 @@ class TDigestInfo:
 
 
 class AbstractBloom:
+    """RedisBloom 命令参数构造辅助基类。"""
     @staticmethod
-    def append_items(params, items):
+    def append_items(params: typing.List[typing.Any], items: typing.Iterable[typing.Any]) -> None:
+        """向命令参数追加 ITEMS 及内容。"""
         params.extend(['ITEMS'])
         params.extend(items)
 
     @staticmethod
-    def append_error(params, error):
+    def append_error(params: typing.List[typing.Any], error: typing.Optional[float]) -> None:
+        """向命令参数追加 ERROR 选项。"""
         if error is not None:
             params.extend(['ERROR', error])
 
     @staticmethod
-    def append_capacity(params, capacity):
+    def append_capacity(params: typing.List[typing.Any], capacity: typing.Optional[int]) -> None:
+        """向命令参数追加 CAPACITY 选项。"""
         if capacity is not None:
             params.extend(['CAPACITY', capacity])
 
     @staticmethod
-    def append_expansion(params, expansion):
+    def append_expansion(params: typing.List[typing.Any], expansion: typing.Optional[int]) -> None:
+        """向命令参数追加 EXPANSION 选项。"""
         if expansion is not None:
             params.extend(['EXPANSION', expansion])
 
     @staticmethod
-    def append_no_scale(params, noScale):
+    def append_no_scale(params: typing.List[typing.Any], noScale: typing.Optional[bool]) -> None:
+        """向命令参数追加 NONSCALING 选项。"""
         if noScale:
             params.extend(['NONSCALING'])
 
     @staticmethod
-    def append_weights(params, weights):
+    def append_weights(params: typing.List[typing.Any], weights: typing.Optional[typing.Iterable[typing.Any]]) -> None:
+        """向命令参数追加 WEIGHTS 及权重列表。"""
         if weights:
             params.append('WEIGHTS')
             params.extend(weights)
 
     @staticmethod
-    def append_no_create(params, noCreate):
+    def append_no_create(params: typing.List[typing.Any], noCreate: typing.Optional[bool]) -> None:
+        """向命令参数追加 NOCREATE 选项。"""
         if noCreate:
             params.extend(['NOCREATE'])
 
     @staticmethod
-    def append_max_iterations(params, max_iterations):
+    def append_max_iterations(params: typing.List[typing.Any], max_iterations: typing.Optional[int]) -> None:
+        """向命令参数追加 MAXITERATIONS 选项。"""
         if max_iterations is not None:
             params.extend(['MAXITERATIONS', max_iterations])
 
     @staticmethod
-    def append_bucket_size(params, bucket_size):
+    def append_bucket_size(params: typing.List[typing.Any], bucket_size: typing.Optional[int]) -> None:
+        """向命令参数追加 BUCKETSIZE 选项。"""
         if bucket_size is not None:
             params.extend(['BUCKETSIZE', bucket_size])
 
 
 class BFCommands:
-    def create(self, key, errorRate, capacity, expansion=None, noScale=None):
+    """Bloom Filter（BF.*）命令集合。"""
+    def create(self, key: str, errorRate: float, capacity: int,
+               expansion: typing.Optional[int] = None,
+               noScale: typing.Optional[bool] = None) -> typing.Any:
+        """创建布隆过滤器（BF.RESERVE）。"""
         params = [key, errorRate, capacity]
         AbstractBloom.append_expansion(params, expansion)
         AbstractBloom.append_no_scale(params, noScale)
@@ -259,13 +294,21 @@ class BFCommands:
 
     reserve = create
 
-    def add(self, key, item):
+    def add(self, key: str, item: typing.Any) -> typing.Any:
+        """向布隆过滤器添加单个元素（BF.ADD）。"""
         return self.execute_command(BF_ADD, key, item)
 
-    def madd(self, key, *items):
+    def madd(self, key: str, *items: typing.Any) -> typing.Any:
+        """向布隆过滤器批量添加元素（BF.MADD）。"""
         return self.execute_command(BF_MADD, key, *items)
 
-    def insert(self, key, items, capacity=None, error=None, noCreate=None, expansion=None, noScale=None):
+    def insert(self, key: str, items: typing.Iterable[typing.Any],
+               capacity: typing.Optional[int] = None,
+               error: typing.Optional[float] = None,
+               noCreate: typing.Optional[bool] = None,
+               expansion: typing.Optional[int] = None,
+               noScale: typing.Optional[bool] = None) -> typing.Any:
+        """向布隆过滤器插入元素，可带创建选项（BF.INSERT）。"""
         params = [key]
         AbstractBloom.append_capacity(params, capacity)
         AbstractBloom.append_error(params, error)
@@ -275,27 +318,38 @@ class BFCommands:
         AbstractBloom.append_items(params, items)
         return self.execute_command(BF_INSERT, *params)
 
-    def exists(self, key, item):
+    def exists(self, key: str, item: typing.Any) -> typing.Any:
+        """判断元素是否存在于布隆过滤器（BF.EXISTS）。"""
         return self.execute_command(BF_EXISTS, key, item)
 
-    def mexists(self, key, *items):
+    def mexists(self, key: str, *items: typing.Any) -> typing.Any:
+        """批量判断元素是否存在于布隆过滤器（BF.MEXISTS）。"""
         return self.execute_command(BF_MEXISTS, key, *items)
 
-    def scandump(self, key, iter):
+    def scandump(self, key: str, iter: int) -> typing.Any:
+        """扫描布隆过滤器数据块（BF.SCANDUMP）。"""
         return self.execute_command(BF_SCANDUMP, key, iter)
 
-    def loadchunk(self, key, iter, data):
+    def loadchunk(self, key: str, iter: int, data: typing.Any) -> typing.Any:
+        """加载布隆过滤器数据块（BF.LOADCHUNK）。"""
         return self.execute_command(BF_LOADCHUNK, key, iter, data)
 
-    def info(self, key):
+    def info(self, key: str) -> typing.Any:
+        """获取布隆过滤器信息（BF.INFO）。"""
         return self.execute_command(BF_INFO, key)
 
-    def card(self, key):
+    def card(self, key: str) -> typing.Any:
+        """获取布隆过滤器基数（BF.CARD）。"""
         return self.execute_command(BF_CARD, key)
 
 
 class CFCommands:
-    def create(self, key, capacity, expansion=None, bucket_size=None, max_iterations=None):
+    """Cuckoo Filter（CF.*）命令集合。"""
+    def create(self, key: str, capacity: int,
+               expansion: typing.Optional[int] = None,
+               bucket_size: typing.Optional[int] = None,
+               max_iterations: typing.Optional[int] = None) -> typing.Any:
+        """创建布谷鸟过滤器（CF.RESERVE）。"""
         params = [key, capacity]
         AbstractBloom.append_expansion(params, expansion)
         AbstractBloom.append_bucket_size(params, bucket_size)
@@ -304,10 +358,12 @@ class CFCommands:
 
     reserve = create
 
-    def add(self, key, item):
+    def add(self, key: str, item: typing.Any) -> typing.Any:
+        """向布谷鸟过滤器添加元素（CF.ADD）。"""
         return self.execute_command(CF_ADD, key, item)
 
-    def addnx(self, key, item):
+    def addnx(self, key: str, item: typing.Any) -> typing.Any:
+        """仅在元素不存在时添加（CF.ADDNX）。"""
         return self.execute_command(CF_ADDNX, key, item)
 
     def _insert(self, cmd, key, items, capacity=None, nocreate=None):
@@ -318,111 +374,153 @@ class CFCommands:
         AbstractBloom.append_items(params, items)
         return self.execute_command(cmd, *params)
 
-    def insert(self, key, items, capacity=None, nocreate=None):
+    def insert(self, key: str, items: typing.Iterable[typing.Any],
+               capacity: typing.Optional[int] = None,
+               nocreate: typing.Optional[bool] = None) -> typing.Any:
+        """向布谷鸟过滤器插入元素（CF.INSERT）。"""
         return self._insert(CF_INSERT, key, items, capacity, nocreate)
 
-    def insertnx(self, key, items, capacity=None, nocreate=None):
+    def insertnx(self, key: str, items: typing.Iterable[typing.Any],
+                 capacity: typing.Optional[int] = None,
+                 nocreate: typing.Optional[bool] = None) -> typing.Any:
+        """仅在元素不存在时插入（CF.INSERTNX）。"""
         return self._insert(CF_INSERTNX, key, items, capacity, nocreate)
 
-    def exists(self, key, item):
+    def exists(self, key: str, item: typing.Any) -> typing.Any:
+        """判断元素是否存在于布谷鸟过滤器（CF.EXISTS）。"""
         return self.execute_command(CF_EXISTS, key, item)
 
-    def mexists(self, key, *items):
+    def mexists(self, key: str, *items: typing.Any) -> typing.Any:
+        """批量判断元素是否存在于布谷鸟过滤器（CF.MEXISTS）。"""
         return self.execute_command(CF_MEXISTS, key, *items)
 
-    def delete(self, key, item):
+    def delete(self, key: str, item: typing.Any) -> typing.Any:
+        """从布谷鸟过滤器删除元素（CF.DEL）。"""
         return self.execute_command(CF_DEL, key, item)
 
-    def count(self, key, item):
+    def count(self, key: str, item: typing.Any) -> typing.Any:
+        """统计元素出现次数（CF.COUNT）。"""
         return self.execute_command(CF_COUNT, key, item)
 
-    def scandump(self, key, iter):
+    def scandump(self, key: str, iter: int) -> typing.Any:
+        """扫描布谷鸟过滤器数据块（CF.SCANDUMP）。"""
         return self.execute_command(CF_SCANDUMP, key, iter)
 
-    def loadchunk(self, key, iter, data):
+    def loadchunk(self, key: str, iter: int, data: typing.Any) -> typing.Any:
+        """加载布谷鸟过滤器数据块（CF.LOADCHUNK）。"""
         return self.execute_command(CF_LOADCHUNK, key, iter, data)
 
-    def info(self, key):
+    def info(self, key: str) -> typing.Any:
+        """获取布谷鸟过滤器信息（CF.INFO）。"""
         return self.execute_command(CF_INFO, key)
 
 
 class CMSCommands:
-    def initbydim(self, key, width, depth, cell_size=None):
+    """Count-Min Sketch（CMS.*）命令集合。"""
+    def initbydim(self, key: str, width: int, depth: int,
+                  cell_size: typing.Optional[int] = None) -> typing.Any:
+        """按宽度和深度初始化 CMS（CMS.INITBYDIM）。"""
         params = [key, width, depth]
         if cell_size is not None:
             params.extend(['CELL_SIZE', cell_size])
         return self.execute_command(CMS_INITBYDIM, *params)
 
-    def initbyprob(self, key, error, probability, cell_size=None):
+    def initbyprob(self, key: str, error: float, probability: float,
+                   cell_size: typing.Optional[int] = None) -> typing.Any:
+        """按误差和概率初始化 CMS（CMS.INITBYPROB）。"""
         params = [key, error, probability]
         if cell_size is not None:
             params.extend(['CELL_SIZE', cell_size])
         return self.execute_command(CMS_INITBYPROB, *params)
 
-    def incrby(self, key, items, increments):
+    def incrby(self, key: str, items: typing.Iterable[typing.Any],
+               increments: typing.Iterable[int]) -> typing.Any:
+        """批量增加元素计数（CMS.INCRBY）。"""
         params = [key]
         for i in range(len(items)):
             params.append(items[i])
             params.append(increments[i])
         return self.execute_command(CMS_INCRBY, *params)
 
-    def query(self, key, *items):
+    def query(self, key: str, *items: typing.Any) -> typing.Any:
+        """查询元素计数（CMS.QUERY）。"""
         return self.execute_command(CMS_QUERY, key, *items)
 
-    def merge(self, destKey, numKeys, srcKeys, weights=[]):
+    def merge(self, destKey: str, numKeys: int,
+              srcKeys: typing.Iterable[typing.Any],
+              weights: typing.Iterable[typing.Any] = []) -> typing.Any:
+        """合并多个 CMS（CMS.MERGE）。"""
         params = [destKey, numKeys]
         params.extend(srcKeys)
         AbstractBloom.append_weights(params, weights)
         return self.execute_command(CMS_MERGE, *params)
 
-    def info(self, key):
+    def info(self, key: str) -> typing.Any:
+        """获取 CMS 信息（CMS.INFO）。"""
         return self.execute_command(CMS_INFO, key)
 
 
 class TOPKCommands:
-    def reserve(self, key, k, width, depth, decay):
+    """Top-K（TOPK.*）命令集合。"""
+    def reserve(self, key: str, k: int, width: int, depth: int,
+                decay: float) -> typing.Any:
+        """创建 Top-K 结构（TOPK.RESERVE）。"""
         return self.execute_command(TOPK_RESERVE, key, k, width, depth, decay)
 
-    def add(self, key, *items):
+    def add(self, key: str, *items: typing.Any) -> typing.Any:
+        """向 Top-K 添加元素（TOPK.ADD）。"""
         return self.execute_command(TOPK_ADD, key, *items)
 
-    def incrby(self, key, items, increments):
+    def incrby(self, key: str, items: typing.Iterable[typing.Any],
+               increments: typing.Iterable[int]) -> typing.Any:
+        """批量增加元素计数（TOPK.INCRBY）。"""
         params = [key]
         for i in range(len(items)):
             params.append(items[i])
             params.append(increments[i])
         return self.execute_command(TOPK_INCRBY, *params)
 
-    def query(self, key, *items):
+    def query(self, key: str, *items: typing.Any) -> typing.Any:
+        """查询元素是否在 Top-K 中（TOPK.QUERY）。"""
         return self.execute_command(TOPK_QUERY, key, *items)
 
-    def count(self, key, *items):
+    def count(self, key: str, *items: typing.Any) -> typing.Any:
+        """查询元素计数（TOPK.COUNT）。"""
         return self.execute_command(TOPK_COUNT, key, *items)
 
-    def list(self, key, withcount=False):
+    def list(self, key: str, withcount: bool = False) -> typing.Any:
+        """列出 Top-K 元素（TOPK.LIST）。"""
         params = [key]
         if withcount:
             params.append('WITHCOUNT')
         return self.execute_command(TOPK_LIST, *params)
 
-    def info(self, key):
+    def info(self, key: str) -> typing.Any:
+        """获取 Top-K 信息（TOPK.INFO）。"""
         return self.execute_command(TOPK_INFO, key)
 
 
 class TDigestCommands:
-    def create(self, key, compression=100):
+    """T-Digest（TDIGEST.*）命令集合。"""
+    def create(self, key: str, compression: int = 100) -> typing.Any:
+        """创建 T-Digest 结构（TDIGEST.CREATE）。"""
         return self.execute_command(TDIGEST_CREATE, key, 'COMPRESSION', compression)
 
-    def reset(self, key):
+    def reset(self, key: str) -> typing.Any:
+        """重置 T-Digest（TDIGEST.RESET）。"""
         return self.execute_command(TDIGEST_RESET, key)
 
-    def add(self, key, values):
+    def add(self, key: str, values: typing.Iterable[float]) -> typing.Any:
+        """向 T-Digest 添加数值（TDIGEST.ADD）。"""
         params = [key]
         for v in values:
             params.append(v)
         return self.execute_command(TDIGEST_ADD, *params)
 
-    def merge(self, destination_key, num_keys, *keys, compression=None, override=False):
+    def merge(self, destination_key: str, num_keys: int, *keys: typing.Any,
+              compression: typing.Optional[int] = None,
+              override: bool = False) -> typing.Any:
+        """合并多个 T-Digest（TDIGEST.MERGE）。"""
         params = [destination_key, num_keys]
         if compression is not None:
             params.extend(['COMPRESSION', compression])
@@ -431,46 +529,58 @@ class TDigestCommands:
         params.extend(keys)
         return self.execute_command(TDIGEST_MERGE, *params)
 
-    def min(self, key):
+    def min(self, key: str) -> typing.Any:
+        """返回 T-Digest 最小值（TDIGEST.MIN）。"""
         return self.execute_command(TDIGEST_MIN, key)
 
-    def max(self, key):
+    def max(self, key: str) -> typing.Any:
+        """返回 T-Digest 最大值（TDIGEST.MAX）。"""
         return self.execute_command(TDIGEST_MAX, key)
 
-    def quantile(self, key, quantile, *quantiles):
+    def quantile(self, key: str, quantile: float,
+                 *quantiles: float) -> typing.Any:
+        """查询分位数值（TDIGEST.QUANTILE）。"""
         params = [key, quantile]
         params.extend(quantiles)
         return self.execute_command(TDIGEST_QUANTILE, *params)
 
-    def cdf(self, key, value, *values):
+    def cdf(self, key: str, value: float, *values: float) -> typing.Any:
+        """查询累积分布值（TDIGEST.CDF）。"""
         params = [key, value]
         params.extend(values)
         return self.execute_command(TDIGEST_CDF, *params)
 
-    def info(self, key):
+    def info(self, key: str) -> typing.Any:
+        """获取 T-Digest 信息（TDIGEST.INFO）。"""
         return self.execute_command(TDIGEST_INFO, key)
 
-    def trimmed_mean(self, key, low_cut_quantile, high_cut_quantile):
+    def trimmed_mean(self, key: str, low_cut_quantile: float,
+                     high_cut_quantile: float) -> typing.Any:
+        """计算截尾均值（TDIGEST.TRIMMED_MEAN）。"""
         return self.execute_command(
             TDIGEST_TRIMMED_MEAN, key, low_cut_quantile, high_cut_quantile
         )
 
-    def rank(self, key, value, *values):
+    def rank(self, key: str, value: float, *values: float) -> typing.Any:
+        """查询数值升序排名（TDIGEST.RANK）。"""
         params = [key, value]
         params.extend(values)
         return self.execute_command(TDIGEST_RANK, *params)
 
-    def revrank(self, key, value, *values):
+    def revrank(self, key: str, value: float, *values: float) -> typing.Any:
+        """查询数值降序排名（TDIGEST.REVRANK）。"""
         params = [key, value]
         params.extend(values)
         return self.execute_command(TDIGEST_REVRANK, *params)
 
-    def byrank(self, key, rank, *ranks):
+    def byrank(self, key: str, rank: int, *ranks: int) -> typing.Any:
+        """按排名查询数值（TDIGEST.BYRANK）。"""
         params = [key, rank]
         params.extend(ranks)
         return self.execute_command(TDIGEST_BYRANK, *params)
 
-    def byrevrank(self, key, rank, *ranks):
+    def byrevrank(self, key: str, rank: int, *ranks: int) -> typing.Any:
+        """按降序排名查询数值（TDIGEST.BYREVRANK）。"""
         params = [key, rank]
         params.extend(ranks)
         return self.execute_command(TDIGEST_BYREVRANK, *params)
@@ -580,40 +690,50 @@ class _TDigestBloomBase(TDigestCommands, AbstractBloom):
 
 
 class BFBloom(_BFBloomBase):
+    """同步 Bloom Filter 命名空间。"""
     _is_async_client = False
 
 
 class CFBloom(_CFBloomBase):
+    """同步 Cuckoo Filter 命名空间。"""
     _is_async_client = False
 
 
 class CMSBloom(_CMSBloomBase):
+    """同步 Count-Min Sketch 命名空间。"""
     _is_async_client = False
 
 
 class TOPKBloom(_TOPKBloomBase):
+    """同步 Top-K 命名空间。"""
     _is_async_client = False
 
 
 class TDigestBloom(_TDigestBloomBase):
+    """同步 T-Digest 命名空间。"""
     _is_async_client = False
 
 
 class AsyncBFBloom(_BFBloomBase):
+    """异步 Bloom Filter 命名空间。"""
     _is_async_client = True
 
 
 class AsyncCFBloom(_CFBloomBase):
+    """异步 Cuckoo Filter 命名空间。"""
     _is_async_client = True
 
 
 class AsyncCMSBloom(_CMSBloomBase):
+    """异步 Count-Min Sketch 命名空间。"""
     _is_async_client = True
 
 
 class AsyncTOPKBloom(_TOPKBloomBase):
+    """异步 Top-K 命名空间。"""
     _is_async_client = True
 
 
 class AsyncTDigestBloom(_TDigestBloomBase):
+    """异步 T-Digest 命名空间。"""
     _is_async_client = True
