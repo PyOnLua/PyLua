@@ -1,9 +1,23 @@
 # redis.commands.sentinel — Sentinel 命令 mixin（对齐 redis-py SentinelCommands）
+class _LazyTyping:
+    """按需加载 typing 模块的代理，避免导入本模块时立即加载 typing。"""
+    def __getattr__(self, name: str) -> object:
+        """首次访问属性时导入 typing 并转交属性读取。"""
+        import typing as _t
+        return getattr(_t, name)
+
+typing = _LazyTyping()
+
+
 class SentinelCommands:
-    def sentinel(self, *args):
+    """Sentinel 命令 mixin，封装 SENTINEL 相关命令（对齐 redis-py SentinelCommands）。"""
+    def sentinel(self, *args: typing.Any) -> typing.Any:
+        """执行任意 SENTINEL 子命令。"""
         return self.execute_command('SENTINEL', *args)
 
-    def sentinel_get_master_addr_by_name(self, service_name, return_responses=False):
+    def sentinel_get_master_addr_by_name(self, service_name: str,
+                                         return_responses: bool = False) -> typing.Any:
+        """获取指定主节点的地址（host, port）。"""
         return self.execute_command(
             'SENTINEL GET-MASTER-ADDR-BY-NAME',
             service_name,
@@ -11,43 +25,57 @@ class SentinelCommands:
             return_responses=return_responses,
         )
 
-    def sentinel_master(self, service_name, return_responses=False):
+    def sentinel_master(self, service_name: str,
+                        return_responses: bool = False) -> typing.Any:
+        """获取指定主节点的状态信息。"""
         return self.execute_command(
             'SENTINEL MASTER',
             service_name,
             return_responses=return_responses,
         )
 
-    def sentinel_masters(self):
+    def sentinel_masters(self) -> typing.Any:
+        """获取所有被监视主节点的状态信息。"""
         return self.execute_command('SENTINEL MASTERS')
 
-    def sentinel_monitor(self, name, ip, port, quorum):
+    def sentinel_monitor(self, name: str, ip: str, port: int,
+                         quorum: int) -> typing.Any:
+        """让 Sentinel 开始监视指定主节点。"""
         return self.execute_command('SENTINEL MONITOR', name, ip, port, quorum)
 
-    def sentinel_remove(self, name):
+    def sentinel_remove(self, name: str) -> typing.Any:
+        """让 Sentinel 停止监视指定主节点。"""
         return self.execute_command('SENTINEL REMOVE', name)
 
-    def sentinel_sentinels(self, service_name, return_responses=False):
+    def sentinel_sentinels(self, service_name: str,
+                           return_responses: bool = False) -> typing.Any:
+        """获取监视指定主节点的其他 Sentinel 列表。"""
         return self.execute_command(
             'SENTINEL SENTINELS',
             service_name,
             return_responses=return_responses,
         )
 
-    def sentinel_set(self, name, option, value):
+    def sentinel_set(self, name: str, option: str, value: typing.Any) -> typing.Any:
+        """设置指定主节点的配置选项。"""
         return self.execute_command('SENTINEL SET', name, option, value)
 
-    def sentinel_slaves(self, service_name):
+    def sentinel_slaves(self, service_name: str) -> typing.Any:
+        """获取指定主节点的从节点列表。"""
         return self.execute_command('SENTINEL SLAVES', service_name)
 
-    def sentinel_reset(self, pattern):
+    def sentinel_reset(self, pattern: str) -> typing.Any:
+        """重置匹配模式的主节点状态。"""
         return self.execute_command('SENTINEL RESET', pattern, once=True)
 
-    def sentinel_failover(self, new_master_name):
+    def sentinel_failover(self, new_master_name: str) -> typing.Any:
+        """强制对指定主节点执行故障转移。"""
         return self.execute_command('SENTINEL FAILOVER', new_master_name)
 
-    def sentinel_ckquorum(self, new_master_name):
+    def sentinel_ckquorum(self, new_master_name: str) -> typing.Any:
+        """检查指定主节点是否满足法定人数。"""
         return self.execute_command('SENTINEL CKQUORUM', new_master_name, once=True)
 
-    def sentinel_flushconfig(self):
+    def sentinel_flushconfig(self) -> typing.Any:
+        """让 Sentinel 重新加载配置文件。"""
         return self.execute_command('SENTINEL FLUSHCONFIG')

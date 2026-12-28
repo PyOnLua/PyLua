@@ -7,7 +7,18 @@ import sys
 import pyexpat as _native
 
 
+class _LazyTyping:
+    """按需加载 typing 模块的代理，避免导入本模块时立即加载 typing。"""
+    def __getattr__(self, name: str) -> object:
+        """首次访问属性时导入 typing 并转交属性读取。"""
+        import typing as _t
+        return getattr(_t, name)
+
+typing = _LazyTyping()
+
+
 class ExpatError(Exception):
+    """XML 解析错误异常，code/lineno/offset 属性记录错误码与位置。"""
     pass
 
 
@@ -100,6 +111,7 @@ _HANDLERS = [
 
 
 class Parser:
+    """增量式 XML 解析器，封装原生 pyexpat 解析器并提供 CPython 风格的回调与属性。"""
     def __init__(self, encoding=None, namespace_separator=None):
         self._p = _native.new_parser(encoding, namespace_separator)
         self.intern = {}
@@ -120,12 +132,13 @@ class Parser:
             return None
         return h(*args)
 
-    def set_namespace_prefixes(self, enable):
+    def set_namespace_prefixes(self, enable: bool) -> None:
         """开启/关闭 namespace triplet 模式（名字含第三段 prefix）。"""
         self.namespace_prefixes = 1 if enable else 0
         self._p.set_return_ns_triplet(1 if enable else 0)
 
-    def Parse(self, data, isfinal):
+    def Parse(self, data: typing.Any, isfinal: bool) -> int:
+        """解析一块 XML 数据；isfinal 为真表示文档结束，出错时抛出 ExpatError。"""
         handlers = {}
         for attr, cbname in _HANDLERS:
             h = getattr(self, attr, None)
@@ -146,7 +159,8 @@ class Parser:
             raise e
         return 1
 
-    def ParseFile(self, file):
+    def ParseFile(self, file: typing.Any) -> None:
+        """分块读取文件对象并解析全部 XML 内容。"""
         last = b''
         while True:
             data = file.read(65536)
@@ -159,52 +173,67 @@ class Parser:
         else:
             self.Parse(b'', True)
 
-    def SetParamEntityParsing(self, flag):
+    def SetParamEntityParsing(self, flag: int) -> int:
+        """设置参数实体的解析模式（XML_PARAM_ENTITY_PARSING_* 常量）。"""
         self._p.set_param_entity_parsing(flag)
         return 1
 
-    def UseForeignDTD(self, flag=True):
+    def UseForeignDTD(self, flag: bool = True) -> None:
+        """预留的外部 DTD 开关；当前实现不执行任何操作。"""
         return None
 
-    def SetBase(self, base):
+    def SetBase(self, base: typing.Any) -> None:
+        """设置解析器用于解析相对 URI 的基准地址。"""
         self._p.set_base(base)
 
-    def GetBase(self):
+    def GetBase(self) -> typing.Any:
+        """返回当前解析器设置的基准地址。"""
         return self._p.get_base()
 
-    def ExternalEntityParserCreate(self, context, encoding=None):
+    def ExternalEntityParserCreate(self, context: typing.Any,
+                                   encoding: typing.Any = None) -> "Parser":
+        """创建用于解析外部实体的子解析器。"""
         return Parser(encoding, None)
 
     @property
-    def ErrorLineNumber(self):
+    def ErrorLineNumber(self) -> int:
+        """最近一次解析错误所在的行号。"""
         return self._line
 
     @property
-    def ErrorColumnNumber(self):
+    def ErrorColumnNumber(self) -> int:
+        """最近一次解析错误所在的列号。"""
         return self._col
 
     @property
-    def ErrorByteIndex(self):
+    def ErrorByteIndex(self) -> int:
+        """最近一次解析错误所在的字节偏移。"""
         return self._byte
 
     @property
-    def ErrorCode(self):
+    def ErrorCode(self) -> int:
+        """最近一次解析错误的错误码。"""
         return self._code
 
     @property
-    def CurrentLineNumber(self):
+    def CurrentLineNumber(self) -> int:
+        """当前解析位置所在的行号。"""
         return self._p.current_line()
 
     @property
-    def CurrentColumnNumber(self):
+    def CurrentColumnNumber(self) -> int:
+        """当前解析位置所在的列号。"""
         return self._p.current_column()
 
     @property
-    def CurrentByteIndex(self):
+    def CurrentByteIndex(self) -> int:
+        """当前解析位置所在的字节偏移。"""
         return self._p.current_byte_index()
 
 
-def ParserCreate(encoding=None, namespace_separator=None):
+def ParserCreate(encoding: typing.Any = None,
+                 namespace_separator: typing.Any = None) -> Parser:
+    """创建并返回一个新的 XML 解析器实例。"""
     return Parser(encoding, namespace_separator)
 
 

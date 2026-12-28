@@ -9,7 +9,17 @@ from ._encodings import conn_encoding
 from ._transformer import Transformer
 
 
-def quote(obj, context=None):
+class _LazyTyping:
+    """按需加载 typing 模块的代理，避免导入本模块时立即加载 typing。"""
+    def __getattr__(self, name: str) -> object:
+        """首次访问属性时导入 typing 并转交属性读取。"""
+        import typing as _t
+        return getattr(_t, name)
+
+typing = _LazyTyping()
+
+
+def quote(obj: typing.Any, context: typing.Any = None) -> str:
     """Adapt a Python object to a quoted SQL string."""
     return Literal(obj).as_string(context)
 
@@ -23,10 +33,12 @@ class Composable:
     def __repr__(self):
         return f"{self.__class__.__name__}({self._obj!r})"
 
-    def as_bytes(self, context=None):
+    def as_bytes(self, context: typing.Any = None) -> bytes:
+        """将对象转换为 SQL 字节串表示（子类必须实现）。"""
         raise NotImplementedError
 
-    def as_string(self, context=None):
+    def as_string(self, context: typing.Any = None) -> str:
+        """将对象转换为 SQL 字符串表示。"""
         enc = conn_encoding(context.connection if context else None)
         b = self.as_bytes(context)
         if isinstance(b, bytes):
@@ -58,7 +70,8 @@ class Composed(Composable):
         seq = [obj if isinstance(obj, Composable) else Literal(obj) for obj in seq]
         super().__init__(seq)
 
-    def as_bytes(self, context=None):
+    def as_bytes(self, context: typing.Any = None) -> bytes:
+        """将组合对象各部分的字节串表示拼接返回。"""
         return b"".join(obj.as_bytes(context) for obj in self._obj)
 
     def __iter__(self):
@@ -71,7 +84,7 @@ class Composed(Composable):
             return Composed(self._obj + [other])
         return NotImplemented
 
-    def join(self, joiner):
+    def join(self, joiner: typing.Any) -> "Composed":
         """Return a new Composed interposing the joiner with the Composed items."""
         if isinstance(joiner, str):
             joiner = SQL(joiner)
@@ -93,15 +106,17 @@ class SQL(Composable):
         if not isinstance(obj, str):
             raise TypeError(f"SQL values must be strings, got {obj!r} instead")
 
-    def as_string(self, context=None):
+    def as_string(self, context: typing.Any = None) -> str:
+        """返回 SQL 片段本身。"""
         return self._obj
 
-    def as_bytes(self, context=None):
+    def as_bytes(self, context: typing.Any = None) -> bytes:
+        """按连接编码将 SQL 片段编码为字节串。"""
         conn = context.connection if context else None
         enc = conn_encoding(conn)
         return self._obj.encode(enc)
 
-    def format(self, *args, **kwargs):
+    def format(self, *args: typing.Any, **kwargs: typing.Any) -> "Composed":
         """Merge Composable objects into a template."""
         rv = []
         autonum = 0
@@ -132,7 +147,7 @@ class SQL(Composable):
                 rv.append(kwargs[name])
         return Composed(rv)
 
-    def join(self, seq):
+    def join(self, seq: typing.Any) -> "Composed":
         """Join a sequence of Composable using this object's string as separator."""
         it = iter(seq)
         try:
@@ -163,7 +178,8 @@ class Identifier(Composable):
     def __repr__(self):
         return f"{self.__class__.__name__}({', '.join(map(repr, self._obj))})"
 
-    def as_bytes(self, context=None):
+    def as_bytes(self, context: typing.Any = None) -> bytes:
+        """将标识符各部分转义后以点号连接为字节串。"""
         conn = context.connection if context else None
         if conn:
             esc = Escaping(conn.pgconn)
@@ -181,7 +197,8 @@ class Identifier(Composable):
 class Literal(Composable):
     """A Composable representing an SQL value to include in a query."""
 
-    def as_bytes(self, context=None):
+    def as_bytes(self, context: typing.Any = None) -> bytes:
+        """通过 Transformer 将字面量值转储为字节串。"""
         tx = Transformer.from_context(context)
         return tx.as_literal(self._obj)
 
@@ -211,13 +228,15 @@ class Placeholder(Composable):
             parts.append(f"format={self._format.name}")
         return f"{self.__class__.__name__}({', '.join(parts)})"
 
-    def as_string(self, context=None):
+    def as_string(self, context: typing.Any = None) -> str:
+        """返回占位符的字符串表示（带可选名称）。"""
         code = self._format.value
         if self._obj:
             return f"%({self._obj}){code}"
         return f"%{code}"
 
-    def as_bytes(self, context=None):
+    def as_bytes(self, context: typing.Any = None) -> bytes:
+        """按连接编码将占位符字符串编码为字节串。"""
         conn = context.connection if context else None
         enc = conn_encoding(conn)
         return self.as_string(context).encode(enc)
@@ -228,14 +247,14 @@ NULL = SQL("NULL")
 DEFAULT = SQL("DEFAULT")
 
 
-def as_string(obj, context=None):
+def as_string(obj: typing.Any, context: typing.Any = None) -> str:
     """Convert an object to a string according to SQL rules."""
     if isinstance(obj, Composable):
         return obj.as_string(context=context)
     return Literal(obj).as_string(context=context)
 
 
-def as_bytes(obj, context=None):
+def as_bytes(obj: typing.Any, context: typing.Any = None) -> bytes:
     """Convert an object to a bytes string according to SQL rules."""
     if isinstance(obj, Composable):
         return obj.as_bytes(context=context)

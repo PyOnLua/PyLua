@@ -22,6 +22,16 @@ from redis._parsers.response_callbacks import (
 )
 from redis.utils import str_if_bytes
 
+
+class _LazyTyping:
+    """按需加载 typing 模块的代理，避免导入本模块时立即加载 typing。"""
+    def __getattr__(self, name: str) -> object:
+        """首次访问属性时导入 typing 并转交属性读取。"""
+        import typing as _t
+        return getattr(_t, name)
+
+typing = _LazyTyping()
+
 UNWATCH_COMMANDS = {'UNWATCH', 'DISCARD', 'EXEC'}
 
 
@@ -31,13 +41,15 @@ def _arg_text(x):
     return str(x)
 
 
-def command_text(command):
+def command_text(command: typing.Any) -> str:
+    """将命令（字符串或参数序列）转换为可读文本。"""
     if isinstance(command, (list, tuple)):
         return ' '.join(_arg_text(x) for x in command)
     return _arg_text(command)
 
 
 class Pipeline(Redis):
+    """同步 Redis 流水线，支持事务 MULTI/EXEC 与非事务批量执行。"""
     def __init__(self, connection_pool, response_callbacks=None, transaction=True, shard_hint=None):
         self.connection_pool = connection_pool
         self.connection = None
@@ -70,7 +82,8 @@ class Pipeline(Redis):
     def __bool__(self):
         return True
 
-    def reset(self):
+    def reset(self) -> None:
+        """清空命令栈与脚本缓存，并发送 UNWATCH、释放当前连接。"""
         self.command_stack = []
         self.scripts = set()
         if self.watching and self.connection is not None and self.connection.is_connected:
@@ -86,42 +99,54 @@ class Pipeline(Redis):
             self.connection = None
             self.connection_pool.release(conn)
 
-    def close(self):
+    def close(self) -> None:
+        """关闭流水线并释放连接（等同于 reset）。"""
         self.reset()
 
-    def pipeline(self, transaction=True, shard_hint=None):
+    def pipeline(self, transaction: bool = True,
+                 shard_hint: typing.Any = None) -> "Pipeline":
+        """创建共享连接池与回调的新流水线实例。"""
         return Pipeline(self.connection_pool, self.response_callbacks, transaction, shard_hint)
 
-    def multi(self):
+    def multi(self) -> None:
+        """开启显式事务（MULTI 前的本地状态标记）。"""
         if self.explicit_transaction:
             raise RedisError('Cannot issue nested calls to MULTI')
         if self.command_stack:
             raise RedisError('Commands without an initial WATCH have already been issued')
         self.explicit_transaction = True
 
-    def watch(self, *names):
+    def watch(self, *names: typing.Any) -> typing.Any:
+        """监视给定键，为后续事务提供乐观锁检查。"""
         if self.explicit_transaction:
             raise RedisError('Cannot issue a WATCH after a MULTI')
         return self.execute_command('WATCH', *names)
 
-    def unwatch(self):
+    def unwatch(self) -> typing.Any:
+        """取消 WATCH 监视；未在监视时直接返回 True。"""
         if not self.watching:
             return True
         return self.execute_command('UNWATCH')
 
-    def discard(self):
+    def discard(self) -> typing.Any:
+        """丢弃已排队的命令并取消事务。"""
         return self.execute_command('DISCARD')
 
-    def execute_command(self, *args, **options):
+    def execute_command(self, *args: typing.Any, **options: typing.Any) -> typing.Any:
+        """入队一条命令；处于 WATCH 监视时改为立即执行。"""
         if (self.watching or args[0] == 'WATCH') and not self.explicit_transaction:
             return self.immediate_execute_command(*args, **options)
         return self.pipeline_execute_command(*args, **options)
 
-    def pipeline_execute_command(self, *args, **options):
+    def pipeline_execute_command(self, *args: typing.Any,
+                                 **options: typing.Any) -> typing.Any:
+        """将命令与选项追加到命令栈并返回自身以支持链式调用。"""
         self.command_stack.append((args, options))
         return self
 
-    def immediate_execute_command(self, *args, **options):
+    def immediate_execute_command(self, *args: typing.Any,
+                                  **options: typing.Any) -> typing.Any:
+        """在独占连接上立即发送并读取一条命令的响应。"""
         if self.connection is None:
             self.connection = self.connection_pool.get_connection(args[0])
         conn = self.connection
@@ -137,7 +162,9 @@ class Pipeline(Redis):
                 raise WatchError('A connection error occurred while watching one or more keys')
             raise
 
-    def parse_response(self, connection, command_name, **options):
+    def parse_response(self, connection: typing.Any, command_name: typing.Any,
+                       **options: typing.Any) -> typing.Any:
+        """解析单条命令响应，并同步维护 watching 状态。"""
         result = Redis.parse_response(self, connection, command_name, **options)
         name = str_if_bytes(command_name).upper()
         if name in UNWATCH_COMMANDS:
@@ -167,7 +194,9 @@ class Pipeline(Redis):
             data.append(r)
         return data
 
-    def annotate_exception(self, exception, number, command):
+    def annotate_exception(self, exception: typing.Any, number: int,
+                           command: typing.Any) -> None:
+        """在异常消息前附加命令序号与命令文本。"""
         cmd = command_text(command)
         if len(cmd) > 100:
             cmd = cmd[:97] + '...'
@@ -182,7 +211,9 @@ class Pipeline(Redis):
         except Exception:
             pass
 
-    def raise_first_error(self, commands, response):
+    def raise_first_error(self, commands: typing.Any,
+                          response: typing.Any) -> None:
+        """若响应中存在错误，标注后抛出第一个 ResponseError。"""
         for i in range(len(response)):
             r = response[i]
             if isinstance(r, ResponseError):
@@ -274,7 +305,8 @@ class Pipeline(Redis):
             self.raise_first_error(commands, responses)
         return responses
 
-    def execute(self, raise_on_error=True):
+    def execute(self, raise_on_error: bool = True) -> typing.Any:
+        """执行所有排队命令并返回响应列表。"""
         stack = self.command_stack
         if not stack and not self.watching:
             return []

@@ -14,6 +14,17 @@ from .._struct import pack_len, unpack_len
 from .._cmodule import _psycopg
 from .._typeinfo import TypeInfo
 
+
+class _LazyTyping:
+    """按需加载 typing 模块的代理，避免导入本模块时立即加载 typing。"""
+    def __getattr__(self, name: str) -> object:
+        """首次访问属性时导入 typing 并转交属性读取。"""
+        import typing as _t
+        return getattr(_t, name)
+
+typing = _LazyTyping()
+
+
 _struct_head = struct.Struct("!III")  # ndims, hasnull, elem oid
 _pack_head = _struct_head.pack
 _unpack_head = _struct_head.unpack_from
@@ -35,6 +46,7 @@ def _escape_array_element(ad):
 
 
 class BaseListDumper(RecursiveDumper):
+    """列表类型递归转储器的基类，负责查找列表元素类型并选择子转储器。"""
     element_oid = INVALID_OID
 
     def __init__(self, cls, context=None):
@@ -123,9 +135,11 @@ class BaseListDumper(RecursiveDumper):
 
 
 class ListDumper(BaseListDumper):
+    """以文本格式将 Python 列表转储为 PostgreSQL 数组的转储器。"""
     delimiter = b","
 
-    def get_key(self, obj, format):
+    def get_key(self, obj: typing.Any, format: PyFormat) -> typing.Any:
+        """返回用于区分列表元素类型的缓存键。"""
         if self.oid:
             return self.cls
 
@@ -136,7 +150,8 @@ class ListDumper(BaseListDumper):
         sd = self._tx.get_dumper(item, format)
         return (self.cls, sd.get_key(item, format))
 
-    def upgrade(self, obj, format):
+    def upgrade(self, obj: typing.Any, format: PyFormat) -> "BaseListDumper":
+        """根据列表元素类型升级为对应元素类型的文本数组转储器。"""
         # If we have an oid we don't need to upgrade
         if self.oid:
             return self
@@ -164,7 +179,8 @@ class ListDumper(BaseListDumper):
     # Double quotes and backslashes embedded in element values will be
     # backslash-escaped.
 
-    def dump(self, obj):
+    def dump(self, obj: typing.Any) -> bytes:
+        """将列表转储为 PostgreSQL 文本数组字面量字节串。"""
         tokens = []
         needs_quotes = _get_needs_quotes_regexp(self.delimiter).search
         self._dump_list(obj, tokens, needs_quotes)
@@ -230,9 +246,11 @@ def _get_needs_quotes_regexp(delimiter):
 
 
 class ListBinaryDumper(BaseListDumper):
+    """以二进制格式将 Python 列表转储为 PostgreSQL 数组的转储器。"""
     format = pq.Format.BINARY
 
-    def get_key(self, obj, format):
+    def get_key(self, obj: typing.Any, format: PyFormat) -> typing.Any:
+        """返回用于区分列表元素类型的缓存键。"""
         if self.oid:
             return self.cls
 
@@ -243,7 +261,8 @@ class ListBinaryDumper(BaseListDumper):
         sd = self._tx.get_dumper(item, format)
         return (self.cls, sd.get_key(item, format))
 
-    def upgrade(self, obj, format):
+    def upgrade(self, obj: typing.Any, format: PyFormat) -> "BaseListDumper":
+        """根据列表元素类型升级为对应元素类型的二进制数组转储器。"""
         # If we have an oid we don't need to upgrade
         if self.oid:
             return self
@@ -260,7 +279,8 @@ class ListBinaryDumper(BaseListDumper):
 
         return dumper
 
-    def dump(self, obj):
+    def dump(self, obj: typing.Any) -> bytes:
+        """将列表转储为 PostgreSQL 二进制数组格式。"""
         # Postgres won't take unknown for element oid: fall back on text
         sub_oid = (self.sub_dumper and self.sub_dumper.oid) or TEXT_OID
 
@@ -316,6 +336,7 @@ class ListBinaryDumper(BaseListDumper):
 
 
 class ArrayLoader(RecursiveLoader):
+    """以文本格式将 PostgreSQL 数组加载为 Python 列表的加载器。"""
     delimiter = b","
     base_oid = INVALID_OID
 
@@ -325,11 +346,13 @@ class ArrayLoader(RecursiveLoader):
         # by the time data is loaded (#1428).
         self._loader = self._tx.get_loader(self.base_oid, self.format)
 
-    def load(self, data):
+    def load(self, data: typing.Any) -> typing.Any:
+        """将文本数组数据解析为 Python 列表。"""
         return _load_text(data, self._loader, self.delimiter)
 
 
 class ArrayBinaryLoader(RecursiveLoader):
+    """以二进制格式将 PostgreSQL 数组加载为 Python 列表的加载器。"""
     format = pq.Format.BINARY
 
     def __init__(self, oid, context=None):
@@ -340,11 +363,13 @@ class ArrayBinaryLoader(RecursiveLoader):
         if info and info.array_oid == oid:
             self._tx.get_loader(info.oid, self.format)
 
-    def load(self, data):
+    def load(self, data: typing.Any) -> typing.Any:
+        """将二进制数组数据解析为 Python 列表。"""
         return _load_binary(data, self._tx)
 
 
-def register_array(info, context=None):
+def register_array(info: TypeInfo, context: typing.Any = None) -> None:
+    """为指定类型信息注册文本与二进制数组加载器和转储器。"""
     if not info.array_oid:
         raise ValueError(f"the type info {info} doesn't describe an array")
 
@@ -387,14 +412,15 @@ def _make_binary_dumper(name, oid, array_oid):
     return type(f"{name.title()}ListBinaryDumper", (ListBinaryDumper,), attribs)
 
 
-def register_default_adapters(context):
+def register_default_adapters(context: typing.Any) -> None:
+    """为适配器映射注册列表类型默认的文本与二进制数组转储器。"""
     # The text dumper is more flexible as it can handle lists of mixed type,
     # so register it later.
     context.adapters.register_dumper(list, ListBinaryDumper)
     context.adapters.register_dumper(list, ListDumper)
 
 
-def register_all_arrays(context):
+def register_all_arrays(context: typing.Any) -> None:
     """
     Associate the array oid of all the types in Loader.globals.
 
