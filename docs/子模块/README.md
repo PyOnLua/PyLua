@@ -41,6 +41,7 @@
 | [collections](collections.md) | `_collections`（`deque` / `defaultdict` / 计数原语） | `collections`（`Counter` / `namedtuple` / `OrderedDict` / `ChainMap` / `abc`） | 双端队列、默认字典、计数器、命名元组、链式映射、有序字典与 `collections.abc` |
 | [contextlib](contextlib.md) | —（纯脚本标准库工具） | `contextlib` | `@contextmanager`、`suppress`/`closing`/`nullcontext`/`aclosing`、`ExitStack`、`redirect_*`/`chdir`、`ContextDecorator` |
 | [shutil](shutil.md) | —（纯脚本标准库工具） | `shutil` | 文件/目录复制、目录树复制、移动、递归删除、`which` 与终端尺寸占位；无归档/`disk_usage`/`chown`，符号链接复制为内容复制 |
+| [statistics](statistics.md) | —（纯脚本标准库工具） | `statistics` | 均值/中位数/众数/方差/标准差/协方差/相关/线性回归/分位数；无 `NormalDist`/`kde`，方差类为 float 两遍算法 |
 | [cProfile](cProfile.md) | `_cProfile` | `cProfile` + `pstats` | 安全点采样剖析器 |
 | [io](io.md) | `_io` | `io` | `StringIO` / `BytesIO` 原生缓冲 |
 | [binascii](binascii.md) | `_binascii` | `binascii` | hex / quoted-printable 热路径与二进制转换 |
