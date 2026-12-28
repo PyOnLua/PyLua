@@ -9,6 +9,15 @@ import socket as _socket
 import time as _time
 import calendar as _calendar
 
+class _LazyTyping:
+    """按需加载 typing 模块的代理，避免导入本模块时立即加载 typing。"""
+    def __getattr__(self, name: str) -> object:
+        """首次访问属性时导入 typing 并转交属性读取。"""
+        import typing as _t
+        return getattr(_t, name)
+
+typing = _LazyTyping()
+
 PROTOCOL_TLS = 1
 PROTOCOL_TLS_CLIENT = 0
 PROTOCOL_TLS_SERVER = 2
@@ -66,6 +75,7 @@ _DEFAULT_CIPHERS = 'DEFAULT'
 
 
 class TLSVersion:
+    """TLS 协议版本常量（TLSVersion.*）。"""
     MINIMUM_SUPPORTED = 0
     SSLv3 = 0x0300
     TLSv1 = 0x0301
@@ -76,6 +86,7 @@ class TLSVersion:
 
 
 class Options:
+    """SSL 选项常量（本实现中均为 0 占位）。"""
     OP_ALL = 0x0
     OP_NO_SSLv2 = 0x0
     OP_NO_SSLv3 = 0x0
@@ -90,6 +101,7 @@ class Options:
 
 
 class VerifyFlags:
+    """证书校验标志常量（VerifyFlags.*）。"""
     VERIFY_DEFAULT = 0
     VERIFY_CRL_CHECK_LEAF = 0x4
     VERIFY_CRL_CHECK_CHAIN = 0xC
@@ -98,6 +110,7 @@ class VerifyFlags:
 
 
 class VerifyMode:
+    """证书校验模式常量（CERT_NONE、CERT_OPTIONAL、CERT_REQUIRED）。"""
     CERT_NONE = 0
     CERT_OPTIONAL = 1
     CERT_REQUIRED = 2
@@ -112,40 +125,41 @@ class _Purpose:
 
 
 class Purpose:
+    """证书用途标识（SERVER_AUTH、CLIENT_AUTH）。"""
     SERVER_AUTH = _Purpose('SERVER_AUTH')
     CLIENT_AUTH = _Purpose('CLIENT_AUTH')
 
 
 class SSLError(OSError):
-    pass
+    """SSL 错误基类。"""
 
 
 class SSLZeroReturnError(SSLError):
-    pass
+    """对端正常关闭 TLS 连接（返回零长度）时抛出的异常。"""
 
 
 class SSLWantReadError(SSLError):
-    pass
+    """非阻塞 SSL 操作需要更多读取数据时抛出的异常。"""
 
 
 class SSLWantWriteError(SSLError):
-    pass
+    """非阻塞 SSL 操作需要更多写入数据时抛出的异常。"""
 
 
 class SSLSyscallError(SSLError):
-    pass
+    """底层系统调用失败时抛出的异常。"""
 
 
 class SSLEOFError(SSLError):
-    pass
+    """协议违规导致提前 EOF 时抛出的异常。"""
 
 
 class SSLCertVerificationError(SSLError):
-    pass
+    """证书校验失败时抛出的异常。"""
 
 
 class CertificateError(ValueError):
-    pass
+    """主机名与证书不匹配时抛出的旧式异常。"""
 
 
 def _check_available():
@@ -161,6 +175,7 @@ def _err_text(r, idx):
 
 
 class SSLContext:
+    """SSL/TLS 上下文，保存协议、校验模式与证书配置并用于包装套接字。"""
     def __init__(self, protocol=PROTOCOL_TLS):
         self.protocol = protocol
         self._server_side = protocol == PROTOCOL_TLS_SERVER
@@ -189,11 +204,13 @@ class SSLContext:
         self._ctx.set_verify(mode)
 
     @property
-    def verify_mode(self):
+    def verify_mode(self) -> int:
+        """返回证书校验模式。"""
         return self._verify_mode
 
     @verify_mode.setter
-    def verify_mode(self, mode):
+    def verify_mode(self, mode: int) -> None:
+        """设置证书校验模式。"""
         if mode not in (CERT_NONE, CERT_OPTIONAL, CERT_REQUIRED):
             raise ValueError('invalid verify_mode')
         if mode == CERT_NONE and self._check_hostname:
@@ -202,63 +219,79 @@ class SSLContext:
         self._apply_verify()
 
     @property
-    def check_hostname(self):
+    def check_hostname(self) -> bool:
+        """返回是否校验服务器主机名。"""
         return self._check_hostname
 
     @check_hostname.setter
-    def check_hostname(self, value):
+    def check_hostname(self, value: bool) -> None:
+        """设置是否校验服务器主机名。"""
         value = bool(value)
         if value and self._verify_mode == CERT_NONE:
             raise ValueError('Cannot set check_hostname to True when verify_mode is CERT_NONE')
         self._check_hostname = value
 
     @property
-    def minimum_version(self):
+    def minimum_version(self) -> int:
+        """返回允许的最低 TLS 版本。"""
         return self._min_version
 
     @minimum_version.setter
-    def minimum_version(self, value):
+    def minimum_version(self, value: int) -> None:
+        """设置允许的最低 TLS 版本。"""
         self._min_version = value
         if self._ctx is not None:
             self._ctx.set_min_version(0 if value == TLSVersion.MINIMUM_SUPPORTED else value)
 
     @property
-    def maximum_version(self):
+    def maximum_version(self) -> int:
+        """返回允许的最高 TLS 版本。"""
         return self._max_version
 
     @maximum_version.setter
-    def maximum_version(self, value):
+    def maximum_version(self, value: int) -> None:
+        """设置允许的最高 TLS 版本。"""
         self._max_version = value
         if self._ctx is not None:
             self._ctx.set_max_version(0 if value == TLSVersion.MAXIMUM_SUPPORTED else value)
 
-    def load_cert_chain(self, certfile, keyfile=None, password=None):
+    def load_cert_chain(self, certfile: typing.Any,
+                        keyfile: typing.Optional[typing.Any] = None,
+                        password: typing.Any = None) -> None:
+        """加载用于服务端认证的证书链与私钥。"""
         r = self._ctx.load_cert_chain(certfile, keyfile if keyfile is not None else certfile, password)
         if not r[0]:
             raise SSLError(r[1] or 'load_cert_chain failed')
 
-    def load_verify_locations(self, cafile=None, capath=None, cadata=None):
+    def load_verify_locations(self, cafile: typing.Optional[str] = None,
+                              capath: typing.Optional[str] = None,
+                              cadata: typing.Optional[typing.Any] = None) -> None:
+        """加载用于校验证书链的 CA 证书（文件、目录或内联数据）。"""
         r = self._ctx.load_verify_locations(cafile, capath, cadata)
         if not r[0]:
             raise SSLError(r[1] or 'load_verify_locations failed')
 
-    def load_default_certs(self, purpose=None):
+    def load_default_certs(self, purpose: typing.Any = None) -> None:
+        """加载系统默认 CA 证书；无系统证书库时静默忽略。"""
         r = self._ctx.load_default_certs()
         if not r[0]:
             # 无系统库时保持可用（证书校验仍会按 verify_mode 执行）
             return
 
-    def set_default_verify_paths(self):
+    def set_default_verify_paths(self) -> None:
+        """使用 OpenSSL 默认路径加载 CA 证书。"""
         r = self._ctx.set_default_verify_paths()
         if not r[0]:
             raise SSLError(r[1] or 'set_default_verify_paths failed')
 
-    def set_ciphers(self, cipherlist):
+    def set_ciphers(self, cipherlist: str) -> None:
+        """设置可用的密码套件列表。"""
         r = self._ctx.set_ciphers(cipherlist)
         if not r[0]:
             raise SSLError(r[1] or 'set_ciphers failed')
 
-    def set_alpn_protocols(self, protocols):
+    def set_alpn_protocols(self, protocols: typing.Iterable[str]) -> None:
+        """设置 ALPN 协议列表（按 TLS 长度前缀格式编码）。"""
         protos = bytearray()
         for p in protocols:
             b = p.encode('ascii')
@@ -271,11 +304,16 @@ class SSLContext:
         if not r[0]:
             raise SSLError(r[1] or 'set_alpn_protocols failed')
 
-    def check_private_key(self):
+    def check_private_key(self) -> bool:
+        """检查当前私钥是否与已加载证书匹配。"""
         return self._ctx.check_private_key()
 
-    def wrap_socket(self, sock, server_side=False, do_handshake_on_connect=True,
-                    suppress_ragged_eofs=True, server_hostname=None, session=None):
+    def wrap_socket(self, sock: typing.Any, server_side: bool = False,
+                    do_handshake_on_connect: bool = True,
+                    suppress_ragged_eofs: bool = True,
+                    server_hostname: typing.Optional[str] = None,
+                    session: typing.Any = None) -> typing.Any:
+        """用当前上下文包装已有套接字并返回 SSLSocket。"""
         _check_available()
         if server_side and server_hostname:
             raise ValueError('server_hostname can only be specified in client mode')
@@ -312,22 +350,29 @@ class SSLContext:
                     pass
             raise
 
-    def wrap_bio(self, incoming, outgoing, server_side=False, server_hostname=None,
-                 session=None):
+    def wrap_bio(self, incoming: typing.Any, outgoing: typing.Any,
+                 server_side: bool = False,
+                 server_hostname: typing.Optional[str] = None,
+                 session: typing.Any = None) -> typing.Any:
+        """在 MemoryBIO 上包装连接；本实现不支持并抛出 NotImplementedError。"""
         raise NotImplementedError('wrap_bio/MemoryBIO is not supported')
 
-    def set_servername_callback(self, cb):
+    def set_servername_callback(self, cb: typing.Optional[typing.Callable[..., typing.Any]]) -> None:
+        """设置 SNI 回调（本实现仅保存属性，不触发回调）。"""
         # 接口桩：SNI 回调未实现
         self.sni_callback = cb
 
-    def get_ca_certs(self, binary_form=False):
+    def get_ca_certs(self, binary_form: bool = False) -> list[typing.Any]:
+        """返回已加载的 CA 证书列表（本实现恒为空列表）。"""
         return []
 
-    def cert_store_stats(self):
+    def cert_store_stats(self) -> dict[str, int]:
+        """返回证书存储统计信息（本实现恒为零值）。"""
         return {'x509': 0, 'x509_ca': 0, 'crl': 0}
 
 
 class SSLSocket(_socket.socket):
+    """SSL 套接字，在普通套接字之上提供 TLS 握手与加解密 I/O。"""
     def __init__(self, *args, **kw):
         _socket.socket.__init__(self, *args, **kw)
         self._sslobj = None
@@ -349,7 +394,8 @@ class SSLSocket(_socket.socket):
             return False
         return True
 
-    def do_handshake(self):
+    def do_handshake(self) -> None:
+        """执行 TLS 握手（含证书校验）。"""
         self._chk()
         while True:
             r = self._sslobj.do_handshake()
@@ -362,7 +408,8 @@ class SSLSocket(_socket.socket):
                 continue
             raise SSLError(r[1], _err_text(r, 3) or 'handshake failed')
 
-    def read(self, len=1024, buffer=None):
+    def read(self, len: int = 1024, buffer: typing.Any = None) -> typing.Any:
+        """读取解密数据；提供 buffer 时写入其中并返回字节数，否则返回 bytes。"""
         mv = None
         req = len
         if buffer is not None:
@@ -399,17 +446,20 @@ class SSLSocket(_socket.socket):
                 raise SSLSyscallError(5, _err_text(r, 3) or 'syscall error')
             raise SSLError(status, _err_text(r, 3) or 'SSL error')
 
-    def write(self, data):
+    def write(self, data: typing.Any) -> int:
+        """加密并发送数据，返回写入的字节数。"""
         if isinstance(data, str):
             data = data.encode()
         elif not isinstance(data, bytes):
             data = bytes(data)
         return self._ssl_io(self._sslobj.write, data, is_write=True)
 
-    def recv(self, bufsize, flags=0):
+    def recv(self, bufsize: int, flags: int = 0) -> bytes:
+        """读取最多 bufsize 字节解密数据（flags 被忽略）。"""
         return self.read(bufsize)
 
-    def recv_into(self, buffer, nbytes=0, flags=0):
+    def recv_into(self, buffer: typing.Any, nbytes: int = 0, flags: int = 0) -> int:
+        """读取解密数据到可写缓冲区，返回实际读取的字节数。"""
         mv = _writable_buffer(buffer, 'recv_into')
         if nbytes < 0:
             raise ValueError('negative buffersize in recv_into')
@@ -423,10 +473,12 @@ class SSLSocket(_socket.socket):
             mv[:n] = data
         return n
 
-    def send(self, data, flags=0):
+    def send(self, data: typing.Any, flags: int = 0) -> int:
+        """发送数据并返回写入的字节数（flags 被忽略）。"""
         return self.write(data)
 
-    def sendall(self, data):
+    def sendall(self, data: typing.Any) -> None:
+        """发送全部数据；对端提前关闭时抛出 SSLEOFError。"""
         if isinstance(data, str):
             data = data.encode()
         elif not isinstance(data, bytes):
@@ -439,7 +491,8 @@ class SSLSocket(_socket.socket):
             total += n
         return None
 
-    def unwrap(self):
+    def unwrap(self) -> typing.Any:
+        """关闭 TLS 层并返回底层套接字对象。"""
         if self._sslobj is not None:
             r = self._sslobj.shutdown()
             self._sslobj = None
@@ -452,14 +505,16 @@ class SSLSocket(_socket.socket):
         if self._closed and self._io_refs <= 0:
             self._sslobj = None
 
-    def close(self):
+    def close(self) -> None:
+        """关闭 SSL 套接字；无其他引用时同时释放 SSL 对象。"""
         # HTTPConnection 会在 response 读完前 close 连接；makefile 仍持有 io 引用，
         # SSL 对象须等最后一个 SocketIO 关闭后再释放（与 CPython 的 _io_refs 同型）。
         _socket.socket.close(self)
         if self._io_refs <= 0:
             self._sslobj = None
 
-    def getpeercert(self, binary_form=False):
+    def getpeercert(self, binary_form: bool = False) -> typing.Any:
+        """返回对端证书（PEM 解码字典或 DER 字节）；未握手时抛出 ValueError。"""
         if self._sslobj is None:
             raise ValueError('handshake not done yet')
         r = self._sslobj.get_peer_cert(1 if binary_form else 0)
@@ -467,10 +522,12 @@ class SSLSocket(_socket.socket):
             raise SSLError(r[1], 'getpeercert failed')
         return r[0]
 
-    def version(self):
+    def version(self) -> typing.Optional[str]:
+        """返回协商的 TLS 协议版本名称，未握手时返回 None。"""
         return self._sslobj.version() if self._sslobj is not None else None
 
-    def cipher(self):
+    def cipher(self) -> typing.Optional[tuple[typing.Any, ...]]:
+        """返回当前密码套件信息，未握手或不可用时返回 None。"""
         if self._sslobj is None:
             return None
         r = self._sslobj.cipher()
@@ -478,28 +535,38 @@ class SSLSocket(_socket.socket):
             return None
         return tuple(r[0])
 
-    def selected_alpn_protocol(self):
+    def selected_alpn_protocol(self) -> typing.Optional[str]:
+        """返回 ALPN 协商选中的协议，未协商时返回 None。"""
         if self._sslobj is None:
             return None
         return self._sslobj.selected_alpn()
 
-    def selected_npn_protocol(self):
+    def selected_npn_protocol(self) -> typing.Optional[str]:
+        """返回 NPN 协商选中的协议（本实现恒为 None）。"""
         return None
 
-    def compression(self):
+    def compression(self) -> typing.Optional[str]:
+        """返回当前压缩算法（本实现恒为 None）。"""
         return None
 
-    def pending(self):
+    def pending(self) -> int:
+        """返回已解密但尚未被读取的字节数。"""
         return self._sslobj.pending() if self._sslobj is not None else 0
 
-    def get_channel_binding(self, cb_type='tls-unique'):
+    def get_channel_binding(self, cb_type: str = 'tls-unique') -> typing.Optional[bytes]:
+        """返回通道绑定数据（本实现恒为 None）。"""
         return None
 
-    def session_reused(self):
+    def session_reused(self) -> bool:
+        """返回当前连接是否复用了 TLS 会话（本实现恒为 False）。"""
         return False
 
 
-def create_default_context(purpose=Purpose.SERVER_AUTH, *, cafile=None, capath=None, cadata=None):
+def create_default_context(purpose: typing.Any = Purpose.SERVER_AUTH, *,
+                           cafile: typing.Optional[str] = None,
+                           capath: typing.Optional[str] = None,
+                           cadata: typing.Optional[typing.Any] = None) -> SSLContext:
+    """创建带安全默认配置的 SSLContext。"""
     if purpose is Purpose.SERVER_AUTH:
         ctx = SSLContext(PROTOCOL_TLS_CLIENT)
         ctx.verify_mode = CERT_REQUIRED
@@ -530,23 +597,29 @@ def _create_default_https_context():
     return create_default_context()
 
 
-def cert_time_to_seconds(cert_time):
+def cert_time_to_seconds(cert_time: str) -> int:
+    """把证书时间字符串（'%b %d %H:%M:%S %Y GMT'）转换为 Unix 时间戳。"""
     fmt = '%b %d %H:%M:%S %Y GMT'
     return _calendar.timegm(_time.strptime(cert_time, fmt))
 
 
-def DER_cert_to_PEM_cert(der_cert_bytes):
+def DER_cert_to_PEM_cert(der_cert_bytes: bytes) -> str:
+    """把 DER 编码证书转换为 PEM 文本。"""
     pem = base64.b64encode(der_cert_bytes).decode('ascii')
     return '-----BEGIN CERTIFICATE-----\n' + pem + '\n-----END CERTIFICATE-----\n'
 
 
-def PEM_cert_to_DER_cert(pem_cert_string):
+def PEM_cert_to_DER_cert(pem_cert_string: str) -> bytes:
+    """把 PEM 文本证书转换为 DER 字节。"""
     lines = pem_cert_string.strip().split('\n')
     body = ''.join([l for l in lines if not l.startswith('-----')])
     return base64.b64decode(body)
 
 
-def get_server_certificate(addr, ssl_version=None, ca_certs=None, timeout=None):
+def get_server_certificate(addr: typing.Any, ssl_version: typing.Optional[int] = None,
+                           ca_certs: typing.Optional[str] = None,
+                           timeout: typing.Optional[float] = None) -> str:
+    """连接指定服务器并返回其 PEM 编码证书。"""
     host, port = addr
     ctx = _create_unverified_context()
     if ca_certs:
@@ -565,24 +638,31 @@ def get_server_certificate(addr, ssl_version=None, ca_certs=None, timeout=None):
         s.close()
 
 
-def RAND_bytes(n):
+def RAND_bytes(n: int) -> bytes:
+    """生成 n 字节密码学安全随机数。"""
     _check_available()
     r = _ssl.rand_bytes(n)
     return r[0]
 
 
-def RAND_status():
+def RAND_status() -> int:
+    """返回 PRNG 是否已充分播种（1 表示可用）。"""
     return 1 if _ssl.available() else 0
 
 
-def RAND_add(string, entropy):
+def RAND_add(string: typing.Any, entropy: float) -> None:
+    """向 PRNG 加入熵（本实现为空操作）。"""
     return None
 
 
-def wrap_socket(sock, keyfile=None, certfile=None, server_side=False,
-                cert_reqs=CERT_NONE, ssl_version=PROTOCOL_TLS,
-                ca_certs=None, do_handshake_on_connect=True,
-                suppress_ragged_eofs=True, ciphers=None):
+def wrap_socket(sock: typing.Any, keyfile: typing.Optional[str] = None,
+                certfile: typing.Optional[str] = None, server_side: bool = False,
+                cert_reqs: int = CERT_NONE, ssl_version: int = PROTOCOL_TLS,
+                ca_certs: typing.Optional[str] = None,
+                do_handshake_on_connect: bool = True,
+                suppress_ragged_eofs: bool = True,
+                ciphers: typing.Optional[str] = None) -> typing.Any:
+    """旧式模块级包装函数：创建上下文并包装套接字。"""
     # legacy API：CPython 用 PROTOCOL_TLS（check_hostname=False），不能套
     # TLS_CLIENT/SERVER（前者与 verify_mode=CERT_NONE 冲突）。
     ctx = SSLContext(ssl_version if ssl_version else PROTOCOL_TLS)
@@ -599,14 +679,17 @@ def wrap_socket(sock, keyfile=None, certfile=None, server_side=False,
 
 
 class MemoryBIO:
+    """MemoryBIO 占位类；本实现不支持，构造即抛出 NotImplementedError。"""
     def __init__(self):
         raise NotImplementedError('MemoryBIO is not supported')
 
 
 class SSLObject:
+    """SSLObject 占位类；本实现不支持，构造即抛出 NotImplementedError。"""
     def __init__(self, *args, **kw):
         raise NotImplementedError('SSLObject/wrap_bio is not supported')
 
 
-def get_sigalgs():
+def get_sigalgs() -> list[typing.Any]:
+    """返回支持的签名算法列表（本实现恒为空列表）。"""
     return []

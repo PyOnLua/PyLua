@@ -1,30 +1,47 @@
 
 import os
 
+class _LazyTyping:
+    """按需加载 typing 模块的代理，避免导入本模块时立即加载 typing。"""
+    def __getattr__(self, name: str) -> object:
+        """首次访问属性时导入 typing 并转交属性读取。"""
+        import typing as _t
+        return getattr(_t, name)
+
+typing = _LazyTyping()
+
 SEEK_SET = 0
 SEEK_CUR = 1
 SEEK_END = 2
 
 class UnsupportedOperation(IOError, ValueError):
-    pass
+    """文件对象不支持所请求操作时抛出的异常。"""
 
 class IOBase:
+    """I/O 对象基类，提供关闭状态与可读、可写、可定位等默认实现。"""
     def __init__(self):
         self._closed = False
     @property
-    def closed(self):
+    def closed(self) -> bool:
+        """返回文件是否已关闭。"""
         return self._closed
-    def readable(self):
+    def readable(self) -> bool:
+        """返回文件是否可读（默认 False）。"""
         return False
-    def writable(self):
+    def writable(self) -> bool:
+        """返回文件是否可写（默认 False）。"""
         return False
-    def seekable(self):
+    def seekable(self) -> bool:
+        """返回文件是否支持随机定位（默认 False）。"""
         return False
-    def flush(self):
+    def flush(self) -> None:
+        """刷新输出缓冲区（基类仅检查文件是否已关闭）。"""
         self._chk()
-    def fileno(self):
+    def fileno(self) -> int:
+        """返回底层文件描述符；基类不支持并抛出 UnsupportedOperation。"""
         raise UnsupportedOperation('fileno: not a real file')
-    def close(self):
+    def close(self) -> None:
+        """关闭文件对象。"""
         self._closed = True
     def _chk(self):
         if self._closed:
@@ -124,48 +141,59 @@ from _io import StringIO, BytesIO
 # 纯脚本层：Raw/Buffered/Text 三类包装在既有 File/StringIO/BytesIO 之上，
 # 提供接口级常用面（read/readline/write/writelines/flush/close/迭代）。
 class RawIOBase(IOBase):
-    def read(self, size=-1):
+    """原始二进制 I/O 基类。"""
+    def read(self, size: int = -1) -> typing.Any:
+        """读取最多 size 字节（基类抛出 NotImplementedError）。"""
         raise NotImplementedError('read')
 
-    def write(self, b):
+    def write(self, b: typing.Any) -> int:
+        """写入字节数据（基类抛出 NotImplementedError）。"""
         raise NotImplementedError('write')
 
-    def readinto(self, b):
+    def readinto(self, b: typing.Any) -> int:
+        """把数据读入可写缓冲区（基类抛出 NotImplementedError）。"""
         raise NotImplementedError('readinto')
 
 
 class BufferedIOBase(IOBase):
-    pass
+    """缓冲 I/O 基类。"""
 
 
 class TextIOBase(IOBase):
-    pass
+    """文本 I/O 基类。"""
 
 
 class BufferedReader(BufferedIOBase):
+    """缓冲读取器，在原始可读流上提供按行与分块读取接口。"""
     def __init__(self, raw, buffer_size=8192):
         BufferedIOBase.__init__(self)
         self.raw = raw
         self.buffer_size = buffer_size
 
-    def readable(self):
+    def readable(self) -> bool:
+        """返回可读（恒为 True）。"""
         return True
 
-    def read(self, size=-1):
+    def read(self, size: int = -1) -> typing.Any:
+        """从底层原始流读取最多 size 字节。"""
         self._chk()
         return self.raw.read(size)
 
-    def read1(self, size=-1):
+    def read1(self, size: int = -1) -> typing.Any:
+        """最多读取 size 字节（本实现直接委托 read）。"""
         return self.read(size)
 
-    def peek(self, size=0):  # 无预读缓冲：接口桩
+    def peek(self, size: int = 0) -> bytes:
+        """返回预读字节（本实现无预读缓冲，恒返回 b''）。"""
         return b''
 
-    def readline(self, size=-1):
+    def readline(self, size: int = -1) -> typing.Any:
+        """从底层原始流读取一行，最多 size 字节。"""
         self._chk()
         return self.raw.readline(size)
 
-    def readlines(self, hint=-1):
+    def readlines(self, hint: int = -1) -> list[typing.Any]:
+        """读取所有剩余行并返回列表。"""
         out = []
         while True:
             line = self.readline()
@@ -182,24 +210,30 @@ class BufferedReader(BufferedIOBase):
             raise StopIteration
         return line
 
-    def seek(self, pos, whence=0):
+    def seek(self, pos: int, whence: int = 0) -> int:
+        """定位到底层流的指定位置。"""
         return self.raw.seek(pos, whence)
 
-    def tell(self):
+    def tell(self) -> int:
+        """返回当前流位置。"""
         return self.raw.tell()
 
-    def fileno(self):
+    def fileno(self) -> int:
+        """返回底层流的文件描述符。"""
         return self.raw.fileno()
 
-    def flush(self):
+    def flush(self) -> None:
+        """刷新底层流。"""
         self.raw.flush()
 
-    def close(self):
+    def close(self) -> None:
+        """关闭读取器及其底层流。"""
         if not self._closed:
             IOBase.close(self)
             self.raw.close()
 
-    def detach(self):
+    def detach(self) -> typing.Any:
+        """分离并返回底层原始流。"""
         raw = self.raw
         self.raw = None
         self._closed = True
@@ -207,43 +241,53 @@ class BufferedReader(BufferedIOBase):
 
 
 class BufferedWriter(BufferedIOBase):
+    """缓冲写入器，把写入数据转发给底层原始流。"""
     def __init__(self, raw, buffer_size=8192):
         BufferedIOBase.__init__(self)
         self.raw = raw
         self.buffer_size = buffer_size
 
-    def writable(self):
+    def writable(self) -> bool:
+        """返回可写（恒为 True）。"""
         return True
 
-    def write(self, b):
+    def write(self, b: typing.Any) -> int:
+        """写入字节数据并返回字节数。"""
         self._chk()
         self.raw.write(b)
         return len(b)
 
-    def writelines(self, lines):
+    def writelines(self, lines: typing.Iterable[typing.Any]) -> None:
+        """逐项写入多行数据。"""
         self._chk()
         for s in lines:
             self.raw.write(s)
 
-    def flush(self):
+    def flush(self) -> None:
+        """刷新底层流。"""
         self._chk()
         self.raw.flush()
 
-    def seek(self, pos, whence=0):
+    def seek(self, pos: int, whence: int = 0) -> int:
+        """定位到底层流的指定位置。"""
         return self.raw.seek(pos, whence)
 
-    def tell(self):
+    def tell(self) -> int:
+        """返回当前流位置。"""
         return self.raw.tell()
 
-    def fileno(self):
+    def fileno(self) -> int:
+        """返回底层流的文件描述符。"""
         return self.raw.fileno()
 
-    def close(self):
+    def close(self) -> None:
+        """关闭写入器及其底层流。"""
         if not self._closed:
             IOBase.close(self)
             self.raw.close()
 
-    def detach(self):
+    def detach(self) -> typing.Any:
+        """分离并返回底层原始流。"""
         raw = self.raw
         self.raw = None
         self._closed = True
@@ -251,6 +295,7 @@ class BufferedWriter(BufferedIOBase):
 
 
 class TextIOWrapper(TextIOBase):
+    """文本 I/O 包装器，在缓冲二进制流上提供编码解码与换行翻译。"""
     def __init__(self, buffer, encoding=None, errors=None, newline=None,
                  line_buffering=False, write_through=False):
         TextIOBase.__init__(self)
@@ -297,16 +342,20 @@ class TextIOWrapper(TextIOBase):
         return s.encode(self.encoding, self.errors)
 
     @property
-    def name(self):
+    def name(self) -> typing.Any:
+        """返回底层流的名称（若存在）。"""
         return self._name
 
-    def readable(self):
+    def readable(self) -> bool:
+        """返回可读（恒为 True）。"""
         return True
 
-    def writable(self):
+    def writable(self) -> bool:
+        """返回可写（恒为 True）。"""
         return True
 
-    def seekable(self):
+    def seekable(self) -> bool:
+        """返回可定位（恒为 True）。"""
         return True
 
     def _consume_pending_lf(self):
@@ -318,7 +367,8 @@ class TextIOWrapper(TextIOBase):
             self._buf = self._buf[1:]
         self._skip_lf = False
 
-    def read(self, size=-1):
+    def read(self, size: int = -1) -> str:
+        """读取最多 size 个字符；size 为负时读取全部剩余内容。"""
         self._chk()
         self._consume_pending_lf()
         if size is None or size < 0:
@@ -347,7 +397,8 @@ class TextIOWrapper(TextIOBase):
                 self._skip_lf = True
         return self._tr(s)
 
-    def readline(self, size=-1):
+    def readline(self, size: int = -1) -> str:
+        """读取一行，最多返回 size 个字符。"""
         self._chk()
         self._consume_pending_lf()
         while True:
@@ -412,7 +463,8 @@ class TextIOWrapper(TextIOBase):
                     self._buf = ''
                 return self._tr(line)
 
-    def readlines(self, hint=-1):
+    def readlines(self, hint: int = -1) -> list[str]:
+        """读取所有剩余行并返回列表。"""
         out = []
         while True:
             line = self.readline()
@@ -429,23 +481,27 @@ class TextIOWrapper(TextIOBase):
             raise StopIteration
         return line
 
-    def write(self, s):
+    def write(self, s: str) -> int:
+        """编码并写入字符串，返回写入的字符数。"""
         self._chk()
         self.buffer.write(self._enc(s))
         if self.line_buffering and '\n' in s:
             self.buffer.flush()
         return len(s)
 
-    def writelines(self, lines):
+    def writelines(self, lines: typing.Iterable[str]) -> None:
+        """逐项写入多行字符串。"""
         self._chk()
         for s in lines:
             self.write(s)
 
-    def flush(self):
+    def flush(self) -> None:
+        """刷新底层缓冲流。"""
         self._chk()
         self.buffer.flush()
 
-    def seek(self, pos, whence=0):
+    def seek(self, pos: int, whence: int = 0) -> int:
+        """定位底层流并丢弃解码缓冲。"""
         self._chk()
         if whence == 1:
             pos = self.tell() + pos
@@ -456,7 +512,8 @@ class TextIOWrapper(TextIOBase):
         self._skip_lf = False
         return r
 
-    def tell(self):
+    def tell(self) -> int:
+        """返回当前流位置（扣除已预读但尚未消费的文本对应字节数）。"""
         self._chk()
         pos = self.buffer.tell()
         if self._buf:
@@ -464,16 +521,19 @@ class TextIOWrapper(TextIOBase):
             pos = pos - len(self._buf.encode(self.encoding, self.errors))
         return pos
 
-    def fileno(self):
+    def fileno(self) -> int:
+        """返回底层流的文件描述符。"""
         return self.buffer.fileno()
 
-    def detach(self):
+    def detach(self) -> typing.Any:
+        """分离并返回底层缓冲流。"""
         buf = self.buffer
         self.buffer = None
         self._closed = True
         return buf
 
-    def close(self):
+    def close(self) -> None:
+        """关闭包装器及其底层缓冲流。"""
         if not self._closed:
             IOBase.close(self)
             self.buffer.close()
@@ -485,8 +545,11 @@ class TextIOWrapper(TextIOBase):
 _open = open
 
 
-def open(file, mode='r', buffering=-1, encoding=None, errors=None,
-         newline=None, closefd=True, opener=None):
+def open(file: typing.Any, mode: str = 'r', buffering: int = -1,
+         encoding: typing.Optional[str] = None, errors: typing.Optional[str] = None,
+         newline: typing.Optional[str] = None, closefd: bool = True,
+         opener: typing.Any = None) -> typing.Any:
+    """打开文件：二进制模式直接返回原生文件对象，文本模式返回 TextIOWrapper 包装。"""
     if 'b' in mode:
         return _open(file, mode, closefd=closefd, opener=opener)
     raw = _open(file, mode.replace('t', '') + 'b', closefd=closefd, opener=opener)
