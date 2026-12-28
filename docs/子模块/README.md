@@ -55,7 +55,7 @@
 | [datetime](datetime.md) | `_datetime` | `datetime` | `date`/`time`/`datetime`/`timedelta`/`timezone`、ISO/`strftime`/`strptime`、算术与时区 |
 | [bisect](bisect.md) | `_bisect` | `bisect` | 二分查找与有序插入 |
 | [heapq](heapq.md) | `_heapq` | `heapq` | 原地堆与有界 Top-N |
-| [struct](struct.md) | `_struct` | `struct` | 二进制打包/解包 |
+| [struct](struct.md) | `_struct` | `struct` | 二进制打包/解包；原生格式解析/16 槽线程局部缓存 + 脚本 `Struct`/`pack_into`/`iter_unpack`/`error` 包装 |
 | [itertools](itertools.md) | `_itertools`（惰性注册） | `itertools`（无限 / 组合 / 过滤 / 分组 / 并行迭代） | 无限序列、切片、累积、排列/组合/笛卡尔积、`groupby`/`tee`/`batched` 等；原生快路径 + 脚本生成器 |
 | [thread_shared](thread_shared.md) | `_thread_shared` | `thread_shared` | 进程内共享内存、队列、映射与同步原语 |
 | [executor](executor.md) | `_fiber_executor` | `executor` | 常驻 worker VM 线程池 |
