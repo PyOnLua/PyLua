@@ -10,6 +10,16 @@
 # ============================================================================
 from db.dbapi import NotSupportedError
 
+
+class _LazyTyping:
+    """按需加载 typing 模块的代理，避免导入本模块时立即加载 typing。"""
+    def __getattr__(self, name: str) -> object:
+        """首次访问属性时导入 typing 并转交属性读取。"""
+        import typing as _t
+        return getattr(_t, name)
+
+typing = _LazyTyping()
+
 __all__ = [
     'RowBase', 'check_row', 'TransactionBase', 'SavepointBase',
     'ConnectionPoolBase', 'Column', 'DescriptionBase', 'describe',
@@ -26,7 +36,8 @@ __all__ = [
 class RowBase:
     """行对象的公共抽象：驱动提供 keys/长度/迭代/下标，基类只给 as_tuple。"""
 
-    def keys(self):
+    def keys(self) -> typing.List[str]:
+        """返回当前行的列名列表。"""
         raise NotSupportedError('keys() is not implemented by this row type')
 
     def __len__(self):
@@ -38,14 +49,15 @@ class RowBase:
     def __getitem__(self, key):
         raise NotSupportedError('subscript is not implemented by this row type')
 
-    def as_tuple(self):
+    def as_tuple(self) -> typing.Tuple[typing.Any, ...]:
+        """将当前行转换为值的元组。"""
         return tuple(self)
 
     def __repr__(self):
         return '<' + type(self).__name__ + ' row>'
 
 
-def check_row(obj):
+def check_row(obj: typing.Any) -> bool:
     """鸭子检测行对象：RowBase 实例，或具备 keys/下标/迭代/长度能力。"""
     if isinstance(obj, RowBase):
         return True
@@ -66,16 +78,20 @@ class TransactionBase:
     """事务对象抽象。驱动实现 active/commit/rollback；savepoint 可选。"""
 
     @property
-    def active(self):
+    def active(self) -> bool:
+        """返回事务是否处于活动状态。"""
         raise NotSupportedError('active is not implemented by this transaction')
 
-    def commit(self):
+    def commit(self) -> None:
+        """提交当前事务。"""
         raise NotSupportedError('commit() is not implemented by this transaction')
 
-    def rollback(self):
+    def rollback(self) -> None:
+        """回滚当前事务。"""
         raise NotSupportedError('rollback() is not implemented by this transaction')
 
-    def savepoint(self, name=None):
+    def savepoint(self, name: typing.Optional[str] = None) -> typing.Any:
+        """在当前事务中创建保存点并返回其对象。"""
         raise NotSupportedError('savepoint() is not implemented by this transaction')
 
     def __enter__(self):
@@ -98,10 +114,12 @@ class SavepointBase:
 
     name = None
 
-    def release(self):
+    def release(self) -> None:
+        """释放当前保存点。"""
         raise NotSupportedError('release() is not implemented by this savepoint')
 
-    def rollback(self):
+    def rollback(self) -> None:
+        """回滚到当前保存点。"""
         raise NotSupportedError('rollback() is not implemented by this savepoint')
 
     def __enter__(self):
@@ -124,13 +142,16 @@ class ConnectionPoolBase:
     closed = False
     _ctx_conn = None
 
-    def acquire(self, timeout=None):
+    def acquire(self, timeout: typing.Optional[float] = None) -> typing.Any:
+        """获取一条连接，可选等待超时时间。"""
         raise NotSupportedError('acquire() is not implemented by this pool')
 
-    def release(self, connection):
+    def release(self, connection: typing.Any) -> None:
+        """将连接归还到连接池。"""
         raise NotSupportedError('release() is not implemented by this pool')
 
-    def close(self):
+    def close(self) -> None:
+        """关闭连接池并释放其资源。"""
         raise NotSupportedError('close() is not implemented by this pool')
 
     def __enter__(self):
@@ -164,7 +185,8 @@ class Column:
         self.scale = scale
         self.null_ok = null_ok
 
-    def as_tuple(self):
+    def as_tuple(self) -> typing.Tuple[typing.Any, ...]:
+        """返回 DB-API 7 元组形式的列描述。"""
         return (self.name, self.type_code, self.display_size, self.internal_size,
                 self.precision, self.scale, self.null_ok)
 
@@ -201,13 +223,16 @@ class DescriptionBase:
                     out.append(Column(c[0], c[1], c[2], c[3], c[4], c[5], c[6]))
         self.columns = out
 
-    def names(self):
+    def names(self) -> typing.List[str]:
+        """返回所有列名列表。"""
         return [c.name for c in self.columns]
 
-    def as_tuples(self):
+    def as_tuples(self) -> typing.List[typing.Tuple[typing.Any, ...]]:
+        """返回所有列的 7 元组描述列表。"""
         return [c.as_tuple() for c in self.columns]
 
-    def by_name(self, name):
+    def by_name(self, name: str) -> Column:
+        """按列名查找列（先精确匹配，再忽略大小写匹配）。"""
         for c in self.columns:
             if c.name == name:
                 return c
@@ -230,7 +255,7 @@ class DescriptionBase:
         return '<DescriptionBase ' + repr(self.names()) + '>'
 
 
-def describe(description):
+def describe(description: typing.Any) -> DescriptionBase:
     """把 cursor.description（7 元组列表）或 None 转成 DescriptionBase。"""
     if description is None:
         return DescriptionBase([])
@@ -245,7 +270,8 @@ def describe(description):
 class AdapterBase:
     """值适配器：把 Python 值转成驱动/SQL 可接受的形态。"""
 
-    def adapt(self, value):
+    def adapt(self, value: typing.Any) -> typing.Any:
+        """将 Python 值适配为驱动可接受的形态。"""
         raise NotSupportedError('adapt() is not implemented by this adapter')
 
     def __call__(self, value):
@@ -255,7 +281,8 @@ class AdapterBase:
 class ConverterBase:
     """列值转换器：把数据库返回的原始值转成脚本对象。"""
 
-    def convert(self, value):
+    def convert(self, value: typing.Any) -> typing.Any:
+        """将数据库原始值转换为脚本对象。"""
         raise NotSupportedError('convert() is not implemented by this converter')
 
     def __call__(self, value):
@@ -269,29 +296,38 @@ class TypeRegistry:
         self._adapters = {}
         self._converters = {}
 
-    def register_adapter(self, value_type, adapter):
+    def register_adapter(self, value_type: typing.Any,
+                         adapter: typing.Callable[[typing.Any], typing.Any]
+                         ) -> typing.Self:
+        """为指定 Python 类型注册适配器并返回自身。"""
         if not callable(adapter):
             raise TypeError('adapter must be callable')
         self._adapters[value_type] = adapter
         return self
 
-    def unregister_adapter(self, value_type):
+    def unregister_adapter(self, value_type: typing.Any) -> typing.Self:
+        """注销指定 Python 类型的适配器并返回自身。"""
         if value_type in self._adapters:
             del self._adapters[value_type]
         return self
 
-    def register_converter(self, type_code, converter):
+    def register_converter(self, type_code: typing.Any,
+                           converter: typing.Callable[[typing.Any], typing.Any]
+                           ) -> typing.Self:
+        """为指定类型码注册转换器并返回自身。"""
         if not callable(converter):
             raise TypeError('converter must be callable')
         self._converters[type_code] = converter
         return self
 
-    def clear(self):
+    def clear(self) -> typing.Self:
+        """清空所有适配器与转换器注册并返回自身。"""
         self._adapters = {}
         self._converters = {}
         return self
 
-    def adapt(self, value):
+    def adapt(self, value: typing.Any) -> typing.Any:
+        """适配一个值；未注册对应类型时返回原值。"""
         ad = self._adapters.get(type(value))
         if ad is None:
             return value
@@ -299,7 +335,8 @@ class TypeRegistry:
             return ad.adapt(value)
         return ad(value)
 
-    def convert(self, value, type_code=None):
+    def convert(self, value: typing.Any, type_code: typing.Any = None) -> typing.Any:
+        """转换一个值；未注册对应类型码时返回原值。"""
         cv = self._converters.get(type_code)
         if cv is None:
             return value
@@ -325,7 +362,8 @@ class ErrorInfo:
         self.message = message
         self.detail = detail
 
-    def as_dict(self):
+    def as_dict(self) -> typing.Dict[str, typing.Any]:
+        """返回错误信息的字典表示。"""
         return {'code': self.code, 'name': self.name, 'sqlstate': self.sqlstate,
                 'message': self.message, 'detail': self.detail}
 
@@ -350,7 +388,7 @@ class ErrorInfo:
                 ', sqlstate=' + repr(self.sqlstate) + ', message=' + repr(self.message) + ')')
 
 
-def error_info(exc):
+def error_info(exc: typing.Any) -> ErrorInfo:
     """从异常对象提取 code/name/sqlstate/message/detail（缺失项为 None）。"""
     return ErrorInfo(
         getattr(exc, 'sqlite_errorcode', getattr(exc, 'code', None)),
@@ -373,7 +411,8 @@ class IsolationLevel:
            REPEATABLE_READ, SERIALIZABLE)
 
 
-def check_isolation(level):
+def check_isolation(level: str) -> str:
+    """校验隔离级别是否受支持，合法时返回该级别。"""
     if level not in IsolationLevel.ALL:
         raise ValueError('unknown isolation level: ' + repr(level))
     return level
@@ -388,7 +427,8 @@ class DriverInfo:
         self.paramstyle = paramstyle
         self.capabilities = capabilities if capabilities is not None else {}
 
-    def supports(self, feature):
+    def supports(self, feature: str) -> bool:
+        """判断驱动是否声明支持某能力。"""
         return bool(self.capabilities.get(feature, False))
 
     def __repr__(self):
@@ -405,7 +445,8 @@ class ServerInfo:
         self.version_info = version_info
         self.capabilities = capabilities if capabilities is not None else {}
 
-    def supports(self, feature):
+    def supports(self, feature: str) -> bool:
+        """判断服务端是否声明支持某能力。"""
         return bool(self.capabilities.get(feature, False))
 
     def __repr__(self):
@@ -420,13 +461,16 @@ class PreparedStatementBase:
 
     closed = False
 
-    def prepare(self, sql):
+    def prepare(self, sql: str) -> None:
+        """预编译 SQL 语句。"""
         raise NotSupportedError('prepare() is not implemented by this statement')
 
-    def execute(self, params=None):
+    def execute(self, params: typing.Any = None) -> typing.Any:
+        """使用给定参数执行预编译语句。"""
         raise NotSupportedError('execute() is not implemented by this statement')
 
-    def close(self):
+    def close(self) -> None:
+        """关闭预编译语句。"""
         raise NotSupportedError('close() is not implemented by this statement')
 
     def __enter__(self):
@@ -444,22 +488,32 @@ class PreparedStatementBase:
 # 异步基类（当前无异步驱动落地；形状预留）
 # ============================================================================
 class AsyncConnectionBase:
-    async def cursor(self, factory=None):
+    """异步连接抽象基类。"""
+
+    async def cursor(self, factory: typing.Any = None) -> typing.Any:
+        """创建并返回异步游标。"""
         raise NotSupportedError('cursor() is not implemented by this driver')
 
-    async def commit(self):
+    async def commit(self) -> None:
+        """提交当前事务。"""
         raise NotSupportedError('commit() is not implemented by this driver')
 
-    async def rollback(self):
+    async def rollback(self) -> None:
+        """回滚当前事务。"""
         raise NotSupportedError('rollback() is not implemented by this driver')
 
-    async def close(self):
+    async def close(self) -> None:
+        """关闭异步连接。"""
         raise NotSupportedError('close() is not implemented by this driver')
 
-    async def execute(self, sql, params=None):
+    async def execute(self, sql: str, params: typing.Any = None) -> typing.Any:
+        """执行一条 SQL 语句并返回游标或结果。"""
         raise NotSupportedError('execute() is not implemented by this driver')
 
-    async def executemany(self, sql, seq_of_params):
+    async def executemany(self, sql: str,
+                          seq_of_params: typing.Iterable[typing.Any]
+                          ) -> typing.Any:
+        """执行 SQL 语句多次，每次使用一组参数。"""
         raise NotSupportedError('executemany() is not implemented by this driver')
 
     async def __aenter__(self):
@@ -474,28 +528,38 @@ class AsyncConnectionBase:
 
 
 class AsyncCursorBase:
+    """异步游标抽象基类。"""
     arraysize = 1
     description = None
     rowcount = -1
     lastrowid = None
     connection = None
 
-    async def execute(self, sql, params=None):
+    async def execute(self, sql: str, params: typing.Any = None) -> typing.Any:
+        """执行一条 SQL 语句。"""
         raise NotSupportedError('execute() is not implemented by this driver')
 
-    async def executemany(self, sql, seq_of_params):
+    async def executemany(self, sql: str,
+                          seq_of_params: typing.Iterable[typing.Any]
+                          ) -> typing.Any:
+        """执行 SQL 语句多次，每次使用一组参数。"""
         raise NotSupportedError('executemany() is not implemented by this driver')
 
-    async def fetchone(self):
+    async def fetchone(self) -> typing.Any:
+        """获取下一行结果，没有更多行时返回 None。"""
         raise NotSupportedError('fetchone() is not implemented by this driver')
 
-    async def fetchmany(self, size=None):
+    async def fetchmany(self, size: typing.Optional[int] = None
+                        ) -> typing.List[typing.Any]:
+        """获取最多 size 行结果。"""
         raise NotSupportedError('fetchmany() is not implemented by this driver')
 
-    async def fetchall(self):
+    async def fetchall(self) -> typing.List[typing.Any]:
+        """获取全部剩余结果行。"""
         raise NotSupportedError('fetchall() is not implemented by this driver')
 
-    async def close(self):
+    async def close(self) -> None:
+        """关闭异步游标。"""
         raise NotSupportedError('close() is not implemented by this driver')
 
     def __aiter__(self):

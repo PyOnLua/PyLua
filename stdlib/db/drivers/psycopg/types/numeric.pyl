@@ -23,6 +23,16 @@ from .._wrappers import IntNumeric as IntNumeric
 from .._wrappers import Oid as Oid
 
 
+class _LazyTyping:
+    """按需加载 typing 模块的代理，避免导入本模块时立即加载 typing。"""
+    def __getattr__(self, name: str) -> object:
+        """首次访问属性时导入 typing 并转交属性读取。"""
+        import typing as _t
+        return getattr(_t, name)
+
+typing = _LazyTyping()
+
+
 def _to_int(data):
     if isinstance(data, bytes):
         return int(data.decode("ascii"))
@@ -77,6 +87,7 @@ class _SpecialValuesDumper(Dumper):
 
 
 class FloatDumper(_SpecialValuesDumper):
+    """以文本格式将浮点数转储为 PostgreSQL float8 的转储器。"""
     oid = _oids.FLOAT8_OID
 
     _special = {
@@ -87,28 +98,35 @@ class FloatDumper(_SpecialValuesDumper):
 
 
 class Float4Dumper(FloatDumper):
+    """以文本格式将浮点数转储为 PostgreSQL float4 的转储器。"""
     oid = _oids.FLOAT4_OID
 
 
 class FloatBinaryDumper(Dumper):
+    """以二进制格式将浮点数转储为 PostgreSQL float8 的转储器。"""
     format = Format.BINARY
     oid = _oids.FLOAT8_OID
 
-    def dump(self, obj):
+    def dump(self, obj: typing.Any) -> bytes:
+        """将浮点数编码为 8 字节 IEEE 754 二进制格式。"""
         return pack_float8(obj)
 
 
 class Float4BinaryDumper(FloatBinaryDumper):
+    """以二进制格式将浮点数转储为 PostgreSQL float4 的转储器。"""
     oid = _oids.FLOAT4_OID
 
-    def dump(self, obj):
+    def dump(self, obj: typing.Any) -> bytes:
+        """将浮点数编码为 4 字节 IEEE 754 二进制格式。"""
         return pack_float4(obj)
 
 
 class DecimalDumper(_SpecialValuesDumper):
+    """以文本格式将 Decimal 转储为 PostgreSQL numeric 的转储器。"""
     oid = _oids.NUMERIC_OID
 
-    def dump(self, obj):
+    def dump(self, obj: typing.Any) -> bytes:
+        """将 Decimal 值编码为 PostgreSQL numeric 文本。"""
         return dump_decimal_to_text(obj)
 
     _special = {
@@ -119,33 +137,41 @@ class DecimalDumper(_SpecialValuesDumper):
 
 
 class Int2Dumper(_IntOrSubclassDumper):
+    """以文本格式将整数转储为 PostgreSQL int2 的转储器。"""
     oid = _oids.INT2_OID
 
 
 class Int4Dumper(_IntOrSubclassDumper):
+    """以文本格式将整数转储为 PostgreSQL int4 的转储器。"""
     oid = _oids.INT4_OID
 
 
 class Int8Dumper(_IntOrSubclassDumper):
+    """以文本格式将整数转储为 PostgreSQL int8 的转储器。"""
     oid = _oids.INT8_OID
 
 
 class IntNumericDumper(_IntOrSubclassDumper):
+    """以文本格式将整数转储为 PostgreSQL numeric 的转储器。"""
     oid = _oids.NUMERIC_OID
 
 
 class OidDumper(_IntOrSubclassDumper):
+    """以文本格式将整数转储为 PostgreSQL oid 的转储器。"""
     oid = _oids.OID_OID
 
 
 class IntDumper(Dumper):
-    def dump(self, obj):
+    """按整数范围分派到具体整数转储器的分派器。"""
+    def dump(self, obj: typing.Any) -> bytes:
+        """整数值转储分派入口，直接调用会抛出 TypeError。"""
         raise TypeError(
             f"{type(self).__name__} is a dispatcher to other dumpers:"
             " dump() is not supposed to be called"
         )
 
-    def get_key(self, obj, format):
+    def get_key(self, obj: typing.Any, format: typing.Any) -> typing.Any:
+        """返回按整数范围升级后的具体转储器键。"""
         return self.upgrade(obj, format).cls
 
     _int2_dumper = Int2Dumper(Int2)
@@ -153,7 +179,8 @@ class IntDumper(Dumper):
     _int8_dumper = Int8Dumper(Int8)
     _int_numeric_dumper = IntNumericDumper(IntNumeric)
 
-    def upgrade(self, obj, format):
+    def upgrade(self, obj: typing.Any, format: typing.Any) -> Dumper:
+        """根据整数大小选择 int2/int4/int8/numeric 转储器。"""
         if -(2**31) <= obj < 2**31:
             if -(2**15) <= obj < 2**15:
                 return self._int2_dumper
@@ -166,23 +193,29 @@ class IntDumper(Dumper):
 
 
 class Int2BinaryDumper(Int2Dumper):
+    """以二进制格式将整数转储为 PostgreSQL int2 的转储器。"""
     format = Format.BINARY
 
-    def dump(self, obj):
+    def dump(self, obj: typing.Any) -> bytes:
+        """将整数编码为 2 字节有符号整数。"""
         return pack_int2(obj)
 
 
 class Int4BinaryDumper(Int4Dumper):
+    """以二进制格式将整数转储为 PostgreSQL int4 的转储器。"""
     format = Format.BINARY
 
-    def dump(self, obj):
+    def dump(self, obj: typing.Any) -> bytes:
+        """将整数编码为 4 字节有符号整数。"""
         return pack_int4(obj)
 
 
 class Int8BinaryDumper(Int8Dumper):
+    """以二进制格式将整数转储为 PostgreSQL int8 的转储器。"""
     format = Format.BINARY
 
-    def dump(self, obj):
+    def dump(self, obj: typing.Any) -> bytes:
+        """将整数编码为 8 字节有符号整数。"""
         return pack_int8(obj)
 
 
@@ -192,20 +225,25 @@ BIT_PER_PGDIGIT = log(2) / log(10_000)
 
 
 class IntNumericBinaryDumper(IntNumericDumper):
+    """以二进制格式将整数转储为 PostgreSQL numeric 的转储器。"""
     format = Format.BINARY
 
-    def dump(self, obj):
+    def dump(self, obj: typing.Any) -> bytes:
+        """将整数编码为 PostgreSQL numeric 二进制格式。"""
         return dump_int_to_numeric_binary(obj)
 
 
 class OidBinaryDumper(OidDumper):
+    """以二进制格式将整数转储为 PostgreSQL oid 的转储器。"""
     format = Format.BINARY
 
-    def dump(self, obj):
+    def dump(self, obj: typing.Any) -> bytes:
+        """将 oid 编码为 4 字节无符号整数。"""
         return pack_uint4(obj)
 
 
 class IntBinaryDumper(IntDumper):
+    """按整数范围分派到二进制整数转储器的分派器。"""
     format = Format.BINARY
 
     _int2_dumper = Int2BinaryDumper(Int2)
@@ -215,59 +253,80 @@ class IntBinaryDumper(IntDumper):
 
 
 class IntLoader(Loader):
-    def load(self, data):
+    """将 PostgreSQL 文本整数加载为 Python int 的加载器。"""
+
+    def load(self, data: typing.Any) -> int:
+        """解析文本整数并返回 int 对象。"""
         return _to_int(data)
 
 
 class Int2BinaryLoader(Loader):
+    """将 PostgreSQL 二进制 int2 加载为 Python int 的加载器。"""
     format = Format.BINARY
 
-    def load(self, data):
+    def load(self, data: bytes) -> int:
+        """解析 2 字节有符号整数。"""
         return unpack_int2(data)[0]
 
 
 class Int4BinaryLoader(Loader):
+    """将 PostgreSQL 二进制 int4 加载为 Python int 的加载器。"""
     format = Format.BINARY
 
-    def load(self, data):
+    def load(self, data: bytes) -> int:
+        """解析 4 字节有符号整数。"""
         return unpack_int4(data)[0]
 
 
 class Int8BinaryLoader(Loader):
+    """将 PostgreSQL 二进制 int8 加载为 Python int 的加载器。"""
     format = Format.BINARY
 
-    def load(self, data):
+    def load(self, data: bytes) -> int:
+        """解析 8 字节有符号整数。"""
         return unpack_int8(data)[0]
 
 
 class OidBinaryLoader(Loader):
+    """将 PostgreSQL 二进制 oid 加载为 Python int 的加载器。"""
     format = Format.BINARY
 
-    def load(self, data):
+    def load(self, data: bytes) -> int:
+        """解析 4 字节无符号整数。"""
         return unpack_uint4(data)[0]
 
 
 class FloatLoader(Loader):
-    def load(self, data):
+    """将 PostgreSQL 文本浮点数加载为 Python float 的加载器。"""
+
+    def load(self, data: typing.Any) -> float:
+        """解析文本浮点数并返回 float 对象。"""
         return _to_float(data)
 
 
 class Float4BinaryLoader(Loader):
+    """将 PostgreSQL 二进制 float4 加载为 Python float 的加载器。"""
     format = Format.BINARY
 
-    def load(self, data):
+    def load(self, data: bytes) -> float:
+        """解析 4 字节 IEEE 754 浮点数。"""
         return unpack_float4(data)[0]
 
 
 class Float8BinaryLoader(Loader):
+    """将 PostgreSQL 二进制 float8 加载为 Python float 的加载器。"""
     format = Format.BINARY
 
-    def load(self, data):
+    def load(self, data: bytes) -> float:
+        """解析 8 字节 IEEE 754 浮点数。"""
         return unpack_float8(data)[0]
 
 
 class NumericLoader(Loader):
-    def load(self, data):
+    """将 PostgreSQL 文本 numeric 加载为 Decimal 的加载器。"""
+
+    def load(self, data: typing.Any) -> Decimal:
+        """解析文本 numeric 并返回 Decimal 对象。"""
         return Decimal(bytes(data).decode("utf-8"))
 
 
@@ -350,9 +409,11 @@ _pack_numeric_head = struct.Struct("!HhHH").pack
 
 
 class NumericBinaryLoader(Loader):
+    """将 PostgreSQL 二进制 numeric 加载为 Decimal 的加载器。"""
     format = Format.BINARY
 
-    def load(self, data):
+    def load(self, data: bytes) -> Decimal:
+        """解析 PostgreSQL numeric 二进制格式并返回 Decimal 对象。"""
         ndigits, weight, sign, dscale = _unpack_numeric_head(data)
         if sign == NUMERIC_POS or sign == NUMERIC_NEG:
             val = 0
@@ -382,10 +443,12 @@ NUMERIC_NINF_BIN = _pack_numeric_head(0, 0, NUMERIC_NINF, 0)
 
 
 class DecimalBinaryDumper(Dumper):
+    """以二进制格式将 Decimal 转储为 PostgreSQL numeric 的转储器。"""
     format = Format.BINARY
     oid = _oids.NUMERIC_OID
 
-    def dump(self, obj):
+    def dump(self, obj: typing.Any) -> bytes:
+        """将 Decimal 编码为 PostgreSQL numeric 二进制格式。"""
         return dump_decimal_to_numeric_binary(obj)
 
 
@@ -403,7 +466,9 @@ class _MixedNumericDumper(Dumper):
 
 
 class NumericDumper(_MixedNumericDumper):
-    def dump(self, obj):
+    """以文本格式将 int 或 Decimal 转储为 PostgreSQL numeric 的转储器。"""
+    def dump(self, obj: typing.Any) -> bytes:
+        """按类型将 int 或 Decimal 编码为 numeric 文本。"""
         if isinstance(obj, self.int_classes):
             return str(obj).encode()
         elif isinstance(obj, Decimal):
@@ -415,9 +480,11 @@ class NumericDumper(_MixedNumericDumper):
 
 
 class NumericBinaryDumper(_MixedNumericDumper):
+    """以二进制格式将 int 或 Decimal 转储为 PostgreSQL numeric 的转储器。"""
     format = Format.BINARY
 
-    def dump(self, obj):
+    def dump(self, obj: typing.Any) -> bytes:
+        """按类型将 int 或 Decimal 编码为 numeric 二进制格式。"""
         if type(obj) is int:
             return dump_int_to_numeric_binary(obj)
         elif isinstance(obj, Decimal):
@@ -430,7 +497,8 @@ class NumericBinaryDumper(_MixedNumericDumper):
             )
 
 
-def dump_decimal_to_text(obj):
+def dump_decimal_to_text(obj: Decimal) -> bytes:
+    """将 Decimal 编码为 PostgreSQL numeric 文本字节串。"""
     if obj.is_nan():
         # cover NaN and sNaN
         return b"NaN"
@@ -438,7 +506,8 @@ def dump_decimal_to_text(obj):
         return str(obj).encode()
 
 
-def dump_decimal_to_numeric_binary(obj):
+def dump_decimal_to_numeric_binary(obj: Decimal) -> bytes:
+    """将 Decimal 编码为 PostgreSQL numeric 二进制格式字节串。"""
     sign, digits, exp = obj.as_tuple()
     if exp == "n" or exp == "N":
         return NUMERIC_NAN_BIN
@@ -514,7 +583,8 @@ def dump_decimal_to_numeric_binary(obj):
     return bytes(out)
 
 
-def dump_int_to_numeric_binary(obj):
+def dump_int_to_numeric_binary(obj: int) -> bytes:
+    """将整数编码为 PostgreSQL numeric 二进制格式字节串。"""
     ndigits = int(abs(obj).bit_length() * BIT_PER_PGDIGIT) + 1
     # ndigits is uint16 in the wire format, but the weight below is int16.
     # Since an integer's weight is ndigits - 1, MAX_PGDIGITS is the last
@@ -551,7 +621,8 @@ def dump_int_to_numeric_binary(obj):
     return _pack_numeric_head(ndigits, ndigits - 1, sign, 0) + body
 
 
-def register_default_adapters(context):
+def register_default_adapters(context: typing.Any) -> None:
+    """注册整数、浮点数与 numeric 类型的默认转储器和加载器。"""
     adapters = context.adapters
     adapters.register_dumper(int, IntDumper)
     adapters.register_dumper(int, IntBinaryDumper)

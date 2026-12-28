@@ -79,6 +79,17 @@ import sys
 import collections.abc
 from urllib.parse import urlsplit
 
+
+class _LazyTyping:
+    """按需加载 typing 模块的代理，避免导入本模块时立即加载 typing。"""
+    def __getattr__(self, name: str) -> object:
+        """首次访问属性时导入 typing 并转交属性读取。"""
+        import typing as _t
+        return getattr(_t, name)
+
+typing = _LazyTyping()
+
+
 # HTTPMessage, parse_headers(), and the HTTP status code constants are
 # intentionally omitted for simplicity
 __all__ = ["HTTPResponse", "HTTPConnection",
@@ -195,12 +206,13 @@ def _strip_ipv6_iface(enc_name: bytes) -> bytes:
     return enc_name
 
 class HTTPMessage(email.message.Message):
+    """HTTP 响应头消息对象。"""
 
     # The getallmatchingheaders() method was only used by the CGI handler
     # that was removed in Python 3.15. However, since the public API was not
     # properly defined, it will be kept for backwards compatibility reasons.
 
-    def getallmatchingheaders(self, name):
+    def getallmatchingheaders(self, name: str) -> typing.List[str]:
         """Find all header lines matching a given header name.
 
         Look through the list of headers and find all lines matching a given
@@ -257,7 +269,8 @@ def _parse_header_lines(header_lines, _class=HTTPMessage):
     hstring = b''.join(header_lines).decode('iso-8859-1')
     return email.parser.Parser(_class=_class).parsestr(hstring)
 
-def parse_headers(fp, _class=HTTPMessage, *, _max_headers=None):
+def parse_headers(fp: typing.Any, _class: typing.Any = HTTPMessage, *,
+                  _max_headers: typing.Optional[int] = None) -> HTTPMessage:
     """Parses only RFC 5322 headers from a file pointer."""
 
     headers = _read_headers(fp, _max_headers)
@@ -265,6 +278,7 @@ def parse_headers(fp, _class=HTTPMessage, *, _max_headers=None):
 
 
 class HTTPResponse(io.BufferedIOBase):
+    """HTTP 响应对象，封装响应头与响应体读取。"""
 
     # See RFC 2616 sec 19.6 and RFC 1945 sec 6 for details.
 
@@ -337,7 +351,8 @@ class HTTPResponse(io.BufferedIOBase):
             raise BadStatusLine(line)
         return version, status, reason
 
-    def begin(self, *, _max_headers=None):
+    def begin(self, *, _max_headers: typing.Optional[int] = None) -> None:
+        """读取并解析响应状态行与头部。"""
         if self.headers is not None:
             # we've already started reading the response
             return
@@ -481,7 +496,8 @@ class HTTPResponse(io.BufferedIOBase):
         self.fp = None
         fp.close()
 
-    def close(self):
+    def close(self) -> None:
+        """关闭响应并释放底层连接。"""
         try:
             super().close() # set "closed" flag
         finally:
@@ -493,18 +509,19 @@ class HTTPResponse(io.BufferedIOBase):
     # XXX This class should probably be revised to act more like
     # the "raw stream" that BufferedReader expects.
 
-    def flush(self):
+    def flush(self) -> None:
+        """刷新底层文件对象的缓冲数据。"""
         super().flush()
         if self.fp:
             self.fp.flush()
 
-    def readable(self):
+    def readable(self) -> bool:
         """Always returns True"""
         return True
 
     # End of "raw stream" methods
 
-    def isclosed(self):
+    def isclosed(self) -> bool:
         """True if the connection is closed."""
         # NOTE: it is possible that we will not ever call self.close(). This
         #       case occurs when will_close is TRUE, length is None, and we
@@ -514,7 +531,7 @@ class HTTPResponse(io.BufferedIOBase):
         #          called, meaning self.isclosed() is meaningful.
         return self.fp is None
 
-    def read(self, amt=None):
+    def read(self, amt: typing.Optional[int] = None) -> bytes:
         """Read and return the response body, or up to the next amt bytes."""
         if self.fp is None:
             return b""
@@ -554,7 +571,7 @@ class HTTPResponse(io.BufferedIOBase):
             self._close_conn()        # we read everything
             return s
 
-    def readinto(self, b):
+    def readinto(self, b: typing.Any) -> int:
         """Read up to len(b) bytes into bytearray b and return the number
         of bytes read.
         """
@@ -754,7 +771,7 @@ class HTTPResponse(io.BufferedIOBase):
             raise IncompleteRead(bytes(b[:n]), amt-n)
         return n
 
-    def read1(self, n=-1):
+    def read1(self, n: int = -1) -> bytes:
         """Read with at most one underlying system call.  If at least one
         byte is buffered, return that instead.
         """
@@ -773,7 +790,8 @@ class HTTPResponse(io.BufferedIOBase):
                 self._close_conn()
         return result
 
-    def peek(self, n=-1):
+    def peek(self, n: int = -1) -> bytes:
+        """预览最多 n 个字节而不消费响应体。"""
         # Having this enables IOBase.readline() to read more than one
         # byte at a time
         if self.fp is None or self._method == "HEAD":
@@ -782,7 +800,8 @@ class HTTPResponse(io.BufferedIOBase):
             return self._peek_chunked(n)
         return self.fp.peek(n)
 
-    def readline(self, limit=-1):
+    def readline(self, limit: int = -1) -> bytes:
+        """读取响应体的一行，可用 limit 限制最多读取的字节数。"""
         if self.fp is None or self._method == "HEAD":
             return b""
         if self.chunked:
@@ -836,10 +855,11 @@ class HTTPResponse(io.BufferedIOBase):
         # entire chunk, and truncate what we get.
         return self.fp.peek(chunk_left)[:chunk_left]
 
-    def fileno(self):
+    def fileno(self) -> int:
+        """返回底层文件描述符。"""
         return self.fp.fileno()
 
-    def getheader(self, name, default=None):
+    def getheader(self, name: str, default: typing.Any = None) -> typing.Any:
         '''Returns the value of the header matching *name*.
 
         If there are multiple matching headers, the values are
@@ -859,7 +879,7 @@ class HTTPResponse(io.BufferedIOBase):
         else:
             return ', '.join(headers)
 
-    def getheaders(self):
+    def getheaders(self) -> typing.List[typing.Tuple[str, str]]:
         """Return list of (header, value) tuples."""
         if self.headers is None:
             raise ResponseNotReady()
@@ -872,7 +892,7 @@ class HTTPResponse(io.BufferedIOBase):
 
     # For compatibility with old-style urllib responses.
 
-    def info(self):
+    def info(self) -> typing.Any:
         '''Returns an instance of the class mimetools.Message containing
         meta-information associated with the URL.
 
@@ -895,7 +915,7 @@ class HTTPResponse(io.BufferedIOBase):
         '''
         return self.headers
 
-    def geturl(self):
+    def geturl(self) -> str:
         '''Return the real URL of the page.
 
         In some cases, the HTTP server redirects a client to another
@@ -907,7 +927,7 @@ class HTTPResponse(io.BufferedIOBase):
         '''
         return self.url
 
-    def getcode(self):
+    def getcode(self) -> typing.Optional[int]:
         '''Return the HTTP status code that was sent with the response,
         or None if the URL is not an HTTP URL.
 
@@ -929,6 +949,7 @@ def _create_https_context(http_version):
 
 
 class HTTPConnection:
+    """到 HTTP 服务器的连接，支持发送请求并获取响应。"""
 
     _http_vsn = 11
     _http_vsn_str = 'HTTP/1.1'
@@ -1000,7 +1021,9 @@ class HTTPConnection:
         # tests to replace it with a suitable mockup
         self._create_connection = socket.create_connection
 
-    def set_tunnel(self, host, port=None, headers=None):
+    def set_tunnel(self, host: str, port: typing.Optional[int] = None,
+                   headers: typing.Optional[typing.Mapping[str, str]] = None
+                   ) -> None:
         """Set up host and port for HTTP CONNECT tunnelling.
 
         In a connection that uses HTTP CONNECT tunnelling, the host passed to
@@ -1056,7 +1079,8 @@ class HTTPConnection:
 
         return (host, port)
 
-    def set_debuglevel(self, level):
+    def set_debuglevel(self, level: int) -> None:
+        """设置调试输出级别。"""
         self.debuglevel = level
 
     def _wrap_ipv6(self, ip):
@@ -1105,7 +1129,7 @@ class HTTPConnection:
         finally:
             response.close()
 
-    def get_proxy_response_headers(self):
+    def get_proxy_response_headers(self) -> typing.Optional[HTTPMessage]:
         """
         Returns a dictionary with the headers of the response
         received from the proxy server to the CONNECT request
@@ -1119,7 +1143,7 @@ class HTTPConnection:
             else None
         )
 
-    def connect(self):
+    def connect(self) -> None:
         """Connect to the host and port specified in __init__."""
         sys.audit("http.client.connect", self, self.host, self.port)
         self.sock = self._create_connection(
@@ -1134,7 +1158,7 @@ class HTTPConnection:
         if self._tunnel_host:
             self._tunnel()
 
-    def close(self):
+    def close(self) -> None:
         """Close the connection to the HTTP server."""
         self.__state = _CS_IDLE
         try:
@@ -1148,7 +1172,7 @@ class HTTPConnection:
                 self.__response = None
                 response.close()
 
-    def send(self, data):
+    def send(self, data: typing.Any) -> None:
         """Send 'data' to the server.
         ``data`` can be a string object, a bytes object, an array object, a
         file-like object that supports a .read() method, or an iterable object.
@@ -1257,8 +1281,8 @@ class HTTPConnection:
                 # end chunked transfer
                 self.send(b'0\r\n\r\n')
 
-    def putrequest(self, method, url, skip_host=False,
-                   skip_accept_encoding=False):
+    def putrequest(self, method: typing.Any, url: str, skip_host: bool = False,
+                   skip_accept_encoding: bool = False) -> None:
         """Send a request to the server.
 
         'method' specifies an HTTP request method, e.g. 'GET'.
@@ -1416,7 +1440,7 @@ class HTTPConnection:
             raise InvalidURL(f"URL can't contain control characters. {host!r} "
                              f"(found at least {match.group()!r})")
 
-    def putheader(self, header, *values):
+    def putheader(self, header: typing.Any, *values: typing.Any) -> None:
         """Send a request header line to the server.
 
         For example: h.putheader('Accept', 'text/html')
@@ -1444,7 +1468,8 @@ class HTTPConnection:
         header = header + b': ' + value
         self._output(header)
 
-    def endheaders(self, message_body=None, *, encode_chunked=False):
+    def endheaders(self, message_body: typing.Any = None, *,
+                   encode_chunked: bool = False) -> None:
         """Indicate that the last header line has been sent to the server.
 
         This method sends the request to the server.  The optional message_body
@@ -1457,8 +1482,8 @@ class HTTPConnection:
             raise CannotSendHeader()
         self._send_output(message_body, encode_chunked=encode_chunked)
 
-    def request(self, method, url, body=None, headers={}, *,
-                encode_chunked=False):
+    def request(self, method: typing.Any, url: str, body: typing.Any = None,
+                headers: typing.Any = {}, *, encode_chunked: bool = False) -> None:
         """Send a complete request to the server."""
         self._send_request(method, url, body, headers, encode_chunked)
 
@@ -1508,7 +1533,7 @@ class HTTPConnection:
             body = _encode(body, 'body')
         self.endheaders(body, encode_chunked=encode_chunked)
 
-    def getresponse(self):
+    def getresponse(self) -> HTTPResponse:
         """Get the response from the server.
 
         If the HTTPConnection is in the correct state, returns an
@@ -1595,7 +1620,7 @@ else:
                 context = _create_https_context(self._http_vsn)
             self._context = context
 
-        def connect(self):
+        def connect(self) -> None:
             "Connect to a host on a given (SSL) port."
 
             super().connect()
@@ -1611,28 +1636,35 @@ else:
     __all__.append("HTTPSConnection")
 
 class HTTPException(Exception):
+    """HTTP 客户端异常基类。"""
     # Subclasses that define an __init__ must call Exception.__init__
     # or define self.args.  Otherwise, str() will fail.
     pass
 
 class NotConnected(HTTPException):
+    """尝试在未连接的连接上发送数据时抛出。"""
     pass
 
 class InvalidURL(HTTPException):
+    """URL 格式非法时抛出。"""
     pass
 
 class UnknownProtocol(HTTPException):
+    """服务器返回未知 HTTP 协议版本时抛出。"""
     def __init__(self, version):
         self.args = version,
         self.version = version
 
 class UnknownTransferEncoding(HTTPException):
+    """响应使用了不支持的传输编码时抛出。"""
     pass
 
 class UnimplementedFileMode(HTTPException):
+    """请求了未实现的文件模式时抛出。"""
     pass
 
 class IncompleteRead(HTTPException):
+    """响应体未读取到预期长度时抛出。"""
     def __init__(self, partial, expected=None):
         self.args = partial,
         self.partial = partial
@@ -1647,18 +1679,23 @@ class IncompleteRead(HTTPException):
     # CPython 用 object.__str__；本仓 object 无该属性，继承 Exception.__str__ 即可
 
 class ImproperConnectionState(HTTPException):
+    """连接处于不允许当前操作的状态时抛出。"""
     pass
 
 class CannotSendRequest(ImproperConnectionState):
+    """当前状态下无法发送新请求时抛出。"""
     pass
 
 class CannotSendHeader(ImproperConnectionState):
+    """当前状态下无法发送请求头时抛出。"""
     pass
 
 class ResponseNotReady(ImproperConnectionState):
+    """响应尚未就绪或前一个响应未处理完时抛出。"""
     pass
 
 class BadStatusLine(HTTPException):
+    """服务器返回的状态行非法时抛出。"""
     def __init__(self, line):
         if not line:
             line = repr(line)
@@ -1666,11 +1703,13 @@ class BadStatusLine(HTTPException):
         self.line = line
 
 class LineTooLong(HTTPException):
+    """读取到超过长度限制的行时抛出。"""
     def __init__(self, line_type):
         HTTPException.__init__(self, "got more than %d bytes when reading %s"
                                      % (_MAXLINE, line_type))
 
 class RemoteDisconnected(ConnectionResetError, BadStatusLine):
+    """服务器未返回响应即关闭连接时抛出。"""
     def __init__(self, *pos, **kw):
         BadStatusLine.__init__(self, "")
         ConnectionResetError.__init__(self, *pos, **kw)
