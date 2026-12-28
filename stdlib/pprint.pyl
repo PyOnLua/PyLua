@@ -9,40 +9,58 @@
 import sys as _sys
 from io import StringIO as _StringIO
 
+
+class _LazyTyping:
+    """按需加载 typing 模块的代理，避免导入本模块时立即加载 typing。"""
+    def __getattr__(self, name: str) -> object:
+        """首次访问属性时导入 typing 并转交属性读取。"""
+        import typing as _t
+        return getattr(_t, name)
+
+typing = _LazyTyping()
+
 __all__ = ["pprint", "pformat", "isreadable", "isrecursive", "saferepr",
            "PrettyPrinter", "pp"]
 
 
-def pprint(object, stream=None, indent=1, width=80, depth=None, *,
-           compact=False, expand=False, sort_dicts=True,
-           underscore_numbers=False):
+def pprint(object: typing.Any, stream: typing.Optional[typing.TextIO] = None,
+           indent: int = 1, width: int = 80, depth: typing.Optional[int] = None, *,
+           compact: bool = False, expand: bool = False, sort_dicts: bool = True,
+           underscore_numbers: bool = False) -> None:
+    """将对象的格式化表示输出到指定流（默认标准输出）。"""
     PrettyPrinter(stream=stream, indent=indent, width=width, depth=depth,
                   compact=compact, expand=expand, sort_dicts=sort_dicts,
                   underscore_numbers=underscore_numbers).pprint(object)
 
 
-def pformat(object, indent=1, width=80, depth=None, *,
-            compact=False, expand=False, sort_dicts=True,
-            underscore_numbers=False):
+def pformat(object: typing.Any, indent: int = 1, width: int = 80,
+            depth: typing.Optional[int] = None, *,
+            compact: bool = False, expand: bool = False, sort_dicts: bool = True,
+            underscore_numbers: bool = False) -> str:
+    """返回对象的格式化表示字符串。"""
     return PrettyPrinter(indent=indent, width=width, depth=depth,
-                         compact=compact, expand=expand,
-                         sort_dicts=sort_dicts,
+                         compact=compact, expand=expand, sort_dicts=sort_dicts,
                          underscore_numbers=underscore_numbers).pformat(object)
 
 
-def pp(object, *args, sort_dicts=False, **kwargs):
+def pp(object: typing.Any, *args: typing.Any, sort_dicts: bool = False,
+       **kwargs: typing.Any) -> None:
+    """与 pprint 类似，但默认不排序字典键。"""
     pprint(object, *args, sort_dicts=sort_dicts, **kwargs)
 
 
-def saferepr(object):
+def saferepr(object: typing.Any) -> str:
+    """返回对象的表示字符串，递归和不可读内容会被截断保护。"""
     return PrettyPrinter()._safe_repr(object, {}, None, 0)[0]
 
 
-def isreadable(object):
+def isreadable(object: typing.Any) -> bool:
+    """判断对象的表示是否为可读的 Python 字面量形式。"""
     return PrettyPrinter()._safe_repr(object, {}, None, 0)[1]
 
 
-def isrecursive(object):
+def isrecursive(object: typing.Any) -> bool:
+    """判断对象是否包含递归引用。"""
     return PrettyPrinter()._safe_repr(object, {}, None, 0)[2]
 
 
@@ -63,6 +81,7 @@ def _safe_tuple(t):
 
 
 class PrettyPrinter:
+    """可配置缩进、宽度、递归深度和排序方式的格式化输出器。"""
     def __init__(self, indent=1, width=80, depth=None, stream=None, *,
                  compact=False, expand=False, sort_dicts=True,
                  underscore_numbers=False):
@@ -88,20 +107,24 @@ class PrettyPrinter:
         self._sort_dicts = sort_dicts
         self._underscore_numbers = underscore_numbers
 
-    def pprint(self, object):
+    def pprint(self, object: typing.Any) -> None:
+        """将对象的格式化表示写入构造时指定的输出流。"""
         if self._stream is not None:
             self._format(object, self._stream, 0, 0, {}, 0)
             self._stream.write("\n")
 
-    def pformat(self, object):
+    def pformat(self, object: typing.Any) -> str:
+        """返回对象的格式化表示字符串。"""
         sio = _StringIO()
         self._format(object, sio, 0, 0, {}, 0)
         return sio.getvalue()
 
-    def isrecursive(self, object):
+    def isrecursive(self, object: typing.Any) -> bool:
+        """判断对象是否包含递归引用。"""
         return self.format(object, {}, 0, 0)[2]
 
-    def isreadable(self, object):
+    def isreadable(self, object: typing.Any) -> bool:
+        """判断对象是否可读且不包含递归引用。"""
         s, readable, recursive = self.format(object, {}, 0, 0)
         return readable and not recursive
 
@@ -321,7 +344,9 @@ class PrettyPrinter:
             self._recursive = True
         return rep
 
-    def format(self, object, context, maxlevels, level):
+    def format(self, object: typing.Any, context: typing.Dict[int, int],
+               maxlevels: typing.Optional[int], level: int) -> typing.Tuple[str, bool, bool]:
+        """返回对象的表示字符串、是否可读以及是否递归的元组。"""
         return self._safe_repr(object, context, maxlevels, level)
 
     def _safe_repr(self, object, context, maxlevels, level):

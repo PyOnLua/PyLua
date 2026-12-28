@@ -7,6 +7,16 @@ from collections import namedtuple
 from datetime import datetime, timedelta
 from time import monotonic as _time
 
+
+class _LazyTyping:
+    """按需加载 typing 模块的代理，避免导入本模块时立即加载 typing。"""
+    def __getattr__(self, name: str) -> object:
+        """首次访问属性时导入 typing 并转交属性读取。"""
+        import typing as _t
+        return getattr(_t, name)
+
+typing = _LazyTyping()
+
 __all__ = [
     "scheduler",
     "FiberScheduler",
@@ -30,6 +40,7 @@ _sentinel = object()
 
 
 class CronError(ValueError):
+    """cron 表达式解析或匹配失败时抛出的异常。"""
     pass
 
 
@@ -155,7 +166,8 @@ class CronExpression:
             return datetime.fromtimestamp(float(when))
         raise TypeError('expected datetime, struct_time, timestamp or None')
 
-    def matches(self, when=None):
+    def matches(self, when: typing.Any = None) -> bool:
+        """判断给定时间是否匹配当前 cron 表达式。"""
         dt = self._coerce_datetime(when)
         if dt.second not in self.seconds:
             return False
@@ -170,7 +182,7 @@ class CronExpression:
     def __contains__(self, when):
         return self.matches(when)
 
-    def next_time(self, after=None, inclusive=False):
+    def next_time(self, after: typing.Any = None, inclusive: bool = False) -> datetime:
         """返回 after 之后（默认严格大于；inclusive=True 时允许等于整秒）的下一个匹配时间。"""
         cur = self._coerce_datetime(after)
         if inclusive and cur.microsecond == 0:
@@ -202,7 +214,9 @@ class CronExpression:
             return dt
         raise CronError('no matching time within 10 years: ' + self.expression)
 
-    def next_times(self, count, after=None, inclusive=False):
+    def next_times(self, count: int, after: typing.Any = None,
+                   inclusive: bool = False) -> typing.List[datetime]:
+        """返回从 after 开始连续匹配的 count 个时间点。"""
         out = []
         cur = after
         inc = inclusive
@@ -215,7 +229,9 @@ class CronExpression:
             i += 1
         return out
 
-    def iter_times(self, after=None, inclusive=False):
+    def iter_times(self, after: typing.Any = None,
+                   inclusive: bool = False) -> typing.Iterator[datetime]:
+        """无限迭代返回从 after 开始后续匹配的时间点。"""
         cur = after
         inc = inclusive
         while True:
@@ -240,7 +256,8 @@ def _as_cron_expression(expression):
     return CronExpression(expression)
 
 
-def parse_cron(expression):
+def parse_cron(expression: typing.Union[str, CronExpression]) -> CronExpression:
+    """解析 cron 表达式字符串，已是 CronExpression 时直接返回。"""
     return _as_cron_expression(expression)
 
 
@@ -249,11 +266,15 @@ cron_parse = parse_cron
 Cron = CronExpression
 
 
-def cron_matches(expression, when=None):
+def cron_matches(expression: typing.Union[str, CronExpression],
+                 when: typing.Any = None) -> bool:
+    """判断给定时间是否匹配 cron 表达式。"""
     return _as_cron_expression(expression).matches(when)
 
 
-def cron_next(expression, after=None, inclusive=False):
+def cron_next(expression: typing.Union[str, CronExpression],
+              after: typing.Any = None, inclusive: bool = False) -> datetime:
+    """返回 cron 表达式在 after 之后的下一个匹配时间。"""
     return _as_cron_expression(expression).next_time(after, inclusive)
 
 
@@ -286,6 +307,7 @@ def _sched_driver_loop(sched_obj, blocking, forever):
 
 
 class scheduler:
+    """基于优先队列的通用事件调度器，支持阻塞、非阻塞与 Fiber 并行执行。"""
     def __init__(self, timefunc=_time, delayfunc=time.sleep, fiber=False,
                  event=None, fiber_event=None, on_error=None, wall_timefunc=None,
                  use_fiber=None):
@@ -338,7 +360,8 @@ class scheduler:
             delay = 0.0
         return delay, nxt
 
-    def notify(self):
+    def notify(self) -> bool:
+        """唤醒调度器正在等待的事件，使其重新检查队列。"""
         if self.event is None:
             self._ensure_fiber()
         self.event.set()
@@ -351,7 +374,10 @@ class scheduler:
             self.event.set()
 
     # ---- 事件入队/取消 ----
-    def enterabs(self, time, priority, action, argument=(), kwargs=_sentinel):
+    def enterabs(self, time: float, priority: int,
+                 action: typing.Callable[..., typing.Any],
+                 argument: typing.Any = (), kwargs: typing.Any = _sentinel) -> Event:
+        """在绝对时间点安排执行一个动作，返回对应的事件对象。"""
         if kwargs is _sentinel:
             kwargs = {}
         event = Event(time, priority, self._seq, action, argument, kwargs)
@@ -360,11 +386,17 @@ class scheduler:
         self._wake_if_running()
         return event
 
-    def enter(self, delay, priority, action, argument=(), kwargs=_sentinel):
+    def enter(self, delay: float, priority: int,
+              action: typing.Callable[..., typing.Any],
+              argument: typing.Any = (), kwargs: typing.Any = _sentinel) -> Event:
+        """在经过 delay 秒后安排执行一个动作，返回对应的事件对象。"""
         t = self.timefunc() + delay
         return self.enterabs(t, priority, action, argument, kwargs)
 
-    def enter_cron(self, expression, action, argument=(), kwargs=_sentinel, priority=0):
+    def enter_cron(self, expression: typing.Union[str, CronExpression], action: typing.Any,
+                   argument: typing.Any = (), kwargs: typing.Any = _sentinel,
+                   priority: int = 0) -> CronEvent:
+        """按 cron 表达式安排周期性执行的动作，返回对应的事件对象。"""
         # 同时兼容 enter_cron(expr, action, ...) 与 enter_cron(expr, priority, action, ...)
         if isinstance(action, (int, float)) and callable(argument):
             old_priority = int(action)
@@ -410,7 +442,8 @@ class scheduler:
         heapq.heappush(self._queue, new_event)
         return new_event
 
-    def cancel(self, event):
+    def cancel(self, event: typing.Any) -> None:
+        """从队列中取消指定事件（cron 事件会同时使其共享状态失效）。"""
         if isinstance(event, CronEvent):
             state = event.cron
             state[1] = True
@@ -427,11 +460,13 @@ class scheduler:
         self._queue.remove(event)
         heapq.heapify(self._queue)
 
-    def empty(self):
+    def empty(self) -> bool:
+        """判断调度队列是否为空。"""
         return not self._queue
 
     # ---- 顺序执行（CPython 兼容路径，支持 CronEvent 续排）----
-    def run(self, blocking=True, forever=False):
+    def run(self, blocking: bool = True, forever: bool = False) -> typing.Optional[float]:
+        """运行调度器；非阻塞模式下返回距离下一事件的等待秒数或 None。"""
         if self._fiber:
             return self.run_fibers(blocking, forever)
         q = self._queue
@@ -526,7 +561,8 @@ class scheduler:
                 self.event.set()
         return None
 
-    def run_fibers(self, blocking=True, forever=False):
+    def run_fibers(self, blocking: bool = True, forever: bool = False) -> typing.Any:
+        """使用 Fiber/GreenThread 并行路径运行调度器。"""
         import fiber as _fiber
         import greenthread as _gt
         if self._running:
@@ -541,10 +577,11 @@ class scheduler:
     run_fiber = run_fibers
     run_parallel = run_fibers
 
-    def run_forever(self):
+    def run_forever(self) -> typing.Any:
+        """以无限期、阻塞方式运行 Fiber 调度器。"""
         return self.run_fibers(True, True)
 
-    def start(self):
+    def start(self) -> typing.Any:
         """在当前线程的 greenthread 调度器中启动后台驱动（随后由 gt.run() 驱动）。"""
         import greenthread as _gt
         if self._running:
@@ -556,12 +593,14 @@ class scheduler:
         self._driver_thread = _gt.spawn(_sched_driver_loop, self, True, True)
         return self._driver_thread
 
-    def join(self, timeout=None):
+    def join(self, timeout: typing.Optional[float] = None) -> typing.Any:
+        """等待后台驱动线程结束并返回其结果。"""
         if self._driver_thread is not None:
             return self._driver_thread.result if timeout is None else self._driver_thread.future().result(timeout)
         return None
 
-    def stop(self, cancel=False):
+    def stop(self, cancel: bool = False) -> 'scheduler':
+        """请求停止调度器，可选取消当前活动任务，并返回调度器自身。"""
         self._stopped = True
         if cancel:
             for t in list(self._active_threads):
@@ -576,14 +615,17 @@ class scheduler:
     shutdown = stop
 
     @property
-    def running(self):
+    def running(self) -> bool:
+        """返回调度器驱动循环当前是否正在运行。"""
         return self._running
 
-    def active_tasks(self):
+    def active_tasks(self) -> typing.List[typing.Any]:
+        """返回当前仍在运行的活动任务列表。"""
         return list(self._active_threads)
 
     @property
-    def queue(self):
+    def queue(self) -> typing.List[Event]:
+        """返回按执行时间排序的事件队列副本。"""
         return sorted(self._queue)
 
 

@@ -24,6 +24,16 @@ import sys
 import traceback
 from collections import namedtuple
 
+
+class _LazyTyping:
+    """按需加载 typing 模块的代理，避免导入本模块时立即加载 typing。"""
+    def __getattr__(self, name: str) -> object:
+        """首次访问属性时导入 typing 并转交属性读取。"""
+        import typing as _t
+        return getattr(_t, name)
+
+typing = _LazyTyping()
+
 __all__ = ['Example', 'DocTest', 'DocTestParser', 'OutputChecker',
            'DocTestRunner', 'DocTestFinder', 'DocTestFailure',
            'UnexpectedException', 'testmod', 'testfile',
@@ -56,6 +66,7 @@ TestResults = namedtuple('TestResults', 'failed attempted')
 
 
 class DocTestFailure(Exception):
+    """文档测试示例的实际输出与期望不一致时抛出的异常。"""
     def __init__(self, test, example, got):
         self.test = test
         self.example = example
@@ -64,6 +75,7 @@ class DocTestFailure(Exception):
 
 
 class UnexpectedException(Exception):
+    """文档测试示例抛出未预期异常时抛出的异常。"""
     def __init__(self, test, example, exc_info):
         self.test = test
         self.example = example
@@ -72,6 +84,7 @@ class UnexpectedException(Exception):
 
 
 class Example:
+    """表示文档字符串中的单个交互式示例。"""
     def __init__(self, source, want, exc_msg=None, lineno=0, indent=0,
                  options=None):
         self.source = source
@@ -86,6 +99,7 @@ class Example:
 
 
 class DocTest:
+    """一组从文档中收集到的示例及其共享的测试命名空间。"""
     def __init__(self, examples, globs, name, filename, lineno, docstring):
         self.examples = examples
         self.globs = dict(globs)  # 每份 DocTest 独立命名空间（CPython 同）
@@ -125,6 +139,7 @@ _OPTION_RE = re.compile(r'#\s*doctest:\s*([^\n\'"]*)$', re.MULTILINE)
 
 
 class DocTestParser:
+    """从文档字符串中解析出交互式示例和普通文本。"""
     def _min_indent(self, s):
         indents = []
         for line in s.split('\n'):
@@ -152,7 +167,8 @@ class DocTestParser:
                 opts[flag] = value
         return opts
 
-    def parse(self, string, name='<string>'):
+    def parse(self, string: str, name: str = '<string>') -> typing.List[typing.Union[str, Example]]:
+        """将文档字符串解析为字符串片段和 Example 对象组成的列表。"""
         string = _expandtabs(string.expandtabs() if hasattr(string, 'expandtabs') else string)
         min_indent = self._min_indent(string)
         if min_indent > 0:
@@ -191,11 +207,14 @@ class DocTestParser:
             output.append(string[charno:])
         return output
 
-    def get_doctest(self, docstring, globs, name, filename, lineno):
+    def get_doctest(self, docstring: str, globs: typing.Dict[str, typing.Any], name: str,
+                    filename: str, lineno: int) -> DocTest:
+        """根据文档字符串构造包含上下文信息的 DocTest 对象。"""
         return DocTest(self.get_examples(docstring, name), globs, name,
                        filename, lineno, docstring)
 
-    def get_examples(self, string, name='<string>'):
+    def get_examples(self, string: str, name: str = '<string>') -> typing.List[Example]:
+        """只返回文档字符串中的 Example 对象，忽略普通文本。"""
         return [x for x in self.parse(string, name) if isinstance(x, Example)]
 
 
@@ -221,7 +240,9 @@ def _ellipsis_match(want, got):
 
 
 class OutputChecker:
-    def check_output(self, want, got, optionflags):
+    """比较示例的期望输出与实际输出，并生成差异说明。"""
+    def check_output(self, want: str, got: str, optionflags: int) -> bool:
+        """判断实际输出是否与期望输出一致。"""
         if want == got:
             return True
         if not (optionflags & DONT_ACCEPT_TRUE_FOR_1) and want in ('True\n', 'True') \
@@ -241,7 +262,8 @@ class OutputChecker:
             return True
         return False
 
-    def output_difference(self, example, got, optionflags):
+    def output_difference(self, example: Example, got: str, optionflags: int) -> str:
+        """返回期望输出与实际输出之间差异的可读描述。"""
         if example.want.strip():
             return ('Expected:\n%s\nGot:\n%s\n' % (example.want, got))
         return 'Expected nothing\nGot:\n%s\n' % (got,)
@@ -305,6 +327,7 @@ def _strip_exc_detail(text):
 
 
 class DocTestRunner:
+    """执行 DocTest 中的示例并汇总测试结果。"""
     def __init__(self, checker=None, verbose=False, optionflags=0):
         self._checker = checker if checker is not None else OutputChecker()
         self._verbose = verbose
@@ -331,7 +354,10 @@ class DocTestRunner:
         name = type(exc).__name__
         return name + (': ' + s if s else '')
 
-    def run(self, test, compileflags=None, out=None, clear_globs=True):
+    def run(self, test: DocTest, compileflags: typing.Optional[int] = None,
+            out: typing.Optional[typing.Callable[[str], typing.Any]] = None,
+            clear_globs: bool = True) -> TestResults:
+        """逐个运行测试示例，返回失败数和尝试数。"""
         self.test = test
         if out is None:
             out = sys.stdout.write
@@ -406,7 +432,9 @@ class DocTestRunner:
             test.globs.clear()
         return TestResults(failures, tries)
 
-    def summarize(self, verbose=None, out=None):
+    def summarize(self, verbose: typing.Optional[bool] = None,
+                  out: typing.Optional[typing.Callable[[str], typing.Any]] = None) -> TestResults:
+        """汇总已运行的测试结果，并可选输出摘要信息。"""
         if verbose is None:
             verbose = self._verbose
         if out is not None:
@@ -418,6 +446,7 @@ class DocTestRunner:
 
 
 class DocTestFinder:
+    """从模块、类或函数中查找并生成文档测试。"""
     def __init__(self, verbose=False, parser=None, recurse=True,
                  exclude_empty=True):
         self._parser = parser if parser is not None else DocTestParser()
@@ -446,8 +475,11 @@ class DocTestFinder:
             lineno = getattr(code, 'co_firstlineno', 0)
         return self._parser.get_doctest(doc, globs, name, filename, lineno)
 
-    def find(self, obj, name=None, module=None, globs=None, extraglobs=None,
-             _seen=None):
+    def find(self, obj: typing.Any, name: typing.Optional[str] = None,
+             module: typing.Any = None, globs: typing.Optional[typing.Dict[str, typing.Any]] = None,
+             extraglobs: typing.Optional[typing.Dict[str, typing.Any]] = None,
+             _seen: typing.Optional[typing.Set[int]] = None) -> typing.List[DocTest]:
+        """递归查找对象及其成员中的文档测试并返回 DocTest 列表。"""
         if _seen is None:
             _seen = set()
         key = id(obj)
@@ -492,8 +524,11 @@ class DocTestFinder:
         return tests
 
 
-def run_docstring_examples(f, globs, verbose=False, name='NoName',
-                           compileflags=None, optionflags=0):
+def run_docstring_examples(f: typing.Any, globs: typing.Dict[str, typing.Any],
+                           verbose: bool = False, name: str = 'NoName',
+                           compileflags: typing.Optional[int] = None,
+                           optionflags: int = 0) -> DocTestRunner:
+    """运行对象文档字符串中的示例并返回使用的测试运行器。"""
     finder = DocTestFinder(recurse=False)
     tests = finder.find(f, name, None, globs)
     runner = DocTestRunner(verbose=verbose, optionflags=optionflags)
@@ -503,9 +538,12 @@ def run_docstring_examples(f, globs, verbose=False, name='NoName',
     return runner
 
 
-def testmod(m=None, name=None, globs=None, verbose=None, report=True,
-            optionflags=0, extraglobs=None, raise_on_error=False,
-            exclude_empty=False):
+def testmod(m: typing.Any = None, name: typing.Optional[str] = None,
+            globs: typing.Optional[typing.Dict[str, typing.Any]] = None,
+            verbose: typing.Optional[bool] = None, report: bool = True,
+            optionflags: int = 0, extraglobs: typing.Optional[typing.Dict[str, typing.Any]] = None,
+            raise_on_error: bool = False, exclude_empty: bool = False) -> TestResults:
+    """查找并运行模块中的文档测试，返回测试结果。"""
     if m is None:
         m = sys.modules.get('__main__', None)
     if name is None:
@@ -521,8 +559,12 @@ def testmod(m=None, name=None, globs=None, verbose=None, report=True,
     return result
 
 
-def testfile(filename, module_relative=True, name=None, package=None,
-             globs=None, verbose=None, report=True, optionflags=0):
+def testfile(filename: str, module_relative: bool = True,
+             name: typing.Optional[str] = None, package: typing.Optional[str] = None,
+             globs: typing.Optional[typing.Dict[str, typing.Any]] = None,
+             verbose: typing.Optional[bool] = None, report: bool = True,
+             optionflags: int = 0) -> TestResults:
+    """运行指定文件中的文档测试，返回测试结果。"""
     f = open(filename, 'r', encoding='utf-8')
     text = f.read()
     f.close()
@@ -537,8 +579,11 @@ def testfile(filename, module_relative=True, name=None, package=None,
     return result
 
 
-def DocTestSuite(module=None, globs=None, extraglobs=None, test_finder=None,
-                 optionflags=0):
+def DocTestSuite(module: typing.Any = None, globs: typing.Optional[typing.Dict[str, typing.Any]] = None,
+                 extraglobs: typing.Optional[typing.Dict[str, typing.Any]] = None,
+                 test_finder: typing.Optional[DocTestFinder] = None,
+                 optionflags: int = 0) -> typing.Any:
+    """将模块中的文档测试包装为 unittest 测试套件。"""
     import unittest
     if module is None:
         module = sys.modules.get('__main__', None)
