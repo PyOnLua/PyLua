@@ -3447,15 +3447,13 @@ bool pyl_c_stack_over_budget(const VM &vm);
 
 struct CallDepthGuard {
     VM &vm;
-    bool armed;
-    CallDepthGuard(VM &vm_, const char *site) : vm(vm_), armed(false) {
+    CallDepthGuard(VM &vm_, const char *site) : vm(vm_) {
         if (vm.call_depth >= PYL_MAX_CALL_DEPTH || pyl_c_stack_over_budget(vm))
             pyl_error(vm, EXC_RECURSION, "maximum recursion depth exceeded (%s)", site);
         vm.call_depth++;
-        armed = true;
     }
     ~CallDepthGuard() {
-        if (armed && vm.call_depth)
+        if (vm.call_depth)
             vm.call_depth--;
     }
     CallDepthGuard(const CallDepthGuard &) = delete;
@@ -3464,15 +3462,13 @@ struct CallDepthGuard {
 
 struct ReentryGuard {
     VM &vm;
-    bool armed;
-    ReentryGuard(VM &vm_, const char *site, bool check_c_stack = true) : vm(vm_), armed(false) {
+    ReentryGuard(VM &vm_, const char *site, bool check_c_stack = true) : vm(vm_) {
         if (vm.reentry_depth >= PYL_MAX_REENTRY_DEPTH || (check_c_stack && pyl_c_stack_over_budget(vm)))
             pyl_error(vm, EXC_RECURSION, "maximum recursion depth exceeded in reentry (%s)", site);
         vm.reentry_depth++;
-        armed = true;
     }
     ~ReentryGuard() {
-        if (armed && vm.reentry_depth)
+        if (vm.reentry_depth)
             vm.reentry_depth--;
     }
     ReentryGuard(const ReentryGuard &) = delete;
