@@ -1,0 +1,79 @@
+# _thread_shared_slot — thread_shared 的私有懒加载实现模块（由 thread_shared.__getattr__ 首次访问时导入）。
+# pylua 运行时不直接暴露本模块；公开 API 见 stdlib/thread_shared.pyl。
+
+class Slot:
+
+    def __init__(self, block, token, mv=None):
+        self.block = block
+        self.token = token
+        self._mv = mv
+        self._state = block._token_state(token)  # 1=reserved(tx) 2=ready(acquired rx)
+        if self._state == 0:
+            raise ValueError('invalid queue token')
+        self._done = False
+
+    def view(self):
+        if self._done:
+            raise ValueError('slot already finished')
+        if self._mv is None:
+            self._mv = self.block._slot_view(self.token)
+        return self._mv
+
+    def _finish(self):
+        self._done = True
+        if self._mv is not None:
+            try:
+                self._mv.release()
+            except Exception:
+                pass
+            self._mv = None
+
+    def commit(self, n):
+        if self._done:
+            raise ValueError('slot already finished')
+        self.block.commit(self.token, n)
+        self._finish()
+
+    def abort(self):
+        if self._done:
+            raise ValueError('slot already finished')
+        self.block.abort(self.token)
+        self._finish()
+
+    def release(self):
+        if self._done:
+            raise ValueError('slot already finished')
+        self.block.release(self.token)
+        self._finish()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        if not self._done:
+            try:
+                if self._state == 2:
+                    self.release()
+                else:
+                    self.abort()
+            except Exception:
+                self._finish()
+        return False
+
+    def __del__(self):
+        if not self._done:
+            try:
+                if self._state == 2:
+                    self.release()
+                else:
+                    self.abort()
+            except Exception:
+                self._finish()
+
+def reserve_slot(q, timeout=None):
+    mv, tok = q.reserve(timeout)
+    return Slot(q, tok, mv)
+
+def acquire_slot(q, timeout=None):
+    mv, tok = q.acquire(timeout)
+    return Slot(q, tok, mv)

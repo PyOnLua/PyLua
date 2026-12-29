@@ -314,7 +314,7 @@ $CXX $CORE_CXXFLAGS $INC -o build/pyluac cli/pyluac_main.cpp $OBJS build/yyjson.
 $CXX $CORE_CXXFLAGS $INC -o build/tests  tests/test_all.cpp  $OBJS build/yyjson.o build/miniz.o $MPD_OBJS $MIM_LIB $NET_LIBS $EXE_STATIC
 
 # ---- 核心 stdlib 预编译 .plc（build/Lib；启动/子 VM 省编译；probe_stdlib_file 按 mtime 优先新鲜 .plc）----
-for m in _prelude threads serialize collections itertools functools asyncio; do
+for m in _prelude threads thread_shared _thread_shared_slot _thread_shared_map _thread_shared_sync serialize collections itertools functools asyncio; do
   if [ -f "build/Lib/$m.pyl" ]; then
     ./build/pyluac -o "build/Lib/$m.plc" "build/Lib/$m.pyl" >/dev/null
   fi

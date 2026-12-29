@@ -650,6 +650,55 @@ static Value os_raw_stat(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
     return v_ptrv(pyl_new_tuple(vm, t, 10));
 }
 
+static Value stat_result_getitem(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
+    if (nargs != 2)
+        pyl_error(vm, EXC_TYPE, "stat_result.__getitem__() takes exactly 1 argument");
+    Value self = ARG(0);
+    if (!(v_is_ptr(self) && v_ptr(self)->tt == T_INSTANCE))
+        pyl_error(vm, EXC_TYPE, "stat_result.__getitem__ expects stat_result instance");
+    Value tup = inst_payload((Instance *)v_ptr(self));
+    if (!(v_is_ptr(tup) && v_ptr(tup)->tt == T_TUPLE))
+        pyl_error(vm, EXC_RUNTIME, "stat_result payload missing");
+    return pyl_getitem(vm, tup, ARG(1));
+}
+
+static Value stat_result_len(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
+    (void)args_base;
+    (void)nargs;
+    return pyl_int(vm, 10);
+}
+
+// os.stat：原生 _os 直接返回 stat_result（字段与序列下标/长度均为原生实现；
+// prelude 不再导入 _os / 定义 stat_result 形状层）。
+static Value os_stat(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
+    Value tupv = os_raw_stat(vm, args_base, nargs, Handle<Dict>());
+    RootScope scope(vm);
+    RootScope::Slot stup = scope.slot(tupv);
+    RootScope::Slot k_os = scope.slot(v_ptrv(pyl_str_c(vm, "_os")));
+    Value modv;
+    if (!dict_get_str(vm, ::pyl::root_arg(vm, vm.modules), (Str *)v_ptr(scope.get(k_os)), &modv) ||
+        !(v_is_ptr(modv) && v_ptr(modv)->tt == T_MODULE))
+        pyl_error(vm, EXC_RUNTIME, "_os module missing");
+    RootScope::Slot smod = scope.slot(modv);
+    RootScope::Slot k_sr = scope.slot(v_ptrv(pyl_str_c(vm, "stat_result")));
+    Value clsv;
+    if (!dict_get_str(vm, ::pyl::root_arg(vm, ((Module *)v_ptr(scope.get(smod)))->globals),
+                      (Str *)v_ptr(scope.get(k_sr)), &clsv))
+        pyl_error(vm, EXC_RUNTIME, "_os.stat_result missing");
+    RootScope::Slot scls = scope.slot(clsv);
+    RootScope::Slot k_nt = scope.slot(v_ptrv(pyl_str_c(vm, "__pyl_nt_new")));
+    Value ntv;
+    if (!dict_get_str(vm, ::pyl::root_arg(vm, vm.builtins), (Str *)v_ptr(scope.get(k_nt)), &ntv))
+        pyl_error(vm, EXC_RUNTIME, "__pyl_nt_new missing");
+    RootScope::Slot snt = scope.slot(ntv);
+    Tuple *t = (Tuple *)v_ptr(scope.get(stup));
+    Value args[11];
+    args[0] = scope.get(scls);
+    for (int i = 0; i < 10; i++)
+        args[i + 1] = t->items[i];
+    return pyl_call(vm, scope.get(snt), args, 11);
+}
+
 static Value os_utime(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
     (void)nargs;
     NA1();
@@ -1655,7 +1704,37 @@ void stdlib_reg_os(VM &vm) {
     stdlib_mod_fn(vm, os, "getpid", os_getpid);
     stdlib_mod_fn(vm, os, "islink", os_islink);
     stdlib_mod_fn(vm, os, "chdir", os_chdir);
+    {
+        // stat_result 原生类：_fields 供 __pyl_nt_new 建实例，__getitem__/__len__ 原生实现。
+        Value cc;
+        if (dict_get_str(vm, ::pyl::root_arg(vm, vm.builtins), pyl_str_c(vm, "__create_class__"), &cc)) {
+            RootScope scope(vm);
+            RootScope::Slot scc = scope.slot(cc);
+            RootScope::Slot sname = scope.slot(v_ptrv(pyl_str_c(vm, "stat_result")));
+            Value basev[1] = {v_ptrv(vm.object_type)};
+            RootScope::Slot sbases = scope.slot(v_ptrv(pyl_new_tuple(vm, basev, 1)));
+            RootScope::Slot sdict = scope.slot(v_ptrv(pyl_new_dict(vm)));
+            static const char *FIELDS[10] = {"st_mode", "st_ino", "st_dev", "st_nlink", "st_uid",
+                                             "st_gid", "st_size", "st_atime", "st_mtime", "st_ctime"};
+            RootScope::Slot sf[10];
+            for (int i = 0; i < 10; i++)
+                sf[i] = scope.slot(v_ptrv(pyl_str_c(vm, FIELDS[i])));
+            Value fv[10];
+            for (int i = 0; i < 10; i++)
+                fv[i] = scope.get(sf[i]);
+            RootScope::Slot sfields = scope.slot(v_ptrv(pyl_new_tuple(vm, fv, 10)));
+            Dict *d = (Dict *)v_ptr(scope.get(sdict));
+            dict_set_str(vm, ::pyl::root_arg(vm, d), pyl_str_c(vm, "_fields"), scope.get(sfields));
+            pyl_reg_native(vm, ::pyl::root_arg<Dict>(vm, d), "__getitem__", stat_result_getitem);
+            pyl_reg_native(vm, ::pyl::root_arg<Dict>(vm, d), "__len__", stat_result_len);
+            Value args[3] = {scope.get(sname), scope.get(sbases), scope.get(sdict)};
+            Value cls = pyl_call(vm, scope.get(scc), args, 3);
+            RootScope::Slot scls = scope.slot(cls);
+            dict_set_str(vm, ::pyl::root_arg(vm, os->globals), pyl_str_c(vm, "stat_result"), scope.get(scls));
+        }
+    }
     stdlib_mod_fn(vm, os, "_os_stat", os_raw_stat);
+    stdlib_mod_fn(vm, os, "stat", os_stat);
     stdlib_mod_fn(vm, os, "utime", os_utime);
     {
         dict_set_str(vm, ::pyl::root_arg(vm, os->globals), pyl_str_c(vm, "SEEK_SET"), pyl_int(vm, 0));

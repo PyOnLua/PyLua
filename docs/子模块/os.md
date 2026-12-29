@@ -13,7 +13,7 @@
   - 低层 fd：`open/close/read/write/lseek/fdopen` 与 `O_*` 常量；
   - 平台常量：`sep`、`pathsep`、`name`（`nt`/`posix`）、`curdir`、`pardir`、`SEEK_*`、`F_OK/X_OK/W_OK/R_OK`；
   - `_os.path` 子模块：`exists/isfile/isdir/join/basename/dirname/splitext/getsize/abspath` 热小函数；
-  - `_os_stat` 底座：prelude 在其上挂 `os.stat` 与 `stat_result` 形状层；
+  - `stat`/`stat_result`：原生直接实现（字段、序列下标与长度均为原生；`_os_stat` 保留原始 10 元组底座）；
   - `environ` 是原生环境快照字典；`os.pyl` 用 `_Environ(dict)` 包装，写/删同步 `putenv/unsetenv`，使子进程能看到变更。
 - **编码边界**：本仓 `str` 内部恒 UTF-8；系统边界（环境变量、文件名、`getenv`/`environ`）按 `locale.getpreferredencoding()` 与 UTF-8 互转（`codec.cpp` 归口）。
 - **脚本前端 `os.pyl`**：
@@ -96,7 +96,7 @@ b'hello'
 
 ## 4. 限制与注意事项
 
-- **`os.stat`/`stat_result`** 由 prelude 在 `_os_stat` 上包装；`st_mode` 等字段语义按本仓 `stat_result` 定义，第三方库若依赖完整 `os.stat_result` 字段（`st_atime_ns` 等）需核对[已知问题](../已知问题.md)。
+- **`os.stat`/`stat_result`** 由原生 `_os` 直接提供；`st_mode` 等字段语义按本仓 `stat_result` 定义，第三方库若依赖完整 `os.stat_result` 字段（`st_atime_ns` 等）需核对[已知问题](../已知问题.md)。
 - **`os.scandir` 的 `follow_symlinks=False`**：当前实现仍按跟随处理（缺原生 `lstat` 底座）。
 - **`os.walk` 不是生成器**：返回 `(root, dirs, files)` 元组列表；不跟随符号链接目录递归；访问失败子树静默跳过。
 - **`os.fspath` 只收 `str`**：`bytes` 路径不支持；`fsencode/fsdecode` 为 UTF-8/surrogateescape 近似，不是完整文件系统编码。

@@ -4,33 +4,21 @@
 _serialize_mod = None
 _deque_cls = None
 
-class _LazyTyping:
-    """按需加载 typing 模块的代理，避免导入本模块时立即加载 typing 与 collections。"""
-    def __getattr__(self, name: str) -> object:
-        """首次访问属性时导入 typing 并转交属性读取。"""
-        import typing as _t
-        return getattr(_t, name)
-
-typing = _LazyTyping()
-
-def _get_serialize() -> typing.Any:
-    """按需导入并缓存 serialize 模块。"""
+def _get_serialize():
     global _serialize_mod
     if _serialize_mod is None:
         import serialize
         _serialize_mod = serialize
     return _serialize_mod
 
-def _get_deque() -> typing.Any:
-    """按需导入 collections.deque 并返回一个新实例。"""
+def _get_deque():
     global _deque_cls
     if _deque_cls is None:
         import collections
         _deque_cls = collections.deque
     return _deque_cls()
 
-def _attach_asyncio() -> typing.Any:
-    """按需导入 asyncio 并接上线程事件收割钩子后返回该模块。"""
+def _attach_asyncio():
     import asyncio
     if getattr(asyncio, '_threads_drain', None) is None:
         asyncio._threads_drain = _drain
@@ -38,13 +26,12 @@ def _attach_asyncio() -> typing.Any:
     return asyncio
 
 class Closed(Exception):
-    """channel 已关闭且已排空（recv 侧 EOF）。"""
+    pass
 
 # v0.11 实例跨 VM：类还原走 serialize VM 级全局注册表（serialize.register 维护，
 # loads 缺省自动查表；threads 无独立注册入口）。worker 模块级类另经
 # __th_mod_classes 自动收集（__th_main 合成：全局表 ∪ 模块类，同名以子侧为准）。
-def _cls_table(m: typing.Any) -> dict[typing.Any, typing.Any]:
-    """合并 serialize 全局注册表与模块 m 自动收集的类，返回类还原表。"""
+def _cls_table(m):
     serialize = _get_serialize()
     t = {}
     g = serialize.registry()          # 全局表基底（只读）
@@ -55,24 +42,20 @@ def _cls_table(m: typing.Any) -> dict[typing.Any, typing.Any]:
         t[k] = auto[k]
     return t
 
-def channel(cap: int = 0) -> typing.Any:
-    """创建 channel（cap>0 有界：满则 send 等待至腾位/超时）。"""
+def channel(cap=0):
     return __th_channel(cap)
 
-def _to_ms(timeout: float | None) -> int:
-    """timeout 秒 → native 侧毫秒参数（None → -1 恒等待；负超时按 0 立即超时）。"""
+def _to_ms(timeout):
     if timeout is None:
         return -1
     ms = int(timeout * 1000)
     return 0 if ms < 0 else ms
 
-def send(ch: typing.Any, v: typing.Any, timeout: float | None = None) -> None:
-    """向 channel 发送一个值（v4 编码入队；有界满则等待）。"""
+def send(ch, v, timeout=None):
     if not __th_send_ser(ch, v, _to_ms(timeout)):
         raise ValueError('send on closed channel')
 
-def recv(ch: typing.Any, timeout: float | None = None) -> typing.Any:
-    """阻塞接收一个值；关闭抛 Closed、超时抛 RuntimeError。"""
+def recv(ch, timeout=None):
     ms = _to_ms(timeout)
     st, r = __th_recv_ser(ch, ms)
     if st == 1:
@@ -81,20 +64,17 @@ def recv(ch: typing.Any, timeout: float | None = None) -> typing.Any:
         raise RuntimeError('recv timeout')
     return r
 
-def try_recv(ch: typing.Any) -> typing.Any:
-    """非阻塞接收：无消息/关闭/超时皆返回 None。"""
+def try_recv(ch):
     st, r = __th_recv_ser(ch, 0)
     if st != 0:
         return None
     return r
 
-def close(ch: typing.Any) -> None:
-    """关闭 channel（接收侧排空后收到 Closed）。"""
+def close(ch):
     __th_close(ch)
 
-def spawn(ref: str, args: tuple[typing.Any, ...] | typing.Any = (), channels: typing.Any = (),
-          daemon: bool = False) -> typing.Any:
-    """以 'module.func' 引用起新线程（每线程独立 VM，传值模型）。"""
+def spawn(ref, args=(), channels=(),
+          daemon=False):
     i = ref.rfind('.')
     if i <= 0 or i == len(ref) - 1:
         raise ValueError("spawn expects 'module.func' reference")
@@ -103,8 +83,7 @@ def spawn(ref: str, args: tuple[typing.Any, ...] | typing.Any = (), channels: ty
     return __th_spawn(ref[:i], ref[i + 1:], _get_serialize().dumps(args),
                       list(channels), daemon)
 
-def join(t: typing.Any, timeout: float | None = None) -> typing.Any:
-    """等待线程结束并取回结果（超时/失败抛 RuntimeError）。"""
+def join(t, timeout=None):
     ms = _to_ms(timeout)
     if not __th_join(t, ms):
         raise RuntimeError('join timeout')
@@ -116,8 +95,7 @@ def join(t: typing.Any, timeout: float | None = None) -> typing.Any:
         raise RuntimeError('thread failed: ' + payload)
     return payload
 
-def is_alive(t: typing.Any) -> bool:
-    """线程是否仍在运行。"""
+def is_alive(t):
     return __th_alive(t)
 
 # 设计约束（C14）：本模块**零 async def**——arecv/ajoin 为纯同步函数，直接返回（可能已完成
@@ -130,14 +108,12 @@ def is_alive(t: typing.Any) -> bool:
 # 基址推过阈值，污染本 VM 后续所有编译单元）
 _WATCH = {}
 
-def _peek(q: typing.Any) -> typing.Any:
-    """返回队列 q 的队头元素（不弹出），空队列返回 None。"""
+def _peek(q):
     for x in q:  # deque 无下标；首个元素即队头（O(1)）
         return x
     return None
 
-def _drain() -> None:
-    """事件循环轮首收割全部等待中的 channel/thread 结果并完成对应 Future。"""
+def _drain():
     for obj in list(_WATCH.keys()):
         ent = _WATCH.get(obj)
         if not ent:
@@ -190,13 +166,10 @@ def _drain() -> None:
                             f.set_result(r[1])
                 break
 
-def _waiting() -> bool:
-    """是否存在等待中的异步 channel/thread 操作。"""
+def _waiting():
     return len(_WATCH) > 0
 
-def arecv(ch: typing.Any) -> typing.Any:
-    """await 接收：channel 有消息或关闭（threads.Closed）时恢复（返回 Future）。
-    就绪即关闭/失败同样返回已置异常的 Future——同步 raise 会在 gather() 建任务前炸穿调用方。"""
+def arecv(ch):
     asyncio = _attach_asyncio()
     # FIFO：已有等待者时不得走快路径抢消息，否则后来的 arecv 会截走先注册者的消息
     fut = asyncio.get_event_loop().create_future()
@@ -216,8 +189,7 @@ def arecv(ch: typing.Any) -> typing.Any:
         fut.set_result(r)
     return fut
 
-def ajoin(t: typing.Any) -> typing.Any:
-    """await 等待线程结束并返回其结果（返回 Future；失败以 RuntimeError 传播）。"""
+def ajoin(t):
     asyncio = _attach_asyncio()
     fut = asyncio.get_event_loop().create_future()
     try:
@@ -233,8 +205,7 @@ def ajoin(t: typing.Any) -> typing.Any:
         fut.set_result(r[1])
     return fut
 
-def __th_main(mod: str, qual: str, args_ser: typing.Any, cids: typing.Any) -> typing.Any:
-    """子线程入口：反序列化参数、调用 mod.qual 并序列化返回值。"""
+def __th_main(mod, qual, args_ser, cids):
     serialize = _get_serialize()
     m = __import__(mod)
     argv = __th_wrap_list(cids)

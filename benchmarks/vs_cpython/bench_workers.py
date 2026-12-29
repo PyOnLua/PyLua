@@ -6,11 +6,23 @@
 # 用 threading.Thread 直接调用同一批函数（参数顺序相同）。两侧 API 差异在 import 时分流。
 try:
     import threads
-    import thread_shared as ts
     PYLUA = True
 except ImportError:
     PYLUA = False
     import pickle
+
+# thread_shared 只在真正使用共享区/共享队列/共享数组的 worker 里按需导入；
+# 普通 worker（nop/echo_args/cpu/sink/pong/ret/cpu_pool 等）不加载它，
+# 避免每次线程子 VM 启动都付出 thread_shared 的导入成本。
+_ts = None
+
+
+def _get_ts():
+    global _ts
+    if _ts is None:
+        import thread_shared as ts
+        _ts = ts
+    return _ts
 
 
 def w_send(ch, v):
@@ -66,7 +78,7 @@ def shared_sink(ch_back, q, n):
     w_send(ch_back, 1)
     acc = 0
     if PYLUA:
-        q = ts.attach(q)
+        q = _get_ts().attach(q)
         for _ in range(n):
             acc += len(q.recv(300.0))
     else:
@@ -92,7 +104,7 @@ def arr_write(ch_go, ch_back, a, part, parts, n):
     lo = n * part // parts
     hi = n * (part + 1) // parts
     if PYLUA:
-        a = ts.attach(a)
+        a = _get_ts().attach(a)
         for i in range(lo, hi):
             a.store(i, i)
     else:
@@ -110,7 +122,7 @@ def arr_read(ch_go, ch_back, a, part, parts, n):
     hi = n * (part + 1) // parts
     acc = 0
     if PYLUA:
-        a = ts.attach(a)
+        a = _get_ts().attach(a)
         for i in range(lo, hi):
             acc += a.load(i)
     else:

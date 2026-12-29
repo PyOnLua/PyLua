@@ -45,7 +45,6 @@ def __ann_add__(ann, name, src, thunk, owner):
     return ann
 
 class BaseException:
-    """所有内建异常的基类。"""
     def __init__(self, *args):
         self.args = args
     def __str__(self):
@@ -68,8 +67,7 @@ class BaseException:
         if name == '__suppress_context__':
             return False
         raise AttributeError(type(self).__name__ + " object has no attribute '" + name + "'")
-    def add_note(self, note: str) -> None:
-        """向异常添加一条 PEP 678 备注字符串。"""
+    def add_note(self, note):
         # PEP 678（M-2）：追加备注到 __notes__；typing 的 add_note 调用点需要
         if not isinstance(note, str):
             raise TypeError("add_note() argument must be str, not %s" % type(note).__name__)
@@ -79,25 +77,16 @@ class BaseException:
         else:
             nl.append(note)
 class Exception(BaseException):
-    """常规非系统退出异常的基类。"""
     pass
 class ArithmeticError(Exception):
-    """算术运算错误的基类。"""
     pass
 class AssertionError(Exception):
-    """assert 断言失败时抛出的异常。"""
     pass
 class AttributeError(Exception):
-    """对象缺少所访问属性时抛出的异常。"""
     pass
 class ImportError(Exception):
-    """导入模块或名称失败时抛出的异常。"""
-    pass
-class IndexError(Exception):
-    """序列下标越界时抛出的异常。"""
     pass
 class OSError(Exception):
-    """操作系统调用或 I/O 相关错误的基类（按 errno 派生子类）。"""
     # 2026-11-28 OSError errno 接线轮。CPython Objects/exceptions.c oserror_init/__str__ 同型：
     # · filename 类属性缺省 None（实例未设时读类属性——CPython e.filename 恒可读同型）
     # · __new__：OSError 自身按 (int, str) 形态的 errno 查 __os_errnomap__（native 建，见
@@ -137,71 +126,48 @@ class OSError(Exception):
 # v0.13 台账⑤：IOError=OSError 别名（CPython 3 语义；此前层级是反的
 # OSError(IOError)——except OSError 接不住 native EXC_IO 抛点）
 IOError = OSError
-class KeyError(Exception):
-    """映射中找不到键时抛出的异常。"""
-    pass
 class LookupError(Exception):
-    """下标或键查找失败异常的基类。"""
     pass
 class IndexError(LookupError):
-    """序列下标越界时抛出的异常。"""
     pass
 class KeyError(LookupError):
-    """映射中找不到键时抛出的异常。"""
     def __str__(self):
         if len(self.args) == 1:
             return repr(self.args[0])
         return str(tuple(self.args))
 class NameError(Exception):
-    """找不到名称时抛出的异常。"""
     pass
 class EOFError(Exception):
-    """读取到文件或输入结尾时抛出的异常。"""
     pass
 class OverflowError(ArithmeticError):
-    """数值运算结果超出可表示范围时抛出的异常。"""
     pass
 class RuntimeError(Exception):
-    """无法归类到其他类别的运行时错误。"""
     pass
 class StopIteration(Exception):
-    """迭代器没有更多元素时抛出的异常。"""
     pass
 class SyntaxError(Exception):  # eval/compile 族运行期编译失败（2026-11-23；native
-    """解析或编译源代码时发现语法错误抛出的异常。"""
     pass                       # raise_syntax 经类可调用构造实例上抛；stderr 诊断先行）
 class TypeError(Exception):
-    """操作或函数接收到类型不合适的对象时抛出的异常。"""
     pass
 class ValueError(Exception):
-    """操作接收到类型正确但值不合适的参数时抛出的异常。"""
     pass
 class UnicodeError(ValueError):
-    """Unicode 编解码或转换错误的基类。"""
     pass
 class UnicodeEncodeError(UnicodeError):
-    """Unicode 编码失败时抛出的异常。"""
     pass
 class UnicodeDecodeError(UnicodeError):
-    """Unicode 解码失败时抛出的异常。"""
     pass
 class ZeroDivisionError(ArithmeticError):
-    """除数为零时抛出的异常。"""
     pass
 class MemoryError(Exception):  # OOM（emergency GC 重试后仍败，2026-11-22；CPython 同）
-    """内存分配失败（OOM）时抛出的异常。"""
     pass
 class GeneratorExit(BaseException):
-    """生成器/协程被要求关闭时注入的异常。"""
     pass
 class StopAsyncIteration(Exception):
-    """异步迭代器没有更多元素时抛出的异常。"""
     pass
 class CancelledError(BaseException):
-    """异步任务被取消时抛出的异常。"""
     pass
 class TimeoutError(OSError):
-    """操作超时时抛出的异常。"""
     pass
 # ---- CPython 3.12 异常树补全（2026-11-26）----
 # 此前缺的类一律未定义：`except KeyboardInterrupt` / `except NotImplementedError` / `except
@@ -211,139 +177,94 @@ class TimeoutError(OSError):
 #   · SystemExit 可被 sys.exit()/quit()/exit() 抛出并捕获；未捕获时顶层转退出码
 #   · KeyboardInterrupt 仅有类名：Ctrl+C 仍由进程默认处置
 class SystemExit(BaseException):
-    """请求退出解释器时抛出的异常。"""
     @property
-    def code(self) -> int | str | None:
-        """返回退出码（单参数时为其值，否则为 None）。"""
+    def code(self):
         if len(self.args) == 1:
             return self.args[0]
         return None
 class KeyboardInterrupt(BaseException):
-    """用户中断（如 Ctrl+C）时抛出的异常。"""
-    pass
-class EOFError(Exception):
-    """读取到文件或输入结尾时抛出的异常。"""
     pass
 class ReferenceError(Exception):
-    """弱引用对象已被回收但仍被使用时抛出的异常。"""
     pass
 class BufferError(Exception):
-    """缓冲区操作失败时抛出的异常。"""
     pass
 class SystemError(Exception):
-    """解释器内部错误时抛出的异常。"""
     pass
 class NotImplementedError(RuntimeError):
-    """抽象方法或尚未实现的操作被调用时抛出的异常。"""
     pass
 class RecursionError(RuntimeError):
-    """递归深度超过最大限制时抛出的异常。"""
     pass
 class UnboundLocalError(NameError):
-    """引用尚未绑定的局部变量时抛出的异常。"""
     pass
 class ModuleNotFoundError(ImportError):
-    """找不到要导入的模块时抛出的异常。"""
     pass
 class IndentationError(SyntaxError):
-    """源代码缩进错误时抛出的异常。"""
     pass
 class TabError(IndentationError):
-    """混用制表符和空格导致缩进不一致时抛出的异常。"""
     pass
 class FloatingPointError(ArithmeticError):
-    """浮点运算失败时抛出的异常。"""
     pass
 class UnicodeTranslateError(UnicodeError):
-    """Unicode 转换失败时抛出的异常。"""
     pass
 class BlockingIOError(OSError):
-    """非阻塞 I/O 操作无法立即完成时抛出的异常。"""
     pass
 class ChildProcessError(OSError):
-    """子进程相关操作失败时抛出的异常。"""
     pass
 class FileExistsError(OSError):
-    """创建文件或目录时目标已存在抛出的异常。"""
     pass
 class FileNotFoundError(OSError):
-    """请求的文件或目录不存在时抛出的异常。"""
     pass
 class InterruptedError(OSError):
-    """系统调用被信号中断时抛出的异常。"""
     pass
 class IsADirectoryError(OSError):
-    """期望文件路径但实际为目录时抛出的异常。"""
     pass
 class NotADirectoryError(OSError):
-    """期望目录路径但实际非目录时抛出的异常。"""
     pass
 class PermissionError(OSError):
-    """缺少执行操作所需权限时抛出的异常。"""
     pass
 class ProcessLookupError(OSError):
-    """找不到指定进程时抛出的异常。"""
     pass
 class ConnectionError(OSError):
-    """连接相关错误的基类。"""
     pass
 class BrokenPipeError(ConnectionError):
-    """向已关闭管道写入或对端关闭时抛出的异常。"""
     pass
 class ConnectionAbortedError(ConnectionError):
-    """连接被对端中止时抛出的异常。"""
     pass
 class ConnectionRefusedError(ConnectionError):
-    """连接请求被拒绝时抛出的异常。"""
     pass
 class ConnectionResetError(ConnectionError):
-    """连接被对端重置时抛出的异常。"""
     pass
 class Warning(Exception):
-    """警告类异常的基类。"""
     pass
 class UserWarning(Warning):
-    """用户代码发出的警告。"""
     pass
 class DeprecationWarning(Warning):
-    """已弃用功能发出的警告。"""
     pass
 class PendingDeprecationWarning(Warning):
-    """将来会被弃用的功能发出的警告。"""
     pass
 class SyntaxWarning(Warning):
-    """源代码语法可疑时发出的警告。"""
     pass
 class RuntimeWarning(Warning):
-    """可疑的运行时行为发出的警告。"""
     pass
 class FutureWarning(Warning):
-    """面向最终用户的未来行为变化警告。"""
     pass
 class ImportWarning(Warning):
-    """导入模块时可疑行为发出的警告。"""
     pass
 class UnicodeWarning(Warning):
-    """Unicode 相关问题发出的警告。"""
     pass
 class BytesWarning(Warning):
-    """bytes/str 使用可疑时发出的警告。"""
     pass
 class ResourceWarning(Warning):
-    """资源未正确关闭等发出的警告。"""
     pass
 class EncodingWarning(Warning):
-    """编码相关可疑行为发出的警告。"""
     pass
 # 异常组（PEP 654 的类；except* 语法未实现——常规 except 捕获）
 class BaseExceptionGroup(BaseException):
-    """包含多个异常的异常组（PEP 654）。"""
     def __init__(self, message, exceptions):
         BaseException.__init__(self, message, exceptions)
         self.message = message
         self.exceptions = list(exceptions)
 class ExceptionGroup(Exception, BaseExceptionGroup):
-    """仅包含普通 Exception 的异常组。"""
     pass
 def __yf_wrap(it):
     for _item in it:
@@ -355,23 +276,6 @@ def __yf_iter(x):
        t is dict or t is set or t is frozenset:
         return __yf_adapter(iter(x))
     return x if hasattr(x, 'send') else __yf_wrap(iter(x))
-import _os as os  # 原生内核（import os 的脚本前端 stdlib/os.pyl 由此转出 stat）
-class stat_result:
-    """os.stat 返回结果对象，提供文件元数据属性与序列访问。"""
-    def __init__(self, t):
-        (self.st_mode, self.st_ino, self.st_dev, self.st_nlink, self.st_uid,
-         self.st_gid, self.st_size, self.st_atime, self.st_mtime, self.st_ctime) = t
-    def __getitem__(self, i):
-        return (self.st_mode, self.st_ino, self.st_dev, self.st_nlink, self.st_uid,
-                self.st_gid, self.st_size, self.st_atime, self.st_mtime, self.st_ctime)[i]
-    def __len__(self):
-        return 10
-os.stat_result = stat_result
-def _os_stat(p):
-    return os.stat_result(os._os_stat(p))
-os.stat = _os_stat
-del _os_stat
-del stat_result
 import weakref
 class _WVD:
     def __init__(self):
@@ -489,7 +393,6 @@ del _WKD
 # 状态（弱引用/函数/参数/atexit/序号）在 _Info 中，因此 del f 后 finalizer 仍存活（注册表强持）。
 # 弱引用回调就是 finalize 实例本身（__call__ 忽略回调实参）。
 class finalize:
-    """弱引用终结器：对象被回收时调用注册函数，可显式 detach/peek 或 atexit 控制。"""
     _registry = {}
     _shutdown = False
     _index = [0]
@@ -515,35 +418,30 @@ class finalize:
         if info is not None and not cls._shutdown:
             return info.func(*info.args, **(info.kwargs or {}))
 
-    def detach(self) -> tuple[object, object, tuple[object, ...], dict[object, object]] | None:
-        """取消注册并返回 (对象, 回调, 参数, 关键字参数)；对象已死亡时返回 None。"""
+    def detach(self):
         cls = type(self)
         info = cls._registry.get(self)
         obj = info.weakref() if info is not None else None
         if obj is not None and cls._registry.pop(self, None) is not None:
             return (obj, info.func, info.args, info.kwargs or {})
 
-    def peek(self) -> tuple[object, object, tuple[object, ...], dict[object, object]] | None:
-        """在保留注册的情况下查看 (对象, 回调, 参数, 关键字参数)，对象已死亡时返回 None。"""
+    def peek(self):
         info = type(self)._registry.get(self)
         obj = info.weakref() if info is not None else None
         if obj is not None:
             return (obj, info.func, info.args, info.kwargs or {})
 
     @property
-    def alive(self) -> bool:
-        """终结器是否仍处于已注册且存活状态。"""
+    def alive(self):
         return self in type(self)._registry
 
     @property
-    def atexit(self) -> bool:
-        """是否在解释器退出时自动调用该终结器。"""
+    def atexit(self):
         info = type(self)._registry.get(self)
         return bool(info) and info.atexit
 
     @atexit.setter
-    def atexit(self, value: bool) -> None:
-        """设置终结器是否在解释器退出时运行。"""
+    def atexit(self, value):
         info = type(self)._registry.get(self)
         if info is not None:
             info.atexit = bool(value)
@@ -599,7 +497,6 @@ del finalize
 # Ellipsis 单例（2026-11-22）：`...` 词法脱糖为名 Ellipsis（parser P_DOT3 → NK_Name）
 # 类型名 ellipsis（CPython 3.15 的叫法；3.13/3.14 叫 EllipsisType）
 class ellipsis:
-    """Ellipsis（...）字面量的类型。"""
     def __repr__(self):
         return 'Ellipsis'
 Ellipsis = ellipsis()
@@ -628,7 +525,6 @@ def _thunk_value(t):
 
 
 class __TypeVar__:
-    """类型变量（PEP 695 语法建的，或 typing.TypeVar(...) 建的）。按对象身份比较 / 哈希（默认语义）。"""
     def __init__(self, name, *constraints, bound=None, default=__NoDefault__, covariant=False, contravariant=False,
                  infer_variance=False):
         self.__name__ = name
@@ -692,7 +588,6 @@ class __TypeVar__:
 
 
 class __ParamSpec__:
-    """参数规格 **P（PEP 612）。"""
     def __init__(self, name, default=__NoDefault__, *, bound=None):
         self.__name__ = name
         self._default_thunk = default
@@ -742,7 +637,6 @@ class __ParamSpec__:
 
 
 class __TypeVarTuple__:
-    """类型变量元组 *Ts（PEP 646）。"""
     def __init__(self, name, default=__NoDefault__):
         self.__name__ = name
         self._default_thunk = default
@@ -819,8 +713,6 @@ def __generic_orig_bases__(cls, type_params):
 # 编译器脱糖为 X = __type_alias__('X', 右值 thunk, (T, …))。右值惰性：首次取 __value__ 才求值并缓存
 # （求值抛错则不缓存，下次重试——CPython 同）。下标（X[int]）、并集（X | int）等随 typing 移植（阶段 8）
 class __AliasThunk__:
-    """编译器 type X = ... 的右值惰性 thunk 标记（公开 TypeAliasType(name, value)
-    的第二参是值本身，不能当函数调用）。"""
     def __init__(self, fn):
         self.fn = fn
 
@@ -917,7 +809,6 @@ def _sentinel_deepcopy(self, memo):
 __sentinel_cls__ = __create_class__('sentinel', (), {
     '__init__': _sentinel_init, '__repr__': _sentinel_repr,
     '__copy__': _sentinel_copy, '__deepcopy__': _sentinel_deepcopy,
-    '__doc__': 'Create a unique sentinel object with the given name.',
 })
 del _sentinel_init
 del _sentinel_repr
@@ -925,8 +816,7 @@ del _sentinel_copy
 del _sentinel_deepcopy
 
 
-def sentinel(name: str, /, *, repr: str | None = None) -> object:
-    """Create a unique sentinel object with the given name."""
+def sentinel(name, /, *, repr=None):
     # 报错文案同 CPython 3.15（None 特判为 "None"，其余用类型名）
     if not isinstance(name, str):
         raise TypeError("sentinel() argument 1 must be str, not " + (name is None and 'None' or type(name).__name__))
@@ -937,8 +827,7 @@ def sentinel(name: str, /, *, repr: str | None = None) -> object:
     return __sentinel_cls__(name, sys._getframemodulename(1), repr)
 
 # help()（2026-11-22）：读 __doc__（模块全局/类属性；函数位缺属性承载为已知缺口）
-def help(obj: object) -> None:
-    """打印对象 obj 的文档字符串，未找到文档时输出提示。"""
+def help(obj):
     name = getattr(obj, '__name__', None)
     if name is None:
         name = type(obj).__name__
@@ -952,15 +841,13 @@ def help(obj: object) -> None:
 # __aiter__（async for 脱糖同型，codegen 1927）；anext 为 async def——返回协程体惰性，
 # __anext__ 在 await 时才调（CPython 观感一致）；default 走哨兵（缺省穿透重抛
 # StopAsyncIteration）。默认值调用期求值（v0.11 thunk）下全局哨兵名每次查找生效。
-def aiter(it: object) -> object:
-    """返回异步可迭代对象 it 的异步迭代器（调用 __aiter__）。"""
+def aiter(it):
     return it.__aiter__()
 class _AnextSentinel:
     pass
 _ANEXT_DEFAULT = _AnextSentinel()
 del _AnextSentinel
-async def anext(it: object, default: object = _ANEXT_DEFAULT) -> object:
-    """等待异步迭代器 it 的下一个值；迭代结束时返回 default 或重抛 StopAsyncIteration。"""
+async def anext(it, default=_ANEXT_DEFAULT):
     try:
         return await it.__anext__()
     except StopAsyncIteration:
@@ -1035,7 +922,6 @@ def __agen_aclose_pump(ag):
 # rt_run_prelude 把本实例取回 vm.not_impl）据此回落对侧反射/恒等比较（CPython 同型）。
 # bool 为真（实例缺省），repr 为 NotImplemented
 class NotImplementedType:
-    """NotImplemented 单例的类型。"""
     def __repr__(self):
         return 'NotImplemented'
 NotImplemented = NotImplementedType()
