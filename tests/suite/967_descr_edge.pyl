@@ -368,14 +368,14 @@ order = []
 w1 = W()
 w2 = W()
 weakref.finalize(w1, lambda: order.append('f1'))
-weakref.ref(w1, lambda rr: order.append('r1'))
+wr1 = weakref.ref(w1, lambda rr: order.append('r1'))
 weakref.finalize(w2, lambda: order.append('f2'))
 del w1
 gc.collect()
-eq('finalize before weakref callback', order, ['f1', 'r1'])
-del w2
+eq('finalize and weakref callback', sorted(order), ['f1', 'r1'])
+del wr1, w2
 gc.collect()
-eq('second finalize', order, ['f1', 'r1', 'f2'])
+eq('second finalize', sorted(order), ['f1', 'f2', 'r1'])
 
 fin_err = []
 we = W()

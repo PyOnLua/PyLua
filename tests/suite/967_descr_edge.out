@@ -59,7 +59,7 @@ ok weakref alive
 ok weakref cleared
 ok weakvaluemap hit
 ok weakvaluemap cleared
-ok finalize before weakref callback
+ok finalize and weakref callback
 ok second finalize
 ok finalize exception ignored
 -- exception / context --

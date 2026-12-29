@@ -155,7 +155,7 @@ Value lru_call(VM &vm, uint32_t func_idx, int nargs, Handle<Dict> kw) {
     {
         LruBusy bz(c);
         Value out;
-        if (dict_get(vm, ::pyl::root_arg(vm, c->map), key, &out)) {
+        if (dict_get(vm, ::pyl::root_arg(vm, c->map), lpkey.get(), &out)) {
             int64_t slot = -1;
             // 键相等由 dict_get 语义比较保证（命中键可为不同但相等的元组）；槽还必须仍有效
             // （重入 cache_clear 后 key 清空为 UNDEF，不能按复用槽返回旧值）。
@@ -177,8 +177,8 @@ Value lru_call(VM &vm, uint32_t func_idx, int nargs, Handle<Dict> kw) {
         // 递归重入同键：内层调用已把同键槽位写入 map；外层再插会覆盖槽下标，
         // 旧槽滞留链表（count 失真、淘汰链损坏）。检测到即直接返回外层结果。
         Value exist;
-        if (dict_get(vm, ::pyl::root_arg(vm, c->map), key, &exist))
-            return r;
+        if (dict_get(vm, ::pyl::root_arg(vm, c->map), lpkey.get(), &exist))
+            return lpr.get();
     }
     // 淘汰（有界且满）：先删 map，重入返回后校验 victim 槽仍归原 key 才摘链归还空槽。
     // 期间用户键 __hash__/__eq__ 可调 cache_clear()；校验失败（槽已清空/复用）时不得动链。
@@ -206,13 +206,13 @@ Value lru_call(VM &vm, uint32_t func_idx, int nargs, Handle<Dict> kw) {
     }
     {
         Value exist;
-        if (dict_get(vm, ::pyl::root_arg(vm, c->map), key, &exist))
-            return r;
+        if (dict_get(vm, ::pyl::root_arg(vm, c->map), lpkey.get(), &exist))
+            return lpr.get();
     }
     // 取空槽（无则扩容）
     int32_t slot = c->free_head;
     if (slot < 0) {
-        lru_slots_grow(vm, c);
+        lru_slots_grow(vm, c); // 可分配/GC：此后键/结果一律从根槽重取
         slot = c->free_head;
     }
     c->free_head = c->slots[slot].next;
@@ -220,30 +220,32 @@ Value lru_call(VM &vm, uint32_t func_idx, int nargs, Handle<Dict> kw) {
         c->slots[c->free_head].prev = -1;
     c->slots[slot].prev = -1;
     c->slots[slot].next = -1;
-    c->slots[slot].key = key;
-    c->slots[slot].val = r;
-    uint64_t key_uid = v_is_ptr(key) ? gc_obj_uid(vm, v_ptr(key)) : 0;
-    LruSlotRollback rb{c, &vm, slot, key_uid, key};
+    Value kv = lpkey.get();
+    Value rv = lpr.get();
+    c->slots[slot].key = kv;
+    c->slots[slot].val = rv;
+    uint64_t key_uid = v_is_ptr(kv) ? gc_obj_uid(vm, v_ptr(kv)) : 0;
+    LruSlotRollback rb{c, &vm, slot, key_uid, kv};
     // 槽位数组不被 GC 遍历持有者单独登记：老年代缓存写幼年键/值须补写屏障（否则下轮 minor 误收）
-    gc_barrier(vm, (GCObject *)c, key);
-    gc_barrier(vm, (GCObject *)c, r);
-    dict_set(vm, ::pyl::root_arg(vm, c->map), key,
+    gc_barrier(vm, (GCObject *)c, kv);
+    gc_barrier(vm, (GCObject *)c, rv);
+    dict_set(vm, ::pyl::root_arg(vm, c->map), lpkey.get(),
              v_int48(slot)); // 槽下标恒 < 2^31；先入 map 再连链防 dict_set 内重入 cache_clear() 毁链
     rb.c = nullptr;
-    if ((uint32_t)slot >= c->cap || c->slots[slot].key != key) {
+    if ((uint32_t)slot >= c->cap || c->slots[slot].key != lpkey.get()) {
         // 插入期间用户键 __eq__ 执行了 cache_clear()/整表重排：槽已清空或被别的键复用。
         // 若放任 map 里的 key→slot，后续同键查找会读到复用槽的新键值（审计-11 H16）。
         // 撤销本次 map 项（仍持有同一 slot 下标时才删），保持"miss 但结果正确"。
         Value cur;
-        if (dict_get(vm, ::pyl::root_arg(vm, c->map), key, &cur) && cur == v_int48(slot))
-            dict_del(vm, ::pyl::root_arg(vm, c->map), key);
-        return r;
+        if (dict_get(vm, ::pyl::root_arg(vm, c->map), lpkey.get(), &cur) && cur == v_int48(slot))
+            dict_del(vm, ::pyl::root_arg(vm, c->map), lpkey.get());
+        return lpr.get();
     }
-    if (c->slots[slot].key == key && c->slots[slot].prev == -1 && c->slots[slot].next == -1 && c->head != slot) {
+    if (c->slots[slot].key == lpkey.get() && c->slots[slot].prev == -1 && c->slots[slot].next == -1 && c->head != slot) {
         lru_link_tail(c, slot);
         c->count++;
     }
-    return r;
+    return lpr.get();
 }
 
 // ---- 模块工厂：_functools.lru_cache(fn, maxsize=128, typed=False) ----
