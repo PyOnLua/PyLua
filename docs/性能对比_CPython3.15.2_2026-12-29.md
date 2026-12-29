@@ -1212,6 +1212,8 @@
 
 ## 5. 线程（PyLua 纵向比较）
 
+> 注：本节为优化前全量实测；2026-12-29 优化后的线程启动专项复测见 §9。
+
 线程模型不同（PyOnLua 每线程独立 VM，跨线程必须经 channel 序列化拷贝或 thread_shared 共享区；CPython 共享内存 + GIL），两侧横向比值意义不大。按约定，**线程用例不与 CPython 比较**，只在 PyLua 自身与上一份基线 JSON 之间做纵向对照；基线：`D:\RSocket\PyOnLua\build/tmp/compare_2026-12-28_pylua_only.json`。
 
 | 用例 | PyLua 前次 | PyLua 本次 | 本次/前次 |
@@ -1287,3 +1289,36 @@ build\pylua.exe benchmarks\vs_cpython\bench_suite.py list.append.10k            
   - 变快 <0.95× 38 项、<0.90× 20 项，变慢 >1.05× 135 项、>1.10× 63 项，持平 ±5% 677 项。
 - **主要改善（raw 本次/上次）**：`hashlib.sha256.100k` 0.18x（5.81×→1.05×）、`hmac.sha256.100k` 0.18x（5.59×→1.03×）、`hashlib.sha1.100k` 0.22x（4.87×→1.06×）、`hashlib.md5.100k` 0.53x（1.98×→1.04×）、`copy.copy_list.100k` 0.60x（0.43×→0.25×）、`hashlib.sha256.1k` 0.63x（5.47×→3.42×）、`hmac.sha256.1k` 0.66x（1.87×→1.23×）、`hashlib.sha1.1k` 0.72x（4.73×→3.41×）、`class.create.10k` 0.77x（1.92×→1.47×）、`ser.loads_strs.10k` 0.80x（1.77×→1.42×）、`thread.sharedq_enq.1M.5msgs` 0.85x（—→—）、`quopri.decode.100k` 0.85x（2.64×→2.24×）、`dict.items_list.10k` 0.85x（1.61×→1.37×）、`json.loads_strs.10k` 0.86x（2.19×→1.88×）、`thread.sharedq_nowait_bytes.1M.5msgs` 0.87x（—→—）。
 - **明显回退项（raw >1.05×，需结合方差复测确认）**：`thread.channel_copy.bytes64k.20msgs` 1.78x、`thread.spawn_join_seq.100` 1.74x、`thread.spawn_join_seq.1` 1.73x、`thread.spawn_join_args.1` 1.71x、`thread.spawn_join.1` 1.70x、`thread.result_copy.bytes64k` 1.69x、`thread.spawn_join_seq.10` 1.69x、`thread.spawn_join.10` 1.67x、`thread.spawn_join_args.10` 1.64x、`thread.result_copy.list10k` 1.62x、`thread.pingpong.100` 1.60x、`thread.cpu_parallel.1` 1.57x。
+
+## 9. 线程启动专项复测（2026-12-29 优化后）
+
+> 全量 §5 为优化前实测；随后完成 `_prelude.pyl` / `threads.pyl` / `thread_shared.pyl` 存根化与懒加载、`bench_workers.py` 按需导入 `thread_shared`、`_os.stat_result` 原生化等改动。本节仅重跑线程启动相关 21 个用例（仅 PyLua 侧，2 轮 × 每用例 3 次取最小，单轮目标 40 ms，`build/tmp/thread_spawn_check_1229.json`），基线为 12-29 全量结果与 12-28 基线。
+
+| 用例 | 12-28 PyLua | 12-29 PyLua | 本次 PyLua | 本次/12-29 | 本次/12-28 |
+|---|---:|---:|---:|---:|---:|
+| `thread.spawn_join.1` | 2.11 ms | 3.59 ms | 402.75 µs | **0.11×** | **0.19×** |
+| `thread.spawn_join.10` | 5.23 ms | 8.75 ms | 1.64 ms | **0.19×** | **0.31×** |
+| `thread.spawn_join.100` | 65.07 ms | 86.36 ms | 36.09 ms | **0.42×** | **0.55×** |
+| `thread.spawn_join_seq.1` | 2.08 ms | 3.59 ms | 396.80 µs | **0.11×** | **0.19×** |
+| `thread.spawn_join_seq.10` | 21.15 ms | 35.68 ms | 3.82 ms | **0.11×** | **0.18×** |
+| `thread.spawn_join_seq.100` | 209.03 ms | 362.71 ms | 38.87 ms | **0.11×** | **0.19×** |
+| `thread.spawn_join_args.1` | 2.09 ms | 3.58 ms | 407.14 µs | **0.11×** | **0.19×** |
+| `thread.spawn_join_args.10` | 5.11 ms | 8.38 ms | 1.59 ms | **0.19×** | **0.31×** |
+| `thread.spawn_join_args.100` | 65.88 ms | 87.09 ms | 36.29 ms | **0.42×** | **0.55×** |
+| `thread.cpu_parallel.1` | 2.58 ms | 4.05 ms | 976.02 µs | **0.24×** | **0.38×** |
+| `thread.cpu_parallel.2` | 3.27 ms | 4.89 ms | 1.15 ms | **0.24×** | **0.35×** |
+| `thread.cpu_parallel.4` | 4.38 ms | 6.47 ms | 1.64 ms | **0.25×** | **0.38×** |
+| `thread.cpu_parallel.8` | 5.86 ms | 8.64 ms | 2.61 ms | **0.30×** | **0.44×** |
+| `thread.cpu_pool.1` | 630.96 µs | 687.14 µs | 545.46 µs | **0.79×** | **0.86×** |
+| `thread.cpu_pool.2` | 853.82 µs | 917.60 µs | 588.94 µs | **0.64×** | **0.69×** |
+| `thread.cpu_pool.4` | 1.20 ms | 1.34 ms | 720.83 µs | **0.54×** | **0.60×** |
+| `thread.cpu_pool.8` | 1.39 ms | 1.71 ms | 1.32 ms | **0.77×** | **0.95×** |
+| `thread.result_copy.bytes64k` | 2.16 ms | 3.66 ms | 469.70 µs | **0.13×** | **0.22×** |
+| `thread.result_copy.list10k` | 2.45 ms | 3.97 ms | 751.58 µs | **0.19×** | **0.31×** |
+| `thread.result_copy.recs1k` | 3.79 ms | 5.07 ms | 2.07 ms | **0.41×** | **0.54×** |
+| `thread.pingpong.100` | 2.28 ms | 3.65 ms | 567.26 µs | **0.16×** | **0.25×** |
+
+- 全部 21 个线程启动相关用例几何平均：本次/12-29 **0.244×（约 4.1 倍加速）**；本次/12-28 **0.360×（约 2.8 倍加速）**。
+- 线程创建主路径（`spawn_join*` / `spawn_join_seq*` / `spawn_join_args*`）单线程延迟由 12-29 的约 3.6 ms 降至约 **0.40 ms**；`thread.cpu_pool.*`（预启动 worker）变化较小，说明收益主要来自子 VM 启动/模块导入路径。
+
+复现：`C:\Python\Python315\python.exe -B build\tmp\run_thread_spawn_check.py`

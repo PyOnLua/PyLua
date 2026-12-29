@@ -1260,3 +1260,33 @@
 | `thread.shared_array_read.4` | 1.59 ms | 1.80 ms | 1.13x | — | — | — |
 | `thread.pingpong.100` | 2.28 ms | 3.65 ms | 1.60x | — | — | — |
 
+## 线程启动专项复测（2026-12-29 优化后）
+
+全量报告为优化前实测；优化（热模块存根化、thread_shared 子 API 懒加载、`bench_workers.py` 按需导入 `thread_shared`、原生 `_os.stat_result`）后仅重跑线程启动相关 21 个用例（仅 PyLua 侧，2 轮 × 每用例 3 次取最小，单轮目标 40 ms，`build/tmp/thread_spawn_check_1229.json`）。
+
+| 用例 | 12-28 PyLua | 12-29 PyLua | 本次 PyLua | 本次/12-29 | 本次/12-28 |
+|---|---:|---:|---:|---:|---:|
+| `thread.spawn_join.1` | 2.11 ms | 3.59 ms | 402.75 µs | **0.11×** | **0.19×** |
+| `thread.spawn_join.10` | 5.23 ms | 8.75 ms | 1.64 ms | **0.19×** | **0.31×** |
+| `thread.spawn_join.100` | 65.07 ms | 86.36 ms | 36.09 ms | **0.42×** | **0.55×** |
+| `thread.spawn_join_seq.1` | 2.08 ms | 3.59 ms | 396.80 µs | **0.11×** | **0.19×** |
+| `thread.spawn_join_seq.10` | 21.15 ms | 35.68 ms | 3.82 ms | **0.11×** | **0.18×** |
+| `thread.spawn_join_seq.100` | 209.03 ms | 362.71 ms | 38.87 ms | **0.11×** | **0.19×** |
+| `thread.spawn_join_args.1` | 2.09 ms | 3.58 ms | 407.14 µs | **0.11×** | **0.19×** |
+| `thread.spawn_join_args.10` | 5.11 ms | 8.38 ms | 1.59 ms | **0.19×** | **0.31×** |
+| `thread.spawn_join_args.100` | 65.88 ms | 87.09 ms | 36.29 ms | **0.42×** | **0.55×** |
+| `thread.cpu_parallel.1` | 2.58 ms | 4.05 ms | 976.02 µs | **0.24×** | **0.38×** |
+| `thread.cpu_parallel.2` | 3.27 ms | 4.89 ms | 1.15 ms | **0.24×** | **0.35×** |
+| `thread.cpu_parallel.4` | 4.38 ms | 6.47 ms | 1.64 ms | **0.25×** | **0.38×** |
+| `thread.cpu_parallel.8` | 5.86 ms | 8.64 ms | 2.61 ms | **0.30×** | **0.44×** |
+| `thread.cpu_pool.1` | 630.96 µs | 687.14 µs | 545.46 µs | **0.79×** | **0.86×** |
+| `thread.cpu_pool.2` | 853.82 µs | 917.60 µs | 588.94 µs | **0.64×** | **0.69×** |
+| `thread.cpu_pool.4` | 1.20 ms | 1.34 ms | 720.83 µs | **0.54×** | **0.60×** |
+| `thread.cpu_pool.8` | 1.39 ms | 1.71 ms | 1.32 ms | **0.77×** | **0.95×** |
+| `thread.result_copy.bytes64k` | 2.16 ms | 3.66 ms | 469.70 µs | **0.13×** | **0.22×** |
+| `thread.result_copy.list10k` | 2.45 ms | 3.97 ms | 751.58 µs | **0.19×** | **0.31×** |
+| `thread.result_copy.recs1k` | 3.79 ms | 5.07 ms | 2.07 ms | **0.41×** | **0.54×** |
+| `thread.pingpong.100` | 2.28 ms | 3.65 ms | 567.26 µs | **0.16×** | **0.25×** |
+
+- 全部 21 个线程启动相关用例几何平均：本次/12-29 **0.244×（约 4.1 倍加速）**；本次/12-28 **0.360×（约 2.8 倍加速）**。
+- 线程创建主路径单线程延迟由 12-29 的约 3.6 ms 降至约 **0.40 ms**。
