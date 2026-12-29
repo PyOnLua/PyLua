@@ -126,7 +126,7 @@ class ImmixSpace {
     void destroy();
 
     // 小型可搬对象分配。size 含 16 B 对象头；不触发 GC。
-    [[nodiscard]] GCObject *allocate(TypeTag tt, size_t size);
+    [[nodiscard]] GCObject *allocate(TypeTag tt, size_t size, bool zero = true);
 
     // 分配热路径内联快路径：当前 Hole 直接 bump（语义同 allocate() 的 allocate_in 快路径，含分配清零）。
     // size 须已按 kObjectAlign 对齐且 >= sizeof(GCObject)；当前块无空间时返回 nullptr，由调用方走慢路径。

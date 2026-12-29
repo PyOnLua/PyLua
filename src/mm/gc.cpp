@@ -367,18 +367,19 @@ GCObject *Heap::allocate_impl(TypeTag tt, size_t size) noexcept {
     const bool nonmov = cfg_.disable_young || (td.flags & (kTypeNonMoving | kTypeLargeOnly)) != 0;
     const bool big = size > cfg_.large_object_threshold;
     const bool force_old = nonmov || big;
-    const bool young_large = big && !nonmov && phase_ == Phase::Idle && young_large_flags_ok(td.flags);
+    const bool young_large =
+        big && !nonmov && phase_ == Phase::Idle && young_large_flags_ok(td.flags) && size > kOldMaxClassBytes;
 
     GCObject *obj = nullptr;
     if (!force_old)
         obj = young_.allocate(tt, size);
     if (!obj)
-        obj = old_.allocate(tt, size);
+        obj = old_.allocate(tt, size, true, young_large);
     if (!obj)
         return nullptr;
 
     bool old = hb_is_old(obj);
-    if (young_large && old_.mark_large_young(obj, true)) {
+    if (young_large && old) {
         large_young_bytes_ += obj->size;
         bool tracked = false;
         try {
@@ -464,13 +465,40 @@ GCObject *Heap::allocate_nozero_impl(TypeTag tt, size_t size) noexcept {
     const bool nonmov = cfg_.disable_young || (td.flags & (kTypeNonMoving | kTypeLargeOnly)) != 0;
     const bool big = size > cfg_.large_object_threshold;
     const bool force_old = nonmov || big;
-    if (!force_old)
-        return allocate_impl(tt, size);
-    GCObject *obj = old_.allocate(tt, size, false); // 免清零：调用方立即完整覆写
+    if (!force_old) {
+        GCObject *obj = young_.allocate(tt, size, false);
+        bool old = false;
+        if (!obj) {
+            obj = old_.allocate(tt, size, false);
+            if (!obj)
+                return nullptr;
+            old = true;
+        }
+        uint16_t flags = static_cast<uint16_t>(current_white_ | (old ? (OBJ_OLD | OBJ_AGE_OLD) : OBJ_AGE_NEW));
+        if (td.flags & kTypeFinalizable)
+            flags |= OBJ_FINALIZABLE;
+        obj->flags = 0;
+        obj->marked = flags;
+        step_debt_ += size;
+        if (old && phase_ == Phase::MajorSweep)
+            sweep_window_alloc_ += obj->size;
+        alloc_bytes_total_ += obj->size;
+        if (old) {
+            register_remembered(obj);
+            register_old_weak(obj);
+            if (is_finalizer_candidate(obj))
+                register_old_finalizable(obj);
+            if (eval_breaker_hint_)
+                *eval_breaker_hint_ = 1;
+        }
+        return obj;
+    }
+    const bool young_large =
+        big && !nonmov && phase_ == Phase::Idle && young_large_flags_ok(td.flags) && size > kOldMaxClassBytes;
+    GCObject *obj = old_.allocate(tt, size, false, young_large); // 免清零：调用方立即完整覆写
     if (!obj)
         return nullptr;
-    const bool young_large = big && !nonmov && phase_ == Phase::Idle && young_large_flags_ok(td.flags);
-    if (young_large && old_.mark_large_young(obj, true)) {
+    if (young_large) {
         obj->flags = 0;
         obj->marked = static_cast<uint16_t>(current_white_ | OBJ_AGE_NEW);
         large_young_bytes_ += obj->size;

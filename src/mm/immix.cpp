@@ -509,9 +509,11 @@ GCObject *ImmixSpace::allocate_in(ImmixBlock *b, TypeTag tt, size_t size, bool z
     b->cursor = off + static_cast<uint32_t>(size);
     block_set_alloc_bit(b, off);
 
-    // 新架构契约：默认分配清零；搬迁路径（zero=false）由调用方紧接 memcpy 覆写。
+    // 新架构契约：默认分配清零；搬迁/nozero 路径（zero=false）由调用方紧接覆写。
     if (zero)
         std::memset(obj, 0, size);
+    else
+        obj->flags = 0;
     obj->size = static_cast<uint32_t>(size);
     obj->tt = tt;
     obj->marked = kAgeNew;
@@ -527,7 +529,7 @@ GCObject *ImmixSpace::allocate_in(ImmixBlock *b, TypeTag tt, size_t size, bool z
     return obj;
 }
 
-GCObject *ImmixSpace::allocate(TypeTag tt, size_t size) {
+GCObject *ImmixSpace::allocate(TypeTag tt, size_t size, bool zero) {
     if (size < sizeof(GCObject))
         size = sizeof(GCObject);
     if (size > kMaxSmallObjectBytes || size > SIZE_MAX - (kObjectAlign - 1u))
@@ -546,7 +548,7 @@ GCObject *ImmixSpace::allocate(TypeTag tt, size_t size) {
         }
 
         if (current_->cursor + size <= current_->limit) {
-            return allocate_in(current_, tt, size);
+            return allocate_in(current_, tt, size, zero);
         }
 
         // 当前 bump 洞耗尽：洞起点之前的 Line 都已被对象覆盖（allocate_in 标 LIVE），
@@ -613,7 +615,7 @@ GCObject *ImmixSpace::allocate(TypeTag tt, size_t size) {
                     overflow_ = ob;
                 }
                 if (overflow_->cursor + size <= overflow_->limit) {
-                    return allocate_in(overflow_, tt, size);
+                    return allocate_in(overflow_, tt, size, zero);
                 }
                 const uint32_t oline = overflow_->cursor / static_cast<uint32_t>(kLineBytes);
                 if (oline > overflow_->search_line)

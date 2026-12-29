@@ -80,7 +80,7 @@ class OldSpace {
     void destroy(Heap &heap);
 
     // 失败返回 nullptr（调用方负责置 MemoryError）。
-    [[nodiscard]] GCObject *allocate(TypeTag tt, size_t size, bool zero = true);
+    [[nodiscard]] GCObject *allocate(TypeTag tt, size_t size, bool zero = true, bool young_large = false);
     // young-large 大对象页标记/清除（Heap 在 minor 回收/晋升时维护）。
     bool mark_large_young(GCObject *obj, bool young) noexcept;
     // 立即回收一个已判死的大对象页（young-large minor 清扫专用；归还复用池或释放）。

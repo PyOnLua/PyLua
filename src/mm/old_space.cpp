@@ -641,7 +641,7 @@ bool OldSpace::release_large_object(GCObject *obj) noexcept {
 // ===========================================================================
 // 分配 / 查询
 // ===========================================================================
-GCObject *OldSpace::allocate(TypeTag tt, size_t size, bool zero) {
+GCObject *OldSpace::allocate(TypeTag tt, size_t size, bool zero, bool young_large) {
     if (!alloc_ || !alloc_->valid())
         return nullptr;
     if (size < sizeof(GCObject))
@@ -689,6 +689,7 @@ GCObject *OldSpace::allocate(TypeTag tt, size_t size, bool zero) {
     OldPage *pg = alloc_large_page(size);
     if (!pg)
         return nullptr;
+    pg->young_large = young_large ? 1 : 0;
     pg->live_bits[0] = 1;
     pg->live_count = 1;
     GCObject *obj = reinterpret_cast<GCObject *>(pg->base);

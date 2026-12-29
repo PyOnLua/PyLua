@@ -1974,7 +1974,7 @@ struct JitCompiler {
             a.load8z(R10, RCX, (int32_t)offsetof(GCObject, tt));
             a.cmp_ri32(R10, T_STR);
             emit_return_if(CC_NE, pc);
-            a.load8z(R10, RCX, (int32_t)offsetof(GCObject, marked));
+            a.load16z(R10, RCX, (int32_t)offsetof(GCObject, marked));
             a.and_ri32(R10, (int32_t)mm::OBJ_ASCII);
             emit_return_if(CC_E, pc);
             a.load64(RDX, RAX, (int32_t)offsetof(Iter, pos));
@@ -2054,9 +2054,32 @@ struct JitCompiler {
             emit_return_if(CC_E, pc);
             a.load64(R9, RAX, (int32_t)offsetof(List, items));
             a.store64_idx(R9, RCX, RDX);
+            // Preserve ListStrat when writing compatible int48/double into a homogeneous list.
             a.load8z(R10, RAX, (int32_t)offsetof(GCObject, flags));
-            a.alu_ri32(4, R10, ~(int32_t)mm::OBJ_FLAG_LIST_STRAT_MASK);
-            a.store8(RAX, (int32_t)offsetof(GCObject, flags), R10);
+            a.and_ri32(R10, (int32_t)mm::OBJ_FLAG_LIST_STRAT_MASK);
+            {
+                int l_strat_done = a.new_label(), l_strat_clear = a.new_label(), l_chk_dbl = a.new_label();
+                a.jcc_label(CC_E, l_strat_done);
+                a.cmp_ri32(R10, (int32_t)(LIST_STRAT_INT48 << mm::OBJ_FLAG_LIST_STRAT_SHIFT));
+                a.jcc_label(CC_NE, l_chk_dbl);
+                a.mov_rr(R10, RDX);
+                a.shr_ri8(R10, 48);
+                a.cmp_ri32(R10, 0x7FFD);
+                a.jcc_label(CC_E, l_strat_done);
+                a.jmp_label(l_strat_clear);
+                a.bind_label(l_chk_dbl);
+                a.cmp_ri32(R10, (int32_t)(LIST_STRAT_DOUBLE << mm::OBJ_FLAG_LIST_STRAT_SHIFT));
+                a.jcc_label(CC_NE, l_strat_clear);
+                a.mov_rr(R10, RDX);
+                a.shr_ri8(R10, 48);
+                a.cmp_ri32(R10, 0x7FF9);
+                a.jcc_label(CC_B, l_strat_done);
+                a.bind_label(l_strat_clear);
+                a.load8z(R10, RAX, (int32_t)offsetof(GCObject, flags));
+                a.alu_ri32(4, R10, ~(int32_t)mm::OBJ_FLAG_LIST_STRAT_MASK);
+                a.store8(RAX, (int32_t)offsetof(GCObject, flags), R10);
+                a.bind_label(l_strat_done);
+            }
             a.mov_rr(R10, RDX);
             a.shr_ri8(R10, 48);
             a.cmp_ri32(R10, 0x7FFC);
@@ -3181,7 +3204,7 @@ struct JitCompiler {
                     a.load8z(R10, RCX, (int32_t)offsetof(GCObject, tt));
                     a.cmp_ri32(R10, T_STR);
                     a.jcc_label(CC_NE, l_bail);
-                    a.load8z(R10, RCX, (int32_t)offsetof(GCObject, marked));
+                    a.load16z(R10, RCX, (int32_t)offsetof(GCObject, marked));
                     a.and_ri32(R10, (int32_t)mm::OBJ_ASCII);
                     a.jcc_label(CC_E, l_bail);
                     a.load64(RDX, RAX, (int32_t)offsetof(Iter, pos));
@@ -4175,6 +4198,8 @@ struct LoopSlot {
     uint32_t entry_pc = 0;
     uint32_t backedge_pc = 0;
     uint32_t hot = 0; // bit31 = 永久放弃该循环
+    uint8_t bail_streak = 0;
+    uint8_t recompile_n = 0;
     ProtoJit *jit = nullptr;
 };
 
@@ -4360,7 +4385,11 @@ bool pyl_jit_try_run(VM &vm, Frame *ci, Proto *p, uint32_t entry_pc, uint32_t ba
         pj->code = nullptr;
         vm.alloc_fn(vm.alloc_ud, pj, 0, 0);
         slot->jit = nullptr;
-        slot->hot = 0;
+        slot->bail_streak = 0;
+        if (++slot->recompile_n >= 4)
+            slot->hot |= 0x80000000u;
+        else
+            slot->hot = 0;
         pj = nullptr;
     }
     if (!pj) {
@@ -4400,6 +4429,33 @@ bool pyl_jit_try_run(VM &vm, Frame *ci, Proto *p, uint32_t entry_pc, uint32_t ba
                     (int)pj->full_loop, pj->code_size, p->name ? p->name->data : "?");
     }
     *next_pc = pyl_jit_exec(vm, ci, p, pj);
+    if (*next_pc == entry_pc && !vm.gc.eval_breaker && !pyl_jit_backedge_due(&vm)) {
+        if (++slot->bail_streak >= 16) {
+            if (pj->exits) {
+                for (uint32_t ei = 0; ei < pj->num_exits; ei++) {
+                    if (pj->exits[ei].slab)
+                        arena_release(pj->exits[ei].slab);
+                    else if (pj->exits[ei].code)
+                        free_exec(pj->exits[ei].code, pj->exits[ei].code_size);
+                }
+                vm.alloc_fn(vm.alloc_ud, pj->exits, 0, 0);
+                pj->exits = nullptr;
+                pj->num_exits = 0;
+            }
+            if (pj->slab) {
+                arena_release(pj->slab);
+                pj->slab = nullptr;
+            } else if (pj->code) {
+                free_exec(pj->code, pj->code_size);
+            }
+            pj->code = nullptr;
+            vm.alloc_fn(vm.alloc_ud, pj, 0, 0);
+            slot->jit = nullptr;
+            slot->hot |= 0x80000000u;
+        }
+    } else {
+        slot->bail_streak = 0;
+    }
     if (jit_debug()) {
         static int dbg_n = 0;
         if (dbg_n < 20) {
