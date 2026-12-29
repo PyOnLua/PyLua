@@ -2490,9 +2490,10 @@ static Value pyl_getattr_impl(VM &vm, Value obj, Str *name, bool use_getattr, bo
                     Value hargs[2] = {po.get(), pname.get()};
                     if (pyl_pcall(vm, hook, hargs, 2, &r) == 0)
                         return r;
+                    Root<Value> pr(vm, r);
                     name = NAME();
-                    if (!exc_is(vm, r, EXC_ATTRIBUTE))
-                        pyl_throw(vm, r);
+                    if (!exc_is(vm, pr.get(), EXC_ATTRIBUTE))
+                        pyl_throw(vm, pr.get());
                     // 钩子抛 AttributeError：有 __getattr__ 则回落（与默认查找同律）
                     if (use_getattr) {
                         Value ga = type_find_attr(vm, IN()->type, pyl_rstr(vm, RID_GETATTR));
@@ -2501,7 +2502,7 @@ static Value pyl_getattr_impl(VM &vm, Value obj, Str *name, bool use_getattr, bo
                             return pyl_call(vm, ga, gargs, 2);
                         }
                     }
-                    pyl_throw(vm, r);
+                    pyl_throw(vm, pr.get());
                 }
             }
             in = IN(); // 钩子判定/调用可搬迁

@@ -1178,7 +1178,7 @@ Proto *pyl_deserialize(VM &vm, const char *path) {
     uint32_t volatile entry_top = vm.co->vs.top;
     uint32_t volatile entry_roots_n = vm.co->roots_n;
     uint32_t volatile pause_d0 = vm.pause_n;
-    uint32_t volatile addr_root_n0 = vm.addr_root_n;
+    uint32_t volatile addr_root_n0 = pyl_addr_root_depth(vm);
     try {
         Proto *p = pyl_deserialize_buf(vm, buf, (size_t)sz, path);
         gc_block_free(vm, buf, (size_t)sz);

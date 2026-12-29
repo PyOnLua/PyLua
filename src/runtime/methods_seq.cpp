@@ -428,7 +428,7 @@ static Value m_list_sort(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw)
     uint32_t volatile entry_roots_n = vm.co->roots_n;
     Value pending_exc = VAL_NONE;
     uint32_t volatile pause_d0 = vm.pause_n;
-    uint32_t volatile addr_root_n0 = vm.addr_root_n;
+    uint32_t volatile addr_root_n0 = pyl_addr_root_depth(vm);
     try {
         // key 直接写进缓冲 List：keys_l 可能在回调触发的 minor 中晋升为老年代，写入后补写屏障。
         for (uint32_t i = 0; i < sz; i++) {

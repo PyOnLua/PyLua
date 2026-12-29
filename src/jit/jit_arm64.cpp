@@ -854,6 +854,8 @@ struct Arm64Emitter {
                         a.bcond_label(AC_NE, bail);
                     }
                 } else {
+                    uint32_t deopt_snap = (ins.flags & 8u) ? ins.aux : ins.snap_id;
+                    bool deopt_br = (ins.flags & 8u) ? false : br;
                     load_gpr(X9, ins.op1);
                     a.lsr_ri(X10, X9, 48);
                     a.mov_i64(X11, 0x7FFDu);
@@ -866,6 +868,7 @@ struct Arm64Emitter {
                     a.b_label(l_done);
                     a.bind_label(l_not_int);
                     int bail = add_bail(ins.snap_id, br);
+                    int deopt_bail = add_bail(deopt_snap, deopt_br);
                     a.mov_i64(X10, (uint64_t)VAL_FALSE);
                     a.cmp_rr(X9, X10);
                     if (want_true) {
@@ -875,12 +878,16 @@ struct Arm64Emitter {
                         a.bcond_label(AC_EQ, bail);
                         a.mov_i64(X10, (uint64_t)VAL_TRUE);
                         a.cmp_rr(X9, X10);
-                        a.bcond_label(AC_NE, bail);
+                        a.bcond_label(AC_NE, deopt_bail);
                     } else {
                         a.bcond_label(AC_EQ, l_done);
                         a.mov_i64(X10, (uint64_t)VAL_NONE);
                         a.cmp_rr(X9, X10);
-                        a.bcond_label(AC_NE, bail);
+                        a.bcond_label(AC_EQ, l_done);
+                        a.mov_i64(X10, (uint64_t)VAL_TRUE);
+                        a.cmp_rr(X9, X10);
+                        a.bcond_label(AC_EQ, bail);
+                        a.b_label(deopt_bail);
                     }
                     a.bind_label(l_done);
                 }
@@ -1081,7 +1088,8 @@ struct Arm64Emitter {
             case IR_GLOBAL_LOAD: {
                 uint16_t slot_idx = (uint16_t)ins.imm64;
                 uint32_t gpc = ins.aux;
-                uint32_t bx = i_bx(fn.proto->code[gpc]);
+                Instruction gi = fn.proto->code[gpc];
+                uint32_t bx = ((Op)i_op(gi) == OP_CALL_GLOBAL) ? (uint32_t)(i_c(gi) | (i_k(gi) << 8)) : i_bx(gi);
                 a.mov_i64(X12, (uint64_t)(uintptr_t)&fn.proto->ics[slot_idx]);
                 a.ldr64(X13, 31, 72); // VM*
                 a.ldr16z(X9, X12, (int32_t)offsetof(ICSlot, addr));

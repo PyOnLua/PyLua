@@ -1195,7 +1195,9 @@ static Value n_bind_datetime(VM &vm, uint32_t ab, int nargs, Handle<Dict>) {
     Type *dt = vm.prim_types[PK_DATETIME];
     dt->mro[0] = dt;
     dt->mro[1] = vm.dt_date_type;
+    gc_barrier(vm, (GCObject *)dt, v_ptrv(vm.dt_date_type));
     dt->mro[2] = vm.object_type;
+    gc_barrier(vm, (GCObject *)dt, v_ptrv(vm.object_type));
     dt->nmro = 3;
     dt->bases = nullptr;
     dt->nbases = 0;
@@ -1301,6 +1303,7 @@ static void install_classmethod(VM &vm, Type *t, const char *name, NativeFn fn) 
     Wrapper *w = (Wrapper *)gc_alloc(vm, T_WRAPPER, sizeof(Wrapper));
     w->kind = W_CLASSMETHOD;
     w->a = v_ptrv(n);
+    gc_barrier(vm, (GCObject *)w, w->a);
     w->b = VAL_NONE;
     w->c = VAL_NONE;
     w->d = VAL_NONE;

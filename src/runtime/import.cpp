@@ -569,7 +569,7 @@ static Module *exec_module_proto(VM &vm, Str *name, Proto *p, const char *file =
     uint32_t volatile entry_top = vm.co->vs.top;
     uint32_t volatile entry_roots_n = vm.co->roots_n;
     uint32_t volatile pause_d0 = vm.pause_n;
-    uint32_t volatile addr_root_n0 = vm.addr_root_n;
+    uint32_t volatile addr_root_n0 = pyl_addr_root_depth(vm);
     try {
         pyl_call(vm, v_ptrv(fn), nullptr, 0);
         return m; // m 已注册 modules、fn 执行毕——作用域出口统一回收

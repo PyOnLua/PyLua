@@ -1399,8 +1399,6 @@ struct FiberScheduling {
 };
 
 struct FiberExecState {
-    AddrRootNode *addr_roots = nullptr;
-    uint32_t addr_root_n = 0;
     uint32_t native_depth = 0;
     uint32_t call_depth = 0;
     uint32_t reentry_depth = 0;
@@ -1431,6 +1429,8 @@ struct FiberCore {
     // Handle 是槽下标（不随扩容失效）。GC 只扫描这段与 stack[0, stack_top)。
     Value *roots;
     uint32_t roots_n, roots_cap;
+    AddrRootNode *addr_roots;
+    uint32_t addr_root_n;
     FrameStack fs; // 独立 FrameStack（base + 稳定分页溢出帧）
     Frame *ci;
     uint32_t active_frames; // 缓存 ci 链活跃帧数（push/pop 维护；M6）
@@ -1985,15 +1985,6 @@ struct VM {
     AbiHandle *abi_perm;
     uint32_t abi_perm_n, abi_perm_cap, abi_perm_free;
     uint32_t abi_temp_floor; // 当前恢复边界（pyl_land_recover 把临时表截到这里）
-    // ---- Root<Value> 地址锚：native/host 局部 Value 的自动搬迁根 ----
-    // 单线程 VM：侵入链 + 计数水位，无锁。每个地址锚 Root<Value> 把 &局部Value 挂进链；GC 根扫描
-    // 对该槽执行 gc_mark_value（搬迁就地写回）。落点按入口计数
-    // 水位批量摘除被抛弃帧的节点（pyl_addr_root_land），故节点必须是栈对象且不得跨其局部
-    // 变量的生命周期。地址锚根必须声明在受保护调用之前、并在其返回后仍存活。
-    // 链节点类型是 POD AddrRootNode（Root<Value> 内部持有，RAII 析构），调度循环用裸节点 +
-    // addr_root_attach/detach（无析构——铁律；正常出口显式摘链，展开出口由水位摘除）。
-    AddrRootNode *addr_roots;
-    uint32_t addr_root_n;
     // P0-3 回退开关：1 = 恢复旧口径（≤40B 一律自动驻留）；0 = 只驻留标识符形短串。
     uint8_t str_intern_all;
     // 空元组单例：`()` / `pyl_new_tuple(vm, nullptr, 0)` / OP_NEWTUPLE 0 共用同一只读对象
@@ -3254,56 +3245,65 @@ inline void gc_unpin(VM &vm, uint32_t slot) { gc_unpin_at(vm.co, slot); }
 // gc_mark_value，局部量本身随搬迁更新。单线程 VM：侵入链 + 计数水位，无原子/无锁。
 // 链节点 AddrRootNode 是 POD；调度循环用裸 AddrRootNode + addr_root_attach/detach——
 // 正常出口显式摘链，展开出口按水位批量摘除。
+// 挂在当前 Coroutine 上（per-Coroutine 隔离，避免 stackful Fiber 挂起/切换/回收时水位错乱或悬垂）。
 struct AddrRootNode {
-    VM *vm;
+    Coroutine *co;
     Value *p;
     AddrRootNode *prev;
     AddrRootNode *next;
     bool linked;
 };
+inline Coroutine *pyl_addr_root_co(VM &vm) { return vm.co ? vm.co : &vm.main_co; }
+inline uint32_t pyl_addr_root_depth(const VM &vm) {
+    const Coroutine *co = vm.co ? vm.co : &vm.main_co;
+    return co->addr_root_n;
+}
 inline void addr_root_attach(VM &v, AddrRootNode &n, Value &local) {
-    n.vm = &v;
+    Coroutine *co = pyl_addr_root_co(v);
+    n.co = co;
     n.p = &local;
     n.prev = nullptr;
-    n.next = v.addr_roots;
+    n.next = co->addr_roots;
     n.linked = true;
     if (n.next)
         n.next->prev = &n;
-    v.addr_roots = &n;
-    v.addr_root_n++;
+    co->addr_roots = &n;
+    co->addr_root_n++;
 }
 inline void addr_root_detach(AddrRootNode &n) {
     if (!n.linked)
         return;
+    Coroutine *co = n.co;
     if (n.prev)
         n.prev->next = n.next;
-    else if (n.vm->addr_roots == &n)
-        n.vm->addr_roots = n.next;
+    else if (co->addr_roots == &n)
+        co->addr_roots = n.next;
     if (n.next)
         n.next->prev = n.prev;
     n.prev = n.next = nullptr;
     n.p = nullptr;
     n.linked = false;
-    if (n.vm->addr_root_n)
-        n.vm->addr_root_n--;
+    if (co->addr_root_n)
+        co->addr_root_n--;
 }
 // 落点水位：入口记 count；落点把被抛弃帧里的地址锚根批量摘除（不跑析构）。
 inline void pyl_addr_root_land(VM &vm, uint32_t mark) {
+    Coroutine *co = pyl_addr_root_co(vm);
 #ifdef PYLUA_APICHECK
-    if (vm.addr_root_n < mark) {
-        fprintf(stderr, "[apicheck] Root<Value> 地址锚水位倒挂: n=%u < mark=%u\n", vm.addr_root_n, mark);
+    if (co->addr_root_n < mark) {
+        fprintf(stderr, "[apicheck] Root<Value> 地址锚水位倒挂: n=%u < mark=%u\n", co->addr_root_n, mark);
         abort();
     }
 #endif
-    while (vm.addr_root_n > mark && vm.addr_roots) {
-        AddrRootNode *n = vm.addr_roots;
-        vm.addr_roots = n->next;
-        if (vm.addr_roots)
-            vm.addr_roots->prev = nullptr;
+    while (co->addr_root_n > mark && co->addr_roots) {
+        AddrRootNode *n = co->addr_roots;
+        co->addr_roots = n->next;
+        if (co->addr_roots)
+            co->addr_roots->prev = nullptr;
         n->prev = n->next = nullptr;
         n->p = nullptr;
         n->linked = false;
-        vm.addr_root_n--;
+        co->addr_root_n--;
     }
 }
 // StrBuf 的 RAII 守卫：析构确定性释放缓冲（finish() 已清 p，free_buf 幂等），

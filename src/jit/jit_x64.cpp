@@ -1082,6 +1082,8 @@ struct X64Emitter {
                         a.jcc_label(CC_NE, bail);
                     }
                 } else {
+                    uint32_t deopt_snap = (ins.flags & 8u) ? ins.aux : ins.snap_id;
+                    bool deopt_br = (ins.flags & 8u) ? false : br;
                     load_gpr(RAX, ins.op1);
                     a.mov_rr(R10, RAX);
                     a.shr_ri8(R10, 48);
@@ -1112,9 +1114,15 @@ struct X64Emitter {
                     a.bind_label(l_chk_n);
                     a.mov_ri64(R10, TAG_SINGLE);
                     a.alu_rr(0x39, RAX, R10);
-                    bail_if(CC_NE, ins.snap_id, br);
-                    if (want_true)
+                    if (want_true) {
+                        int l_deopt = a.new_label();
+                        a.jcc_label(CC_NE, l_deopt);
                         a.jmp_label(add_bail(ins.snap_id, br));
+                        a.bind_label(l_deopt);
+                        a.jmp_label(add_bail(deopt_snap, deopt_br));
+                    } else {
+                        a.jcc_label(CC_NE, add_bail(deopt_snap, deopt_br));
+                    }
                     a.bind_label(l_done);
                 }
                 break;
@@ -1270,7 +1278,8 @@ struct X64Emitter {
             case IR_GLOBAL_LOAD: {
                 uint16_t slot_idx = (uint16_t)ins.imm64;
                 uint32_t gpc = ins.aux;
-                uint32_t bx = i_bx(fn.proto->code[gpc]);
+                Instruction gi = fn.proto->code[gpc];
+                uint32_t bx = ((Op)i_op(gi) == OP_CALL_GLOBAL) ? (uint32_t)(i_c(gi) | (i_k(gi) << 8)) : i_bx(gi);
                 a.mov_ri64(R8, (uint64_t)(uintptr_t)&fn.proto->ics[slot_idx]);
                 a.load64(RCX, RSP, 32); // VM*
                 a.load16z(RAX, R8, (int32_t)offsetof(ICSlot, addr));

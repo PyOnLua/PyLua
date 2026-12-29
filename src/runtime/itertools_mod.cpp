@@ -84,6 +84,8 @@ static RootScope::Slot materialize(VM &vm, RootScope &s, Value iterable) {
 
 // 单个池 + 下标数组 → 元组（permutations / combinations）
 static Value tuple_from_pool(VM &vm, RootScope &s, RootScope::Slot pit, const int64_t *idx, int64_t r) {
+    if (r < 0 || r > INT32_MAX)
+        pyl_error(vm, EXC_OVERFLOW, "itertools result tuple length overflow");
     if (r == 0)
         return v_ptrv(pyl_new_tuple(vm, nullptr, 0));
     Tuple *tp = pyl_new_tuple_n(vm, (uint32_t)r);
@@ -158,6 +160,8 @@ static Value tuple_from_pools(VM &vm, RootScope &s, RootScope::Slot pit, const i
 }
 
 static Value tuple_from_pool_raw(VM &vm, NatIter *it, const int64_t *idx, int64_t r) {
+    if (r < 0 || r > INT32_MAX)
+        pyl_error(vm, EXC_OVERFLOW, "itertools result tuple length overflow");
     if (r == 0)
         return v_ptrv(pyl_new_tuple(vm, nullptr, 0));
     Value poolv = ni_its(it)[0];
@@ -1133,6 +1137,8 @@ static Value n_permutations(VM &vm, uint32_t ab, int nargs, Handle<Dict> kw) {
         r = n;
     if (r < 0)
         pyl_error(vm, EXC_VALUE, "r must be non-negative");
+    if (r > INT32_MAX)
+        pyl_error(vm, EXC_OVERFLOW, "r is too large");
     std::unique_ptr<int64_t, decltype(&std::free)> st(nullptr, &std::free);
     if (r <= n) {
         size_t cnt = (size_t)(n + r);
@@ -1170,6 +1176,8 @@ static Value n_combinations(VM &vm, uint32_t ab, int nargs, Handle<Dict> kw) {
     }
     if (r < 0)
         pyl_error(vm, EXC_VALUE, "r must be non-negative");
+    if (r > INT32_MAX)
+        pyl_error(vm, EXC_OVERFLOW, "r is too large");
     RootScope::Slot spool = materialize(vm, s, PARG(0));
     List *pl = (List *)v_ptr(s.get(spool));
     int64_t n = (int64_t)pl->size;
@@ -1206,6 +1214,8 @@ static Value n_combinations_r(VM &vm, uint32_t ab, int nargs, Handle<Dict> kw) {
     }
     if (r < 0)
         pyl_error(vm, EXC_VALUE, "r must be non-negative");
+    if (r > INT32_MAX)
+        pyl_error(vm, EXC_OVERFLOW, "r is too large");
     RootScope::Slot spool = materialize(vm, s, PARG(0));
     List *pl = (List *)v_ptr(s.get(spool));
     int64_t n = (int64_t)pl->size;

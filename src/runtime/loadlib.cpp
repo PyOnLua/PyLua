@@ -69,7 +69,7 @@ Value ext_trampoline(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
     uint32_t volatile save_abi_floor = vm.abi_temp_floor;
     uint32_t abi_base = abi_frame_mark(vm);
     uint32_t volatile pause_d0 = vm.pause_n;
-    uint32_t volatile addr_root_n0 = vm.addr_root_n;
+    uint32_t volatile addr_root_n0 = pyl_addr_root_depth(vm);
     vm.abi_temp_floor = abi_base;
     Value r = VAL_NONE;
     try {
@@ -247,7 +247,7 @@ struct AbiSlotGuard {
     bool active = true;
     explicit AbiSlotGuard(VM &v)
         : vm(v), co0(v.co), ci0(v.co->ci), top0(v.co->vs.top), roots0(v.co->roots_n), pause0(v.pause_n),
-          localpin0(v.addr_root_n), mon_cb0(v.mon ? v.mon->in_cb_mask : 0) {}
+          localpin0(pyl_addr_root_depth(v)), mon_cb0(v.mon ? v.mon->in_cb_mask : 0) {}
     ~AbiSlotGuard() = default;
     AbiSlotGuard(const AbiSlotGuard &) = delete;
     AbiSlotGuard &operator=(const AbiSlotGuard &) = delete;
@@ -959,7 +959,7 @@ static pyl_value x_pcall_kw(pyl_vm *v, pyl_value fn, const pyl_value *args, int 
         uint32_t volatile top0 = vm.co->vs.top;
         uint32_t volatile entry_roots_n = vm.co->roots_n;
         uint32_t volatile pause_d0 = vm.pause_n;
-        uint32_t volatile addr_root_n0 = vm.addr_root_n;
+        uint32_t volatile addr_root_n0 = pyl_addr_root_depth(vm);
         try {
             std::vector<Value> av((size_t)(n > 0 ? n : 0));
             for (int i = 0; i < n; i++)
@@ -1682,7 +1682,7 @@ Value pyl_ext_plugin_call(VM &vm, PluginObj *po, uint32_t args_base, int nargs, 
     uint32_t volatile save_abi_floor = vm.abi_temp_floor;
     uint32_t abi_base = abi_frame_mark(vm);
     uint32_t volatile pause_d0 = vm.pause_n;
-    uint32_t volatile addr_root_n0 = vm.addr_root_n;
+    uint32_t volatile addr_root_n0 = pyl_addr_root_depth(vm);
     vm.abi_temp_floor = abi_base;
     Value r = VAL_NONE;
     try {

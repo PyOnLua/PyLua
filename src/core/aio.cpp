@@ -1500,7 +1500,7 @@ static void invoke_ext_cb(VM &vm, pyl_cfun_t fn, void *user, pyl_value payload, 
     uint32_t volatile save_abi_floor = vm.abi_temp_floor;
     uint32_t abi_base = abi_frame_mark(vm);
     uint32_t volatile pause_d0 = vm.pause_n;
-    uint32_t volatile addr_root_n0 = vm.addr_root_n;
+    uint32_t volatile addr_root_n0 = pyl_addr_root_depth(vm);
     vm.abi_temp_floor = abi_base;
     try {
         {

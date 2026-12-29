@@ -1075,7 +1075,7 @@ class Engine {
         uint32_t volatile addr_root_n0;
         explicit HostLandGuard(VM &v) noexcept
             : vm(v), entry_co(v.co), entry_ci(v.co->ci), entry_top(v.co->vs.top), entry_roots_n(v.co->roots_n),
-              pause_d0(v.pause_n), addr_root_n0(v.addr_root_n) {}
+              pause_d0(v.pause_n), addr_root_n0(pyl_addr_root_depth(v)) {}
         void recover() noexcept {
             pyl_land_recover(vm, entry_co, entry_ci, entry_top, entry_roots_n, pause_d0, addr_root_n0);
         }

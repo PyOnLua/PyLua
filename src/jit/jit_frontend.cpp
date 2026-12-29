@@ -1079,6 +1079,8 @@ struct IRBuilder {
                     return false;
                 uint32_t snap = make_snap(bail_pc);
                 if (ct.is_builtin) {
+                    if (op == OP_CALL_GLOBAL && depth > 0)
+                        return false;
                     IRRef cval = (op == OP_CALL_GLOBAL)
                                      ? fn->emit(IR_GLOBAL_LOAD, IRT_VAL, IR_NONE, IR_NONE, pc, ct.global_ic_idx, snap)
                                      : as_val(cur_regs[A]);
@@ -1251,8 +1253,15 @@ struct IRBuilder {
                 IRRef cond = cur_regs[A];
                 if (cond == IR_NONE)
                     return false;
-                IRRef g = fn->emit(op == OP_JMPF ? IR_GUARD_TRUE : IR_GUARD_FALSE, IRT_NONE, cond, IR_NONE, 0, 0, snap);
-                fn->insns[g].flags |= 4u;
+                uint32_t deopt_snap = 0;
+                uint8_t extra_flags = 4u;
+                if (fn->insns[cond].type == IRT_VAL) {
+                    deopt_snap = make_snap(bail_pc);
+                    extra_flags |= 8u;
+                }
+                IRRef g = fn->emit(op == OP_JMPF ? IR_GUARD_TRUE : IR_GUARD_FALSE, IRT_NONE, cond, IR_NONE,
+                                   deopt_snap, 0, snap);
+                fn->insns[g].flags |= extra_flags;
                 break;
             }
             case OP_JMP: {

@@ -22,7 +22,7 @@ static void missing_names(char *buf, size_t cap, const char *const *names, uint3
 }
 
 static void bind_args_impl(VM &vm, uint32_t func_idx, Function *fn, uint32_t nargs, Handle<Dict> kw,
-                           const Value *kwpairs, uint32_t nkwp) {
+                           const Value *kwpairs, uint32_t nkwp, uint32_t kw_roots_wm = UINT32_MAX) {
     Coroutine *co = vm.co;
     Proto *p = fn->p;
     const uint32_t fb = func_idx + 1;
@@ -31,6 +31,11 @@ static void bind_args_impl(VM &vm, uint32_t func_idx, Function *fn, uint32_t nar
     auto FN = [&]() -> Function * { return (Function *)v_ptr(co->vs.slots[func_idx]); };
     auto kw_count = [&]() -> uint32_t { return nkwp ? nkwp : (kw && kw->elive ? kw->esize : 0); };
     auto kw_at = [&](uint32_t i, Value *kk, Value *vv) -> bool {
+        if (kw_roots_wm != UINT32_MAX) {
+            *kk = co->roots[kw_roots_wm + 2 * i];
+            *vv = co->roots[kw_roots_wm + 2 * i + 1];
+            return true;
+        }
         if (kwpairs) {
             *kk = kwpairs[2 * i];
             *vv = kwpairs[2 * i + 1];
@@ -332,7 +337,7 @@ void bind_args(VM &vm, uint32_t func_idx, Function *fn, uint32_t nargs, Handle<D
 }
 
 static int push_pyframe_impl(VM &vm, uint32_t func_idx, Function *fn, uint32_t nargs, Handle<Dict> kw,
-                             const Value *kwpairs, uint32_t nkwp, bool init_ret) {
+                             const Value *kwpairs, uint32_t nkwp, bool init_ret, uint32_t kw_roots_wm = UINT32_MAX) {
     Coroutine *co = vm.co;
     Proto *p = fn->p;
     check_frame_push_depth(vm, co, "push_pyframe");
@@ -380,7 +385,7 @@ static int push_pyframe_impl(VM &vm, uint32_t func_idx, Function *fn, uint32_t n
     // P0 抬升契约：帧窗 [args_end, frame_top) 即刻清窗——默认值 thunk 嵌套 pyl_call（含 gc_check 安全点）发生在
     // bind_args 尾清之前，未写区曾以旧帧残留充当活根
     stack_raise_top(co, ci->frame_top, func_idx + 1 + nargs);
-    bind_args_impl(vm, func_idx, fn, nargs, kw, kwpairs, nkwp);
+    bind_args_impl(vm, func_idx, fn, nargs, kw, kwpairs, nkwp, kw_roots_wm);
     return PRE_PY_FRAME;
 }
 
@@ -390,6 +395,10 @@ int push_pyframe(VM &vm, uint32_t func_idx, Function *fn, uint32_t nargs, Handle
 int push_pyframe_kwvec(VM &vm, uint32_t func_idx, Function *fn, uint32_t nargs, const Value *kwpairs, uint32_t nkwp,
                        bool init_ret) {
     return push_pyframe_impl(vm, func_idx, fn, nargs, Handle<Dict>(), kwpairs, nkwp, init_ret);
+}
+int push_pyframe_kwroots(VM &vm, uint32_t func_idx, Function *fn, uint32_t nargs, uint32_t kw_roots_wm, uint32_t nkwp,
+                         bool init_ret) {
+    return push_pyframe_impl(vm, func_idx, fn, nargs, Handle<Dict>(), nullptr, nkwp, init_ret, kw_roots_wm);
 }
 
 // bytes/bytearray 共体
@@ -1931,7 +1940,6 @@ __attribute__((noinline)) void pyl_land_recover(VM &vm, Coroutine *entry_co, Fra
     (void)pause_depth0;
     // Root<Value> 先收口：被异常展开抛弃的帧里的 &局部 已失效，必须在任何可能再跑 GC/用户
     // 代码之前摘链（已退栈帧的节点随析构摘除，这里按水位兜底清理落点帧遗留节点）。
-    pyl_addr_root_land(vm, addr_root_n0);
     if (vm.gc.heap)
         vm.gc.heap->errors().clear();
     // 注意：不能在这里按 abi_temp_floor 截断。pyl_land_recover 的落点可能在外层插件帧内部
@@ -1941,6 +1949,7 @@ __attribute__((noinline)) void pyl_land_recover(VM &vm, Coroutine *entry_co, Fra
     // 不应破坏外层插件帧的 self 上下文；真正抛弃插件帧时由 ext_trampoline/pyl_ext_plugin_call
     // 的 catch 恢复各自保存的 save_self。
     if (vm.co == entry_co) { // 防御：协程切换病理下不动（resume 侧自管）
+        pyl_addr_root_land(vm, addr_root_n0);
         Coroutine *co = vm.co;
         co->roots_n = entry_roots_n;                           // 精确根：被抛弃帧里的 RootScope 全部作废
         while (co->ci != entry_ci && co->ci != frame_stack_base(co->fs)) { // 弹全部半压帧（unwind 同型）
@@ -1980,7 +1989,7 @@ int pyl_pcall(VM &vm, Value f, Value *args, uint32_t nargs, Value *out) {
     uint32_t volatile entry_top = vm.co->vs.top;
     uint32_t volatile entry_roots_n = vm.co->roots_n;
     uint32_t volatile pause_depth0 = vm.pause_n; // 活动 GcPause 守卫深度
-    uint32_t volatile addr_root_n0 = vm.addr_root_n;
+    uint32_t volatile addr_root_n0 = pyl_addr_root_depth(vm);
     uint32_t volatile mon_cb0 = vm.mon ? vm.mon->in_cb_mask : 0;
     try {
         Value r = VAL_NONE;
@@ -2017,7 +2026,7 @@ int pyl_pcall_native(VM &vm, void (*fn)(VM &, void *), void *ud, Value *out) {
     uint32_t volatile entry_top = vm.co->vs.top;
     uint32_t volatile entry_roots_n = vm.co->roots_n;
     uint32_t volatile pause_depth0 = vm.pause_n; // 活动 GcPause 守卫深度
-    uint32_t volatile addr_root_n0 = vm.addr_root_n;
+    uint32_t volatile addr_root_n0 = pyl_addr_root_depth(vm);
     uint32_t volatile mon_cb0 = vm.mon ? vm.mon->in_cb_mask : 0;
     try {
         fn(vm, ud); // 精确根：fn 内的临时根由调用方 native 帧 / 宿主 RootScope 收口

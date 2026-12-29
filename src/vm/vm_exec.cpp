@@ -1308,11 +1308,13 @@ vm_handle_exception_landing(VM &vm, Frame *entry_ci, Coroutine *entry_co, uint32
                             Frame *&ci, Value *&base, Proto *&proto,
                             Instruction *&pc) {
     if (do_land_roots) {
-        pyl_addr_root_land(vm, addr_root_n0);
+        pyl_addr_root_land(vm, vm.co == entry_co ? addr_root_n0 : 0);
         if (vm.mon)
             vm.mon->in_cb_mask = mon_cb0;
         if (vm.co == entry_co)
             vm.co->roots_n = roots_n0;
+        else if (vm.co)
+            vm.co->roots_n = 0;
     }
     if (vm.gc.heap)
         vm.gc.heap->errors().clear();
@@ -1407,7 +1409,7 @@ static bool vm_try_land_same_frame(VM &vm, Coroutine *entry_co, uint32_t roots_n
     base = ci->base;
     proto = ci->proto;
     p = proto;
-    pyl_addr_root_land(vm, addr_root_n0);
+    pyl_addr_root_land(vm, vm.co == entry_co ? addr_root_n0 : 0);
     if (vm.mon)
         vm.mon->in_cb_mask = mon_cb0;
     if (vm.co == entry_co)
@@ -2211,9 +2213,8 @@ static PYL_MM_NOINLINE __attribute__((cold)) int vm_call_kw_many(VM &vm, uint32_
         kwscope.pin(vm.co->vs.slots[fi + 1 + C + 2 * i]);
         kwscope.pin(vm.co->vs.slots[fi + 2 + C + 2 * i]);
     }
-    const Value *kwpairs = kwscope.co->roots + kwscope.wm;
     fn = (Function *)v_ptr(vm.co->vs.slots[fi]);
-    return push_pyframe_kwvec(vm, fi, fn, npos, kwpairs, nkwp, false);
+    return push_pyframe_kwroots(vm, fi, fn, npos, kwscope.wm, nkwp, false);
 }
 
 // 2026-12-26 内联 continuation：把帧压在 caller frame_top 之上，RETURN 写回 ret_slot。
@@ -2486,7 +2487,7 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
     uint32_t pause_depth0 = vm.pause_n; // 活动 GcPause 守卫本层深度：出口断言/落点恢复
     Coroutine *entry_co = vm.co;
     uint32_t roots_n0 = entry_co->roots_n;  // 精确根水位：异常抛弃的 RootScope 在此收口
-    uint32_t addr_root_n0 = vm.addr_root_n; // Root<Value> 水位：落点摘除被抛弃帧的局部根
+    uint32_t addr_root_n0 = pyl_addr_root_depth(vm); // Root<Value> 水位：落点摘除被抛弃帧的局部根
     Frame *ci = vm.co->ci;
     Proto *proto = ci->proto;
     Value *base = ci->base;

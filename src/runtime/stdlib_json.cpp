@@ -1086,7 +1086,7 @@ static Value js_dumps(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
     uint32_t volatile dp_top = vm.co->vs.top;
     uint32_t volatile entry_roots_n = vm.co->roots_n;
     uint32_t volatile pause_d0 = vm.pause_n;
-    uint32_t volatile addr_root_n0 = vm.addr_root_n;
+    uint32_t volatile addr_root_n0 = pyl_addr_root_depth(vm);
     yyjson_mut_doc *volatile dp_doc = doc;
     char *volatile dp_txt = nullptr;
     try {
@@ -1230,7 +1230,7 @@ static Value js_loads(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
     uint32_t volatile ld_top = vm.co->vs.top;
     uint32_t volatile entry_roots_n = vm.co->roots_n;
     uint32_t volatile pause_d0 = vm.pause_n;
-    uint32_t volatile addr_root_n0 = vm.addr_root_n;
+    uint32_t volatile addr_root_n0 = pyl_addr_root_depth(vm);
     try {
         Value r = json_from_yy(vm, yyjson_doc_get_root(doc));
         yyjson_doc_free(doc);

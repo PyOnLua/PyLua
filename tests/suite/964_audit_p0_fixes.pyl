@@ -1,0 +1,70 @@
+# 964_audit_p0_fixes — 2026-12-29 P0 审计回归：
+# 1) 挂起协程栈上的 large_young_ 对象跨多轮 minor GC 不得被提前回收
+# 2) OP_CALL_KW (>8 关键字参数 + >64 roots 扩容) 不得 UAF
+# 3) JIT OP_CALL_GLOBAL 热循环不越界读
+# 4) JIT IR_GUARD_TRUE/FALSE 对 boxed IRT_VAL (str/list/float) 真值判断正确
+# 5) itertools.combinations_with_replacement 超大 r 抛 OverflowError 而非整数截断溢出
+import gc
+import itertools
+
+# 1. 挂起协程栈上的 large_young_ 对象
+def gen_large():
+    big = b"A" * 40000
+    yield 1
+    assert len(big) == 40000 and big[0] == 65 and big[-1] == 65
+    yield 2
+
+g = gen_large()
+assert next(g) == 1
+for _ in range(5):
+    tmp = [i for i in range(200)]
+    tmp = None
+assert next(g) == 2
+
+# 2. OP_CALL_KW 32+ 关键字参数 (vm_call_kw_many + co->roots grow)
+def kw_fn(**kw):
+    return len(kw), kw["k0"], kw["k31"], kw["k35"]
+
+res_kw = kw_fn(
+    k0=0, k1=1, k2=2, k3=3, k4=4, k5=5, k6=6, k7=7,
+    k8=8, k9=9, k10=10, k11=11, k12=12, k13=13, k14=14, k15=15,
+    k16=16, k17=17, k18=18, k19=19, k20=20, k21=21, k22=22, k23=23,
+    k24=24, k25=25, k26=26, k27=27, k28=28, k29=29, k30=30, k31=31,
+    k32=32, k33=33, k34=34, k35=35
+)
+assert res_kw == (36, 0, 31, 35)
+
+# 3. JIT OP_CALL_GLOBAL (len / abs)
+def hot_global_calls():
+    arr = [1, 2, 3]
+    total = 0
+    for i in range(100):
+        total += len(arr) + abs(-2)
+    return total
+
+assert hot_global_calls() == 500
+
+# 4. JIT IR_GUARD_TRUE / IR_GUARD_FALSE on boxed IRT_VAL
+def hot_truthy_vals():
+    vals = ["hello", "", [1], [], 1.5, 0.0, True, False, None, 0, 7]
+    c1 = 0
+    c2 = 0
+    for i in range(100):
+        v = vals[i % len(vals)]
+        if v:
+            c1 += 1
+        if not v:
+            c2 += 1
+    return c1, c2
+
+c1, c2 = hot_truthy_vals()
+assert c1 + c2 == 100 and c1 > 40 and c2 > 40
+
+# 5. itertools.combinations_with_replacement r >= 2^32
+try:
+    itertools.combinations_with_replacement([1], 1 << 32)
+    assert False, "expected OverflowError"
+except OverflowError:
+    pass
+
+print("964_audit_p0_fixes ok")

@@ -1162,7 +1162,7 @@ Value pyl_ser_dumps(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
     uint32_t volatile dz_top = vm.co->vs.top;
     uint32_t volatile entry_roots_n = vm.co->roots_n;
     uint32_t volatile pause_d0 = vm.pause_n;
-    uint32_t volatile addr_root_n0 = vm.addr_root_n;
+    uint32_t volatile addr_root_n0 = pyl_addr_root_depth(vm);
     try {
         e.sb.putc1(vm, (char)0x04); // v4 版本字节
         e.enc(SR_ARG(0));
@@ -1195,7 +1195,7 @@ bool pyl_ser_dumps_buf(VM &vm, Value v, char **out_p, uint32_t *out_n) {
     uint32_t volatile dz_top = vm.co->vs.top;
     uint32_t volatile entry_roots_n = vm.co->roots_n;
     uint32_t volatile pause_d0 = vm.pause_n;
-    uint32_t volatile addr_root_n0 = vm.addr_root_n;
+    uint32_t volatile addr_root_n0 = pyl_addr_root_depth(vm);
     try {
         e.sb.putc1(vm, (char)0x04);
         e.enc(v);
@@ -1281,7 +1281,7 @@ static Value ser_decode(VM &vm, const char *data, uint32_t len, Handle<Dict> cla
     uint32_t volatile dz_top = vm.co->vs.top;
     uint32_t volatile entry_roots_n = vm.co->roots_n;
     uint32_t volatile pause_d0 = vm.pause_n;
-    uint32_t volatile addr_root_n0 = vm.addr_root_n;
+    uint32_t volatile addr_root_n0 = pyl_addr_root_depth(vm);
     try {
         [[maybe_unused]] Root<Value> spg(vm, pin); // L3 守卫化：解码期间保活输入缓冲宿主（异常残留=一帧过度保活，自愈）
         d.check_version();

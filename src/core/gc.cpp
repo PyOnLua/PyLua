@@ -575,6 +575,9 @@ static void gc_trav_coroutine(mm::Heap &heap, GCObject *o, mm::SlotVisitor &v) {
     // 精确根：该协程当前所有活动 RootScope 的根槽（索引稳定，GC 只扫 [0, roots_n)）。
     uint32_t rn = co->roots_n < co->roots_cap ? co->roots_n : co->roots_cap;
     v.visit_values(co->roots, rn);
+    for (AddrRootNode *lp = co->addr_roots; lp; lp = lp->next)
+        if (lp->p)
+            gc_mark_value(v, lp->p);
     gc_mark_value(v, &co->gen_func);
     gc_mark_obj(v, &co->gen_args);
     gc_mark_value(v, &co->resume_arg);
@@ -624,13 +627,13 @@ static void gc_rescan_coroutines_minor(VM &vm) {
     auto scan_slot = [&](Value *slot, bool *young) {
         if (!slot)
             return;
+        gc_mark_value(vm, slot);
         Value v = *slot;
         if (v_is_ptr(v)) {
             GCObject *o = v_ptr(v);
-            if (o && g.heap->is_young(o))
+            if (o && !mm::hb_is_old(o))
                 *young = true;
         }
-        gc_mark_value(vm, slot);
     };
     for (uint32_t i = 0; i < g.co_roots_n; i++) {
         Coroutine *co = (Coroutine *)g.co_roots[i];
@@ -686,6 +689,9 @@ static void gc_rescan_coroutines_minor(VM &vm) {
                 scan_slot(&c->init_self, &young);
         for (uint32_t k = 0; k < co->roots_n && k < co->roots_cap; k++)
             scan_slot(&co->roots[k], &young);
+        for (AddrRootNode *lp = co->addr_roots; lp; lp = lp->next)
+            if (lp->p)
+                scan_slot(lp->p, &young);
         scan_slot(&co->gen_func, &young);
         scan_slot(&co->resume_arg, &young);
         scan_slot(&co->yield_value, &young);
@@ -957,8 +963,8 @@ static void gc_mark_roots(VM &vm, bool minor) {
     // ABI v8 句柄表：插件/宿主可见值的根。搬迁时 gc_mark_value 就地写回 AbiHandle::v。
     gc_mark_abi_handles(vm);
     // 地址锚根（Root<Value>(RootLocalTag{}, vm, local)）：native/host 栈局部 Value 的自动搬迁根。
-    // 单线程侵入链；gc_mark_value 直接写回局部变量。catch 落点已按水位摘除被抛弃帧的节点。
-    for (AddrRootNode *lp = vm.addr_roots; lp; lp = lp->next)
+    // 按协程隔离；main_co 的节点在此扫描，子协程节点在 gc_trav_coroutine / gc_rescan_coroutines_minor 扫描。
+    for (AddrRootNode *lp = vm.main_co.addr_roots; lp; lp = lp->next)
         if (lp->p) {
             gc_mark_value(vm, lp->p);
         }

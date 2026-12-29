@@ -788,7 +788,7 @@ static void coroutine_entry_body(VM &vm, Coroutine *co, bool stackless) {
             }
             first_exec = false;
             Instruction *start_pc = co->pc ? co->pc : co->ci->proto->code;
-            uint32_t addr0 = vm.addr_root_n;
+            uint32_t addr0 = co->addr_root_n;
             uint32_t mon0 = vm.mon ? vm.mon->in_cb_mask : 0;
             ExecOutcome ex;
             {
@@ -932,7 +932,7 @@ Value pyl_resume(VM &vm, Coroutine *co, Value arg, bool *errored) {
         gc_barrier(vm, (GCObject *)caller, vm.last_exc);
     vm.last_exc = co->saved_last_exc;
 
-    uint32_t addr_root_n0 = vm.addr_root_n;
+    uint32_t addr_root_n0 = caller->addr_root_n;
     uint32_t call_d0 = vm.call_depth;
     uint32_t reentry_d0 = vm.reentry_depth;
     uint16_t exec_d0 = vm.gc.exec_depth;
@@ -976,8 +976,7 @@ Value pyl_resume(VM &vm, Coroutine *co, Value arg, bool *errored) {
     vm.resume_top = rf.prev;
     if (vm.mon)
         vm.mon->in_cb_mask = mon_cb0;
-    if (stackless || co->status == CO_DEAD)
-        pyl_addr_root_land(vm, addr_root_n0);
+    pyl_addr_root_land(vm, addr_root_n0);
     vm.call_depth = call_d0;
     vm.reentry_depth = reentry_d0;
     vm.gc.exec_depth = exec_d0;
