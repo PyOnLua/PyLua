@@ -26,6 +26,9 @@
     }                                                                                                                  \
     catch (const std::bad_alloc &) {                                                                                   \
         return api->raise(vm, "_mysqlclient: out of memory");                                                          \
+    }                                                                                                                  \
+    catch (...) {                                                                                                      \
+        return api->raise(vm, "_mysqlclient: unexpected C++ exception");                                               \
     }
 
 static pyl_value cstr_value(const pyl_ApiV1 *api, pyl_vm *vm, const char *s) {
@@ -408,8 +411,11 @@ MCL_METHOD(conn_ping) {
     if (nargs >= 1 && api->arg(vm, 0) != PYL_UNDEF) {
         int terr = 0;
         int recon = api->truth(vm, api->arg(vm, 0), &terr) ? 1 : 0;
-        if (terr)
+        if (terr) {
+            if (!api->pending(vm))
+                api->raise(vm, "_mysqlclient: invalid boolean argument");
             return PYL_UNDEF;
+        }
         mcl_require_open(api, vm, c);
         if (recon != c->reconnect) {
             madb_bool b = (madb_bool)recon;

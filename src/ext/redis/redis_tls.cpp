@@ -60,6 +60,9 @@ typedef struct x509_verify_param_st X509_VERIFY_PARAM;
 #define TLS_TLSEXT_NAMETYPE_host_name 0
 #define TLS_SSL_CTRL_SET_MIN_PROTO_VERSION 123
 #define TLS_SSL_CTRL_SET_MAX_PROTO_VERSION 124
+#define TLS_SSL_CTRL_MODE 33
+#define TLS_SSL_MODE_ENABLE_PARTIAL_WRITE 0x00000001L
+#define TLS_SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER 0x00000002L
 #define TLS_X509_V_OK 0
 
 typedef struct TlsApi {
@@ -771,6 +774,10 @@ static TlsCtxPtr tls_make_ctx(redisContext &c, const RedisTlsConfig &cfg) {
     if (!ctx) {
         tls_fail_ssl(c, "SSL_CTX_new failed");
         return nullptr;
+    }
+    if (g.SSL_CTX_ctrl) {
+        (void)g.SSL_CTX_ctrl(ctx.get(), TLS_SSL_CTRL_MODE,
+                             TLS_SSL_MODE_ENABLE_PARTIAL_WRITE | TLS_SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER, NULL);
     }
     g.SSL_CTX_set_verify(ctx.get(), cfg.verify_peer ? TLS_SSL_VERIFY_PEER : TLS_SSL_VERIFY_NONE, NULL);
     if (cfg.verify_peer) {

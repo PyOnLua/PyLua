@@ -106,8 +106,11 @@ static bool arg_bool(const pyl_ApiV1 *api, pyl_vm *vm, int i) {
         return false;
     int err = 0;
     int t = api->truth(vm, v, &err);
-    if (err || api->pending(vm))
+    if (err || api->pending(vm)) {
+        if (!api->pending(vm))
+            api->raise(vm, "_base64: invalid boolean argument");
         throw ExtFail{};
+    }
     return t != 0;
 }
 
@@ -118,8 +121,11 @@ static void no_kw(const pyl_ApiV1 *api, pyl_vm *vm) {
         return;
     int err = 0;
     int64_t n = api->len(vm, kw, &err);
-    if (err || api->pending(vm))
+    if (err || api->pending(vm)) {
+        if (!api->pending(vm))
+            api->raise(vm, "_base64: invalid boolean argument");
         throw ExtFail{};
+    }
     if (n > 0)
         TYPE_FAIL(api, vm, "base64: _base64 kernels take no keyword arguments");
 }

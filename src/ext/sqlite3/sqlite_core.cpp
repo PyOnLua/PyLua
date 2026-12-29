@@ -2067,8 +2067,11 @@ static pyl_value conn_create_function(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t
     if (nargs == 4) {
         int terr = 0;
         det = api->truth(vm, api->arg(vm, 3), &terr) ? 1 : 0;
-        if (terr)
+        if (terr) {
+            if (!api->pending(vm))
+                api->raise(vm, "_sqlite3: invalid boolean argument");
             return PYL_UNDEF;
+        }
         if (!c.db || c.closed) {
             raise_cls(api, vm, "ProgrammingError", "Cannot operate on a closed database.");
             return PYL_UNDEF;

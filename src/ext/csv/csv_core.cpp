@@ -399,8 +399,11 @@ static bool set_bool(const pyl_ApiV1 *api, pyl_vm *vm, pyl_value v, bool dflt) {
         return dflt;
     int err = 0;
     int t = api->truth(vm, v, &err);
-    if (err || api->pending(vm))
+    if (err || api->pending(vm)) {
+        if (!api->pending(vm))
+            api->raise(vm, "_csv: invalid boolean argument");
         throw ExtFail{};
+    }
     return t != 0;
 }
 
@@ -1274,8 +1277,11 @@ static pyl_value f_writer(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int nar
         if (cr != PYL_TRUE && cr != PYL_FALSE) {
             int tr = 0;
             int tv = api->truth(vm, cr, &tr);
-            if (tr || api->pending(vm))
+            if (tr || api->pending(vm)) {
+                if (!api->pending(vm))
+                    api->raise(vm, "_csv: invalid boolean argument");
                 throw ExtFail{};
+            }
             callable = tv != 0;
         }
         if (!callable)

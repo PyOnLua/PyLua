@@ -266,6 +266,10 @@ static int async_convert_reply_protected(pyl_vm *vm, void *user) {
     } catch (const std::bad_alloc &) {
         api->raise_exception(vm, "builtins", "MemoryError", "out of memory");
         return -1;
+    } catch (...) {
+        if (!api->pending(vm))
+            api->raise(vm, "_redis: unexpected C++ exception");
+        return -1;
     }
 }
 
@@ -558,6 +562,8 @@ pyl_value f_async_start(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int nargs
     return PYL_UNDEF;
 } catch (const std::bad_alloc &) {
     return api->raise(vm, "_redis: out of memory");
+} catch (...) {
+    return api->raise(vm, "_redis: unexpected C++ exception");
 }
 
 pyl_value f_async_command(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int nargs, pyl_kw *kw, void *user) try {
@@ -640,6 +646,8 @@ pyl_value f_async_command(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int nar
     return PYL_UNDEF;
 } catch (const std::bad_alloc &) {
     return api->raise(vm, "_redis: out of memory");
+} catch (...) {
+    return api->raise(vm, "_redis: unexpected C++ exception");
 }
 
 pyl_value f_async_close(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int nargs, pyl_kw *kw, void *user) {
@@ -870,4 +878,6 @@ pyl_value redis_f_async_connect(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, i
     return PYL_UNDEF;
 } catch (const std::bad_alloc &) {
     return api->raise(vm, "_redis: out of memory");
+} catch (...) {
+    return api->raise(vm, "_redis: unexpected C++ exception");
 }

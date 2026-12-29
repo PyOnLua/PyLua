@@ -27,6 +27,9 @@
     }                                                                                                                  \
     catch (const std::bad_alloc &) {                                                                                   \
         return api->raise(vm, "_mysqlclient: out of memory");                                                          \
+    }                                                                                                                  \
+    catch (...) {                                                                                                      \
+        return api->raise(vm, "_mysqlclient: unexpected C++ exception");                                               \
     }
 
 static void res_free(void *self) { delete (MclResult *)self; }

@@ -322,7 +322,17 @@ static SqlCtx sql_ctx(const pyl_ApiV1 *api, pyl_vm *vm, MadbConn *c, int nargs, 
         return SqlCtx{}; // 错误路径不泄漏 SQL 副本（随属主释放）
     if (nargs >= 2) {
         int64_t v = api->as_int(vm, api->arg(vm, 1), &ok);
-        x.flag = ok ? (v != 0) : (api->truth(vm, api->arg(vm, 1), &ok) ? 1 : 0);
+        if (ok) {
+            x.flag = (v != 0) ? 1 : 0;
+        } else {
+            int terr = 0;
+            x.flag = api->truth(vm, api->arg(vm, 1), &terr) ? 1 : 0;
+            if (terr) {
+                if (!api->pending(vm))
+                    api->raise(vm, "_mariadb: invalid boolean argument");
+                return SqlCtx{};
+            }
+        }
     }
     x.is_prepare = is_prepare;
     return x;
@@ -466,6 +476,8 @@ static pyl_value conn_set_autocommit(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t 
     MadbActiveGuard active(*c);
     madb_conn_clear_pending(c);
     on = api->truth(vm, api->arg(vm, 0), &err) ? 1 : 0;
+    if (err && !api->pending(vm))
+        api->raise(vm, "_mariadb: invalid boolean argument");
     madb_check_conn(api, vm, c); // truth 可跑 __bool__：期间 close() 会把 db 置空
     if (api->pending(vm))
         return PYL_UNDEF;
@@ -491,6 +503,8 @@ static pyl_value conn_set_auto_reconnect(const pyl_ApiV1 *api, pyl_vm *vm, uint3
         return PYL_UNDEF;
     MadbActiveGuard active(*c);
     on = api->truth(vm, api->arg(vm, 0), &err) ? 1 : 0;
+    if (err && !api->pending(vm))
+        api->raise(vm, "_mariadb: invalid boolean argument");
     madb_check_conn(api, vm, c); // truth 可跑 __bool__：期间 close() 会被 active 拒绝
     if (api->pending(vm))
         return PYL_UNDEF;

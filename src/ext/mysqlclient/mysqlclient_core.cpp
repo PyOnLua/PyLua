@@ -732,8 +732,11 @@ static pyl_value f_connect(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int na
             }
             err = 0;
             tr = api->truth(vm, val, &err);
-            if (err)
+            if (err) {
+                if (!api->pending(vm))
+                    api->raise(vm, "_mysqlclient: invalid boolean argument");
                 return PYL_UNDEF;
+            }
             autocommit = tr ? 1 : 0;
             have_auto = 1;
             break;
@@ -803,8 +806,11 @@ static pyl_value f_connect(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int na
             }
             err = 0;
             tr = api->truth(vm, val, &err);
-            if (err)
+            if (err) {
+                if (!api->pending(vm))
+                    api->raise(vm, "_mysqlclient: invalid boolean argument");
                 return PYL_UNDEF;
+            }
             if (tr && g_mcl.optionsv(mysql.get(), o->opt, NULL) != 0)
                 snprintf(ebuf, sizeof ebuf, "connect(): failed to set option '%s'", nbuf);
             break;

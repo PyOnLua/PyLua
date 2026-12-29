@@ -251,13 +251,13 @@ static void openssl_load_and_init(void) {
     SYM_OPT(OpenSSL_version, "OpenSSL_version");
     SYM_OPT(SSLeay_version, "SSLeay_version");
     if (missing) {
-        g.h = nullptr;
+        memset(&g, 0, sizeof g);
         return;
     }
     if (g.OPENSSL_init_crypto(0, nullptr) != 1) {
         if (g.ERR_clear_error)
             g.ERR_clear_error();
-        g.h = nullptr;
+        memset(&g, 0, sizeof g);
         return;
     }
     if (g.OpenSSL_version) {
@@ -794,7 +794,19 @@ static pyl_value f_hmac_new(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int n
             EXT_FAIL(api, vm, "_hashlib: buffer unavailable");
     }
     std::unique_ptr<HmacObj> h(new HmacObj());
+    struct WipeBuf {
+        void *p;
+        size_t n;
+        ~WipeBuf() {
+            if (p && n) {
+                volatile unsigned char *vp = (volatile unsigned char *)p;
+                while (n--)
+                    *vp++ = 0;
+            }
+        }
+    };
     unsigned char kbuf[128], ipad[128], opad[128];
+    WipeBuf w_kbuf{kbuf, sizeof kbuf}, w_ipad{ipad, sizeof ipad}, w_opad{opad, sizeof opad};
     int blk = ALG_BLOCK_SIZE[alg];
     int hlen = ALG_DIGEST_SIZE[alg];
     h->alg = alg;

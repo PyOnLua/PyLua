@@ -341,6 +341,8 @@ pyl_value f_conn_command(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int narg
     return PYL_UNDEF;
 } catch (const std::bad_alloc &) {
     return api->raise(vm, "_redis: out of memory");
+} catch (...) {
+    return api->raise(vm, "_redis: unexpected C++ exception");
 }
 
 pyl_value f_conn_append(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int nargs, pyl_kw *kw, void *user) try {
@@ -359,6 +361,8 @@ pyl_value f_conn_append(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int nargs
     return PYL_UNDEF;
 } catch (const std::bad_alloc &) {
     return api->raise(vm, "_redis: out of memory");
+} catch (...) {
+    return api->raise(vm, "_redis: unexpected C++ exception");
 }
 
 pyl_value f_conn_flush(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int nargs, pyl_kw *kw, void *user) try {
@@ -378,6 +382,8 @@ pyl_value f_conn_flush(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int nargs,
     return PYL_UNDEF;
 } catch (const std::bad_alloc &) {
     return api->raise(vm, "_redis: out of memory");
+} catch (...) {
+    return api->raise(vm, "_redis: unexpected C++ exception");
 }
 
 pyl_value f_conn_read_reply(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int nargs, pyl_kw *kw, void *user) try {
@@ -397,6 +403,8 @@ pyl_value f_conn_read_reply(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int n
     return PYL_UNDEF;
 } catch (const std::bad_alloc &) {
     return api->raise(vm, "_redis: out of memory");
+} catch (...) {
+    return api->raise(vm, "_redis: unexpected C++ exception");
 }
 
 pyl_value f_conn_close(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int nargs, pyl_kw *kw, void *user) {
@@ -597,4 +605,6 @@ pyl_value redis_f_connect(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int nar
     return PYL_UNDEF;
 } catch (const std::bad_alloc &) {
     return api->raise(vm, "_redis: out of memory");
+} catch (...) {
+    return api->raise(vm, "_redis: unexpected C++ exception");
 }

@@ -257,10 +257,22 @@ const char *madb_lib_dir(void) { return g_libdir[0] ? g_libdir : NULL; }
 // 日期/Decimal 列的主要开销；缓存用持久句柄（跨 GC 有效），set_types 重挂时整体失效。
 // state[idx]：0=未查/已失效，1=命中（cls 有效），2=确认缺失（负缓存）。
 #define MADB_NCLS 4
-typedef struct {
-    int inited;
-    pyl_value cls[MADB_NCLS];
-    uint8_t cls_state[MADB_NCLS];
+typedef struct MadbState {
+    const pyl_ApiV1 *api = nullptr;
+    pyl_vm *vm = nullptr;
+    int inited = 0;
+    pyl_value cls[MADB_NCLS] = {PYL_NONE, PYL_NONE, PYL_NONE, PYL_NONE};
+    uint8_t cls_state[MADB_NCLS] = {};
+    ~MadbState() {
+        if (api && vm) {
+            for (int i = 0; i < MADB_NCLS; i++) {
+                if (cls_state[i] == 1 && cls[i] != PYL_NONE)
+                    api->handle_release(vm, cls[i]);
+                cls[i] = PYL_NONE;
+                cls_state[i] = 0;
+            }
+        }
+    }
 } MadbState;
 
 static const char madb_state_key = 0; // 状态槽 key（地址身份）
@@ -900,8 +912,11 @@ static pyl_value f_connect(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int na
             }
             err = 0;
             tr = api->truth(vm, val, &err);
-            if (err)
+            if (err) {
+                if (!api->pending(vm))
+                    api->raise(vm, "_mariadb: invalid boolean argument");
                 return PYL_UNDEF;
+            }
             autocommit = tr ? 1 : 0;
             have_auto = 1;
             break;
@@ -973,8 +988,11 @@ static pyl_value f_connect(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int na
             }
             err = 0;
             tr = api->truth(vm, val, &err);
-            if (err)
+            if (err) {
+                if (!api->pending(vm))
+                    api->raise(vm, "_mariadb: invalid boolean argument");
                 return PYL_UNDEF;
+            }
             if (tr && g_ma.optionsv(mysql.get(), MADB_OPT_COMPRESS, NULL) != 0)
                 snprintf(ebuf, sizeof ebuf, "connect(): failed to set option '%s'", nbuf);
             break;
@@ -1029,6 +1047,8 @@ extern "C" pyl_value pyl_module__mariadb(const pyl_ApiV1 *api, pyl_vm *vm, uint3
             api->raise(vm, "_mariadb: out of memory");
             return PYL_UNDEF;
         }
+        st_owner->api = api;
+        st_owner->vm = vm;
         if (api->vm_state_set(vm, &madb_state_key, st_owner.get(), madb_state_free) != 0) {
             api->raise(vm, "_mariadb: cannot register VM state");
             return PYL_UNDEF;
