@@ -502,7 +502,7 @@ uint8_t mv_contig_of(uint8_t ndim, uint32_t itemsize, const int64_t *shape, cons
     if (ndim == 0)
         return 1 | 2 | 4;
     if (ndim == 1)
-        return (shape[0] == 1 || strides[0] == (int64_t)itemsize) ? (uint8_t)(1 | 2) : (uint8_t)0;
+        return (shape[0] <= 1 || strides[0] == (int64_t)itemsize) ? (uint8_t)(1 | 2) : (uint8_t)0;
     for (uint32_t i = 0; i < ndim; i++)
         if (shape[i] == 0)
             return 1 | 2;

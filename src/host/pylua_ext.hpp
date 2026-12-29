@@ -66,8 +66,12 @@ class IterGuard {
         if (r < 0) {
             // iternext 出错：正常错误带异常对象；OOM/内部错误可能只置 pending 而 *out=PYL_NONE/UNDEF。
             // 已有 pending 时不得再 raise_value 覆盖 OOM 异常（M15/M23）。
-            if (!api_->pending(vm_) && *out != PYL_NONE && *out != PYL_UNDEF)
-                api_->raise_value(vm_, *out);
+            if (!api_->pending(vm_)) {
+                if (*out != PYL_NONE && *out != PYL_UNDEF)
+                    api_->raise_value(vm_, *out);
+                else
+                    api_->raise(vm_, "iterator error");
+            }
             return false;
         }
         return r != 0;

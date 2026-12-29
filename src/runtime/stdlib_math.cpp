@@ -875,8 +875,10 @@ static Value rd_randbytes(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
         pyl_error(vm, EXC_VALUE, "randbytes: n must be >= 0");
     if (n > (int64_t)0x7FFFFFFF)
         pyl_error(vm, EXC_OVERFLOW, "randbytes: too large");
-    ByteArray *b = pyl_new_bytearray(vm, nullptr, 0);
-    bytearray_reserve(vm, b, (uint32_t)n);
+    Bytes *b = (Bytes *)gc_alloc_nozero(vm, T_BYTES, sizeof(Bytes) + (size_t)n + 1);
+    b->len = (uint32_t)n;
+    b->hash = 0;
+    b->data[n] = '\0';
     uint32_t filled = 0;
     while (filled < (uint64_t)n) {
         uint64_t r = rng_next(vm);
@@ -885,8 +887,7 @@ static Value rd_randbytes(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
             b->data[filled + k] = (uint8_t)(r >> (8 * k));
         filled += chunk;
     }
-    b->size = (uint32_t)n;
-    return v_ptrv(pyl_new_bytes(vm, b->data, b->size));
+    return v_ptrv(b);
 }
 
 void stdlib_reg_math_random(VM &vm) {

@@ -330,7 +330,12 @@ bool itertools_natiter_next(VM &vm, Value self, Value *out) {
                 NatIter *ci = (NatIter *)v_ptr(src);
                 __int128 nxt = (__int128)v_int(ci->fn) + (__int128)v_int(ci->sentinel);
                 *x = ci->fn;
-                ci->fn = v_int48((int64_t)nxt); // 已限定 int48 源；极端溢出由回退路径处理（见下）
+                if (nxt >= -((__int128)1 << 47) && nxt <= ((__int128)1 << 47) - 1) {
+                    ci->fn = v_int48((int64_t)nxt);
+                } else {
+                    ci->fn = pyl_int(vm, (int64_t)nxt);
+                    gc_barrier(vm, (GCObject *)ci, ci->fn);
+                }
                 return true;
             };
             // 源是 int48 count 且即将越过 int48 边界时退出快路（改走通用路径前先恢复状态不可行，

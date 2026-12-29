@@ -264,22 +264,68 @@ static inline Value payload_for_eq(VM &vm, Value v) {
     return v;
 }
 
-// BigInt 与 double 非抛错比较：-1/0/1，NaN 返回 2（避免 10**400 == 1.0 抛 OverflowError）
+// BigInt 与 double 非抛错比较：-1/0/1，NaN 返回 2（精确位展开，避免 >53 位精度丢失）
 static int bi_cmp_double_nothrow(BigInt *x, double d) {
     if (d != d)
         return 2;
     if (std::isinf(d))
         return d > 0 ? -1 : 1;
-    if (x->len > 35)
-        return x->neg ? -1 : 1; // 2^(30*35) ≫ DBL_MAX
-    double dx = 0.0;
-    for (uint32_t i = x->len; i-- > 0;)
-        dx = dx * 1073741824.0 + (double)x->limbs[i];
-    if (x->neg)
-        dx = -dx;
-    if (std::isinf(dx))
+    if (x->len == 0) {
+        if (d == 0.0)
+            return 0;
+        return d > 0.0 ? -1 : 1;
+    }
+    if (d == 0.0)
         return x->neg ? -1 : 1;
-    return dx < d ? -1 : dx > d ? 1 : 0;
+    bool dneg = std::signbit(d);
+    if ((x->neg != 0) != dneg)
+        return x->neg ? -1 : 1;
+    double ad = std::fabs(d);
+    uint64_t bits = __builtin_bit_cast(uint64_t, ad);
+    int raw_exp = (int)((bits >> 52) & 0x7FFu);
+    int mag_cmp = 0;
+    if (raw_exp < 1023) {
+        mag_cmp = 1; // 0 < |d| < 1 <= |x|
+    } else {
+        int exp2 = raw_exp - 1023;
+        if (exp2 < 52) {
+            double ip = std::trunc(ad);
+            bool has_frac = (ad > ip);
+            uint64_t iv = (uint64_t)ip;
+            if (x->len > 2) {
+                mag_cmp = 1;
+            } else {
+                uint64_t xv = (uint64_t)x->limbs[0] + (x->len == 2 ? ((uint64_t)x->limbs[1] << 30) : 0ull);
+                if (xv != iv)
+                    mag_cmp = (xv < iv) ? -1 : 1;
+                else
+                    mag_cmp = has_frac ? -1 : 0;
+            }
+        } else {
+            uint64_t mant = (1ull << 52) | (bits & ((1ull << 52) - 1));
+            int shift = exp2 - 52;
+            uint32_t w = (uint32_t)(shift / 30), b = (uint32_t)(shift % 30);
+            uint32_t dlimbs[36] = {};
+            __uint128_t v = (__uint128_t)mant << b;
+            dlimbs[w] = (uint32_t)(v & 0x3FFFFFFFu);
+            dlimbs[w + 1] = (uint32_t)((v >> 30) & 0x3FFFFFFFu);
+            dlimbs[w + 2] = (uint32_t)((v >> 60) & 0x3FFFFFFFu);
+            uint32_t dlen = w + 3;
+            while (dlen > 0 && dlimbs[dlen - 1] == 0)
+                dlen--;
+            if (x->len != dlen) {
+                mag_cmp = (x->len < dlen) ? -1 : 1;
+            } else {
+                for (uint32_t i = dlen; i-- > 0;) {
+                    if (x->limbs[i] != dlimbs[i]) {
+                        mag_cmp = (x->limbs[i] < dlimbs[i]) ? -1 : 1;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    return x->neg ? -mag_cmp : mag_cmp;
 }
 
 // ---- 精确类型守卫与无重入快路径实现 ----

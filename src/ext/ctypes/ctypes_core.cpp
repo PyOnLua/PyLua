@@ -1099,7 +1099,8 @@ static pyl_value f_memset_addr(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, in
         api->raise(vm, "memset_addr: null address");
         return PYL_UNDEF;
     }
-    memset((unsigned char *)(uintptr_t)addr + off, (int)by, (size_t)n);
+    if (n)
+        memset((unsigned char *)(uintptr_t)addr + off, (int)by, (size_t)n);
     return PYL_NONE;
 }
 
@@ -1128,7 +1129,8 @@ static pyl_value f_memmove_addr(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, i
         api->raise(vm, "memmove_addr: null address");
         return PYL_UNDEF;
     }
-    memmove((void *)(uintptr_t)dst, (void *)(uintptr_t)src, (size_t)n);
+    if (n)
+        memmove((void *)(uintptr_t)dst, (void *)(uintptr_t)src, (size_t)n);
     return PYL_NONE;
 }
 

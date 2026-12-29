@@ -317,6 +317,13 @@ struct HashObj {
     EvpCtxPtr evp;
 
     HashObj() = default;
+    ~HashObj() {
+        if (backend == BE_BUILTIN) {
+            volatile unsigned char *vp = reinterpret_cast<volatile unsigned char *>(&builtin);
+            for (size_t i = 0; i < sizeof(builtin); ++i)
+                vp[i] = 0;
+        }
+    }
     HashObj(const HashObj &) = delete;
     HashObj &operator=(const HashObj &) = delete;
     HashObj(HashObj &&o) noexcept : alg(o.alg), backend(o.backend), builtin(o.builtin), evp(std::move(o.evp)) {}

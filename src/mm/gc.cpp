@@ -1187,8 +1187,10 @@ void Heap::trace_remembered(bool in_major_sweep) {
         }
         TraceRemCtx ctx{this, false};
         SlotVisitor visitor{&ctx, visit_rem_val, visit_rem_obj, visit_rem_vals};
-        auto dit = dirty_chunks_.find(holder);
-        if (dit != dirty_chunks_.end() && td.dirty_chunk_count && td.dirty_visit_chunk) {
+        auto dit = ((holder->flags & OBJ_FLAG_DIRTY_TRACKED) && td.dirty_chunk_count && td.dirty_visit_chunk)
+                       ? dirty_chunks_.find(holder)
+                       : dirty_chunks_.end();
+        if (dit != dirty_chunks_.end()) {
             const uint32_t chunks = td.dirty_chunk_count(holder);
             if (!chunks) {
                 // 容器已缩到阈值以下（或清空）：撤掉脏块表，退回全量 traverse（不能直接清 remembered，
@@ -1668,7 +1670,9 @@ static void remark_young_cb(void *ctx, GCObject *obj) {
 void Heap::sweep_large_young() noexcept {
     if (large_young_.empty())
         return;
-    const uint32_t need_age = cfg_.promote_after_minors > 1 ? cfg_.promote_after_minors - 1u : 0u;
+    uint32_t need_age = cfg_.promote_after_minors > 1 ? cfg_.promote_after_minors - 1u : 0u;
+    if (need_age > 3u)
+        need_age = 3u;
     size_t w = 0;
     for (size_t i = 0; i < large_young_.size(); ++i) {
         GCObject *obj = large_young_[i];

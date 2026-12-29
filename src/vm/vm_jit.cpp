@@ -2086,6 +2086,8 @@ struct JitCompiler {
                 a.shr_ri8(R10, 48);
                 a.cmp_ri32(R10, 0x7FF9);
                 a.jcc_label(CC_B, l_strat_done);
+                a.cmp_ri32(R10, 0x8000);
+                a.jcc_label(CC_AE, l_strat_done);
                 a.bind_label(l_strat_clear);
                 a.load8z(R10, RAX, (int32_t)offsetof(GCObject, flags));
                 a.alu_ri32(4, R10, ~(int32_t)mm::OBJ_FLAG_LIST_STRAT_MASK);

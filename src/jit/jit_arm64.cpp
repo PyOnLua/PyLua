@@ -1071,7 +1071,10 @@ struct Arm64Emitter {
                     a.blr(X9);
                     a.mov_i64(X10, V_UNDEF);
                     a.cmp_rr(X0, X10);
-                    a.bcond_label(AC_EQ, l_oom_exit);
+                    if (ins.snap_id != 0xFFFFFFFFu)
+                        bail_if(AC_EQ, ins.snap_id);
+                    else
+                        a.bcond_label(AC_EQ, l_oom_exit);
                     store_gpr(i, X0);
                 }
                 break;

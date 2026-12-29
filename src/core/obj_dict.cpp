@@ -339,6 +339,7 @@ static inline void dict_after_delete(VM &vm, Dict *d, uint32_t ei) {
         d->esize = 0;
         d->head = 0;
         d->dead = 0;
+        d->key_bloom = 0;
         if (d->index && d->icap) {
             memset(d->index, 0, (size_t)d->icap * sizeof(uint32_t));
             if (uint8_t *ctrl = dict_ctrl(d))

@@ -696,6 +696,8 @@ GCObject *OldSpace::allocate(TypeTag tt, size_t size, bool zero, bool young_larg
         GCObject *obj = reinterpret_cast<GCObject *>(pg->base + static_cast<size_t>(idx) * pg->obj_size);
         if (zero)
             std::memset(obj, 0, size);
+        else
+            obj->flags = 0;
         obj->size = static_cast<uint32_t>(size);
         obj->tt = static_cast<uint8_t>(tt);
         obj->marked = static_cast<uint16_t>(OBJ_OLD | kAgeOld);
@@ -713,6 +715,8 @@ GCObject *OldSpace::allocate(TypeTag tt, size_t size, bool zero, bool young_larg
     GCObject *obj = reinterpret_cast<GCObject *>(pg->base);
     if (zero)
         std::memset(obj, 0, size);
+    else
+        obj->flags = 0;
     obj->size = static_cast<uint32_t>(size);
     obj->tt = static_cast<uint8_t>(tt);
     obj->marked = static_cast<uint16_t>(OBJ_OLD | kAgeOld);
