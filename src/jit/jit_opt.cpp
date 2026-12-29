@@ -43,7 +43,7 @@ static uint32_t clone_snap(IRFunc &fn, uint32_t orig_snap, const std::vector<IRR
 
 // Pass 1: Loop Peeling
 static void pass_loop_peeling(IRFunc &fn) {
-    if (fn.peeled || fn.loop_pos >= fn.insns.size())
+    if (fn.is_bridge || fn.peeled || fn.loop_pos >= fn.insns.size())
         return;
     const uint32_t n = (uint32_t)fn.insns.size();
     const uint32_t lp = fn.loop_pos;

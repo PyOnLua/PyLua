@@ -988,7 +988,16 @@ size_t sse2_latin1_to_utf8(const uint8_t *src, size_t n, char *dst) noexcept {
             w += 16;
             continue;
         }
-        break;
+        for (size_t j = 0; j < 16; ++j) {
+            uint8_t c = src[i + j];
+            if (c < 0x80u) {
+                dst[w++] = static_cast<char>(c);
+            } else {
+                dst[w++] = static_cast<char>(0xC0u | (c >> 6));
+                dst[w++] = static_cast<char>(0x80u | (c & 0x3Fu));
+            }
+        }
+        i += 16;
     }
     return w + get_scalar_ops()->latin1_to_utf8(src + i, n - i, dst + w);
 }
@@ -1334,7 +1343,16 @@ size_t avx2_latin1_to_utf8(const uint8_t *src, size_t n, char *dst) noexcept {
             w += 32;
             continue;
         }
-        break;
+        for (size_t j = 0; j < 32; ++j) {
+            uint8_t c = src[i + j];
+            if (c < 0x80u) {
+                dst[w++] = static_cast<char>(c);
+            } else {
+                dst[w++] = static_cast<char>(0xC0u | (c >> 6));
+                dst[w++] = static_cast<char>(0x80u | (c & 0x3Fu));
+            }
+        }
+        i += 32;
     }
     return w + get_scalar_ops()->latin1_to_utf8(src + i, n - i, dst + w);
 }
@@ -1703,7 +1721,16 @@ size_t avx512_latin1_to_utf8(const uint8_t *src, size_t n, char *dst) noexcept {
             w += 64;
             continue;
         }
-        break;
+        for (size_t j = 0; j < 64; ++j) {
+            uint8_t c = src[i + j];
+            if (c < 0x80u) {
+                dst[w++] = static_cast<char>(c);
+            } else {
+                dst[w++] = static_cast<char>(0xC0u | (c >> 6));
+                dst[w++] = static_cast<char>(0x80u | (c & 0x3Fu));
+            }
+        }
+        i += 64;
     }
     return w + get_scalar_ops()->latin1_to_utf8(src + i, n - i, dst + w);
 }

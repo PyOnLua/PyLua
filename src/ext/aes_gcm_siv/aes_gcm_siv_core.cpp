@@ -86,7 +86,7 @@ public:
     }
     ~OutBuf() {
         if (unsigned char *p = get())
-            secure_zero(p, heap_ ? n_ : sizeof small_);
+            secure_zero(p, n_);
     } // 先于 heap_buf_ 析构（成员后析构）
     OutBuf(const OutBuf &) = delete;
     OutBuf &operator=(const OutBuf &) = delete;

@@ -1128,7 +1128,7 @@ void peephole(FnState *fs) {
                 Instruction cj = code[(size_t)j];
                 Op cop = (Op)i_op(cj);
                 if (cop == OP_CALL && !i_k(cj) && i_a(cj) == g && i_b(cj) > 0) {
-                    if (!l3.is_live_out(j, g)) {
+                    if (!pc.local_mask[g]) {
                         code[(size_t)j] =
                             mk_iABCk(OP_CALL_GLOBAL, g, i_b(cj), (int)(bx & 0xFF), (int)((bx >> 8) & 1));
                         pc.deleted[i] = 1;

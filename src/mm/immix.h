@@ -148,12 +148,16 @@ class ImmixSpace {
         ++object_count_;
         const uint32_t first_line = off / static_cast<uint32_t>(kLineBytes);
         const uint32_t last_line = (off + static_cast<uint32_t>(size) - 1u) / static_cast<uint32_t>(kLineBytes);
-        const uint32_t nlines = last_line - first_line + 1;
-        if (nlines > 4)
-            std::memset(&b->line_mark[first_line], kLineLive, nlines);
-        else
-            for (uint32_t l = first_line; l <= last_line; ++l)
-                b->line_mark[l] = kLineLive;
+        if (PYL_MM_LIKELY(first_line == last_line)) {
+            b->line_mark[first_line] = kLineLive;
+        } else {
+            const uint32_t nlines = last_line - first_line + 1;
+            if (nlines > 4)
+                std::memset(&b->line_mark[first_line], kLineLive, nlines);
+            else
+                for (uint32_t l = first_line; l <= last_line; ++l)
+                    b->line_mark[l] = kLineLive;
+        }
         used_bytes_ += size;
         return obj;
     }
@@ -177,12 +181,16 @@ class ImmixSpace {
         ++object_count_;
         const uint32_t first_line = off / static_cast<uint32_t>(kLineBytes);
         const uint32_t last_line = (off + static_cast<uint32_t>(size) - 1u) / static_cast<uint32_t>(kLineBytes);
-        const uint32_t nlines = last_line - first_line + 1;
-        if (nlines > 4)
-            std::memset(&b->line_mark[first_line], kLineLive, nlines);
-        else
-            for (uint32_t l = first_line; l <= last_line; ++l)
-                b->line_mark[l] = kLineLive;
+        if (PYL_MM_LIKELY(first_line == last_line)) {
+            b->line_mark[first_line] = kLineLive;
+        } else {
+            const uint32_t nlines = last_line - first_line + 1;
+            if (nlines > 4)
+                std::memset(&b->line_mark[first_line], kLineLive, nlines);
+            else
+                for (uint32_t l = first_line; l <= last_line; ++l)
+                    b->line_mark[l] = kLineLive;
+        }
         used_bytes_ += size;
         return obj;
     }

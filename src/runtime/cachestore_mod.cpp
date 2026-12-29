@@ -107,24 +107,10 @@ static List *cs_as_node(VM &vm, Value v) {
     return nullptr;
 }
 
-// node 是否仍挂在 store 的 LRU 链表上（重入清空/篡改链表后防止越界/错链摘除；H27）。
-static bool cs_node_in_store(List *st, List *node) {
-    if (!st || !node || st->size != CS_NFIELDS)
-        return false;
-    Value cur = st->items[CS_HEAD];
-    uint32_t guard = 0;
-    while (!v_is_none(cur)) {
-        if (!cs_is_node_val(cur))
-            return false;
-        List *n = (List *)v_ptr(cur);
-        if (n == node)
-            return true;
-        cur = n->items[ND_NEXT];
-        if (++guard > 0x3FFFFFFFu)
-            return false;
-    }
-    return false;
-}
+static bool cs_node_linked(List *st, List *node);
+
+// node 是否仍挂在 store 的 LRU 链表上（O(1) 相邻指针反向校验）。
+static bool cs_node_in_store(List *st, List *node) { return cs_node_linked(st, node); }
 
 // 节点是否以自洽的相邻指针挂在链上（O(1) 反向校验；防伪造/失链节点在命中 touch 时清空整链）。
 // prev/next 类型非法时不在此判定，交 cs_unlink 抛 corrupt link，保持既有校验行为。

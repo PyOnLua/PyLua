@@ -211,8 +211,11 @@ void list_extend_bulk(VM &vm, List *l, Value src) {
         }
     }
     l->size = base + n;
-    for (uint32_t i = 0; i < n; i++)
-        gc_barrier_chunk(vm, (GCObject *)l, (base + i) >> 6, dst[i]);
+    if (gc_fill_barrier_needed(vm, (GCObject *)l) &&
+        list_strat(l) != LIST_STRAT_INT48 && list_strat(l) != LIST_STRAT_DOUBLE) {
+        for (uint32_t i = 0; i < n; i++)
+            gc_barrier_chunk(vm, (GCObject *)l, (base + i) >> 6, dst[i]);
+    }
 }
 Tuple *pyl_new_tuple(VM &vm, const Value *items, uint32_t n) {
     if (n == 0 && vm.empty_tuple)

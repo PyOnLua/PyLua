@@ -1111,6 +1111,7 @@ static Value js_dumps(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
             Str *sep_item = (Str *)v_ptr(psep_item.get());
             Str *sep_key = (Str *)v_ptr(psep_key.get());
             // 两趟（先计长、后直写定长缓冲）：默认分隔符即走此路径，不再有 std::string 扩容重拷
+            bool all_ascii = true;
             auto rewrite = [&](char *dst) -> size_t { // dst == nullptr：只计长
                 size_t w = 0;
                 bool instr = false, esc = false;
@@ -1140,18 +1141,24 @@ static Value js_dumps(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
                         w += sepn;
                         continue;
                     }
+                    if (!dst && (unsigned char)c >= 0x80u)
+                        all_ascii = false;
                     if (dst)
                         dst[w] = c;
                     w++;
                 }
                 return w;
             };
+            if (!((sep_item->h.marked & GC_ASCII) && (sep_key->h.marked & GC_ASCII)))
+                all_ascii = false;
             size_t olen = rewrite(nullptr);
             if (olen > 0x7FFFFFFFu)
                 pyl_error(vm, EXC_MEMORY, "json: output too large");
-            std::string out(olen, '\0');
-            rewrite(&out[0]);
-            Str *so = pyl_str_raw(vm, out.data(), (uint32_t)out.size());
+            Str *so = pyl_str_alloc(vm, (uint32_t)olen, !all_ascii);
+            sep_item = (Str *)v_ptr(psep_item.get());
+            sep_key = (Str *)v_ptr(psep_key.get());
+            rewrite(so->data);
+            so = pyl_str_finalize(vm, so, (uint32_t)olen, all_ascii);
             dp_txt = nullptr;
             (alc.free)(alc.ctx, txt);
             return v_ptrv(so);

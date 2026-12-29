@@ -155,6 +155,12 @@ void TimerService::poll(uint64_t now, std::vector<TimerEntry> &out) {
 size_t TimerService::size() const { return heap_.size(); }
 
 bool TimerService::next_deadline(uint64_t &out) const {
+    if (heap_.empty())
+        return false;
+    if (!heap_[0].cancelled) {
+        out = heap_[0].deadline_ns;
+        return true;
+    }
     bool found = false;
     uint64_t best = 0;
     for (const auto &e : heap_) {

@@ -1421,11 +1421,8 @@ static Value n_sum(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
     RootScope scope(vm);
     Root<Value> pkw(vm, kw.value());
     auto KW = [&]() -> Handle<Dict> { return kw; };
-    Value it = pyl_getiter(vm, ARG(0)), v;
-    Root<Value> lpit(RootLocalTag{}, vm, it); // 迭代器跨元素运算重入自动更新
-    // acc 必须压在 getiter 之后取：__iter__ 可触发搬迁 GC，之前缓存的 ARG(1) 会成旧地址。
     Value acc = nargs >= 2 ? ARG(1) : v_int48(0);
-    Root<Value> lpacc(RootLocalTag{}, vm, acc); // kw 查询可重入搬迁：位置实参/累加器随 Root<Value> 更新（H24）
+    Root<Value> lpacc(RootLocalTag{}, vm, acc); // kw 查询与 getiter 可重入搬迁：累加器随 Root<Value> 更新（H24）
     if (KW()) {
         Value kv = VAL_UNDEF;
         Root<Value> lpkv(RootLocalTag{}, vm, kv);
@@ -1451,7 +1448,6 @@ static Value n_sum(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
             acc = kv;
         }
     }
-    RootScope::Slot pin_acc = scope.slot(acc); // 累加器槽：换值不换槽
     int mode = v_is_int(acc) ? 1 : (v_is_double(acc) ? 2 : 0);
     __int128 is = mode == 1 ? v_int(acc) : 0;
     double hi = mode == 2 ? v_dbl(acc) : 0.0, lo = 0.0; // CompensatedSum：hi 累加值、lo 丢失低位补偿
@@ -1472,7 +1468,7 @@ static Value n_sum(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
             if (cnt <= (1ull << 32)) {
                 __int128 c = (__int128)cnt;
                 __int128 sum = c * (2 * (__int128)r->start + (c - 1) * (__int128)r->step) / 2;
-                __int128 tot = (__int128)is + sum;
+                __int128 tot = is + sum;
                 if (tot >= (__int128)INT64_MIN && tot <= (__int128)INT64_MAX)
                     return pyl_int(vm, (int64_t)tot);
             }
@@ -1483,10 +1479,13 @@ static Value n_sum(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
             for (uint32_t i = 0; i < n; i++)
                 s += p[i];
             __int128 tot = is + (__int128)s;
-            if (tot >= -( (__int128)1 << 47 ) && tot <= ( (__int128)1 << 47 ) - 1)
+            if (tot >= -((__int128)1 << 47) && tot <= ((__int128)1 << 47) - 1)
                 return v_int48((int64_t)tot);
         }
     }
+    Value it = pyl_getiter(vm, ARG(0)), v;
+    Root<Value> lpit(RootLocalTag{}, vm, it); // 迭代器跨元素运算重入自动更新
+    RootScope::Slot pin_acc = scope.slot(acc); // 累加器槽：换值不换槽
     const bool sum_nat = v_is_ptr(it) && v_ptr(it)->tt == T_NATITER;
     while (true) {
         if (sum_nat) {

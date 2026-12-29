@@ -14,7 +14,6 @@
 #include "host/pylua_ext.hpp"
 
 #include <errno.h>
-#include <forward_list>
 #include <limits.h>
 #include <math.h>
 #include <mutex>
@@ -22,6 +21,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unordered_map>
 
 using pylua::MallocPtr;
 
@@ -94,22 +94,13 @@ static int sock_einval(void) {
 // Windows 上对未 bind 的 socket 调 getsockname 不可靠（可能失败 → 误判 AF_INET），
 // 而 connect/bind 需要正确地址族（IPv6）。open/accept 时登记，close 时删除。
 // 进程级表：条目由容器拥有（不再手工 malloc/free），互斥由 lock_guard 在所有出口解锁。
-struct FamEnt {
-    int64_t fd;
-    int family;
-};
-static std::forward_list<FamEnt> g_fams;
+static std::unordered_map<int64_t, int> g_fams;
 static std::mutex g_fam_lock;
 
 static void fam_set(int64_t fd, int family) {
     try {
         std::lock_guard<std::mutex> lk(g_fam_lock);
-        for (FamEnt &e : g_fams)
-            if (e.fd == fd) {
-                e.family = family;
-                return;
-            }
-        g_fams.push_front(FamEnt{fd, family});
+        g_fams[fd] = family;
     } catch (...) {
         // 容器 OOM：与原先 malloc 失败同样静默（缺失时 resolve_one 回落 getsockname 探测地址族）
     }
@@ -117,15 +108,13 @@ static void fam_set(int64_t fd, int family) {
 
 static int fam_get(int64_t fd) {
     std::lock_guard<std::mutex> lk(g_fam_lock);
-    for (const FamEnt &e : g_fams)
-        if (e.fd == fd)
-            return e.family;
-    return 0;
+    auto it = g_fams.find(fd);
+    return it != g_fams.end() ? it->second : 0;
 }
 
 static void fam_del(int64_t fd) {
     std::lock_guard<std::mutex> lk(g_fam_lock);
-    g_fams.remove_if([fd](const FamEnt &e) { return e.fd == fd; });
+    g_fams.erase(fd);
 }
 
 static int is_type(const pyl_ApiV1 *api, pyl_vm *vm, pyl_value v, int t) { return api->type(vm, v) == t; }

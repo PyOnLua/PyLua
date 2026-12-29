@@ -1601,6 +1601,7 @@ bool jit_ir_compile_bridge(VM &vm, Proto *p, Value *sample_base, uint32_t start_
     IRFunc fn;
     if (!jit_ir_build_bridge(vm, p, sample_base, start_pc, H, B, &fn))
         return false;
+    jit_ir_optimize(fn);
     RegAllocResult ra;
     jit_ir_regalloc(fn, &ra);
 #if defined(__aarch64__) || defined(_M_ARM64)

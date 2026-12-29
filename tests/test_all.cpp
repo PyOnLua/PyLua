@@ -7447,7 +7447,7 @@ static void test_plc_call_bzero() {
         Proto* sp = (pi < 0) ? p : p->protos[pi];
         for (uint32_t i = 0; i < sp->ncode; i++) {
           Op op = (Op)i_op(sp->code[i]);
-          if (op != OP_CALL && op != OP_TAILCALL) continue;
+          if (op != OP_CALL && op != OP_CALL_GLOBAL && op != OP_TAILCALL) continue;
           Instruction orig = sp->code[i];
           if (i_b(orig) == 0) continue;
           const uint8_t pat[4] = {(uint8_t)(orig & 0xFF), (uint8_t)((orig >> 8) & 0xFF),
@@ -7463,7 +7463,7 @@ static void test_plc_call_bzero() {
           CHECK(hit > 0);
           if (!hit) continue;
           std::vector<uint8_t> buf = base;
-          Instruction bad = mk_iABC(op, i_a(orig), 0, i_c(orig));
+          Instruction bad = mk_iABCk(op, i_a(orig), 0, i_c(orig), i_k(orig));
           buf[hit] = (uint8_t)(bad & 0xFF);
           buf[hit + 1] = (uint8_t)((bad >> 8) & 0xFF);
           buf[hit + 2] = (uint8_t)((bad >> 16) & 0xFF);
