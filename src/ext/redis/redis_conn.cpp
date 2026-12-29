@@ -310,8 +310,8 @@ bool get_opt_timeout(const pyl_ApiV1 *api, pyl_vm *vm, pyl_value v, double &out)
         return false;
     int ok = 0;
     double d = api->as_float(vm, v, &ok);
-    if (!ok || isnan(d)) {
-        api->raise(vm, "_redis: timeout must be a number or None");
+    if (!ok || isnan(d) || isinf(d) || d < 0.0 || d > 2100000.0) {
+        api->raise(vm, "_redis: timeout must be a non-negative finite number or None");
         throw ExtFail{};
     }
     out = d;

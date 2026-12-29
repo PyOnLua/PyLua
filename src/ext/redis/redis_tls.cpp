@@ -280,6 +280,23 @@ static void tls_set_err(redisContext &c, int type, const char *msg) {
         c.errstr[0] = '\0';
 }
 
+#ifndef _WIN32
+static inline const char *tls_strerror_pick(int rc, char *buf, size_t cap) {
+    if (rc != 0)
+        snprintf(buf, cap, "errno %d", rc);
+    return buf;
+}
+static inline const char *tls_strerror_pick(char *res, char *buf, size_t cap) {
+    if (res && res != buf)
+        snprintf(buf, cap, "%s", res);
+    return buf;
+}
+static const char *tls_strerror(int errnum, char *buf, size_t cap) {
+    buf[0] = '\0';
+    return tls_strerror_pick(strerror_r(errnum, buf, cap), buf, cap);
+}
+#endif
+
 static void tls_ssl_error_text(char *out, size_t cap, const char *fallback) {
     unsigned long e = g.ERR_get_error ? g.ERR_get_error() : 0;
     if (e) {
@@ -575,7 +592,10 @@ static ssize_t tls_read(redisContext *c, char *buf, size_t cap) {
             tls_set_err(*c, REDIS_ERR_EOF, "Server closed the connection");
             return -1;
         }
-        tls_set_err(*c, REDIS_ERR_IO, strerror(err));
+        {
+            char ebuf[128];
+            tls_set_err(*c, REDIS_ERR_IO, tls_strerror(err, ebuf, sizeof ebuf));
+        }
         return -1;
 #endif
     }
@@ -636,10 +656,12 @@ static ssize_t tls_write(redisContext *c) {
         int err = errno;
         if (err == EINTR || ((err == EAGAIN || err == EWOULDBLOCK) && !(c->flags & REDIS_BLOCK)))
             return 0;
-        if (err != 0)
-            tls_set_err(*c, REDIS_ERR_IO, strerror(err));
-        else
+        if (err != 0) {
+            char ebuf[128];
+            tls_set_err(*c, REDIS_ERR_IO, tls_strerror(err, ebuf, sizeof ebuf));
+        } else {
             tls_set_err(*c, REDIS_ERR_IO, "SSL_write syscall error");
+        }
         return -1;
 #endif
     }
@@ -861,7 +883,8 @@ static int tls_handshake_sync(redisContext &c, TlsConn &t, double timeout) {
 #else
         socklen_t soerrlen = (socklen_t)sizeof(soerr);
         if (getsockopt((int)fd, SOL_SOCKET, SO_ERROR, &soerr, &soerrlen) == 0 && soerr != 0) {
-            tls_set_err(c, REDIS_ERR_IO, strerror(soerr));
+            char ebuf[128];
+            tls_set_err(c, REDIS_ERR_IO, tls_strerror(soerr, ebuf, sizeof ebuf));
             return -1;
         }
 #endif

@@ -298,6 +298,12 @@ void async_push_cb(redisAsyncContext *ac, void *reply) {
     pyl_vm *vm = a->vm;
     if (!api || !vm || !a->has_handler || api->pending(vm))
         return;
+    struct TempGuard {
+        const pyl_ApiV1 *api;
+        pyl_vm *vm;
+        uint32_t mk;
+        ~TempGuard() { api->temp_release(vm, mk); }
+    } tg{api, vm, api->temp_mark(vm)};
     AsyncReplyArg arg{api, vm, rr, PYL_NONE};
     pyl_value err_v = PYL_NONE;
     int64_t tok = a->push_token > 0 ? a->push_token : 1;
@@ -327,6 +333,12 @@ void async_reply_cb(redisAsyncContext *ac, void *reply, void *privdata) {
     pyl_vm *vm = a->vm;
     if (!api || !vm || api->pending(vm))
         return;
+    struct TempGuard {
+        const pyl_ApiV1 *api;
+        pyl_vm *vm;
+        uint32_t mk;
+        ~TempGuard() { api->temp_release(vm, mk); }
+    } tg{api, vm, api->temp_mark(vm)};
     int rtype = ((redisReply *)reply)->type;
     if (rtype == REDIS_REPLY_ATTR)
         return; // 属性帧不占用命令应答（RESP3 属性前置帧边角；暂忽略）

@@ -1500,8 +1500,11 @@ static pyl_value f_dialect_ctor(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, i
 }
 
 static void mod_set(const pyl_ApiV1 *api, pyl_vm *vm, pyl_value m, const char *name, pyl_value v) {
-    if (api->pending(vm) || v == PYL_UNDEF)
+    if (api->pending(vm) || v == PYL_UNDEF) {
+        if (!api->pending(vm))
+            api->raise(vm, "_csv: failed to initialize '%s'", name);
         throw ExtFail{};
+    }
     if (api->module_set(vm, m, name, v) != 0 || api->pending(vm)) {
         if (!api->pending(vm))
             api->raise(vm, "_csv: module_set failed");

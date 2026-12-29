@@ -45,8 +45,7 @@ pyl_value pg_result_wrap(const pyl_ApiV1 *api, pyl_vm *vm, PgResPtr res) {
     }
     r->res = std::move(res);
     pyl_value box = PYL_NONE;
-    pylua::new_object_protected(api, vm, &PG_RES_HOOKS, r, &box);
-    return box;
+    return pylua::new_object_protected(api, vm, &PG_RES_HOOKS, r, &box) ? PYL_UNDEF : box;
 }
 
 pyl_value pg_notice_wrap(const pyl_ApiV1 *api, pyl_vm *vm, PgNoticeOwner n) {
@@ -57,8 +56,7 @@ pyl_value pg_notice_wrap(const pyl_ApiV1 *api, pyl_vm *vm, PgNoticeOwner n) {
     }
     r->notice = std::move(n);
     pyl_value box = PYL_NONE;
-    pylua::new_object_protected(api, vm, &PG_RES_HOOKS, r, &box);
-    return box;
+    return pylua::new_object_protected(api, vm, &PG_RES_HOOKS, r, &box) ? PYL_UNDEF : box;
 }
 
 // ---------------------------------------------------------------- 取值辅助

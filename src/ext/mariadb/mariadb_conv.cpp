@@ -562,8 +562,10 @@ static pyl_value col_tuple(const pyl_ApiV1 *api, pyl_vm *vm, const MadbField *fi
     pyl_value e = PYL_NONE;
     if (n > 64) {
         v_heap.reset((pyl_value *)malloc((size_t)n * sizeof(pyl_value)));
-        if (!v_heap)
-            return PYL_NONE;
+        if (!v_heap) {
+            madb_raise_builtin(api, vm, "MemoryError", "out of memory");
+            return PYL_UNDEF;
+        }
         v = v_heap.get();
     }
     r.api = api;

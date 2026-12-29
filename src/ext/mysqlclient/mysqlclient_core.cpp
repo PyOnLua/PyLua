@@ -364,11 +364,15 @@ void mcl_arg_bytes(const pyl_ApiV1 *api, pyl_vm *vm, pyl_value v, std::string &o
     size_t n = 0;
     if (t == PYL_T_STR) {
         const char *s = api->str_data(vm, v, &n);
+        if (!s && n > 0)
+            mcl_raise_builtin(api, vm, "TypeError", "%s buffer unavailable", argname);
         out.assign(s ? s : "", n);
         return;
     }
     if (t == PYL_T_BYTES) { // bytes / bytearray / memoryview
         const void *p = api->bytes_data(vm, v, &n);
+        if (!p && n > 0)
+            mcl_raise_builtin(api, vm, "TypeError", "%s buffer unavailable", argname);
         out.assign(p ? (const char *)p : "", n);
         return;
     }
@@ -624,6 +628,8 @@ static pyl_value f_debug(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int narg
         return PYL_UNDEF;
     } catch (const std::bad_alloc &) {
         return api->raise(vm, "_mysqlclient: out of memory");
+    } catch (...) {
+        return api->raise(vm, "_mysqlclient: unexpected C++ exception");
     }
 }
 
@@ -644,6 +650,8 @@ static pyl_value f_escape_string(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, 
         return PYL_UNDEF;
     } catch (const std::bad_alloc &) {
         return api->raise(vm, "_mysqlclient: out of memory");
+    } catch (...) {
+        return api->raise(vm, "_mysqlclient: unexpected C++ exception");
     }
 }
 
@@ -845,6 +853,8 @@ static pyl_value f_connect(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int na
         return PYL_UNDEF;
     } catch (const std::bad_alloc &) {
         return api->raise(vm, "_mysqlclient: out of memory");
+    } catch (...) {
+        return api->raise(vm, "_mysqlclient: unexpected C++ exception");
     }
 }
 
@@ -872,4 +882,6 @@ extern "C" pyl_value pyl_module__mysqlclient(const pyl_ApiV1 *api, pyl_vm *vm, u
     return PYL_UNDEF;
 } catch (const std::bad_alloc &) {
     return api->raise(vm, "_mysqlclient: out of memory");
+} catch (...) {
+    return api->raise(vm, "_mysqlclient: unexpected C++ exception");
 }

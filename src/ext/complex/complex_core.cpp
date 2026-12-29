@@ -269,6 +269,8 @@ static pyl_value f_abs(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int nargs,
     return PYL_UNDEF;
 } catch (const std::bad_alloc &) {
     return api->raise(vm, "_complex: out of memory");
+} catch (...) {
+    return api->raise(vm, "_complex: unexpected C++ exception");
 }
 
 static pyl_value f_phase(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int nargs, pyl_kw *kw, void *user) try {
@@ -283,6 +285,8 @@ static pyl_value f_phase(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int narg
     return PYL_UNDEF;
 } catch (const std::bad_alloc &) {
     return api->raise(vm, "_complex: out of memory");
+} catch (...) {
+    return api->raise(vm, "_complex: unexpected C++ exception");
 }
 
 static pyl_value f_exp(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int nargs, pyl_kw *kw, void *user) try {
@@ -298,6 +302,8 @@ static pyl_value f_exp(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int nargs,
     return PYL_UNDEF;
 } catch (const std::bad_alloc &) {
     return api->raise(vm, "_complex: out of memory");
+} catch (...) {
+    return api->raise(vm, "_complex: unexpected C++ exception");
 }
 
 static pyl_value f_log(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int nargs, pyl_kw *kw, void *user) try {
@@ -313,6 +319,8 @@ static pyl_value f_log(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int nargs,
     return PYL_UNDEF;
 } catch (const std::bad_alloc &) {
     return api->raise(vm, "_complex: out of memory");
+} catch (...) {
+    return api->raise(vm, "_complex: unexpected C++ exception");
 }
 
 static pyl_value f_sqrt(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int nargs, pyl_kw *kw, void *user) try {
@@ -328,6 +336,8 @@ static pyl_value f_sqrt(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int nargs
     return PYL_UNDEF;
 } catch (const std::bad_alloc &) {
     return api->raise(vm, "_complex: out of memory");
+} catch (...) {
+    return api->raise(vm, "_complex: unexpected C++ exception");
 }
 
 static pyl_value f_pow(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int nargs, pyl_kw *kw, void *user) try {
@@ -349,6 +359,8 @@ static pyl_value f_pow(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int nargs,
     return PYL_UNDEF;
 } catch (const std::bad_alloc &) {
     return api->raise(vm, "_complex: out of memory");
+} catch (...) {
+    return api->raise(vm, "_complex: unexpected C++ exception");
 }
 
 // 可选 ABI 版本探测（宿主门：plugin <= host 放行）

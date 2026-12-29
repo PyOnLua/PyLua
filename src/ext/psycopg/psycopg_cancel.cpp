@@ -30,8 +30,7 @@ pyl_value pg_cancel_wrap(const pyl_ApiV1 *api, pyl_vm *vm, PgCancelPtr cancel) {
     }
     c->cancel = std::move(cancel);
     pyl_value box = PYL_NONE;
-    pylua::new_object_protected(api, vm, &PG_CANCEL_HOOKS, c, &box);
-    return box;
+    return pylua::new_object_protected(api, vm, &PG_CANCEL_HOOKS, c, &box) ? PYL_UNDEF : box;
 }
 
 static pyl_value cancel_free_method(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int nargs, pyl_kw *kw, void *user) {
@@ -98,8 +97,7 @@ pyl_value pg_cancel_conn_wrap(const pyl_ApiV1 *api, pyl_vm *vm, PgCancelConnPtr 
     }
     c->cc = std::move(cc);
     pyl_value box = PYL_NONE;
-    pylua::new_object_protected(api, vm, &PG_CANCEL_CONN_HOOKS, c, &box);
-    return box;
+    return pylua::new_object_protected(api, vm, &PG_CANCEL_CONN_HOOKS, c, &box) ? PYL_UNDEF : box;
 }
 
 // 已 finish → OperationalError

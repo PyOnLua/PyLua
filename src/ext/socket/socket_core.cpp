@@ -1112,8 +1112,11 @@ static int sel_fill(const pyl_ApiV1 *api, pyl_vm *vm, pyl_value seq, int64_t n, 
     for (i = 0; i < n; i++) {
         int ok = 0, err = 0;
         pyl_value item = api->getitem(vm, seq, api->new_int(vm, i), &err);
-        if (err || api->pending(vm))
+        if (err || api->pending(vm)) {
+            if (!api->pending(vm))
+                api->raise(vm, "_socket.select: failed to read fd list");
             return -1;
+        }
         int64_t fd = api->as_int(vm, item, &ok);
         if (!ok) {
             api->raise_exception(vm, "builtins", "TypeError", "select() file descriptor must be an integer");

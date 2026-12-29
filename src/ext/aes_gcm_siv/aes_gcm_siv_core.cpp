@@ -154,6 +154,8 @@ static pyl_value f_encrypt(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int na
     return PYL_UNDEF;
 } catch (const std::bad_alloc &) {
     return api->raise(vm, "_aes_gcm_siv: out of memory");
+} catch (...) {
+    return api->raise(vm, "_aes_gcm_siv: unexpected C++ exception");
 }
 
 static pyl_value f_decrypt(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int nargs, pyl_kw *kw, void *user) try {
@@ -208,6 +210,8 @@ static pyl_value f_decrypt(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int na
     return PYL_UNDEF;
 } catch (const std::bad_alloc &) {
     return api->raise(vm, "_aes_gcm_siv: out of memory");
+} catch (...) {
+    return api->raise(vm, "_aes_gcm_siv: unexpected C++ exception");
 }
 
 static pyl_value h_getattr(const pyl_ApiV1 *api, pyl_vm *vm, void *self, const char *name, int *err) {
@@ -254,6 +258,8 @@ static pyl_value f_new(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int nargs,
     return PYL_UNDEF;
 } catch (const std::bad_alloc &) {
     return api->raise(vm, "_aes_gcm_siv: out of memory");
+} catch (...) {
+    return api->raise(vm, "_aes_gcm_siv: unexpected C++ exception");
 }
 
 extern "C" int pyl_abi_version(void) { return PYL_ABI_VERSION; }

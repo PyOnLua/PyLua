@@ -526,6 +526,8 @@ static pyl_value f_update(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int nar
     return PYL_UNDEF;
 } catch (const std::bad_alloc &) {
     return api->raise(vm, "_hashlib: out of memory");
+} catch (...) {
+    return api->raise(vm, "_hashlib: unexpected C++ exception");
 }
 
 static pyl_value f_digest(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int nargs, pyl_kw *kw, void *user) {
@@ -588,6 +590,8 @@ static pyl_value f_copy(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int nargs
     return PYL_UNDEF;
 } catch (const std::bad_alloc &) {
     return api->raise(vm, "_hashlib: out of memory");
+} catch (...) {
+    return api->raise(vm, "_hashlib: unexpected C++ exception");
 }
 
 static pyl_value h_getattr(const pyl_ApiV1 *api, pyl_vm *vm, void *self, const char *name, int *err) {
@@ -654,6 +658,8 @@ static pyl_value hm_update(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int na
     return PYL_UNDEF;
 } catch (const std::bad_alloc &) {
     return api->raise(vm, "_hashlib: out of memory");
+} catch (...) {
+    return api->raise(vm, "_hashlib: unexpected C++ exception");
 }
 
 static int hmac_final(HmacObj &h, unsigned char *out, size_t *outn) {
@@ -760,6 +766,8 @@ static pyl_value hm_copy(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int narg
     return PYL_UNDEF;
 } catch (const std::bad_alloc &) {
     return api->raise(vm, "_hashlib: out of memory");
+} catch (...) {
+    return api->raise(vm, "_hashlib: unexpected C++ exception");
 }
 
 static pyl_value f_hmac_new(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int nargs, pyl_kw *kw, void *user) try {
@@ -843,6 +851,8 @@ static pyl_value f_hmac_new(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int n
     return PYL_UNDEF;
 } catch (const std::bad_alloc &) {
     return api->raise(vm, "_hashlib: out of memory");
+} catch (...) {
+    return api->raise(vm, "_hashlib: unexpected C++ exception");
 }
 
 static pyl_value f_new(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int nargs, pyl_kw *kw, void *user) try {
@@ -874,6 +884,8 @@ static pyl_value f_new(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int nargs,
     return PYL_UNDEF;
 } catch (const std::bad_alloc &) {
     return api->raise(vm, "_hashlib: out of memory");
+} catch (...) {
+    return api->raise(vm, "_hashlib: unexpected C++ exception");
 }
 
 // PBKDF2-HMAC（RFC 8018）：OpenSSL 可用时走 PKCS5_PBKDF2_HMAC；否则用内置实现
@@ -1027,6 +1039,8 @@ static pyl_value f_pbkdf2_hmac(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, in
     return PYL_UNDEF;
 } catch (const std::bad_alloc &) {
     return api->raise(vm, "_hashlib: out of memory");
+} catch (...) {
+    return api->raise(vm, "_hashlib: unexpected C++ exception");
 }
 
 static pyl_value f_algorithms(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int nargs, pyl_kw *kw, void *user) {

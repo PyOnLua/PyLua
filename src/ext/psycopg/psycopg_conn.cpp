@@ -128,8 +128,7 @@ pyl_value pg_conn_wrap(const pyl_ApiV1 *api, pyl_vm *vm, PgConnPtr conn) {
     g_pg.set_notice_receiver(conn.get(), notice_receiver, c.get());
     c->conn = std::move(conn);
     pyl_value box = PYL_NONE;
-    pylua::new_object_protected(api, vm, &PG_CONN_HOOKS, c, &box);
-    return box;
+    return pylua::new_object_protected(api, vm, &PG_CONN_HOOKS, c, &box) ? PYL_UNDEF : box;
 }
 
 // GC 遍历期：只枚举 self 持有的脚本值（禁止分配/VM api）
