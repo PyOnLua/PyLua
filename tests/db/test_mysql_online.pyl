@@ -1,0 +1,296 @@
+# test_mysql_online — MySQL（MySQLdb / mysqlclient 接口）单文件联机测试：连接属性、
+# 建表与 CRUD、executemany、mogrify、DictCursor/SSCursor/SSDictCursor、事务/回滚/
+# autocommit、错误处理、多结果集，以及多线程（threads.spawn + 独立 VM/连接）
+# 并发插入与原子计数。
+#
+# 单文件自包含（不依赖辅助模块），连接参数取环境变量 PYLUA_TEST_MYSQL：
+#     mysql://user:password@host:port/database
+# 示例（Git Bash）：
+#     PYLUA_TEST_MYSQL='mysql://lgytest:pass@172.166.164.119:3306/lgytest' \
+#         ./build/pylua tests/db/test_mysql_online.pyl
+# 用例使用固定表 pylua_mysql_online / pylua_mysql_online_counter，
+# 运行前后都会删除。
+import datetime
+import os
+import urllib.parse as up
+from decimal import Decimal
+
+import MySQLdb
+import threads
+
+URI = os.environ.get('PYLUA_TEST_MYSQL') or ''
+T = 'pylua_mysql_online'
+C = 'pylua_mysql_online_counter'
+
+
+def need_uri():
+    if not URI:
+        raise SystemExit('PYLUA_TEST_MYSQL is not set '
+                         '(mysql://user:password@host:port/database)')
+    return URI
+
+
+def uri_kwargs(**override):
+    need_uri()
+    u = up.urlsplit(URI)
+    kw = {}
+    if u.hostname:
+        kw['host'] = u.hostname
+    if u.port:
+        kw['port'] = u.port
+    if u.username:
+        kw['user'] = up.unquote(u.username)
+    if u.password is not None:
+        kw['password'] = up.unquote(u.password)
+    if u.path and u.path != '/':
+        kw['database'] = up.unquote(u.path[1:])
+    kw['charset'] = 'utf8mb4'
+    kw['connect_timeout'] = 5
+    kw.update(override)
+    return kw
+
+
+def connect_sync(**override):
+    return MySQLdb.connect(**uri_kwargs(**override))
+
+
+def section(title):
+    print('--', title, '--')
+
+
+def cleanup_tables():
+    c = connect_sync(autocommit=True)
+    try:
+        cur = c.cursor()
+        cur.execute('DROP TABLE IF EXISTS ' + T)
+        cur.execute('DROP TABLE IF EXISTS ' + C)
+        cur.close()
+    finally:
+        c.close()
+
+
+# ---- 多线程 worker：同一文件被 threads.spawn 在子 VM 中重新导入后调用 ----
+def worker_insert_and_incr(wid, n):
+    conn = MySQLdb.connect(**uri_kwargs())
+    try:
+        cur = conn.cursor()
+        for i in range(n):
+            cur.execute('INSERT INTO ' + T + ' (name, qty) VALUES (%s, %s)',
+                        ('thr-%d-%d' % (wid, i), i))
+            cur.execute('UPDATE ' + C + ' SET val = val + 1 WHERE id = 1')
+            conn.commit()
+        cur.close()
+    finally:
+        conn.close()
+    return n
+
+
+def section_basic(conn):
+    section('connection / DDL / CRUD / executemany')
+    assert isinstance(conn.get_server_info(), str) and conn.get_proto_info() > 0
+    assert isinstance(conn.get_host_info(), str) and conn.port > 0
+    assert conn.open is True and conn.closed is False
+
+    cur = conn.cursor()
+    cur.execute(
+        'CREATE TABLE ' + T + ' ('
+        'id INT PRIMARY KEY AUTO_INCREMENT, name VARCHAR(64) NOT NULL, '
+        'qty INT NOT NULL DEFAULT 0, price DECIMAL(10,2), active TINYINT(1) DEFAULT 1, '
+        'raw VARBINARY(64), note TEXT, created_at DATETIME) ENGINE=InnoDB'
+    )
+    cur.execute('CREATE TABLE ' + C + ' (id INT PRIMARY KEY, val INT NOT NULL) ENGINE=InnoDB')
+    cur.execute('INSERT INTO ' + C + ' VALUES (1, 0)')
+    conn.commit()
+
+    cur.execute(
+        'INSERT INTO ' + T + ' (name, qty, price, active, raw, note, created_at) '
+        'VALUES (%s, %s, %s, %s, %s, %s, %s)',
+        ('alice', 3, Decimal('12.34'), 1, b'\x00\xff', 'first note',
+         datetime.datetime(2024, 1, 2, 3, 4, 5)),
+    )
+    alice_id = cur.lastrowid
+    assert isinstance(alice_id, int) and alice_id >= 1
+    assert cur.rowcount == 1
+
+    cur.executemany(
+        'INSERT INTO ' + T + ' (name, qty) VALUES (%s, %s)',
+        [('bob', 2), ('carol', 7), ('dave', 0)],
+    )
+    assert cur.rowcount == 3
+
+    cur.execute('SELECT id, name, qty, price, active, raw, note, created_at '
+                'FROM ' + T + ' ORDER BY id')
+    rows_all = cur.fetchall()
+    assert len(rows_all) == 4
+    assert rows_all[0][0] == alice_id and rows_all[0][1] == 'alice'
+    assert rows_all[0][2] == 3
+    assert rows_all[0][3] == Decimal('12.34')
+    assert int(rows_all[0][4]) == 1
+    assert rows_all[0][5] == b'\x00\xff'
+    assert rows_all[0][6] == 'first note'
+    assert rows_all[0][7] == datetime.datetime(2024, 1, 2, 3, 4, 5)
+    assert rows_all[1][1] == 'bob' and rows_all[2][1] == 'carol'
+    assert len(cur.description) == 8 and cur.description[0][0] == 'id'
+
+    cur.execute('SELECT id, name, qty FROM ' + T + ' ORDER BY id')
+    first = cur.fetchone()
+    nxt = cur.fetchmany(2)
+    rest = cur.fetchall()
+    assert first[1] == 'alice' and len(nxt) == 2 and len(rest) == 1
+    assert rest[0][1] == 'dave'
+
+    cur.execute('UPDATE ' + T + ' SET qty = qty + %s WHERE name = %s', (5, 'alice'))
+    assert cur.rowcount == 1
+    cur.execute('DELETE FROM ' + T + ' WHERE name = %s', ('dave',))
+    assert cur.rowcount == 1
+    cur.execute('SELECT qty FROM ' + T + ' WHERE name = %s', ('alice',))
+    assert cur.fetchone()[0] == 8
+
+    cur.execute('SELECT COUNT(*) FROM ' + T + ' WHERE name = %s', ("x' OR '1'='1",))
+    assert cur.fetchone()[0] == 0
+    cur.execute('INSERT INTO ' + T + ' (name, note) VALUES (%s, %s)', ('nullrow', None))
+    cur.execute('SELECT note FROM ' + T + ' WHERE name = %s', ('nullrow',))
+    assert cur.fetchone()[0] is None
+    cur.execute('SELECT COUNT(*), SUM(qty), MAX(qty) FROM ' + T)
+    agg = cur.fetchone()
+    assert agg == (4, 17, 8), agg
+
+    mog = cur.mogrify('SELECT %s, %s', (1, "a'b"))
+    assert '1' in str(mog) and "a\\'b" in str(mog), mog
+    conn.commit()
+    cur.close()
+
+
+def section_cursors_and_tx(conn):
+    section('row cursors / transactions')
+    d = conn.cursor(MySQLdb.cursors.DictCursor)
+    d.execute('SELECT id, name FROM ' + T + " WHERE name = 'alice'")
+    drow = d.fetchone()
+    assert drow['name'] == 'alice' and drow['id'] >= 1
+    d.close()
+
+    s = conn.cursor(MySQLdb.cursors.SSCursor)
+    s.execute('SELECT id, name FROM ' + T + ' ORDER BY id')
+    assert s.fetchone()[1] == 'alice'
+    rest = s.fetchall()
+    assert len(rest) == 3
+    s.close()
+
+    sd = conn.cursor(MySQLdb.cursors.SSDictCursor)
+    sd.execute('SELECT id, name FROM ' + T + ' ORDER BY id')
+    assert sd.fetchone()['name'] == 'alice'
+    sd.close()
+
+    cur = conn.cursor()
+    cur.execute('SELECT COUNT(*) FROM ' + T)
+    before = cur.fetchone()[0]
+    conn.commit()
+
+    cur.execute('INSERT INTO ' + T + ' (name, qty) VALUES (%s, %s)', ('tx-rollback', 1))
+    conn.rollback()
+    cur.execute('SELECT COUNT(*) FROM ' + T)
+    assert cur.fetchone()[0] == before
+    conn.commit()
+
+    cur.execute('INSERT INTO ' + T + ' (name, qty) VALUES (%s, %s)', ('tx-commit', 1))
+    conn.commit()
+    cur.execute('SELECT COUNT(*) FROM ' + T)
+    assert cur.fetchone()[0] == before + 1
+    conn.commit()
+
+    assert conn.get_autocommit() is False
+    conn.autocommit(True)
+    assert conn.get_autocommit() is True
+    cur.execute('INSERT INTO ' + T + ' (name, qty) VALUES (%s, %s)', ('auto-commit', 2))
+    conn.rollback()
+    cur.execute('SELECT COUNT(*) FROM ' + T + " WHERE name = 'auto-commit'")
+    assert cur.fetchone()[0] == 1
+    conn.autocommit(False)
+    conn.commit()
+    cur.close()
+
+
+def section_errors(conn):
+    section('errors / multi statements')
+    cur = conn.cursor()
+    try:
+        cur.execute('INSERT INTO ' + T + ' (id, name) VALUES (1, %s)', ('dup',))
+        raise AssertionError('expected duplicate key error')
+    except MySQLdb.IntegrityError as e:
+        assert e.args[0] == 1062, e.args
+        assert conn.errno() == 1062, conn.errno()
+        assert isinstance(conn.error(), str)
+    conn.rollback()
+
+    try:
+        cur.execute('SELECT * FROM pylua_mysql_no_such_table')
+        raise AssertionError('expected missing table error')
+    except MySQLdb.ProgrammingError as e:
+        assert e.args[0] == 1146, e.args
+    conn.rollback()
+
+    try:
+        cur.execute('SELEC 1')
+        raise AssertionError('expected syntax error')
+    except MySQLdb.ProgrammingError as e:
+        assert e.args[0] == 1064, e.args
+    conn.rollback()
+
+    cur.execute('SELECT COUNT(*) FROM ' + T)
+    assert cur.fetchone()[0] >= 4
+    cur.execute('SELECT 1; SELECT 2')
+    assert cur.fetchone()[0] == 1
+    assert cur.nextset()
+    assert cur.fetchone()[0] == 2
+    assert not cur.nextset()
+    conn.commit()
+    cur.close()
+
+
+def section_threads(conn):
+    section('concurrent threads (4 OS threads x independent connections)')
+    cur = conn.cursor()
+    cur.execute('UPDATE ' + C + ' SET val = 0 WHERE id = 1')
+    conn.commit()
+    cur.execute('SELECT COUNT(*) FROM ' + T)
+    before = cur.fetchone()[0]
+    conn.commit()
+    cur.close()
+
+    ts = []
+    for w in range(4):
+        ts.append(threads.spawn('test_mysql_online.worker_insert_and_incr',
+                                args=(w, 20)))
+    results = []
+    for t in ts:
+        results.append(threads.join(t))
+    assert results == [20, 20, 20, 20], results
+
+    cur = conn.cursor()
+    cur.execute('SELECT val FROM ' + C + ' WHERE id = 1')
+    assert cur.fetchone()[0] == 80
+    cur.execute('SELECT COUNT(*) FROM ' + T)
+    assert cur.fetchone()[0] == before + 80
+    cur.execute('SELECT COUNT(*) FROM ' + T + " WHERE name LIKE 'thr-%'")
+    assert cur.fetchone()[0] == 80
+    conn.commit()
+    cur.close()
+
+
+def main():
+    need_uri()
+    cleanup_tables()
+    conn = connect_sync()
+    try:
+        section_basic(conn)
+        section_cursors_and_tx(conn)
+        section_errors(conn)
+        section_threads(conn)
+    finally:
+        conn.close()
+    cleanup_tables()
+    print('test_mysql_online: ALL OK')
+
+
+if __name__ == '__main__':
+    main()

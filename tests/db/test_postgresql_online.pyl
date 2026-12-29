@@ -1,0 +1,356 @@
+# test_postgresql_online — PostgreSQL（psycopg）单文件联机测试：连接/元数据、
+# 建表与 CRUD、executemany、行工厂、事务/保存点/回滚、错误处理、服务端游标、
+# COPY、LISTEN/NOTIFY，以及多线程（threads.spawn + 独立连接）与 asyncio
+# （AsyncConnection + gather）并发插入/原子计数。
+#
+# 单文件自包含（不依赖辅助模块），连接参数取环境变量 PYLUA_TEST_POSTGRES：
+#     postgresql://user:password@host:port/dbname
+# 示例（Git Bash）：
+#     PYLUA_TEST_POSTGRES='postgresql://lgytest:pass@172.166.164.119:5432/lgytest' \
+#         ./build/pylua tests/db/test_postgresql_online.pyl
+# 用例使用固定表 pylua_pg_online_test / pylua_pg_online_counter，运行前后都会删除。
+import asyncio
+import datetime
+import os
+from decimal import Decimal
+
+import psycopg
+from psycopg import errors, pq, rows
+import threads
+
+URI = os.environ.get('PYLUA_TEST_POSTGRES') or ''
+T = 'pylua_pg_online_test'
+C = 'pylua_pg_online_counter'
+CH = 'pylua_pg_online_ch'
+
+
+def need_uri():
+    if not URI:
+        raise SystemExit('PYLUA_TEST_POSTGRES is not set '
+                         '(postgresql://user:password@host:port/dbname)')
+    return URI
+
+
+def connect_sync(**override):
+    need_uri()
+    return psycopg.connect(URI, connect_timeout=5, **override)
+
+
+def section(title):
+    print('--', title, '--')
+
+
+def cleanup_tables():
+    c = connect_sync(autocommit=True)
+    try:
+        c.execute('DROP TABLE IF EXISTS ' + T).close()
+        c.execute('DROP TABLE IF EXISTS ' + C).close()
+    finally:
+        c.close()
+
+
+# ---- 多线程 worker：同一文件被 threads.spawn 在子 VM 中重新导入后调用 ----
+def worker_insert_and_incr(table, counter, wid, n):
+    conn = psycopg.connect(URI, connect_timeout=5)
+    try:
+        cur = conn.cursor()
+        for i in range(n):
+            cur.execute('INSERT INTO ' + table + ' (name, qty) VALUES (%s, %s)',
+                        ('thr-%d-%d' % (wid, i), i))
+            cur.execute('UPDATE ' + counter + ' SET val = val + 1 WHERE id = 1')
+            conn.commit()
+        cur.close()
+    finally:
+        conn.close()
+    return n
+
+
+def section_basic(conn):
+    section('connection / metadata / server')
+    cur = conn.cursor()
+    cur.execute("select current_database(), current_user, 1 + 1, version()")
+    row = cur.fetchone()
+    assert isinstance(row[0], str) and isinstance(row[1], str), row
+    assert row[2] == 2
+    assert 'PostgreSQL' in row[3] or 'postgres' in row[3].lower(), row[3]
+    assert conn.closed is False and conn.broken is False
+    assert conn.pgconn.status == pq.ConnStatus.OK
+
+    section('DDL / CRUD / executemany')
+    cur.execute(
+        'CREATE TABLE ' + T + ' ('
+        'id serial PRIMARY KEY, name text NOT NULL, qty int NOT NULL DEFAULT 0, '
+        'price numeric(10,2), active boolean DEFAULT true, raw bytea, '
+        'note text, created_at timestamp)'
+    )
+    cur.execute('CREATE TABLE ' + C + ' (id int PRIMARY KEY, val int NOT NULL)')
+    cur.execute('INSERT INTO ' + C + ' VALUES (1, 0)')
+    cur.execute(
+        'INSERT INTO ' + T + ' (name, qty, price, active, raw, note, created_at) '
+        'VALUES (%s, %s, %s, %s, %s, %s, %s) RETURNING id',
+        ('alice', 3, Decimal('12.34'), True, b'\x00\xff', 'first note',
+         datetime.datetime(2024, 1, 2, 3, 4, 5)),
+    )
+    alice_id = cur.fetchone()[0]
+    assert isinstance(alice_id, int) and alice_id >= 1
+    assert cur.rowcount == 1
+
+    cur.executemany(
+        'INSERT INTO ' + T + ' (name, qty) VALUES (%s, %s)',
+        [('bob', 2), ('carol', 7), ('dave', 0)],
+    )
+    assert cur.rowcount == 3
+
+    cur.execute('SELECT id, name, qty, price, active, raw, note, created_at '
+                'FROM ' + T + ' ORDER BY id')
+    rows_all = cur.fetchall()
+    assert len(rows_all) == 4
+    assert rows_all[0][0] == alice_id and rows_all[0][1] == 'alice'
+    assert rows_all[0][2] == 3
+    assert rows_all[0][3] == Decimal('12.34')
+    assert rows_all[0][4] is True
+    assert rows_all[0][5] == b'\x00\xff'
+    assert rows_all[0][6] == 'first note'
+    assert rows_all[0][7] == datetime.datetime(2024, 1, 2, 3, 4, 5)
+    assert rows_all[1][1] == 'bob' and rows_all[2][1] == 'carol'
+
+    cur.execute('SELECT id, name, qty FROM ' + T + ' ORDER BY id')
+    first = cur.fetchone()
+    nxt = cur.fetchmany(2)
+    rest = cur.fetchall()
+    assert first[1] == 'alice' and len(nxt) == 2 and len(rest) == 1
+    assert rest[0][1] == 'dave'
+
+    cur.execute('UPDATE ' + T + ' SET qty = qty + %s WHERE name = %s', (5, 'alice'))
+    assert cur.rowcount == 1
+    cur.execute('DELETE FROM ' + T + ' WHERE name = %s', ('dave',))
+    assert cur.rowcount == 1
+    cur.execute('SELECT qty FROM ' + T + ' WHERE name = %s', ('alice',))
+    assert cur.fetchone()[0] == 8
+
+    # 参数化防止注入
+    cur.execute('SELECT count(*) FROM ' + T + ' WHERE name = %s',
+                ("x' OR '1'='1",))
+    assert cur.fetchone()[0] == 0
+    cur.execute('INSERT INTO ' + T + ' (name, note) VALUES (%s, %s)', ('nullrow', None))
+    cur.execute('SELECT note FROM ' + T + ' WHERE name = %s', ('nullrow',))
+    assert cur.fetchone()[0] is None
+    cur.execute('SELECT count(*), sum(qty), max(qty) FROM ' + T)
+    agg = cur.fetchone()
+    assert agg[0] == 4 and agg[1] == 17 and agg[2] == 8, agg
+    conn.commit()
+
+    section('row factories')
+    dc = conn.cursor(row_factory=rows.dict_row)
+    dc.execute('SELECT id, name FROM ' + T + " WHERE name = 'alice'")
+    drow = dc.fetchone()
+    assert drow['name'] == 'alice' and drow['id'] == alice_id
+    nc = conn.cursor(row_factory=rows.namedtuple_row)
+    nc.execute('SELECT id, name FROM ' + T + " WHERE name = 'alice'")
+    nrow = nc.fetchone()
+    assert nrow.name == 'alice' and nrow.id == alice_id
+    sc = conn.cursor(row_factory=rows.scalar_row)
+    sc.execute('SELECT 42')
+    assert sc.fetchone() == 42
+    conn.commit()
+
+
+def section_transactions(conn):
+    section('transactions / savepoints / rollback')
+    cur = conn.cursor()
+    cur.execute('SELECT count(*) FROM ' + T)
+    before = cur.fetchone()[0]
+    conn.commit()
+
+    cur.execute('INSERT INTO ' + T + ' (name, qty) VALUES (%s, %s)', ('tx-rollback', 1))
+    conn.rollback()
+    cur.execute('SELECT count(*) FROM ' + T)
+    assert cur.fetchone()[0] == before
+
+    cur.execute('INSERT INTO ' + T + ' (name, qty) VALUES (%s, %s)', ('tx-commit', 1))
+    conn.commit()
+    cur.execute('SELECT count(*) FROM ' + T)
+    assert cur.fetchone()[0] == before + 1
+
+    with conn.transaction():
+        cur.execute('INSERT INTO ' + T + ' (name, qty) VALUES (%s, %s)',
+                    ('tx-block', 2))
+    cur.execute('SELECT count(*) FROM ' + T + " WHERE name = 'tx-block'")
+    assert cur.fetchone()[0] == 1
+
+    try:
+        with conn.transaction():
+            cur.execute('INSERT INTO ' + T + ' (name, qty) VALUES (%s, %s)',
+                        ('tx-boom', 3))
+            raise ValueError('boom')
+    except ValueError:
+        pass
+    cur.execute('SELECT count(*) FROM ' + T + " WHERE name = 'tx-boom'")
+    assert cur.fetchone()[0] == 0
+
+    with conn.transaction():
+        cur.execute('INSERT INTO ' + T + ' (name, qty) VALUES (%s, %s)',
+                    ('sp-outer', 4))
+        try:
+            with conn.transaction():
+                cur.execute('INSERT INTO ' + T + ' (name, qty) VALUES (%s, %s)',
+                            ('sp-inner', 5))
+                raise RuntimeError('inner')
+        except RuntimeError:
+            pass
+    cur.execute('SELECT count(*) FROM ' + T + " WHERE name = 'sp-outer'")
+    assert cur.fetchone()[0] == 1
+    cur.execute('SELECT count(*) FROM ' + T + " WHERE name = 'sp-inner'")
+    assert cur.fetchone()[0] == 0
+
+
+def section_errors(conn):
+    section('errors and recovery')
+    cur = conn.cursor()
+    try:
+        cur.execute('INSERT INTO ' + T + ' (id, name) VALUES (1, %s)', ('dup',))
+        raise AssertionError('expected duplicate key error')
+    except psycopg.IntegrityError as e:
+        assert e.sqlstate == '23505', e.sqlstate
+    conn.rollback()
+
+    try:
+        cur.execute('SELECT 1 / 0')
+        raise AssertionError('expected division by zero')
+    except psycopg.DataError as e:
+        assert e.sqlstate == '22012', e.sqlstate
+    conn.rollback()
+
+    try:
+        cur.execute('SELECT * FROM')
+        raise AssertionError('expected syntax error')
+    except psycopg.ProgrammingError as e:
+        assert e.sqlstate == '42601', e.sqlstate
+    conn.rollback()
+
+    cur.execute('SELECT count(*) FROM ' + T)
+    assert cur.fetchone()[0] >= 4
+    conn.commit()
+
+
+def section_advanced(conn):
+    section('server cursor / COPY / NOTIFY')
+    with conn.transaction():
+        with conn.cursor(name='pylua_pg_online_sc', scrollable=True) as sc:
+            sc.itersize = 2
+            sc.execute('SELECT name FROM ' + T + ' ORDER BY id')
+            got = list(sc)
+            assert len(got) >= 5 and got[0] == ('alice',), got
+        with conn.cursor() as cur:
+            with cur.copy('COPY ' + T + ' (name, qty) FROM STDIN') as cp:
+                cp.write_row(('copy-a', 1))
+                cp.write_row(('copy-b', 2))
+            cur.execute('SELECT count(*) FROM ' + T + " WHERE name LIKE 'copy-%'")
+            assert cur.fetchone()[0] == 2
+
+    listener = connect_sync(autocommit=True)
+    sender = connect_sync(autocommit=True)
+    try:
+        listener.execute('LISTEN ' + CH).close()
+        sender.execute('NOTIFY ' + CH + ", 'pg-hello'").close()
+        got = []
+        for n in listener.notifies(timeout=5, stop_after=1):
+            got.append((n.channel, n.payload))
+        assert got == [(CH, 'pg-hello')], got
+        listener.execute('UNLISTEN ' + CH).close()
+    finally:
+        listener.close()
+        sender.close()
+
+
+def section_threads(conn):
+    section('concurrent threads (4 OS threads x independent connections)')
+    cur = conn.cursor()
+    cur.execute('UPDATE ' + C + ' SET val = 0 WHERE id = 1')
+    conn.commit()
+    cur.execute('SELECT count(*) FROM ' + T)
+    before = cur.fetchone()[0]
+    conn.commit()
+
+    ts = []
+    for w in range(4):
+        ts.append(threads.spawn('test_postgresql_online.worker_insert_and_incr',
+                                args=(T, C, w, 20)))
+    results = []
+    for t in ts:
+        results.append(threads.join(t))
+    assert results == [20, 20, 20, 20], results
+    cur.execute('SELECT val FROM ' + C + ' WHERE id = 1')
+    assert cur.fetchone()[0] == 80
+    cur.execute('SELECT count(*) FROM ' + T)
+    assert cur.fetchone()[0] == before + 80
+    conn.commit()
+
+
+async def async_main():
+    section('asyncio concurrent connections (4 x 20)')
+    async def insert_worker(wid):
+        c = await psycopg.AsyncConnection.connect(URI, connect_timeout=5)
+        try:
+            cur = c.cursor()
+            for i in range(20):
+                await cur.execute(
+                    'INSERT INTO ' + T + ' (name, qty) VALUES (%s, %s)',
+                    ('async-%d-%d' % (wid, i), i))
+            await c.commit()
+        finally:
+            await c.close()
+        return 20
+
+    res = await asyncio.gather(*[insert_worker(w) for w in range(4)])
+    assert res == [20, 20, 20, 20], res
+
+    async def counter_worker(n):
+        c = await psycopg.AsyncConnection.connect(URI, connect_timeout=5)
+        try:
+            cur = c.cursor()
+            for _ in range(n):
+                await cur.execute('UPDATE ' + C + ' SET val = val + 1 WHERE id = 1')
+                await c.commit()
+        finally:
+            await c.close()
+        return n
+
+    res2 = await asyncio.gather(*[counter_worker(20) for _ in range(4)])
+    assert res2 == [20, 20, 20, 20], res2
+
+
+def main():
+    need_uri()
+    cleanup_tables()
+    conn = connect_sync()
+    try:
+        section_basic(conn)
+        section_transactions(conn)
+        section_errors(conn)
+        section_advanced(conn)
+        section_threads(conn)
+
+        cur = conn.cursor()
+        cur.execute('SELECT count(*) FROM ' + T)
+        before_async = cur.fetchone()[0]
+        cur.execute('UPDATE ' + C + ' SET val = 0 WHERE id = 1')
+        conn.commit()
+
+        asyncio.run(async_main())
+
+        cur.execute('SELECT val FROM ' + C + ' WHERE id = 1')
+        assert cur.fetchone()[0] == 80
+        cur.execute('SELECT count(*) FROM ' + T)
+        assert cur.fetchone()[0] == before_async + 80
+        cur.execute('SELECT count(*) FROM ' + T + " WHERE name LIKE 'async-%'")
+        assert cur.fetchone()[0] == 80
+        conn.commit()
+    finally:
+        conn.close()
+    cleanup_tables()
+    print('test_postgresql_online: ALL OK')
+
+
+if __name__ == '__main__':
+    main()

@@ -1,0 +1,308 @@
+# test_redis_online — Redis 单文件联机测试：常见数据结构/命令、事务/管道、Lua、
+# 二进制安全、错误处理，以及 asyncio 与多线程（threads.spawn + 独立 VM）并发执行
+# （原子计数、批量读写）。PubSub 在服务端 ACL 允许时一并验证，NOPERM 时跳过。
+#
+# 单文件自包含（不依赖辅助模块），连接参数取环境变量 PYLUA_TEST_REDIS：
+#     redis://[:password@]host:port/db
+# 示例（Git Bash）：
+#     PYLUA_TEST_REDIS='redis://:pass@172.166.164.119:6379/0' \
+#         ./build/pylua tests/db/test_redis_online.pyl
+# 用例只使用 pylua:test:online: 前缀的键，运行前后都会清理，不执行 FLUSHDB。
+import asyncio
+import os
+import urllib.parse as up
+
+import redis
+import redis.asyncio as aioredis
+import redis.exceptions as rexc
+import threads
+
+URI = os.environ.get('PYLUA_TEST_REDIS') or ''
+P = 'pylua:test:online:'
+
+
+def need_uri():
+    if not URI:
+        raise SystemExit('PYLUA_TEST_REDIS is not set '
+                         '(redis://[:password@]host:port/db)')
+    return URI
+
+
+def params(**override):
+    need_uri()
+    u = up.urlsplit(URI)
+    if not u.hostname:
+        raise SystemExit('PYLUA_TEST_REDIS has no host')
+    kw = {
+        'host': u.hostname,
+        'port': u.port or 6379,
+        'db': int((u.path or '/0').lstrip('/') or '0'),
+        'decode_responses': True,
+        'socket_timeout': 5,
+        'socket_connect_timeout': 5,
+    }
+    if u.username:
+        kw['username'] = up.unquote(u.username)
+    if u.password is not None:
+        kw['password'] = up.unquote(u.password)
+    kw.update(override)
+    return kw
+
+
+def connect_sync(**override):
+    return redis.Redis(**params(**override))
+
+
+def clean_prefix(r):
+    keys = []
+    for k in r.scan_iter(match=P + '*', count=100):
+        keys.append(k)
+    for k in keys:
+        r.delete(k)
+
+
+def section(title):
+    print('--', title, '--')
+
+
+# ---- 多线程 worker：同一文件被 threads.spawn 在子 VM 中重新导入后调用 ----
+def worker_pipeline_incr(limit):
+    r = connect_sync()
+    try:
+        for i in range(limit):
+            p = r.pipeline(transaction=False)
+            p.incr(P + 'thr:counter')
+            p.incrby(P + 'thr:sum', i + 1)
+            p.execute()
+    finally:
+        r.close()
+    return limit
+
+
+def section_sync(r):
+    section('strings / keys / expire')
+    assert r.ping() is True
+    assert r.set(P + 'k1', 'hello') is True
+    assert r.get(P + 'k1') == 'hello'
+    assert r.exists(P + 'k1') == 1
+    assert r.set(P + 'k2', 'world', ex=60) is True
+    ttl = r.ttl(P + 'k2')
+    assert 0 < ttl <= 60, ttl
+    assert r.setnx(P + 'k1', 'x') is False
+    assert r.setnx(P + 'k3', 'x') is True
+    assert r.getset(P + 'k3', 'y') == 'x'
+    assert r.get(P + 'k3') == 'y'
+    assert r.append(P + 'k1', '!') == 6
+    assert r.get(P + 'k1') == 'hello!'
+    assert r.strlen(P + 'k1') == 6
+    assert r.incr(P + 'cnt') == 1
+    assert r.incrby(P + 'cnt', 9) == 10
+    assert r.decr(P + 'cnt') == 9
+    assert r.decrby(P + 'cnt', 4) == 5
+    assert r.mset({P + 'm1': 'a', P + 'm2': 'b'}) is True
+    assert r.mget(P + 'm1', P + 'm2', P + 'missing') == ['a', 'b', None]
+    assert r.exists(P + 'k2') == 1
+    assert r.expire(P + 'k2', 120) is True
+    assert r.type(P + 'k2') == 'string'
+    assert r.persist(P + 'k2') is True
+    assert r.ttl(P + 'k2') == -1
+    assert r.delete(P + 'k1', P + 'k3') == 2
+    assert r.get(P + 'k1') is None
+
+    section('hashes / lists / sets / sorted sets')
+    h = P + 'hash'
+    assert r.hset(h, mapping={'name': 'alice', 'age': '30'}) == 2
+    assert r.hset(h, 'city', 'shanghai') == 1
+    assert r.hget(h, 'name') == 'alice'
+    assert r.hgetall(h) == {'name': 'alice', 'age': '30', 'city': 'shanghai'}
+    assert r.hmget(h, 'name', 'missing') == ['alice', None]
+    assert r.hlen(h) == 3
+    assert r.hexists(h, 'age') is True
+    assert r.hincrby(h, 'age', 5) == 35
+    assert r.hdel(h, 'city') == 1
+    assert sorted(r.hkeys(h)) == ['age', 'name']
+
+    l = P + 'list'
+    assert r.rpush(l, 'a', 'b', 'c') == 3
+    assert r.lpush(l, 'z') == 4
+    assert r.lrange(l, 0, -1) == ['z', 'a', 'b', 'c']
+    assert r.lindex(l, 1) == 'a'
+    assert r.llen(l) == 4
+    assert r.lset(l, 0, 'Z') is True
+    assert r.lpop(l) == 'Z'
+    assert r.rpop(l) == 'c'
+    assert r.lrange(l, 0, -1) == ['a', 'b']
+
+    s = P + 'set'
+    assert r.sadd(s, 'a', 'b', 'c') == 3
+    assert r.scard(s) == 3
+    assert r.sismember(s, 'a') == 1
+    assert r.sismember(s, 'x') == 0
+    assert r.smembers(s) == set(['a', 'b', 'c'])
+    assert r.srem(s, 'b') == 1
+    assert r.scard(s) == 2
+
+    z = P + 'zset'
+    assert r.zadd(z, {'alice': 10, 'bob': 20}) == 2
+    assert r.zcard(z) == 2
+    assert r.zscore(z, 'alice') == 10.0
+    assert r.zrange(z, 0, -1) == ['alice', 'bob']
+    assert r.zrange(z, 0, -1, withscores=True) == [('alice', 10.0), ('bob', 20.0)]
+    assert r.zincrby(z, 5, 'alice') == 15.0
+    assert r.zrange(z, 0, -1, withscores=True) == [('alice', 15.0), ('bob', 20.0)]
+    assert r.zrem(z, 'bob') == 1
+    assert r.zcard(z) == 1
+
+    section('streams / scan / pipeline / lua')
+    st = P + 'stream'
+    e1 = r.xadd(st, {'type': 'login', 'user': 'alice'})
+    e2 = r.xadd(st, {'type': 'logout', 'user': 'alice'})
+    assert isinstance(e1, str) and '-' in e1
+    assert isinstance(e2, str) and e1 != e2
+    assert r.xlen(st) == 2
+    entries = r.xrange(st)
+    assert len(entries) == 2
+    assert entries[0][0] == e1 and entries[0][1]['type'] == 'login'
+    assert entries[1][1]['user'] == 'alice'
+    assert r.xdel(st, e2) == 1
+
+    keys = list(r.scan_iter(match=P + 'k*', count=50))
+    assert P + 'k2' in keys and P + 'k3' not in keys, keys
+
+    p = r.pipeline(transaction=True)
+    p.set(P + 'pipe:a', '1')
+    p.incr(P + 'pipe:n')
+    p.get(P + 'pipe:a')
+    out = p.execute()
+    assert out == [True, 1, '1'], out
+
+    p2 = r.pipeline(transaction=False)
+    p2.set(P + 'pipe:b', 'v')
+    p2.get(P + 'pipe:b')
+    out2 = p2.execute()
+    assert out2 == [True, 'v'], out2
+
+    assert r.eval('return tonumber(ARGV[1]) + tonumber(ARGV[2])', 0, 3, 4) == 7
+    script = r.register_script('return redis.call("GET", KEYS[1])')
+    r.set(P + 'lua:k', 'lua-value')
+    assert script(keys=[P + 'lua:k']) == 'lua-value'
+
+    section('errors / binary safety')
+    try:
+        r.lpush(P + 'k2', 'not-a-list')
+        raise AssertionError('expected WRONGTYPE ResponseError')
+    except rexc.ResponseError:
+        pass
+    rb = connect_sync(decode_responses=False)
+    try:
+        payload = b'a\x00b\xff'
+        assert rb.set(P + 'bin', payload) is True
+        assert rb.get(P + 'bin') == payload
+    finally:
+        rb.close()
+
+
+def section_threads(r):
+    section('concurrent threads (4 OS threads x independent VMs)')
+    r.set(P + 'thr:counter', 0)
+    r.set(P + 'thr:sum', 0)
+    ts = []
+    for w in range(4):
+        ts.append(threads.spawn('test_redis_online.worker_pipeline_incr',
+                                args=(25,)))
+    results = []
+    for t in ts:
+        results.append(threads.join(t))
+    assert results == [25, 25, 25, 25], results
+    assert int(r.get(P + 'thr:counter')) == 100, r.get(P + 'thr:counter')
+    assert int(r.get(P + 'thr:sum')) == 1300, r.get(P + 'thr:sum')
+
+
+async def async_main():
+    section('asyncio concurrent operations')
+    ar = aioredis.Redis(**params())
+    try:
+        assert await ar.ping() is True
+        assert await ar.set(P + 'ak', 'av') is True
+        assert await ar.get(P + 'ak') == 'av'
+        assert await ar.hset(P + 'ahash', mapping={'f': '1', 'g': '2'}) == 2
+        assert await ar.hgetall(P + 'ahash') == {'f': '1', 'g': '2'}
+
+        ap = ar.pipeline(transaction=True)
+        ap.set(P + 'ap:a', '1')
+        ap.incr(P + 'ap:n')
+        ap.get(P + 'ap:a')
+        aout = await ap.execute()
+        assert aout == [True, 1, '1'], aout
+
+        # 8 协程共享异步客户端连接池并发 INCR 200 次，结果必须精确
+        async def incr_worker():
+            for _ in range(25):
+                await ar.incr(P + 'async:counter')
+
+        await asyncio.gather(*[incr_worker() for _ in range(8)])
+        assert int(await ar.get(P + 'async:counter')) == 200
+
+        async def set_get(i):
+            k = P + 'async:k:%d' % i
+            await ar.set(k, 'v%d' % i)
+            return await ar.get(k)
+
+        vals = await asyncio.gather(*[set_get(i) for i in range(20)])
+        assert vals == ['v%d' % i for i in range(20)], vals
+
+        # 异步 PubSub：订阅后由另一个异步客户端发布（ACL 禁止频道时跳过）
+        ps = ar.pubsub()
+        pub = None
+        try:
+            allowed = True
+            ack = None
+            try:
+                await ps.subscribe(P + 'ach')
+                ack = await ps.get_message(timeout=5)
+            except rexc.RedisError as e:
+                if 'NOPERM' in str(e):
+                    allowed = False
+                    print('  pubsub skipped (ACL NOPERM)')
+                else:
+                    raise
+            if allowed:
+                assert ack is not None and ack['type'] == 'subscribe', ack
+                pub = aioredis.Redis(**params())
+                receivers = await pub.publish(P + 'ach', 'hello-async')
+                assert receivers >= 1, receivers
+                got = None
+                for _ in range(10):
+                    m = await ps.get_message(timeout=5)
+                    if m is not None and m['type'] == 'message':
+                        got = m['data']
+                        break
+                assert got == 'hello-async', got
+                await ps.unsubscribe(P + 'ach')
+                m = await ps.get_message(timeout=5)
+                assert m is not None and m['type'] == 'unsubscribe', m
+        finally:
+            if pub is not None:
+                await pub.aclose()
+            await ps.aclose()
+    finally:
+        await ar.aclose()
+
+
+def main():
+    need_uri()
+    r = connect_sync()
+    try:
+        clean_prefix(r)
+        section_sync(r)
+        section_threads(r)
+        asyncio.run(async_main())
+        section('cleanup')
+        clean_prefix(r)
+    finally:
+        r.close()
+    print('test_redis_online: ALL OK')
+
+
+if __name__ == '__main__':
+    main()

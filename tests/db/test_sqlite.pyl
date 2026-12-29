@@ -1,0 +1,497 @@
+# test_sqlite — SQLite 单文件测试：模块元信息、建表与 CRUD、参数绑定、executemany、
+# 约束/UPSERT/RETURNING、索引/JOIN/聚合、行工厂与游标、事务/回滚/autocommit、
+# 错误处理、executescript、UDF/转换器、文件持久化，以及多线程并发写入。
+#
+# 单文件自包含（不依赖辅助模块、不需要外部服务），直接运行：
+#     ./build/pylua tests/db/test_sqlite.pyl
+# 文件库用例在系统临时目录创建独立 .db 文件，运行后删除。
+import datetime
+import os
+import sqlite3
+import tempfile
+import threads
+
+CONC_T = 'concurrent_rows'
+
+
+def section(title):
+    print('--', title, '--')
+
+
+def remove_db(path):
+    for p in (path, path + '-wal', path + '-shm', path + '-journal'):
+        try:
+            if os.path.exists(p):
+                os.remove(p)
+        except OSError:
+            pass
+
+
+# ---- 多线程 worker：同一文件被 threads.spawn 在子 VM 中重新导入后调用 ----
+def worker_insert(db_path, wid, n):
+    con = sqlite3.connect(db_path, timeout=10.0)
+    try:
+        cur = con.cursor()
+        for i in range(n):
+            cur.execute('INSERT INTO ' + CONC_T + ' (worker, seq) VALUES (?, ?)',
+                        (wid, i))
+            con.commit()
+        cur.close()
+    finally:
+        con.close()
+    return n
+
+
+def section_meta_and_crud():
+    section('module metadata / DDL / CRUD / fetch')
+    assert sqlite3.apilevel == '2.0'
+    assert sqlite3.paramstyle == 'qmark'
+    assert isinstance(sqlite3.threadsafety, int)
+    assert isinstance(sqlite3.sqlite_version, str) and sqlite3.sqlite_version != ''
+    assert len(sqlite3.sqlite_version_info) >= 2
+    assert issubclass(sqlite3.IntegrityError, sqlite3.DatabaseError)
+    assert issubclass(sqlite3.OperationalError, sqlite3.DatabaseError)
+    assert issubclass(sqlite3.ProgrammingError, sqlite3.DatabaseError)
+    assert issubclass(sqlite3.DatabaseError, sqlite3.Error)
+
+    con = sqlite3.connect(':memory:')
+    cur = con.cursor()
+    cur.execute(
+        'CREATE TABLE items ('
+        'id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, '
+        'qty INTEGER NOT NULL DEFAULT 0, price REAL, active INTEGER DEFAULT 1, '
+        'raw BLOB, note TEXT, created_at TEXT)'
+    )
+    assert cur.description is None and cur.rowcount == -1
+
+    cur.execute(
+        'INSERT INTO items (name, qty, price, active, raw, note, created_at) '
+        'VALUES (?, ?, ?, ?, ?, ?, ?)',
+        ('alice', 3, 12.5, 1, b'\x00\xff', 'first note', '2024-01-02 03:04:05'),
+    )
+    alice_id = cur.lastrowid
+    assert isinstance(alice_id, int) and alice_id >= 1
+    assert cur.rowcount == 1
+
+    cur.executemany(
+        'INSERT INTO items (name, qty) VALUES (?, ?)',
+        [('bob', 2), ('carol', 7), ('dave', 0)],
+    )
+    assert cur.rowcount == 3
+
+    cur.execute('SELECT id, name, qty, price, active, raw, note, created_at '
+                'FROM items ORDER BY id')
+    rows_all = cur.fetchall()
+    assert len(rows_all) == 4
+    assert rows_all[0][0] == alice_id and rows_all[0][1] == 'alice'
+    assert rows_all[0][2] == 3 and rows_all[0][3] == 12.5
+    assert rows_all[0][4] == 1 and rows_all[0][5] == b'\x00\xff'
+    assert rows_all[0][6] == 'first note'
+    assert rows_all[0][7] == '2024-01-02 03:04:05'
+    assert rows_all[1][1] == 'bob' and rows_all[2][1] == 'carol'
+    assert [d[0] for d in cur.description] == [
+        'id', 'name', 'qty', 'price', 'active', 'raw', 'note', 'created_at']
+
+    cur.execute('SELECT id, name, qty FROM items ORDER BY id')
+    first = cur.fetchone()
+    nxt = cur.fetchmany(2)
+    rest = cur.fetchall()
+    assert first[1] == 'alice' and len(nxt) == 2 and len(rest) == 1
+    assert rest[0][1] == 'dave'
+
+    cur.execute('SELECT name FROM items ORDER BY id')
+    assert [r[0] for r in cur] == ['alice', 'bob', 'carol', 'dave']
+    assert cur.fetchone() is None
+
+    before_changes = con.total_changes
+    cur.execute('UPDATE items SET qty = qty + ? WHERE name = ?', (5, 'alice'))
+    assert cur.rowcount == 1
+    cur.execute('DELETE FROM items WHERE name = ?', ('dave',))
+    assert cur.rowcount == 1
+    assert con.total_changes == before_changes + 2
+    cur.execute('SELECT qty FROM items WHERE name = ?', ('alice',))
+    assert cur.fetchone()[0] == 8
+
+    cur.execute('UPDATE items SET qty = 0 WHERE name = ?', ('nobody',))
+    assert cur.rowcount == 0
+    cur.execute('DELETE FROM items WHERE name = ?', ('nobody',))
+    assert cur.rowcount == 0
+
+    # 参数化防止注入
+    cur.execute('SELECT COUNT(*) FROM items WHERE name = ?', ("x' OR '1'='1",))
+    assert cur.fetchone()[0] == 0
+    cur.execute('INSERT INTO items (name, note) VALUES (?, ?)', ('nullrow', None))
+    cur.execute('SELECT note FROM items WHERE name = ?', ('nullrow',))
+    assert cur.fetchone()[0] is None
+    cur.execute('SELECT COUNT(*), SUM(qty), MAX(qty) FROM items')
+    agg = cur.fetchone()
+    assert agg == (4, 17, 8), agg
+    con.commit()
+
+    # 快捷方式 con.execute / con.executemany 返回游标
+    shortcut = con.execute('SELECT name FROM items WHERE id = ?', (alice_id,))
+    assert isinstance(shortcut, sqlite3.Cursor)
+    assert shortcut.fetchone()[0] == 'alice'
+    em = con.executemany('INSERT INTO items (name) VALUES (?)', [('e1',), ('e2',)])
+    assert em.rowcount == 2
+    cur.close()
+    con.close()
+
+
+def section_params_and_types():
+    section('placeholders / types / executemany')
+    con = sqlite3.connect(':memory:')
+    cur = con.cursor()
+    cur.execute('CREATE TABLE p (id INTEGER PRIMARY KEY, v)')
+    cur.execute('INSERT INTO p (v) VALUES (?)', ('qmark',))
+    cur.execute('INSERT INTO p (v) VALUES (?1)', ('num1',))
+    cur.execute('INSERT INTO p (v) VALUES (?2)', ('unused', 'num2'))
+    cur.execute('INSERT INTO p (v) VALUES (:v)', {'v': 'colon'})
+    cur.execute('INSERT INTO p (v) VALUES (@v)', {'v': 'at'})
+    cur.execute('INSERT INTO p (v) VALUES ($v)', {'v': 'dollar'})
+    cur.execute('INSERT INTO p (v) VALUES (?)', ['list-ok'])
+    cur.execute('SELECT v FROM p WHERE id > 1 ORDER BY id')
+    assert [r[0] for r in cur.fetchall()] == [
+        'num1', 'num2', 'colon', 'at', 'dollar', 'list-ok']
+
+    cur.execute('DELETE FROM p')
+    cur.executemany('INSERT INTO p (v) VALUES (?)', [('em1',), ('em2',)])
+    assert cur.rowcount == 2
+
+    cur.execute('DELETE FROM p')
+    cur.execute('INSERT INTO p (v) VALUES (?)', (None,))
+    cur.execute('INSERT INTO p (v) VALUES (?)', (True,))
+    cur.execute('INSERT INTO p (v) VALUES (?)', (False,))
+    cur.execute('INSERT INTO p (v) VALUES (?)', (2 ** 62,))
+    cur.execute('INSERT INTO p (v) VALUES (?)', (-(2 ** 62),))
+    cur.execute('INSERT INTO p (v) VALUES (?)', ('héllo 世界',))
+    cur.execute('INSERT INTO p (v) VALUES (?)', (b'\x00\x01\xfe',))
+    cur.execute('SELECT typeof(v), v FROM p ORDER BY id')
+    got = cur.fetchall()
+    assert got[0] == ('null', None)
+    assert got[1][0] == 'integer' and got[1][1] == 1
+    assert got[2][0] == 'integer' and got[2][1] == 0
+    assert got[3][1] == 2 ** 62 and got[4][1] == -(2 ** 62)
+    assert got[5][1] == 'héllo 世界'
+    assert got[6][1] == b'\x00\x01\xfe'
+
+    cur.execute('SELECT ?, ?', (1, 'a'))
+    assert cur.fetchone() == (1, 'a')
+    try:
+        cur.execute('SELECT ?', (['bad'],))
+        raise AssertionError('expected unsupported parameter error')
+    except sqlite3.ProgrammingError:
+        pass
+    try:
+        cur.execute('SELECT ?, ?', (1,))
+        raise AssertionError('expected binding count error')
+    except sqlite3.ProgrammingError:
+        pass
+    con.commit()
+    cur.close()
+    con.close()
+
+
+def section_constraints_and_schema():
+    section('constraints / upsert / returning / join / index')
+    con = sqlite3.connect(':memory:')
+    cur = con.cursor()
+    cur.execute(
+        'CREATE TABLE users ('
+        'id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL UNIQUE, '
+        'qty INTEGER NOT NULL DEFAULT 0 CHECK (qty >= 0))'
+    )
+    cur.execute('INSERT INTO users (name, qty) VALUES (?, ?)', ('alice', 1))
+    alice_id = cur.lastrowid
+    # INSERT OR IGNORE 跳过唯一冲突
+    cur.execute('INSERT OR IGNORE INTO users (name, qty) VALUES (?, ?)', ('alice', 99))
+    assert cur.rowcount == 0
+    # UPSERT：冲突时更新
+    cur.execute(
+        'INSERT INTO users (name, qty) VALUES (?, ?) '
+        'ON CONFLICT(name) DO UPDATE SET qty = excluded.qty',
+        ('alice', 5),
+    )
+    assert cur.rowcount == 1
+    cur.execute('SELECT qty FROM users WHERE name = ?', ('alice',))
+    assert cur.fetchone()[0] == 5
+    # RETURNING
+    row = cur.execute(
+        'INSERT INTO users (name, qty) VALUES (?, ?) RETURNING id, name',
+        ('bob', 2),
+    ).fetchone()
+    bob_id = row[0]
+    assert bob_id >= 2 and row[1] == 'bob'
+    assert bob_id != alice_id
+
+    cur.execute('CREATE INDEX idx_users_name ON users(name)')
+    idx = cur.execute(
+        "SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'users'"
+    ).fetchall()
+    assert ('idx_users_name',) in idx
+    info = cur.execute('PRAGMA table_info(users)').fetchall()
+    assert [r[1] for r in info] == ['id', 'name', 'qty']
+
+    cur.execute(
+        'CREATE TABLE orders ('
+        'id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER NOT NULL, amount REAL)'
+    )
+    cur.executemany(
+        'INSERT INTO orders (user_id, amount) VALUES (?, ?)',
+        [(alice_id, 10.5), (alice_id, 4.5), (bob_id, 7.0)],
+    )
+    joined = cur.execute(
+        'SELECT u.name, COUNT(o.id), SUM(o.amount) '
+        'FROM users u JOIN orders o ON o.user_id = u.id '
+        'GROUP BY u.name ORDER BY u.name'
+    ).fetchall()
+    assert joined == [('alice', 2, 15.0), ('bob', 1, 7.0)], joined
+    cur.execute(
+        'SELECT name FROM users u WHERE EXISTS '
+        '(SELECT 1 FROM orders o WHERE o.user_id = u.id AND o.amount > ?) '
+        'ORDER BY name',
+        (8.0,),
+    )
+    assert [r[0] for r in cur.fetchall()] == ['alice']
+    con.commit()
+    cur.close()
+    con.close()
+
+
+def section_row_and_cursor():
+    section('row_factory / cursor / close')
+    con = sqlite3.connect(':memory:')
+    con.row_factory = sqlite3.Row
+    con.execute('CREATE TABLE r (code TEXT, qty INTEGER)')
+    con.execute('INSERT INTO r VALUES (?, ?)', ('abc', 5))
+    cur = con.cursor()
+    cur.execute('SELECT code, qty FROM r')
+    row = cur.fetchone()
+    assert row['code'] == 'abc' and row['CODE'] == 'abc'
+    assert row[1] == 5 and len(row) == 2
+    assert list(row) == ['abc', 5]
+    assert list(row.keys()) == ['code', 'qty']
+    assert row[0:2] == ('abc', 5)
+    con.row_factory = None
+    assert con.execute('SELECT code FROM r').fetchone() == ('abc',)
+
+    cur.close()
+    cur.close()  # 幂等
+    try:
+        cur.execute('SELECT 1')
+        raise AssertionError('expected closed cursor error')
+    except sqlite3.ProgrammingError:
+        pass
+    con.close()
+    con.close()  # 幂等
+    try:
+        con.execute('SELECT 1')
+        raise AssertionError('expected closed connection error')
+    except sqlite3.ProgrammingError:
+        pass
+    try:
+        con.cursor()
+        raise AssertionError('expected cursor on closed connection error')
+    except sqlite3.ProgrammingError:
+        pass
+
+
+def section_transactions():
+    section('transactions / context manager / autocommit')
+    con = sqlite3.connect(':memory:')
+    con.execute('CREATE TABLE tx (a INTEGER)')
+    con.commit()
+    assert con.in_transaction is False
+
+    con.execute('INSERT INTO tx VALUES (1)')
+    assert con.in_transaction is True
+    con.rollback()
+    assert con.in_transaction is False
+    assert con.execute('SELECT COUNT(*) FROM tx').fetchone()[0] == 0
+
+    con.execute('INSERT INTO tx VALUES (2)')
+    con.commit()
+    assert con.in_transaction is False
+    assert con.execute('SELECT COUNT(*) FROM tx').fetchone()[0] == 1
+
+    with con:
+        con.execute('INSERT INTO tx VALUES (3)')
+    assert con.in_transaction is False
+    assert con.execute('SELECT COUNT(*) FROM tx').fetchone()[0] == 2
+
+    try:
+        with con:
+            con.execute('INSERT INTO tx VALUES (4)')
+            raise ValueError('rollback me')
+    except ValueError:
+        pass
+    assert con.in_transaction is False
+    assert con.execute('SELECT COUNT(*) FROM tx').fetchone()[0] == 2
+    con.close()
+
+    ac = sqlite3.connect(':memory:', isolation_level=None)
+    ac.execute('CREATE TABLE a (x INTEGER)')
+    ac.execute('INSERT INTO a VALUES (1)')
+    assert ac.in_transaction is False
+    ac.rollback()
+    assert ac.execute('SELECT COUNT(*) FROM a').fetchone()[0] == 1
+    ac.close()
+
+
+def section_errors():
+    section('errors and recovery')
+    con = sqlite3.connect(':memory:')
+    cur = con.cursor()
+    cur.execute(
+        'CREATE TABLE e ('
+        'id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE, qty INTEGER CHECK (qty > 0))'
+    )
+    cur.execute('INSERT INTO e VALUES (1, ?, 1)', ('a',))
+
+    checks = [
+        ('unique', sqlite3.IntegrityError, True,
+         lambda: cur.execute('INSERT INTO e VALUES (2, ?, 1)', ('a',))),
+        ('notnull', sqlite3.IntegrityError, True,
+         lambda: cur.execute('INSERT INTO e VALUES (3, ?, 1)', (None,))),
+        ('check', sqlite3.IntegrityError, True,
+         lambda: cur.execute('INSERT INTO e VALUES (4, ?, 0)', ('b',))),
+        ('pk', sqlite3.IntegrityError, True,
+         lambda: cur.execute('INSERT INTO e VALUES (1, ?, 1)', ('c',))),
+        ('syntax', sqlite3.OperationalError, True,
+         lambda: cur.execute('SELEC 1')),
+        ('no-table', sqlite3.OperationalError, True,
+         lambda: cur.execute('SELECT * FROM no_such_table')),
+        ('multi', sqlite3.ProgrammingError, False,
+         lambda: cur.execute('SELECT 1; SELECT 2')),
+    ]
+    for label, exc_type, need_attrs, fn in checks:
+        try:
+            fn()
+            raise AssertionError('expected ' + label)
+        except exc_type as e:
+            if need_attrs:
+                assert hasattr(e, 'sqlite_errorcode') and hasattr(e, 'sqlite_errorname')
+                assert isinstance(e.sqlite_errorcode, int)
+                assert isinstance(e.sqlite_errorname, str)
+    con.rollback()
+    # 出错后连接仍可用
+    cur.execute('INSERT INTO e VALUES (5, ?, 2)', ('ok-after-error',))
+    cur.execute('SELECT name FROM e WHERE id = 5')
+    assert cur.fetchone()[0] == 'ok-after-error'
+    con.commit()
+    cur.close()
+    con.close()
+
+
+def section_script_and_udf():
+    section('executescript / UDF / converter / Binary / complete_statement')
+    con = sqlite3.connect(':memory:')
+    con.executescript(
+        'CREATE TABLE s (a INTEGER, b TEXT);'
+        'INSERT INTO s VALUES (1, "x");'
+        'INSERT INTO s VALUES (2, "y");'
+    )
+    assert con.execute('SELECT COUNT(*) FROM s').fetchone()[0] == 2
+    assert con.execute('SELECT b FROM s WHERE a = 2').fetchone()[0] == 'y'
+
+    con.create_function('add2', 1, lambda x: x + 2)
+    assert con.execute('SELECT add2(40)').fetchone()[0] == 42
+    con.create_function('cat3', -1, lambda *a: '-'.join([str(x) for x in a]))
+    assert con.execute("SELECT cat3('a', 1, 2.5)").fetchone()[0] == 'a-1-2.5'
+
+    def boom(x):
+        raise ValueError('udf-boom')
+
+    con.create_function('boom', 1, boom)
+    try:
+        con.execute('SELECT boom(1)').fetchall()
+        raise AssertionError('expected UDF error')
+    except sqlite3.OperationalError:
+        pass
+
+    assert sqlite3.complete_statement('SELECT 1;') is True
+    assert sqlite3.complete_statement('SELECT 1') is False
+
+    binary = sqlite3.Binary(b'\x00\xff')
+    assert isinstance(binary, memoryview)
+    con.execute('CREATE TABLE bl (v BLOB)')
+    con.execute('INSERT INTO bl VALUES (?)', (binary,))
+    assert con.execute('SELECT v FROM bl').fetchone()[0] == b'\x00\xff'
+    con.close()
+
+    sqlite3.register_converter('uppertext', lambda b: b.decode().upper())
+    cv = sqlite3.connect(':memory:', detect_types=sqlite3.PARSE_DECLTYPES)
+    cv.execute('CREATE TABLE u (v uppertext)')
+    cv.execute('INSERT INTO u VALUES (?)', ('hello',))
+    assert cv.execute('SELECT v FROM u').fetchone()[0] == 'HELLO'
+    cv.close()
+
+
+def section_file_persistence():
+    section('file database persistence / uncommitted rollback')
+    fd, path = tempfile.mkstemp(suffix='.db')
+    os.close(fd)
+    try:
+        c1 = sqlite3.connect(path)
+        c1.execute('CREATE TABLE persist (v TEXT)')
+        c1.execute('INSERT INTO persist VALUES (?)', ('committed',))
+        c1.commit()
+        c1.execute('INSERT INTO persist VALUES (?)', ('uncommitted',))
+        c1.close()  # 未提交 -> 回滚
+        c2 = sqlite3.connect(path)
+        rows = c2.execute('SELECT v FROM persist').fetchall()
+        assert rows == [('committed',)], rows
+        c2.close()
+    finally:
+        remove_db(path)
+
+
+def section_concurrency():
+    section('concurrent threads (4 OS threads x file database)')
+    fd, path = tempfile.mkstemp(suffix='.db')
+    os.close(fd)
+    try:
+        mc = sqlite3.connect(path, timeout=10.0)
+        mc.execute('PRAGMA journal_mode=WAL')
+        mc.execute(
+            'CREATE TABLE ' + CONC_T + ' ('
+            'id INTEGER PRIMARY KEY AUTOINCREMENT, worker INTEGER, seq INTEGER)'
+        )
+        mc.commit()
+        mc.close()
+
+        ts = []
+        for w in range(4):
+            ts.append(threads.spawn('test_sqlite.worker_insert',
+                                    args=(path, w, 25)))
+        results = []
+        for t in ts:
+            results.append(threads.join(t))
+        assert results == [25, 25, 25, 25], results
+
+        mc = sqlite3.connect(path, timeout=10.0)
+        got = mc.execute(
+            'SELECT worker, COUNT(*), SUM(seq) FROM ' + CONC_T +
+            ' GROUP BY worker ORDER BY worker'
+        ).fetchall()
+        assert got == [(0, 25, 300), (1, 25, 300), (2, 25, 300), (3, 25, 300)], got
+        mc.close()
+    finally:
+        remove_db(path)
+
+
+def main():
+    section_meta_and_crud()
+    section_params_and_types()
+    section_constraints_and_schema()
+    section_row_and_cursor()
+    section_transactions()
+    section_errors()
+    section_script_and_udf()
+    section_file_persistence()
+    section_concurrency()
+    print('test_sqlite: ALL OK')
+
+
+if __name__ == '__main__':
+    main()

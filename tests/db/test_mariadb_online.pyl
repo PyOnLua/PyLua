@@ -1,0 +1,376 @@
+# test_mariadb_online — MariaDB（mariadb 驱动）单文件联机测试：连接、建表与 CRUD、
+# executemany、行形状（dict/named_tuple）、非缓冲/预编译游标、事务/回滚、错误处理、
+# 连接池，以及多线程（threads.spawn + 独立连接）与 asyncio（AsyncConnection +
+# gather）并发插入/原子计数。
+#
+# 单文件自包含（不依赖辅助模块），连接参数取环境变量 PYLUA_TEST_MARIADB：
+#     mariadb://user:password@host:port/database
+# 示例（Git Bash）：
+#     PYLUA_TEST_MARIADB='mariadb://lgytest:pass@172.166.164.119:3306/lgytest' \
+#         ./build/pylua tests/db/test_mariadb_online.pyl
+# 用例使用固定表 pylua_mariadb_online / pylua_mariadb_online_counter，
+# 运行前后都会删除。
+import asyncio
+import datetime
+import os
+import urllib.parse as up
+from decimal import Decimal
+
+import mariadb
+import threads
+
+URI = os.environ.get('PYLUA_TEST_MARIADB') or ''
+T = 'pylua_mariadb_online'
+C = 'pylua_mariadb_online_counter'
+
+
+def need_uri():
+    if not URI:
+        raise SystemExit('PYLUA_TEST_MARIADB is not set '
+                         '(mariadb://user:password@host:port/database)')
+    return URI
+
+
+def uri_kwargs(**override):
+    need_uri()
+    u = up.urlsplit(URI)
+    kw = {}
+    if u.hostname:
+        kw['host'] = u.hostname
+    if u.port:
+        kw['port'] = u.port
+    if u.username:
+        kw['user'] = up.unquote(u.username)
+    if u.password is not None:
+        kw['password'] = up.unquote(u.password)
+    if u.path and u.path != '/':
+        kw['database'] = up.unquote(u.path[1:])
+    kw['connect_timeout'] = 5
+    kw.update(override)
+    return kw
+
+
+def connect_sync(**override):
+    need_uri()
+    return mariadb.connect(**uri_kwargs(**override))
+
+
+def section(title):
+    print('--', title, '--')
+
+
+def cleanup_tables():
+    c = connect_sync(autocommit=True)
+    try:
+        cur = c.cursor()
+        cur.execute('DROP TABLE IF EXISTS ' + T)
+        cur.execute('DROP TABLE IF EXISTS ' + C)
+        cur.close()
+    finally:
+        c.close()
+
+
+# ---- 多线程 worker：同一文件被 threads.spawn 在子 VM 中重新导入后调用 ----
+def worker_insert_and_incr(wid, n):
+    conn = mariadb.connect(**uri_kwargs())
+    try:
+        cur = conn.cursor()
+        for i in range(n):
+            cur.execute('INSERT INTO ' + T + ' (name, qty) VALUES (?, ?)',
+                        ('thr-%d-%d' % (wid, i), i))
+            cur.execute('UPDATE ' + C + ' SET val = val + 1 WHERE id = 1')
+            conn.commit()
+        cur.close()
+    finally:
+        conn.close()
+    return n
+
+
+def section_basic(conn):
+    section('connection / DDL / CRUD / executemany')
+    conn.ping()
+    assert isinstance(conn.server_version_info, tuple) and len(conn.server_version_info) == 3
+    assert isinstance(conn.server_info, str) and conn.open is True
+    cur = conn.cursor()
+    cur.execute(
+        'CREATE TABLE ' + T + ' ('
+        'id INT PRIMARY KEY AUTO_INCREMENT, name VARCHAR(64) NOT NULL, '
+        'qty INT NOT NULL DEFAULT 0, price DECIMAL(10,2), active TINYINT(1) DEFAULT 1, '
+        'raw VARBINARY(64), note TEXT, created_at DATETIME) ENGINE=InnoDB'
+    )
+    cur.execute('CREATE TABLE ' + C + ' (id INT PRIMARY KEY, val INT NOT NULL) ENGINE=InnoDB')
+    cur.execute('INSERT INTO ' + C + ' VALUES (1, 0)')
+    conn.commit()
+
+    cur.execute(
+        'INSERT INTO ' + T + ' (name, qty, price, active, raw, note, created_at) '
+        'VALUES (?, ?, ?, ?, ?, ?, ?)',
+        ('alice', 3, Decimal('12.34'), 1, b'\x00\xff', 'first note',
+         datetime.datetime(2024, 1, 2, 3, 4, 5)),
+    )
+    alice_id = cur.lastrowid
+    assert isinstance(alice_id, int) and alice_id >= 1
+    assert cur.rowcount == 1
+
+    cur.executemany(
+        'INSERT INTO ' + T + ' (name, qty) VALUES (?, ?)',
+        [('bob', 2), ('carol', 7), ('dave', 0)],
+    )
+    assert cur.rowcount == 3
+
+    cur.execute('SELECT id, name, qty, price, active, raw, note, created_at '
+                'FROM ' + T + ' ORDER BY id')
+    rows_all = cur.fetchall()
+    assert len(rows_all) == 4
+    assert rows_all[0][0] == alice_id and rows_all[0][1] == 'alice'
+    assert rows_all[0][2] == 3
+    assert rows_all[0][3] == Decimal('12.34')
+    assert int(rows_all[0][4]) == 1
+    assert rows_all[0][5] == b'\x00\xff'
+    assert rows_all[0][6] == 'first note'
+    assert rows_all[0][7] == datetime.datetime(2024, 1, 2, 3, 4, 5)
+    assert rows_all[1][1] == 'bob' and rows_all[2][1] == 'carol'
+
+    cur.execute('SELECT id, name, qty FROM ' + T + ' ORDER BY id')
+    first = cur.fetchone()
+    nxt = cur.fetchmany(2)
+    rest = cur.fetchall()
+    assert first[1] == 'alice' and len(nxt) == 2 and len(rest) == 1
+    assert rest[0][1] == 'dave'
+
+    cur.execute('UPDATE ' + T + ' SET qty = qty + ? WHERE name = ?', (5, 'alice'))
+    assert cur.rowcount == 1
+    cur.execute('DELETE FROM ' + T + ' WHERE name = ?', ('dave',))
+    assert cur.rowcount == 1
+    cur.execute('SELECT qty FROM ' + T + ' WHERE name = ?', ('alice',))
+    assert cur.fetchone()[0] == 8
+
+    cur.execute('SELECT COUNT(*) FROM ' + T + ' WHERE name = ?', ("x' OR '1'='1",))
+    assert cur.fetchone()[0] == 0
+    cur.execute('INSERT INTO ' + T + ' (name, note) VALUES (?, ?)', ('nullrow', None))
+    cur.execute('SELECT note FROM ' + T + ' WHERE name = ?', ('nullrow',))
+    assert cur.fetchone()[0] is None
+    cur.execute('SELECT COUNT(*), SUM(qty), MAX(qty) FROM ' + T)
+    agg = cur.fetchone()
+    assert agg == (4, 17, 8), agg
+    conn.commit()
+
+    section('row shapes / cursors')
+    dc = conn.cursor(dictionary=True)
+    dc.execute('SELECT id, name FROM ' + T + " WHERE name = 'alice'")
+    drow = dc.fetchone()
+    assert drow['name'] == 'alice' and drow['id'] == alice_id
+    dc.close()
+    nc = conn.cursor(named_tuple=True)
+    nc.execute('SELECT id, name FROM ' + T + " WHERE name = 'alice'")
+    nrow = nc.fetchone()
+    assert nrow.name == 'alice' and nrow.id == alice_id
+    nc.close()
+    uc = conn.cursor(buffered=False)
+    uc.execute('SELECT name FROM ' + T + ' ORDER BY id')
+    urows = uc.fetchall()
+    assert len(urows) == 4
+    uc.close()
+    pc = conn.cursor(prepared=True)
+    pc.execute('SELECT name, qty FROM ' + T + ' WHERE qty >= ? ORDER BY id', (7,))
+    assert pc.fetchall() == [('alice', 8), ('carol', 7)]
+    pc.close()
+    conn.commit()
+
+
+def section_transactions(conn):
+    section('transactions / rollback / autocommit')
+    cur = conn.cursor()
+    cur.execute('SELECT COUNT(*) FROM ' + T)
+    before = cur.fetchone()[0]
+    conn.commit()
+
+    cur.execute('INSERT INTO ' + T + ' (name, qty) VALUES (?, ?)', ('tx-rollback', 1))
+    conn.rollback()
+    cur.execute('SELECT COUNT(*) FROM ' + T)
+    assert cur.fetchone()[0] == before
+
+    cur.execute('INSERT INTO ' + T + ' (name, qty) VALUES (?, ?)', ('tx-commit', 1))
+    conn.commit()
+    cur.execute('SELECT COUNT(*) FROM ' + T)
+    assert cur.fetchone()[0] == before + 1
+
+    conn.begin()
+    cur.execute('INSERT INTO ' + T + ' (name, qty) VALUES (?, ?)', ('begin-rollback', 2))
+    conn.rollback()
+    cur.execute('SELECT COUNT(*) FROM ' + T + " WHERE name = 'begin-rollback'")
+    assert cur.fetchone()[0] == 0
+    conn.commit()
+
+    ac = connect_sync(autocommit=True)
+    try:
+        acur = ac.cursor()
+        acur.execute('INSERT INTO ' + T + ' (name, qty) VALUES (?, ?)', ('auto-commit', 3))
+        acur.close()
+    finally:
+        ac.close()
+    cur.execute('SELECT COUNT(*) FROM ' + T + " WHERE name = 'auto-commit'")
+    assert cur.fetchone()[0] == 1
+    conn.commit()
+
+
+def section_errors(conn):
+    section('errors and recovery')
+    cur = conn.cursor()
+    try:
+        cur.execute('INSERT INTO ' + T + ' (id, name) VALUES (1, ?)', ('dup',))
+        raise AssertionError('expected duplicate key error')
+    except mariadb.Error as e:
+        assert e.errno == 1062, e.errno
+        assert isinstance(e, mariadb.IntegrityError), type(e).__name__
+    conn.rollback()
+
+    try:
+        cur.execute('SELECT * FROM pylua_mariadb_no_such_table')
+        raise AssertionError('expected missing table error')
+    except mariadb.Error as e:
+        assert e.errno == 1146, e.errno
+        assert isinstance(e, mariadb.ProgrammingError), type(e).__name__
+    conn.rollback()
+
+    try:
+        cur.execute('SELEC 1')
+        raise AssertionError('expected syntax error')
+    except mariadb.Error as e:
+        assert e.errno == 1064, e.errno
+    conn.rollback()
+
+    cur.execute('SELECT COUNT(*) FROM ' + T)
+    assert cur.fetchone()[0] >= 4
+    conn.commit()
+    cur.close()
+
+
+def section_pool():
+    section('connection pool')
+    pool = mariadb.create_pool(min_size=1, max_size=3, **uri_kwargs())
+    try:
+        with pool.get_connection() as pc:
+            pcur = pc.cursor()
+            pcur.execute('SELECT ? + ?', (20, 22))
+            assert pcur.fetchone()[0] == 42
+            pcur.close()
+        pcur2 = None
+        c1 = pool.acquire()
+        try:
+            pcur2 = c1.cursor()
+            pcur2.execute('SELECT 7')
+            assert pcur2.fetchone()[0] == 7
+            pcur2.close()
+        finally:
+            pool.release(c1)
+    finally:
+        pool.close()
+
+
+def section_threads(conn):
+    section('concurrent threads (4 OS threads x independent connections)')
+    cur = conn.cursor()
+    cur.execute('UPDATE ' + C + ' SET val = 0 WHERE id = 1')
+    conn.commit()
+    cur.execute('SELECT COUNT(*) FROM ' + T)
+    before = cur.fetchone()[0]
+    conn.commit()
+
+    ts = []
+    for w in range(4):
+        ts.append(threads.spawn('test_mariadb_online.worker_insert_and_incr',
+                                args=(w, 20)))
+    results = []
+    for t in ts:
+        results.append(threads.join(t))
+    assert results == [20, 20, 20, 20], results
+    cur.execute('SELECT val FROM ' + C + ' WHERE id = 1')
+    assert cur.fetchone()[0] == 80
+    cur.execute('SELECT COUNT(*) FROM ' + T)
+    assert cur.fetchone()[0] == before + 80
+    conn.commit()
+
+
+async def async_main():
+    section('asyncio concurrent connections (4 x 20)')
+    async def insert_worker(wid):
+        c = await mariadb.asyncConnect(**uri_kwargs())
+        try:
+            cur = c.cursor()
+            for i in range(20):
+                await cur.execute(
+                    'INSERT INTO ' + T + ' (name, qty) VALUES (?, ?)',
+                    ('async-%d-%d' % (wid, i), i))
+            await c.commit()
+            await cur.close()
+        finally:
+            await c.close()
+        return 20
+
+    res = await asyncio.gather(*[insert_worker(w) for w in range(4)])
+    assert res == [20, 20, 20, 20], res
+
+    async def counter_worker(n):
+        c = await mariadb.asyncConnect(**uri_kwargs())
+        try:
+            cur = c.cursor()
+            for _ in range(n):
+                await cur.execute('UPDATE ' + C + ' SET val = val + 1 WHERE id = 1')
+                await c.commit()
+            await cur.close()
+        finally:
+            await c.close()
+        return n
+
+    res2 = await asyncio.gather(*[counter_worker(20) for _ in range(4)])
+    assert res2 == [20, 20, 20, 20], res2
+
+    # 异步连接池基础冒烟
+    pool = await mariadb.create_async_pool(min_size=1, max_size=2, **uri_kwargs())
+    try:
+        async with await pool.get_connection() as pc:
+            pcur = pc.cursor()
+            await pcur.execute('SELECT ?', ('pool-ok',))
+            row = await pcur.fetchone()
+            assert row[0] == 'pool-ok', row
+            await pcur.close()
+    finally:
+        await pool.close()
+
+
+def main():
+    need_uri()
+    cleanup_tables()
+    conn = connect_sync()
+    try:
+        section_basic(conn)
+        section_transactions(conn)
+        section_errors(conn)
+        section_pool()
+        section_threads(conn)
+
+        cur = conn.cursor()
+        cur.execute('SELECT COUNT(*) FROM ' + T)
+        before_async = cur.fetchone()[0]
+        cur.execute('UPDATE ' + C + ' SET val = 0 WHERE id = 1')
+        conn.commit()
+
+        asyncio.run(async_main())
+
+        cur.execute('SELECT val FROM ' + C + ' WHERE id = 1')
+        assert cur.fetchone()[0] == 80
+        cur.execute('SELECT COUNT(*) FROM ' + T)
+        assert cur.fetchone()[0] == before_async + 80
+        cur.execute('SELECT COUNT(*) FROM ' + T + " WHERE name LIKE 'async-%'")
+        assert cur.fetchone()[0] == 80
+        conn.commit()
+        cur.close()
+    finally:
+        conn.close()
+    cleanup_tables()
+    print('test_mariadb_online: ALL OK')
+
+
+if __name__ == '__main__':
+    main()
