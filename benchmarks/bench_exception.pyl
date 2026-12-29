@@ -1,0 +1,43 @@
+# bench_exception.pyl — 异常构造 / raise ... from 链基线
+import time
+
+class E1(Exception):
+    pass
+
+class E2(Exception):
+    pass
+
+def construct(n):
+    e = None
+    for i in range(n):
+        e = E1('msg')
+    return e.args[0]
+
+def raise_from(n):
+    c = 0
+    for i in range(n):
+        try:
+            try:
+                raise E1('inner')
+            except E1 as e:
+                raise E2('outer') from e
+        except E2 as e2:
+            if e2.__cause__ is not None:
+                c += 1
+    return c
+
+def best_of(fn, n):
+    best = 1e9
+    out = 0
+    for _ in range(3):
+        t0 = time.monotonic()
+        out = fn(n)
+        dt = time.monotonic() - t0
+        if dt < best:
+            best = dt
+    return best, out
+
+t, a = best_of(construct, 200000)
+print('exception construct 200k:', a, 'in %.4f s' % t)
+t2, a2 = best_of(raise_from, 50000)
+print('raise from 50k:', a2, 'in %.4f s' % t2)

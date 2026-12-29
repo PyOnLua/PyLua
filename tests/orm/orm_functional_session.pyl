@@ -1,0 +1,652 @@
+# ORM 功能集成：Session 生命周期 / flush / commit / rollback / savepoint / 脏跟踪 /
+# 身份映射 / 异常包装 / 关闭语义 / asyncio 与多 VM 隔离
+# 运行：build/pylua.exe tests/orm/orm_functional_session.pyl
+import asyncio
+import contextvars
+import gc
+import os
+import sqlite3
+import sys
+import tempfile
+import threads
+import weakref
+
+FAILS = []
+
+
+def check(name, cond):
+    if cond:
+        print('[PASS]', name)
+    else:
+        print('[FAIL]', name)
+        FAILS.append(name)
+
+
+def eq(name, got, want):
+    if got != want:
+        print('       got=', got, 'want=', want)
+        check(name, False)
+    else:
+        check(name, True)
+
+
+def etype(fn):
+    try:
+        fn()
+        return 'no-error'
+    except Exception as e:
+        return type(e).__name__
+
+
+class ORMError(Exception):
+    def __init__(self, message, cause=None, errno=None, sqlstate=None):
+        Exception.__init__(self, message)
+        self.errno = errno
+        self.sqlstate = sqlstate
+        if cause is not None:
+            self.__cause__ = cause
+
+
+class SessionClosedError(ORMError):
+    pass
+
+
+def wrap_db(exc, op):
+    code = getattr(exc, 'sqlite_errorcode', None)
+    name = getattr(exc, 'sqlite_errorname', None)
+    return ORMError('db error during ' + op + ': ' + str(exc), exc, code, name)
+
+
+class Column:
+    def __init__(self, typ='TEXT', pk=False, nullable=True, default=None, unique=False):
+        self.typ = typ
+        self.pk = pk
+        self.nullable = nullable
+        self.default = default
+        self.unique = unique
+        self.name = None
+
+    def __set_name__(self, owner, name):
+        self.name = name
+        if '_own_columns' not in owner.__dict__:
+            owner._own_columns = []
+        owner._own_columns.append(self)
+
+    def __get__(self, obj, owner):
+        if obj is None:
+            return self
+        return obj._values.get(self.name, self.default)
+
+    def __set__(self, obj, value):
+        obj._values[self.name] = value
+        obj._dirty = True
+        s = obj._session
+        if s is not None:
+            s._mark_dirty(obj)
+
+    def __delete__(self, obj):
+        obj._values.pop(self.name, None)
+        obj._dirty = True
+
+
+class ModelMeta(type):
+    def __new__(mcls, name, bases, ns):
+        cls = type.__new__(mcls, name, bases, ns)
+        cls._table = ns.get('__table__', name.lower())
+        own = list(cls.__dict__.get('_own_columns', []))
+        merged = []
+        seen = {}
+        for b in bases:
+            for c in getattr(b, '_columns', []):
+                if c.name not in seen:
+                    seen[c.name] = len(merged)
+                    merged.append(c)
+        for c in own:
+            if c.name in seen:
+                merged[seen[c.name]] = c
+            else:
+                seen[c.name] = len(merged)
+                merged.append(c)
+        cls._columns = merged
+        return cls
+
+
+class Model(metaclass=ModelMeta):
+    def __init__(self, **kw):
+        object.__setattr__(self, '_values', {})
+        object.__setattr__(self, '_clean', {})
+        object.__setattr__(self, '_dirty', False)
+        object.__setattr__(self, '_persisted', False)
+        object.__setattr__(self, '_session', None)
+        for c in type(self)._columns:
+            if c.default is not None and c.name not in kw:
+                kw[c.name] = c.default
+        for k in kw:
+            setattr(self, k, kw[k])
+        object.__setattr__(self, '_dirty', False)
+
+
+class Account(Model):
+    id = Column('INTEGER', pk=True)
+    name = Column('TEXT', nullable=False, unique=True)
+    balance = Column('INTEGER', default=0)
+
+
+class Session:
+    def __init__(self, con):
+        self.con = con
+        self.identity = weakref.WeakValueDictionary()
+        self._new = []
+        self._dirty = set()
+        self._deleted = []
+        self._closed = False
+        self._tx_failed = False
+        self._sp = 0
+        self._inserted = []
+
+    def _check_open(self):
+        if self._closed:
+            raise SessionClosedError('session is closed')
+
+    def _identity_drop(self, key):
+        if key in self.identity:
+            del self.identity[key]
+
+    def _mark_dirty(self, obj):
+        if obj._persisted and not self._closed:
+            self._dirty.add(obj)
+
+    def add(self, obj):
+        self._check_open()
+        object.__setattr__(obj, '_session', self)
+        if obj._persisted:
+            self._dirty.add(obj)
+        else:
+            self._new.append(obj)
+        return obj
+
+    def delete(self, obj):
+        self._check_open()
+        self._deleted.append(obj)
+
+    def _snapshot(self, obj):
+        return dict(obj._values)
+
+    def _restore(self, obj, snap):
+        obj._values.clear()
+        for k in snap:
+            obj._values[k] = snap[k]
+
+    def flush(self):
+        self._check_open()
+        if self._tx_failed:
+            raise ORMError('transaction is in failed state; rollback required')
+        cur = self.con.cursor()
+        n = 0
+        try:
+            for obj in self._new:
+                cls = type(obj)
+                cols = [c for c in cls._columns if not c.pk]
+                names = [c.name for c in cols]
+                sql = 'insert into ' + cls._table + ' (' + ','.join(names) + ') values (' + \
+                      ','.join(['?'] * len(names)) + ')'
+                cur.execute(sql, tuple([getattr(obj, c.name) for c in cols]))
+                pks = [c for c in cls._columns if c.pk]
+                if pks:
+                    setattr(obj, pks[0].name, cur.lastrowid)
+                    self.identity[cur.lastrowid] = obj
+                self._inserted.append(obj)
+                object.__setattr__(obj, '_persisted', True)
+                object.__setattr__(obj, '_clean', self._snapshot(obj))
+                object.__setattr__(obj, '_dirty', False)
+                n += 1
+            self._new = []
+            for obj in list(self._dirty):
+                cls = type(obj)
+                pks = [c for c in cls._columns if c.pk]
+                cols = [c for c in cls._columns if not c.pk]
+                if not pks:
+                    continue
+                sets = ','.join([c.name + ' = ?' for c in cols])
+                sql = 'update ' + cls._table + ' set ' + sets + ' where ' + pks[0].name + ' = ?'
+                params = [getattr(obj, c.name) for c in cols] + [getattr(obj, pks[0].name)]
+                cur.execute(sql, tuple(params))
+                object.__setattr__(obj, '_clean', self._snapshot(obj))
+                object.__setattr__(obj, '_dirty', False)
+                n += 1
+            self._dirty.clear()
+            for obj in self._deleted:
+                cls = type(obj)
+                pks = [c for c in cls._columns if c.pk]
+                cur.execute('delete from ' + cls._table + ' where ' + pks[0].name + ' = ?',
+                            (getattr(obj, pks[0].name),))
+                self._identity_drop(getattr(obj, pks[0].name))
+                n += 1
+            self._deleted = []
+        except Exception as e:
+            self._tx_failed = True
+            if isinstance(e, ORMError):
+                raise
+            raise wrap_db(e, 'flush')
+        return n
+
+    def commit(self):
+        self._check_open()
+        try:
+            self.con.commit()
+        except Exception as e:
+            raise wrap_db(e, 'commit')
+        self._tx_failed = False
+        self._inserted = []
+        return self
+
+    def rollback(self):
+        self._check_open()
+        try:
+            self.con.rollback()
+        except Exception as e:
+            raise wrap_db(e, 'rollback')
+        for obj in self._new:
+            self._restore(obj, obj._clean)
+            object.__setattr__(obj, '_session', None)
+        for obj in list(self._dirty):
+            self._restore(obj, obj._clean)
+            object.__setattr__(obj, '_dirty', False)
+        self._new = []
+        self._dirty.clear()
+        self._deleted = []
+        self._inserted = []
+        self._tx_failed = False
+        return self
+
+    def begin_nested(self):
+        self._check_open()
+        self._sp += 1
+        name = 'sp_' + str(self._sp)
+        cur = self.con.cursor()
+        cur.execute('SAVEPOINT ' + name)
+        return _Savepoint(self, name)
+
+    def close(self):
+        if self._closed:
+            return
+        if self._new or self._dirty or self._deleted:
+            try:
+                self.con.rollback()
+            except Exception:
+                pass
+        self._new = []
+        self._dirty.clear()
+        self._deleted = []
+        self._inserted = []
+        self._closed = True
+        self.con.close()
+
+    def get(self, cls, pk):
+        self._check_open()
+        obj = self.identity.get(pk)
+        if obj is not None:
+            return obj
+        pks = [c for c in cls._columns if c.pk]
+        cur = self.con.cursor()
+        try:
+            cur.execute('select ' + ','.join([c.name for c in cls._columns]) + ' from ' +
+                        cls._table + ' where ' + pks[0].name + ' = ?', (pk,))
+            row = cur.fetchone()
+        except Exception as e:
+            raise wrap_db(e, 'get')
+        if row is None:
+            return None
+        return self._hydrate(cls, row)
+
+    def query(self, cls):
+        self._check_open()
+        return _Query(self, cls)
+
+    def _hydrate(self, cls, row):
+        pks = [c for c in cls._columns if c.pk]
+        names = [c.name for c in cls._columns]
+        pkv = row[names.index(pks[0].name)]
+        obj = self.identity.get(pkv)
+        if obj is None:
+            obj = cls()
+            self.identity[pkv] = obj
+        for i in range(len(names)):
+            setattr(obj, names[i], row[i])
+        object.__setattr__(obj, '_session', self)
+        object.__setattr__(obj, '_persisted', True)
+        object.__setattr__(obj, '_clean', self._snapshot(obj))
+        object.__setattr__(obj, '_dirty', False)
+        self._dirty.discard(obj)
+        return obj
+
+    def __enter__(self):
+        self._check_open()
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        if exc_type is None:
+            self.flush()
+            self.commit()
+        else:
+            try:
+                self.rollback()
+            except Exception:
+                pass
+        return False
+
+
+class _Savepoint:
+    def __init__(self, session, name):
+        self.session = session
+        self.name = name
+        self._snap = []
+        for obj in session._new:
+            self._snap.append((obj, session._snapshot(obj)))
+        for obj in session._dirty:
+            self._snap.append((obj, session._snapshot(obj)))
+        self._new_len = len(session._new)
+        self._dirty_copy = list(session._dirty)
+        self._deleted_len = len(session._deleted)
+        self._ins_len = len(session._inserted)
+        self._active = True
+
+    def release(self):
+        if not self._active:
+            return
+        cur = self.session.con.cursor()
+        cur.execute('RELEASE SAVEPOINT ' + self.name)
+        self._active = False
+
+    def rollback(self):
+        if not self._active:
+            return
+        cur = self.session.con.cursor()
+        cur.execute('ROLLBACK TO SAVEPOINT ' + self.name)
+        cur.execute('RELEASE SAVEPOINT ' + self.name)
+        s = self.session
+        for obj, snap in self._snap:
+            s._restore(obj, snap)
+            object.__setattr__(obj, '_dirty', False)
+        s._new = s._new[:self._new_len]
+        for obj in list(s._dirty):
+            if obj not in self._dirty_copy:
+                s._dirty.discard(obj)
+        s._deleted = s._deleted[:self._deleted_len]
+        for obj in s._inserted[self._ins_len:]:
+            pks = [c for c in type(obj)._columns if c.pk]
+            if pks:
+                s._identity_drop(getattr(obj, pks[0].name))
+            object.__setattr__(obj, '_persisted', False)
+            object.__setattr__(obj, '_session', None)
+        s._inserted = s._inserted[:self._ins_len]
+        self._active = False
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        if exc_type is None:
+            self.release()
+        else:
+            self.rollback()
+        return False
+
+
+class _Query:
+    def __init__(self, session, cls):
+        self.session = session
+        self.cls = cls
+        self._where = []
+
+    def filter(self, **kw):
+        q = _Query(self.session, self.cls)
+        q._where = list(self._where)
+        for k in kw:
+            q._where.append((k, kw[k]))
+        return q
+
+    def all(self):
+        names = [c.name for c in self.cls._columns]
+        sql = 'select ' + ','.join(names) + ' from ' + self.cls._table
+        params = []
+        if self._where:
+            parts = []
+            for k, v in self._where:
+                parts.append(k + ' = ?')
+                params.append(v)
+            sql += ' where ' + ' and '.join(parts)
+        cur = self.session.con.cursor()
+        try:
+            cur.execute(sql, tuple(params))
+            rows = cur.fetchall()
+        except Exception as e:
+            raise wrap_db(e, 'query')
+        return [self.session._hydrate(self.cls, r) for r in rows]
+
+    def first(self):
+        rows = self.all()
+        return rows[0] if rows else None
+
+    def get(self, **kw):
+        rows = self.filter(**kw).all()
+        if len(rows) != 1:
+            raise ORMError('expected exactly one row, got ' + str(len(rows)))
+        return rows[0]
+
+
+def create_schema(con):
+    con.execute('CREATE TABLE IF NOT EXISTS account ('
+                'id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL UNIQUE, '
+                'balance INTEGER NOT NULL DEFAULT 0)')
+    con.commit()
+
+
+
+def worker_insert(path, wid, n):
+    con = sqlite3.connect(path, timeout=10.0)
+    try:
+        ses = Session(con)
+        for i in range(n):
+            ses.add(Account(name='t-%d-%d' % (wid, i), balance=i))
+        ses.flush()
+        ses.commit()
+        ses.close()
+    finally:
+        try:
+            con.close()
+        except Exception:
+            pass
+    return n
+
+
+def main():
+    print('== session lifecycle / identity map ==')
+    con = sqlite3.connect('file:orm_sess_test?mode=memory&cache=shared', uri=True)
+    create_schema(con)
+    s = Session(con)
+    a1 = s.add(Account(name='alice', balance=100))
+    a2 = s.add(Account(name='bob', balance=50))
+    eq('flush inserts', s.flush(), 2)
+    eq('lastrowid assigned', (a1.id, a2.id), (1, 2))
+    eq('commit ok', s.commit() is s, True)
+    q1 = s.query(Account).filter(name='alice').first()
+    q2 = s.get(Account, 1)
+    check('identity map same object', q1 is a1 and q2 is a1)
+    check('identity map hit no new object', s.get(Account, 1) is a1)
+    s2 = Session(sqlite3.connect('file:orm_sess_test?mode=memory&cache=shared', uri=True))
+    other = s2.get(Account, 1)
+    check('cross-session separate object', other is not a1)
+    eq('cross-session same data', (other.name, other.balance), ('alice', 100))
+    s2.close()
+    del other
+    gc.collect()
+
+    # GC 后 identity map 移除
+    tmp = s.add(Account(name='temp', balance=1))
+    s.flush()
+    s.commit()
+    tid = tmp.id
+    check('identity has temp', s.identity.get(tid) is tmp)
+    del tmp
+    gc.collect()
+    eq('identity cleared after gc', s.identity.get(tid), None)
+
+    print('== dirty tracking / UoW ==')
+    eq('no changes flush no-op', s.flush(), 0)
+    a1.balance = 120
+    check('descriptor marks dirty', a1._dirty and a1 in s._dirty)
+    eq('flush update count', s.flush(), 1)
+    s.commit()
+    cur = con.cursor()
+    cur.execute('SELECT balance FROM account WHERE id = 1')
+    eq('update persisted', cur.fetchone()[0], 120)
+    # 未 flush 变更回滚恢复对象快照
+    a1.balance = 999
+    s.rollback()
+    eq('rollback restores object value', a1.balance, 120)
+    eq('rollback db unchanged', s.get(Account, 1).balance, 120)
+
+    # 删除
+    a3 = s.add(Account(name='carol', balance=7))
+    s.flush()
+    s.commit()
+    cid = a3.id
+    s.delete(a3)
+    s.flush()
+    s.commit()
+    eq('delete removed', s.get(Account, cid), None)
+
+    print('== nested transaction / savepoint ==')
+    s.add(Account(name='dave', balance=10))
+    s.flush()
+    try:
+        with s.begin_nested():
+            s.add(Account(name='erin', balance=20))
+            s.flush()
+            raise ValueError('abort inner')
+    except ValueError:
+        pass
+    s.commit()
+    eq('savepoint rollback child row', s.query(Account).filter(name='erin').first(), None)
+    eq('savepoint rollback parent row', s.query(Account).filter(name='dave').first().balance, 10)
+
+    with s.begin_nested():
+        dave = s.query(Account).filter(name='dave').first()
+        dave.balance = 15
+        s.flush()
+    s.commit()
+    eq('savepoint release commit', s.get(Account, dave.id).balance, 15)
+    eq('savepoint no leak', s.query(Account).filter(name='dave').first().balance, 15)
+
+    # with session 成功/异常
+    with s:
+        s.add(Account(name='frank', balance=30))
+    eq('with session commit', s.query(Account).filter(name='frank').first().balance, 30)
+    try:
+        with s:
+            s.add(Account(name='grace', balance=40))
+            raise RuntimeError('boom')
+    except RuntimeError:
+        pass
+    eq('with session rollback', s.query(Account).filter(name='grace').first(), None)
+
+    print('== error wrapping / recovery ==')
+    try:
+        s.add(Account(name='alice', balance=1))
+        s.flush()
+        check('duplicate should fail', False)
+    except ORMError as e:
+        check('duplicate wrapped ORMError', isinstance(e, ORMError))
+        check('cause preserved', isinstance(e.__cause__, sqlite3.IntegrityError))
+        eq('sqlstate errorname', e.sqlstate, 'SQLITE_CONSTRAINT_UNIQUE')
+        eq('errno errorcode', e.errno, 2067)
+        eq('session failed state', s._tx_failed, True)
+    # 失败后 flush 拒绝，rollback 恢复
+    eq('flush in failed state', etype(lambda: s.flush()), 'ORMError')
+    s.rollback()
+    eq('rollback clears failed state', s._tx_failed, False)
+    s.add(Account(name='heidi', balance=5))
+    s.flush()
+    s.commit()
+    eq('recover after error', s.query(Account).filter(name='heidi').first().balance, 5)
+    try:
+        s.query(Account).filter(bad_col=1).all()
+        check('bad column should fail', False)
+    except ORMError as e:
+        check('syntax/column error wrapped', isinstance(e.__cause__, sqlite3.OperationalError))
+    s.rollback()
+
+    print('== detached / closed ==')
+    detached = s.get(Account, 1)
+    s.close()
+    eq('close idempotent', etype(lambda: s.close()), 'no-error')
+    eq('closed add', etype(lambda: s.add(Account(name='z', balance=1))), 'SessionClosedError')
+    eq('closed query', etype(lambda: s.query(Account).all()), 'SessionClosedError')
+    eq('detached still readable', detached.name, 'alice')
+    detached.balance = 500
+    eq('detached change not auto persisted', detached.balance, 500)
+
+    print('== async isolation ==')
+    ctx_var = contextvars.ContextVar('session_ctx', default='none')
+
+
+    async def task_work(tag, out):
+        ctx_var.set(tag)
+        c = sqlite3.connect(':memory:')
+        create_schema(c)
+        ses = Session(c)
+        ses.add(Account(name=tag, balance=1))
+        ses.flush()
+        ses.commit()
+        await asyncio.sleep(0)
+        out.append((tag, ctx_var.get(), ses.query(Account).first().name))
+        ses.close()
+
+
+    async def async_main():
+        out = []
+        await asyncio.gather(task_work('t1', out), task_work('t2', out))
+        return sorted(out)
+
+
+    eq('asyncio sessions isolated', asyncio.run(async_main()),
+       [('t1', 't1', 't1'), ('t2', 't2', 't2')])
+    eq('contextvar isolated after tasks', ctx_var.get(), 'none')
+
+
+    print('== multi-VM threads (file sqlite) ==')
+    fd, path = tempfile.mkstemp(suffix='.db')
+    os.close(fd)
+    try:
+        c = sqlite3.connect(path, timeout=10.0)
+        create_schema(c)
+        c.commit()
+        c.close()
+        ts = []
+        for w in range(3):
+            ts.append(threads.spawn('orm_functional_session.worker_insert', args=(path, w, 5)))
+        res = []
+        for t in ts:
+            res.append(threads.join(t))
+        eq('thread results', res, [5, 5, 5])
+        c = sqlite3.connect(path)
+        eq('thread rows', c.execute('SELECT COUNT(*) FROM account').fetchone()[0], 15)
+        c.close()
+    finally:
+        for p in (path, path + '-wal', path + '-shm', path + '-journal'):
+            try:
+                if os.path.exists(p):
+                    os.remove(p)
+            except OSError:
+                pass
+
+    print('== session summary ==')
+    if FAILS:
+        print('FAILED:', FAILS)
+        sys.exit(1)
+    print('ORM FUNCTIONAL SESSION OK')
+
+
+if __name__ == '__main__':
+    main()

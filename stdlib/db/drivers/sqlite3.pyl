@@ -140,6 +140,18 @@ register_adapter(_datetime.date, _adapt_date)
 register_adapter(_datetime.datetime, _adapt_datetime)
 register_adapter(_datetime.time, _adapt_time)
 
+# CPython 同：默认 date/timestamp 转换器（PARSE_DECLTYPES/PARSE_COLNAMES 下生效）
+def _convert_date(b):
+    return _datetime.date.fromisoformat(b.decode('utf-8'))
+
+
+def _convert_timestamp(b):
+    return _datetime.datetime.fromisoformat(b.decode('utf-8'))
+
+
+register_converter('date', _convert_date)
+register_converter('timestamp', _convert_timestamp)
+
 # ---- 回调异常回溯开关（UDF 未实现前仅保存标志；接口形状对齐 CPython）----
 _callback_tracebacks = False
 

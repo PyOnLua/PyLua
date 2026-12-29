@@ -1,0 +1,441 @@
+# ORM 功能集成：声明式模型 / Schema / CRUD / 关系（一对多、多对一、JOIN）/ QuerySet 链式
+# 运行：build/pylua.exe tests/orm/orm_functional_relations.pyl
+import sqlite3
+import sys
+
+FAILS = []
+
+
+def check(name, cond):
+    if cond:
+        print('[PASS]', name)
+    else:
+        print('[FAIL]', name)
+        FAILS.append(name)
+
+
+def eq(name, got, want):
+    if got != want:
+        print('       got=', got, 'want=', want)
+        check(name, False)
+    else:
+        check(name, True)
+
+
+def etype(fn):
+    try:
+        fn()
+        return 'no-error'
+    except Exception as e:
+        return type(e).__name__
+
+
+class Column:
+    def __init__(self, typ='TEXT', pk=False, nullable=True, default=None, unique=False):
+        self.typ = typ
+        self.pk = pk
+        self.nullable = nullable
+        self.default = default
+        self.unique = unique
+        self.name = None
+
+    def __set_name__(self, owner, name):
+        self.name = name
+        if '_own_columns' not in owner.__dict__:
+            owner._own_columns = []
+        owner._own_columns.append(self)
+
+    def __get__(self, obj, owner):
+        if obj is None:
+            return self
+        return obj._values.get(self.name, self.default)
+
+    def __set__(self, obj, value):
+        obj._values[self.name] = value
+        obj._dirty = True
+
+    def __delete__(self, obj):
+        obj._values.pop(self.name, None)
+        obj._dirty = True
+
+
+class ModelMeta(type):
+    def __new__(mcls, name, bases, ns):
+        cls = type.__new__(mcls, name, bases, ns)
+        if ns.get('__abstract__'):
+            cls._abstract = True
+            cls._table = None
+        else:
+            cls._abstract = False
+            cls._table = ns.get('__table__', name.lower())
+        own = list(cls.__dict__.get('_own_columns', []))
+        merged = []
+        seen = {}
+        for b in bases:
+            for c in getattr(b, '_columns', []):
+                if c.name not in seen:
+                    seen[c.name] = len(merged)
+                    merged.append(c)
+        for c in own:
+            if c.name in seen:
+                merged[seen[c.name]] = c
+            else:
+                seen[c.name] = len(merged)
+                merged.append(c)
+        cls._columns = merged
+        return cls
+
+
+class Model(metaclass=ModelMeta):
+    __abstract__ = True
+
+    def __init__(self, **kw):
+        object.__setattr__(self, '_values', {})
+        object.__setattr__(self, '_dirty', False)
+        object.__setattr__(self, '_persisted', False)
+        object.__setattr__(self, '_session', None)
+        for c in type(self)._columns:
+            if c.default is not None and c.name not in kw:
+                kw[c.name] = c.default
+        for k in kw:
+            setattr(self, k, kw[k])
+        object.__setattr__(self, '_dirty', False)
+
+    def __repr__(self):
+        return '<%s %r>' % (type(self).__name__, self._values)
+
+
+class Session:
+    def __init__(self, con):
+        self.con = con
+        self.identity = {}
+        self._new = []
+        self._dirty = set()
+        self._deleted = []
+
+    def add(self, obj):
+        object.__setattr__(obj, '_session', self)
+        if not obj._persisted:
+            self._new.append(obj)
+        else:
+            self._dirty.add(obj)
+        return obj
+
+    def _mark_dirty(self, obj):
+        if obj._persisted:
+            self._dirty.add(obj)
+
+    def flush(self):
+        cur = self.con.cursor()
+        for obj in self._new:
+            cls = type(obj)
+            cols = [c for c in cls._columns if not c.pk]
+            names = [c.name for c in cols]
+            marks = ','.join(['?'] * len(names))
+            sql = 'insert into ' + cls._table + ' (' + ','.join(names) + ') values (' + marks + ')'
+            cur.execute(sql, tuple([getattr(obj, n) for n in names]))
+            pks = [c for c in cls._columns if c.pk]
+            if pks:
+                setattr(obj, pks[0].name, cur.lastrowid)
+            obj._persisted = True
+            self.identity[(cls.__name__, obj._values.get(pks[0].name) if pks else id(obj))] = obj
+        self._new = []
+        for obj in list(self._dirty):
+            cls = type(obj)
+            pks = [c for c in cls._columns if c.pk]
+            cols = [c for c in cls._columns if not c.pk]
+            if not pks:
+                continue
+            sets = ','.join([c.name + ' = ?' for c in cols])
+            sql = 'update ' + cls._table + ' set ' + sets + ' where ' + pks[0].name + ' = ?'
+            params = [getattr(obj, c.name) for c in cols] + [getattr(obj, pks[0].name)]
+            cur.execute(sql, tuple(params))
+            obj._dirty = False
+        self._dirty.clear()
+        for obj in self._deleted:
+            cls = type(obj)
+            pks = [c for c in cls._columns if c.pk]
+            cur.execute('delete from ' + cls._table + ' where ' + pks[0].name + ' = ?',
+                        (getattr(obj, pks[0].name),))
+            self.identity.pop((cls.__name__, getattr(obj, pks[0].name)), None)
+        self._deleted = []
+        self.con.commit()
+        return self
+
+    def delete(self, obj):
+        self._deleted.append(obj)
+
+    def query(self, cls):
+        return QuerySet(self, cls)
+
+    def get(self, cls, pk):
+        key = (cls.__name__, pk)
+        if key in self.identity:
+            return self.identity[key]
+        pks = [c for c in cls._columns if c.pk]
+        cur = self.con.cursor()
+        cur.execute('select ' + ','.join([c.name for c in cls._columns]) + ' from ' +
+                    cls._table + ' where ' + pks[0].name + ' = ?', (pk,))
+        row = cur.fetchone()
+        if row is None:
+            return None
+        return self._hydrate(cls, row)
+
+    def _hydrate(self, cls, row):
+        pks = [c for c in cls._columns if c.pk]
+        pkv = row[[c.name for c in cls._columns].index(pks[0].name)]
+        key = (cls.__name__, pkv)
+        obj = self.identity.get(key)
+        if obj is None:
+            obj = cls()
+            self.identity[key] = obj
+        for i in range(len(cls._columns)):
+            setattr(obj, cls._columns[i].name, row[i])
+        object.__setattr__(obj, '_session', self)
+        obj._dirty = False
+        obj._persisted = True
+        return obj
+
+    def raw(self, sql, params=None):
+        cur = self.con.cursor()
+        if params is None:
+            cur.execute(sql)
+        else:
+            cur.execute(sql, params)
+        return cur.fetchall()
+
+
+class QuerySet:
+    def __init__(self, session, cls, where=None, order=None, limit_n=None):
+        self.session = session
+        self.cls = cls
+        self._where = list(where or [])
+        self._order = list(order or [])
+        self._limit = limit_n
+
+    def filter(self, **kw):
+        where = list(self._where)
+        for k in kw:
+            where.append(('eq', k, kw[k]))
+        return QuerySet(self.session, self.cls, where, self._order, self._limit)
+
+    def gt(self, field, value):
+        return QuerySet(self.session, self.cls, self._where + [('gt', field, value)],
+                        self._order, self._limit)
+
+    def order_by(self, field, desc=False):
+        return QuerySet(self.session, self.cls, self._where,
+                        self._order + [(field, desc)], self._limit)
+
+    def limit(self, n):
+        return QuerySet(self.session, self.cls, self._where, self._order, n)
+
+    def _sql(self):
+        names = [c.name for c in self.cls._columns]
+        sql = 'select ' + ','.join(names) + ' from ' + self.cls._table
+        params = []
+        parts = []
+        for op, f, v in self._where:
+            if op == 'eq':
+                parts.append(f + ' = ?')
+                params.append(v)
+            elif op == 'gt':
+                parts.append(f + ' > ?')
+                params.append(v)
+        if parts:
+            sql += ' where ' + ' and '.join(parts)
+        if self._order:
+            ords = []
+            for f, desc in self._order:
+                ords.append(f + (' desc' if desc else ' asc'))
+            sql += ' order by ' + ','.join(ords)
+        if self._limit is not None:
+            sql += ' limit ' + str(self._limit)
+        return sql, params
+
+    def all(self):
+        sql, params = self._sql()
+        cur = self.session.con.cursor()
+        cur.execute(sql, tuple(params))
+        rows = cur.fetchall()
+        return [self.session._hydrate(self.cls, r) for r in rows]
+
+    def first(self):
+        rows = self.limit(1).all()
+        return rows[0] if rows else None
+
+    def count(self):
+        rows = self.all()
+        return len(rows)
+
+    def get(self, **kw):
+        rows = self.filter(**kw).all()
+        if len(rows) == 0:
+            raise LookupError('no row found')
+        if len(rows) > 1:
+            raise ValueError('multiple rows found')
+        return rows[0]
+
+    def __iter__(self):
+        return iter(self.all())
+
+
+class ForeignKey(Column):
+    def __init__(self, target, typ='INTEGER', nullable=True):
+        Column.__init__(self, typ, nullable=nullable)
+        self.target = target
+
+    def __set_name__(self, owner, name):
+        Column.__set_name__(self, owner, name)
+
+
+class HasMany:
+    def __init__(self, target, fk):
+        self.target = target
+        self.fk = fk
+        self.name = None
+
+    def __set_name__(self, owner, name):
+        self.name = name
+
+    def __get__(self, obj, owner):
+        if obj is None:
+            return self
+        session = obj._session
+        if session is None:
+            return []
+        target = self.target() if callable(self.target) else self.target
+        pk = [c for c in type(obj)._columns if c.pk][0]
+        return session.query(target).filter(**{self.fk: getattr(obj, pk.name)}).all()
+
+
+class User(Model):
+    id = Column('INTEGER', pk=True)
+    name = Column('TEXT', nullable=False, unique=True)
+    age = Column('INTEGER', default=0)
+    orders = HasMany(lambda: Order, 'user_id')
+
+
+class Order(Model):
+    __table__ = 'orders'
+    id = Column('INTEGER', pk=True)
+    user_id = Column('INTEGER', nullable=False)
+    amount = Column('REAL', default=0.0)
+
+
+class Admin(User):
+    __table__ = 'admin'
+    level = Column('INTEGER', default=1)
+
+
+def create_schema(con):
+    con.execute('PRAGMA foreign_keys = ON')
+    con.execute('CREATE TABLE IF NOT EXISTS user ('
+                'id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL UNIQUE, '
+                'age INTEGER NOT NULL DEFAULT 0)')
+    con.execute('CREATE TABLE IF NOT EXISTS orders ('
+                'id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER NOT NULL, '
+                'amount REAL NOT NULL DEFAULT 0, '
+                'FOREIGN KEY(user_id) REFERENCES user(id))')
+    con.execute('CREATE TABLE IF NOT EXISTS admin ('
+                'id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL UNIQUE, '
+                'age INTEGER NOT NULL DEFAULT 0, level INTEGER NOT NULL DEFAULT 1)')
+    con.commit()
+
+
+def drop_schema(con):
+    for t in ('admin', 'orders', 'user'):
+        con.execute('DROP TABLE IF EXISTS ' + t)
+    con.commit()
+
+
+print('== declarative model / schema ==')
+con = sqlite3.connect(':memory:')
+drop_schema(con)
+create_schema(con)
+create_schema(con)  # 幂等
+eq('abstract base has no table', Model._table, None)
+eq('table name', User._table, 'user')
+eq('inherited columns', [c.name for c in User._columns], ['id', 'name', 'age'])
+eq('subclass own+inherited columns', [c.name for c in Admin._columns],
+   ['id', 'name', 'age', 'level'])
+eq('column __set_name__', User.name.name, 'name')
+u0 = User()
+eq('column defaults', (u0.age, u0.id), (0, None))
+eq('class access returns descriptor', User.age.typ, 'INTEGER')
+
+print('== CRUD / lastrowid / query / update / delete ==')
+sess = Session(con)
+u1 = sess.add(User(name='alice', age=30))
+u2 = sess.add(User(name='bob', age=25))
+u3 = sess.add(User(name='carol', age=40))
+sess.flush()
+eq('insert lastrowid', (u1.id, u2.id, u3.id), (1, 2, 3))
+eq('query count', sess.query(User).count(), 3)
+eq('query filter', [u.name for u in sess.query(User).filter(age=30).all()], ['alice'])
+eq('query filter gt', [u.name for u in sess.query(User).gt('age', 28).order_by('age').all()],
+   ['alice', 'carol'])
+eq('query order desc limit', [u.name for u in sess.query(User).order_by('age', True).limit(2).all()],
+   ['carol', 'alice'])
+eq('query first', sess.query(User).order_by('id').first().name, 'alice')
+eq('query get', sess.query(User).get(name='bob').age, 25)
+eq('query get none', etype(lambda: sess.query(User).get(name='zzz')), 'LookupError')
+eq('query get multiple', etype(lambda: sess.query(User).get(age=30)), 'no-error')
+sess.add(User(name='alice2', age=30))
+sess.flush()
+eq('query get multiple error', etype(lambda: sess.query(User).get(age=30)), 'ValueError')
+u1.age = 31
+sess.add(u1)
+sess.flush()
+eq('update partial', sess.query(User).filter(name='alice').first().age, 31)
+cur = con.cursor()
+cur.execute('SELECT age FROM user WHERE name = ?', ('alice',))
+eq('update persisted', cur.fetchone()[0], 31)
+sess.delete(u3)
+sess.flush()
+eq('delete row', sess.query(User).filter(name='carol').first(), None)
+
+print('== relations / join / cascade ==')
+o1 = sess.add(Order(user_id=u1.id, amount=10.5))
+o2 = sess.add(Order(user_id=u1.id, amount=4.5))
+o3 = sess.add(Order(user_id=u2.id, amount=7.0))
+sess.flush()
+eq('has-many', [o.amount for o in u1.orders], [10.5, 4.5])
+eq('has-many bob', [o.amount for o in u2.orders], [7.0])
+eq('many-to-one via pk', sess.get(User, o1.user_id).name, 'alice')
+eq('filter by relation', [o.amount for o in sess.query(Order).filter(user_id=u2.id).all()], [7.0])
+rows = sess.raw(
+    'SELECT u.name, COUNT(o.id), SUM(o.amount) FROM user u '
+    'JOIN orders o ON o.user_id = u.id GROUP BY u.name ORDER BY u.name')
+eq('join aggregate', rows, [('alice', 2, 15.0), ('bob', 1, 7.0)])
+eq('subquery exists', sess.raw(
+    'SELECT name FROM user u WHERE EXISTS '
+    '(SELECT 1 FROM orders o WHERE o.user_id = u.id AND o.amount > ?) ORDER BY name',
+    (5.0,)), [('alice',), ('bob',)])
+eq('fk rejects orphan', etype(lambda: con.execute(
+    'INSERT INTO orders (user_id, amount) VALUES (?, ?)', (999, 1.0))), 'IntegrityError')
+con.rollback()
+# ORM 级联删除：先删子表再删父表
+for o in list(u2.orders):
+    sess.delete(o)
+sess.flush()
+sess.delete(u2)
+sess.flush()
+eq('cascade delete child', sess.query(Order).filter(user_id=2).all(), [])
+eq('cascade delete parent', sess.query(User).filter(name='bob').first(), None)
+
+print('== subclass / annotations / reflection ==')
+ad = sess.add(Admin(name='root', age=50, level=9))
+sess.flush()
+eq('subclass table', sess.query(Admin).filter(name='root').first().level, 9)
+eq('subclass is model instance', isinstance(ad, User), True)
+eq('reflection columns', [r[1] for r in sess.raw('PRAGMA table_info(user)')],
+   ['id', 'name', 'age'])
+eq('reflection fk', len(sess.raw('PRAGMA foreign_key_list(orders)')), 1)
+
+sess.con.close()
+print('== relations summary ==')
+if FAILS:
+    print('FAILED:', FAILS)
+    sys.exit(1)
+print('ORM FUNCTIONAL RELATIONS OK')

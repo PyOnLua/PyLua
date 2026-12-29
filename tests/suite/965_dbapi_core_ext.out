@@ -1,0 +1,113 @@
+-- module --
+2.0 1 None qmark
+qmark numeric named format pyformat
+style qmark qmark
+style numeric numeric
+style named named
+style format format
+style pyformat pyformat
+style bad ValueError
+style none ValueError
+-- exceptions --
+warning True False
+error True
+InterfaceError True False
+DatabaseError True True
+DataError True True
+OperationalError True True
+IntegrityError True True
+InternalError True True
+ProgrammingError True True
+NotSupportedError True True
+same-module True True True
+names OperationalError NotSupportedError
+-- type objects --
+True False True
+True False
+True True False
+True False True
+typeobj repr True
+typeobj hash True
+-- constructors --
+date 2024-02-29
+time 01:02:03
+datetime 2024-01-02T03:04:05
+fromticks date time datetime
+binary b'ab' b'cd' b'ef'
+-- connection base --
+False '' None
+exc aliases True True True True True True True True True True
+base cursor NotSupportedError
+base commit NotSupportedError
+base rollback NotSupportedError
+base close NotSupportedError
+base transaction NotSupportedError
+base in_tx NotSupportedError
+execute shortcut select ? (7,) [(1,), (2,)]
+executemany shortcut 2
+enter True
+ctx ok ['commit']
+ctx exc reraised
+ctx exc ['rollback', 'commit'] False ['rollback', 'commit']
+-- cursor base --
+1 None -1 None None
+iter True
+defaults NotSupportedError NotSupportedError NotSupportedError NotSupportedError NotSupportedError
+noop None None None
+fetchmany default [(1,), (2,)] [(3,)]
+fetchmany zero [(4,), (5,)]
+fetchmany neg [(1,), (2,), (3,)]
+fetchmany big [(1,), (2,)] []
+fetchone (1,) (2,) None
+iterate ['a', 'b']
+stopiteration StopIteration
+row_factory ('r', 1) [('r', 2)]
+closed before False None
+closed after True None True
+closed fetch ProgrammingError ProgrammingError
+-- ext row/transaction/pool --
+rowbase keys NotSupportedError
+rowbase len NotSupportedError
+rowbase iter NotSupportedError
+rowbase getitem NotSupportedError
+rowbase as_tuple NotSupportedError
+check_row True True False False
+tx active NotSupportedError commit NotSupportedError rollback NotSupportedError savepoint NotSupportedError
+tx repr NotSupportedError
+sp NotSupportedError NotSupportedError None True
+tx ctx ok ['commit']
+tx ctx fail ['rollback']
+sp ctx ok ['release']
+sp ctx fail ['rollback']
+pool False NotSupportedError NotSupportedError NotSupportedError True
+pool ctx conn ['acq']
+pool ctx after ['acq', 'rel:conn']
+-- ext describe/registry/info --
+column ('id', <class 'int'>, None, None, None, None, False) True True True
+describe 2 ['a', 'B'] B True KeyError
+describe none 0 True
+registry x y
+registry reg 1 AB
+registry typeerr TypeError TypeError
+unregister True True
+clear True True
+abc ad:3 cv:4
+errorinfo 19 SQLITE_CONSTRAINT 23505 bad None True True
+iso serializable True ValueError
+info True False True (3, 45) True True
+ps False NotSupportedError NotSupportedError NotSupportedError True
+ps ctx True
+async ['cursor:NotSupportedError', 'commit:NotSupportedError', 'rollback:NotSupportedError', 'close:NotSupportedError', 'execute:NotSupportedError', 'executemany:NotSupportedError', 'cur_execute:NotSupportedError', 'cur_executemany:NotSupportedError', 'fetchone:NotSupportedError', 'fetchmany:NotSupportedError', 'fetchall:NotSupportedError', 'cur_close:NotSupportedError', 'aenter:ok', 'aexit:NotSupportedError']
+-- ext_conn --
+timeout none True False 0.0
+timeout zero True 0.0 0.0 TimeoutError
+timeout 5 True True False 5.0 True
+timeout ctx True True
+timeout neg ValueError
+retry ok 3
+should True False False
+exhausted OperationalError 3
+delay 1.0 2.0 3.0 3.0
+retry_on True False
+bad policy ValueError ValueError ValueError ValueError
+DONE

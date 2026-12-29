@@ -1,0 +1,437 @@
+# 966_sqlite_matrix — L2 SQLite 离线合规矩阵（确定性输出，仅内存库 + 临时文件库）。
+# 覆盖：连接选项/工厂/autocommit 三态/isolation_level、DDL/CRUD/视图/触发器/索引、
+#       参数绑定、类型往返（含默认 date/timestamp 转换器）、游标与行工厂、事务/保存点、
+#       错误映射与错误码、UDF/转换器/适配器/Binary/executescript/complete_statement、
+#       文件持久化/WAL/多连接/关闭级联/GC 生命周期。
+import datetime
+import gc
+import os
+import sqlite3
+import tempfile
+import dbapi
+
+FAILS = []
+
+
+def check(name, cond):
+    if not cond:
+        FAILS.append(name)
+        print('FAIL', name)
+    else:
+        print('ok', name)
+
+
+def etype(fn):
+    try:
+        fn()
+        return 'no-error'
+    except Exception as e:
+        return type(e).__name__
+
+
+def rm_db(path):
+    for p in (path, path + '-wal', path + '-shm', path + '-journal'):
+        try:
+            if os.path.exists(p):
+                os.remove(p)
+        except OSError:
+            pass
+
+
+print('-- connect options --')
+con = sqlite3.connect(':memory:')
+check('apilevel', sqlite3.apilevel == '2.0')
+check('paramstyle', sqlite3.paramstyle == 'qmark')
+check('threadsafety int', isinstance(sqlite3.threadsafety, int))
+check('version', isinstance(sqlite3.sqlite_version, str) and len(sqlite3.sqlite_version_info) >= 2)
+check('exceptions identity', sqlite3.Error is dbapi.Error and sqlite3.IntegrityError is dbapi.IntegrityError)
+print('uri', sqlite3.connect('file::memory:?cache=shared', uri=True).execute('select 1').fetchone())
+print('uri off', etype(lambda: sqlite3.connect('file::memory:?cache=shared', uri=False)))
+print('timeout', sqlite3.connect(':memory:', timeout=1.0).execute('select 1').fetchone())
+print('detect_types', sqlite3.connect(':memory:', detect_types=0).execute('select 1').fetchone())
+print('iso default', con.isolation_level)
+print('iso none', sqlite3.connect(':memory:', isolation_level=None).isolation_level)
+print('iso deferred', sqlite3.connect(':memory:', isolation_level='DEFERRED').isolation_level)
+print('iso immediate', sqlite3.connect(':memory:', isolation_level='IMMEDIATE').isolation_level)
+print('iso exclusive', sqlite3.connect(':memory:', isolation_level='EXCLUSIVE').isolation_level)
+print('iso bad', etype(lambda: sqlite3.connect(':memory:', isolation_level='BAD')))
+print('iso non-str', etype(lambda: sqlite3.connect(':memory:', isolation_level=3)))
+print('bad path', etype(lambda: sqlite3.connect('Z:/pylua_no_such_dir_966/x.db')))
+
+ac0 = sqlite3.connect(':memory:')
+check('autocommit legacy', ac0.autocommit == sqlite3.LEGACY_TRANSACTION_CONTROL == -1)
+ac_false = sqlite3.connect(':memory:', autocommit=False)
+print('autocommit false', ac_false.autocommit, ac_false.in_transaction)
+ac_false.commit()
+print('autocommit false after commit', ac_false.in_transaction)
+ac_false.rollback()
+print('autocommit false after rollback', ac_false.in_transaction)
+ac_true = sqlite3.connect(':memory:', autocommit=True)
+print('autocommit true', ac_true.autocommit, ac_true.in_transaction)
+print('autocommit bad', etype(lambda: sqlite3.connect(':memory:', autocommit=7)))
+ac0.autocommit = True
+print('autocommit set true', ac0.autocommit, ac0.in_transaction)
+ac0.autocommit = False
+print('autocommit set false', ac0.autocommit, ac0.in_transaction)
+ac0.commit()
+ac0.autocommit = sqlite3.LEGACY_TRANSACTION_CONTROL
+print('autocommit set legacy', ac0.autocommit, ac0.in_transaction)
+ac0.close()
+ac_false.close()
+ac_true.close()
+
+
+class MyConn(sqlite3.Connection):
+    pass
+
+
+fc = sqlite3.connect(':memory:', factory=MyConn)
+check('connect factory', type(fc) is MyConn)
+fc.close()
+
+
+class MyCursor(sqlite3.Cursor):
+    pass
+
+
+curfac_con = sqlite3.connect(':memory:')
+check('cursor factory', type(curfac_con.cursor(MyCursor)) is MyCursor)
+curfac_con.close()
+
+print('-- DDL / CRUD / views / triggers --')
+con = sqlite3.connect(':memory:')
+cur = con.cursor()
+cur.execute('CREATE TABLE users (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL UNIQUE, qty INTEGER NOT NULL DEFAULT 0 CHECK (qty >= 0))')
+cur.execute('CREATE INDEX idx_users_name ON users(name)')
+cur.execute('CREATE TABLE orders (id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER NOT NULL REFERENCES users(id), amount REAL)')
+cur.execute('CREATE VIEW big_orders AS SELECT user_id, amount FROM orders WHERE amount >= 5')
+cur.execute('CREATE TRIGGER trg_orders AFTER INSERT ON orders BEGIN UPDATE users SET qty = qty + 1 WHERE id = NEW.user_id; END')
+cur.execute("INSERT INTO users (name, qty) VALUES ('alice', 1)")
+alice = cur.lastrowid
+cur.execute("INSERT INTO users (name, qty) VALUES ('bob', 2)")
+bob = cur.lastrowid
+check('lastrowid', (alice, bob) == (1, 2))
+check('rowcount insert', cur.rowcount == 1)
+cur.executemany('INSERT INTO orders (user_id, amount) VALUES (?, ?)',
+                [(alice, 10.0), (alice, 4.0), (bob, 7.0)])
+check('executemany rowcount', cur.rowcount == 3)
+print('trigger qty', con.execute('SELECT qty FROM users ORDER BY id').fetchall())
+print('view', con.execute('SELECT user_id, amount FROM big_orders ORDER BY amount').fetchall())
+print('join agg', con.execute(
+    'SELECT u.name, COUNT(o.id), SUM(o.amount) FROM users u '
+    'LEFT JOIN orders o ON o.user_id = u.id GROUP BY u.name ORDER BY u.name').fetchall())
+print('subquery exists', con.execute(
+    'SELECT name FROM users u WHERE EXISTS (SELECT 1 FROM orders o WHERE o.user_id = u.id AND o.amount > ?)',
+    (5.0,)).fetchall())
+cur.execute("INSERT OR IGNORE INTO users (name, qty) VALUES ('alice', 9)")
+check('insert or ignore', cur.rowcount == 0)
+cur.execute("INSERT INTO users (name, qty) VALUES ('alice', 5) ON CONFLICT(name) DO UPDATE SET qty = excluded.qty")
+print('upsert', con.execute("SELECT qty FROM users WHERE name='alice'").fetchone())
+print('returning', cur.execute("INSERT INTO users (name, qty) VALUES ('carol', 3) RETURNING id, name").fetchone())
+check('total_changes', con.total_changes > 0)
+cur.execute('UPDATE users SET qty = qty + 1 WHERE name = ?', ('carol',))
+check('update rowcount', cur.rowcount == 1)
+cur.execute('DELETE FROM users WHERE name = ?', ('nobody',))
+check('delete rowcount 0', cur.rowcount == 0)
+cur.execute('SELECT name FROM users ORDER BY id')
+print('fetchone/many/all', cur.fetchone(), cur.fetchmany(2), cur.fetchall(), cur.fetchone())
+cur.execute('SELECT name FROM users ORDER BY id')
+print('iterate', [r[0] for r in cur])
+con.commit()
+con.close()
+
+print('-- parameter binding --')
+con = sqlite3.connect(':memory:')
+cur = con.cursor()
+cur.execute('CREATE TABLE p (id INTEGER PRIMARY KEY, v)')
+cur.execute('INSERT INTO p (v) VALUES (?)', ('qmark',))
+cur.execute('INSERT INTO p (v) VALUES (?1)', ('num1',))
+cur.execute('INSERT INTO p (v) VALUES (?2)', ('unused', 'num2'))
+cur.execute('INSERT INTO p (v) VALUES (:v)', {'v': 'colon'})
+cur.execute('INSERT INTO p (v) VALUES (@v)', {'v': 'at'})
+cur.execute('INSERT INTO p (v) VALUES ($v)', {'v': 'dollar'})
+cur.execute('INSERT INTO p (v) VALUES (?)', ['list-ok'])
+cur.execute('INSERT INTO p (v) VALUES (?)', ('tuple-ok',))
+print('bound', [r[0] for r in cur.execute('SELECT v FROM p ORDER BY id').fetchall()])
+cur.execute('INSERT INTO p (v) VALUES (?)', (None,))
+cur.execute('INSERT INTO p (v) VALUES (?)', ('',))
+cur.execute('INSERT INTO p (v) VALUES (?)', (0,))
+print('special', cur.execute('SELECT v FROM p WHERE id > 8 ORDER BY id').fetchall())
+print('inject', cur.execute("SELECT COUNT(*) FROM p WHERE v = ?", ("x' OR '1'='1",)).fetchone())
+print('bind count', etype(lambda: cur.execute('SELECT ?, ?', (1,))))
+print('bind type', etype(lambda: cur.execute('SELECT ?', (['bad'],))))
+print('bind unsupported', etype(lambda: cur.execute('SELECT ?', (object(),))))
+con.commit()
+con.close()
+
+print('-- types roundtrip --')
+con = sqlite3.connect(':memory:')
+cur = con.cursor()
+cur.execute('CREATE TABLE t (v)')
+cur.execute('INSERT INTO t VALUES (?)', (None,))
+cur.execute('INSERT INTO t VALUES (?)', (True,))
+cur.execute('INSERT INTO t VALUES (?)', (False,))
+cur.execute('INSERT INTO t VALUES (?)', (2 ** 63 - 1,))
+cur.execute('INSERT INTO t VALUES (?)', (-(2 ** 63),))
+print('int64 overflow', etype(lambda: cur.execute('INSERT INTO t VALUES (?)', (2 ** 63,))))
+cur.execute('INSERT INTO t VALUES (?)', (3.5,))
+cur.execute('INSERT INTO t VALUES (?)', ('héllo 世界 😀',))
+cur.execute('INSERT INTO t VALUES (?)', ('a\x00b',))
+cur.execute('INSERT INTO t VALUES (?)', (b'\x00\xff',))
+cur.execute('INSERT INTO t VALUES (?)', (bytearray(b'ba'),))
+cur.execute('INSERT INTO t VALUES (?)', (memoryview(b'mv'),))
+rows = cur.execute('SELECT typeof(v), v FROM t ORDER BY rowid').fetchall()
+print('types', rows[0], rows[1], rows[2], rows[3], rows[4], rows[5])
+check('text emoji', rows[6][1] == 'héllo 世界 😀')
+check('text nul', rows[7][1] == 'a\x00b')
+check('blob bytes', rows[8][1] == b'\x00\xff')
+check('blob bytearray', rows[9][1] == b'ba')
+check('blob memoryview', rows[10][1] == b'mv')
+
+# 默认 adapter / PARSE_DECLTYPES / PARSE_COLNAMES
+dt_con = sqlite3.connect(':memory:', detect_types=sqlite3.PARSE_DECLTYPES)
+dt_con.execute('CREATE TABLE dt (a date, b time, c timestamp)')
+d = datetime.date(2026, 1, 2)
+t = datetime.time(3, 4, 5)
+ts = datetime.datetime(2026, 1, 2, 3, 4, 5)
+dt_con.execute('INSERT INTO dt VALUES (?, ?, ?)', (d, t, ts))
+raw = dt_con.execute('SELECT a, b, c FROM dt').fetchone()
+print('date types', type(raw[0]).__name__, type(raw[1]).__name__, type(raw[2]).__name__)
+check('date roundtrip', raw[0] == d and raw[2] == ts)
+check('time default no converter', raw[1] == '03:04:05')
+cn_con = sqlite3.connect(':memory:', detect_types=sqlite3.PARSE_COLNAMES)
+sqlite3.register_converter('upper966', lambda b: b.decode('utf-8').upper())
+print('parse colnames', cn_con.execute('select "hi" as "v [upper966]"').fetchone())
+print('colnames desc', cn_con.execute('select 1 as "x [upper966]"').description)
+sqlite3.register_converter('tag966', lambda b: 'T:' + b.decode('utf-8'))
+cv = sqlite3.connect(':memory:', detect_types=sqlite3.PARSE_DECLTYPES)
+cv.execute('CREATE TABLE cv (v tag966)')
+cv.execute("INSERT INTO cv VALUES ('x')")
+print('register_converter', cv.execute('SELECT v FROM cv').fetchone())
+
+
+class Point:
+    def __init__(self, x, y):
+        self.x = x
+        self.y = y
+
+
+sqlite3.register_adapter(Point, lambda p: '%d,%d' % (p.x, p.y))
+ad = sqlite3.connect(':memory:')
+ad.execute('CREATE TABLE ad (v text)')
+ad.execute('INSERT INTO ad VALUES (?)', (Point(1, 2),))
+print('register_adapter', ad.execute('SELECT v FROM ad').fetchone())
+tf = sqlite3.connect(':memory:')
+tf.execute("CREATE TABLE tf (v text)")
+tf.execute("INSERT INTO tf VALUES ('hi')")
+tf.text_factory = bytes
+print('text_factory bytes', tf.execute('SELECT v FROM tf').fetchone())
+tf.text_factory = lambda b: b.decode('utf-8').upper()
+print('text_factory callable', tf.execute('SELECT v FROM tf').fetchone())
+con.close()
+dt_con.close()
+cn_con.close()
+cv.close()
+ad.close()
+tf.close()
+
+print('-- cursor / rows --')
+con = sqlite3.connect(':memory:')
+con.execute('CREATE TABLE r (code TEXT, qty INTEGER)')
+con.execute("INSERT INTO r VALUES ('abc', 5)")
+cur = con.cursor()
+cur.execute('SELECT code, qty FROM r')
+check('description 7 tuple', len(cur.description) == 2 and len(cur.description[0]) == 7
+      and cur.description[0][0] == 'code' and cur.description[0][1] is None)
+cur.execute('SELECT code FROM r')
+cur.arraysize = 1
+print('arraysize fetchmany', cur.arraysize, cur.fetchmany())
+cur2 = con.execute('SELECT code, qty FROM r')
+print('rowcount select', cur2.rowcount)
+check('select rowcount -1', cur2.rowcount == -1)
+con.row_factory = sqlite3.Row
+r = con.execute('SELECT code, qty FROM r').fetchone()
+print('row access', r['code'], r['CODE'], r[1], len(r), list(r), list(r.keys()))
+con.row_factory = lambda cursor, row: {'name': cursor.description[0][0], 'val': row[0]}
+print('dict factory', con.execute('SELECT code FROM r').fetchone())
+con.row_factory = None
+cur.close()
+cur.close()
+print('closed cursor', etype(lambda: cur.execute('SELECT 1')))
+con.close()
+con.close()
+print('closed conn', etype(lambda: con.execute('SELECT 1')),
+      etype(lambda: con.cursor()))
+con3 = sqlite3.connect(':memory:')
+c3 = con3.cursor()
+con3.close()
+print('cascade close', etype(lambda: c3.fetchone()))
+
+print('-- transactions / savepoints --')
+con = sqlite3.connect(':memory:')
+con.execute('CREATE TABLE tx (v INTEGER)')
+print('initial in_tx', con.in_transaction)
+con.execute('INSERT INTO tx VALUES (1)')
+print('implicit begin', con.in_transaction)
+con.rollback()
+print('rollback', con.in_transaction, con.execute('SELECT COUNT(*) FROM tx').fetchone())
+con.execute('INSERT INTO tx VALUES (2)')
+con.commit()
+print('commit', con.in_transaction, con.execute('SELECT COUNT(*) FROM tx').fetchone())
+with con:
+    con.execute('INSERT INTO tx VALUES (3)')
+print('with commit', con.in_transaction, con.execute('SELECT COUNT(*) FROM tx').fetchone())
+try:
+    with con:
+        con.execute('INSERT INTO tx VALUES (4)')
+        raise ValueError('boom')
+except ValueError:
+    pass
+print('with rollback', con.in_transaction, con.execute('SELECT COUNT(*) FROM tx').fetchone())
+con.close()
+
+ac = sqlite3.connect(':memory:', isolation_level=None)
+ac.execute('CREATE TABLE a (v INTEGER)')
+ac.execute('INSERT INTO a VALUES (1)')
+print('isolation none', ac.in_transaction, ac.isolation_level)
+ac.rollback()
+print('isolation none rollback noop', ac.execute('SELECT COUNT(*) FROM a').fetchone())
+ac.close()
+
+sp = sqlite3.connect(':memory:')
+sp.execute('CREATE TABLE s (v INTEGER)')
+sp.execute('BEGIN')
+sp.execute('INSERT INTO s VALUES (1)')
+sp.execute('SAVEPOINT sp1')
+sp.execute('INSERT INTO s VALUES (2)')
+sp.execute('ROLLBACK TO sp1')
+sp.execute('RELEASE sp1')
+sp.execute('INSERT INTO s VALUES (3)')
+sp.execute('COMMIT')
+print('savepoint', sp.execute('SELECT v FROM s ORDER BY v').fetchall())
+sp.close()
+
+print('-- errors --')
+con = sqlite3.connect(':memory:')
+con.execute('PRAGMA foreign_keys = ON')
+con.executescript(
+    'CREATE TABLE p (id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE, qty INTEGER CHECK (qty > 0));'
+    'CREATE TABLE ch (id INTEGER PRIMARY KEY, pid INTEGER REFERENCES p(id));'
+    'INSERT INTO p VALUES (1, \'a\', 1);')
+cur = con.cursor()
+
+
+def err_info(fn):
+    try:
+        fn()
+        return 'no-error'
+    except Exception as e:
+        code = getattr(e, 'sqlite_errorcode', None)
+        name = getattr(e, 'sqlite_errorname', None)
+        return type(e).__name__ + ':' + str(code) + ':' + str(name)
+
+
+print('pk', err_info(lambda: cur.execute('INSERT INTO p VALUES (1, ?, 1)', ('z',))))
+print('unique', err_info(lambda: cur.execute('INSERT INTO p VALUES (2, ?, 1)', ('a',))))
+print('notnull', err_info(lambda: cur.execute('INSERT INTO p VALUES (3, ?, 1)', (None,))))
+print('check', err_info(lambda: cur.execute('INSERT INTO p VALUES (4, ?, 0)', ('b',))))
+print('fk', err_info(lambda: cur.execute('INSERT INTO ch VALUES (1, 99)')))
+print('syntax', err_info(lambda: cur.execute('SELEC 1')))
+print('no table', err_info(lambda: cur.execute('SELECT * FROM no_such_table')))
+print('no column', err_info(lambda: cur.execute('SELECT no_such_col FROM p')))
+print('multi', err_info(lambda: cur.execute('SELECT 1; SELECT 2')))
+con.rollback()
+cur.execute("INSERT INTO p VALUES (5, 'after', 2)")
+print('reuse after error', cur.execute('SELECT name FROM p WHERE id = 5').fetchone())
+con.commit()
+con.close()
+
+print('-- extensions --')
+con = sqlite3.connect(':memory:')
+con.create_function('add2', 1, lambda x: x + 2)
+con.create_function('cat', -1, lambda *a: '-'.join([str(x) for x in a]))
+con.create_function('dbl', 1, lambda x: x * 2, deterministic=True)
+con.create_function('rn', 0, lambda: None)
+con.create_function('rb', 0, lambda: b'ab')
+con.create_function('rf', 0, lambda: 1.5)
+print('udf', con.execute('SELECT add2(40), cat(1, 2.5), dbl(21)').fetchone())
+print('udf types', con.execute('SELECT rn() IS NULL, rb(), rf()').fetchone())
+
+
+def boom(x):
+    raise ValueError('x')
+
+
+con.create_function('boom', 1, boom)
+print('udf error', etype(lambda: con.execute('SELECT boom(1)').fetchall()))
+print('complete', sqlite3.complete_statement('SELECT 1;'),
+      sqlite3.complete_statement('SELECT 1'),
+      sqlite3.complete_statement("SELECT ';';"),
+      sqlite3.complete_statement('-- c;\nSELECT 1;'))
+b = sqlite3.Binary(b'\x00\xff')
+check('Binary memoryview', isinstance(b, memoryview))
+con.execute('CREATE TABLE bl (v BLOB)')
+con.execute('INSERT INTO bl VALUES (?)', (b,))
+print('binary roundtrip', con.execute('SELECT v FROM bl').fetchone())
+con.executescript('CREATE TABLE sc (a INTEGER); INSERT INTO sc VALUES (1); INSERT INTO sc VALUES (2);')
+print('executescript', con.execute('SELECT COUNT(*) FROM sc').fetchone())
+con.commit()
+con.close()
+
+print('-- file lifecycle --')
+fd, path = tempfile.mkstemp(suffix='.db')
+os.close(fd)
+try:
+    c1 = sqlite3.connect(path)
+    c1.execute('CREATE TABLE f (v TEXT)')
+    c1.execute("INSERT INTO f VALUES ('committed')")
+    c1.commit()
+    c1.execute("INSERT INTO f VALUES ('uncommitted')")
+    c1.close()
+    c2 = sqlite3.connect(path)
+    print('uncommitted close rollback', c2.execute('SELECT v FROM f').fetchall())
+    print('wal', c2.execute('PRAGMA journal_mode=WAL').fetchone())
+    c2.execute("INSERT INTO f VALUES ('second')")
+    c2.commit()
+    c3 = sqlite3.connect(path, timeout=5.0)
+    print('multi conn read', c3.execute('SELECT v FROM f ORDER BY rowid').fetchall())
+    c3.execute("INSERT INTO f VALUES ('third')")
+    c3.commit()
+    print('multi conn after write', c2.execute('SELECT v FROM f ORDER BY rowid').fetchall())
+    c3.close()
+    c2.close()
+    # 文件 URI 连接 + 连接先于游标释放
+    cu = sqlite3.connect('file:' + path + '?mode=rwc', uri=True, timeout=5.0)
+    cur4 = cu.cursor()
+    cu.close()
+    print('conn before cursor', etype(lambda: cur4.fetchone()))
+    # GC 生命周期
+    cg = sqlite3.connect(path)
+    cgc = cg.cursor()
+    del cg, cgc
+    gc.collect()
+    print('gc ok', True)
+finally:
+    rm_db(path)
+
+print('-- gc lifecycle --')
+for i in range(30):
+    class _TmpCursor(sqlite3.Cursor):
+        pass
+    gcon = sqlite3.connect(':memory:')
+    gcon.execute('CREATE TABLE g (v INTEGER)')
+    gcur = gcon.cursor(_TmpCursor)
+    gcur.execute('INSERT INTO g VALUES (?)', (i,))
+    row = gcur.execute('SELECT v FROM g').fetchone()
+    gcon.close()
+    del row, gcur, gcon, _TmpCursor
+    if i % 5 == 0:
+        gc.collect()
+gc.collect()
+print('gc lifecycle ok', True)
+
+print('-- summary --')
+if FAILS:
+    print('FAILED', FAILS)
+    raise SystemExit(1)
+print('SQLITE MATRIX OK')

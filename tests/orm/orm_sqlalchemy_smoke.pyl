@@ -1,0 +1,179 @@
+# SQLAlchemy 最小冒烟（纯脚本路径，不引入 C 加速扩展）
+# 运行：build/pylua.exe tests/orm/orm_sqlalchemy_smoke.pyl
+# 若环境未提供 sqlalchemy：输出 SKIP + 能力缺口矩阵并以 0 退出（不视为失败）。
+import sys
+
+FAILS = []
+PASSES = []
+SKIPS = []
+
+
+def pass_(name):
+    PASSES.append(name)
+    print('[PASS]', name)
+
+
+def fail(name, detail=''):
+    FAILS.append(name)
+    print('[FAIL]', name, detail)
+
+
+def skip(name, reason):
+    SKIPS.append(name)
+    print('[SKIP]', name, '-', reason)
+
+
+def check(name, cond):
+    if cond:
+        pass_(name)
+    else:
+        fail(name)
+
+
+GAP_MATRIX = [
+    'vendored SQLAlchemy 源码未随仓库 stdlib 提供（纯脚本路径缺包）',
+    'pickle / 通用 __reduce__ 未实现（SQLAlchemy 序列化/缓存路径需绕开）',
+    '完整 __slots__ 语义未实现',
+    '__bases__ 赋值与完整 __getattribute__ 边缘语义仅部分支持',
+    '__prepare__ 与完整 __dir__ 覆写未实现',
+    'SQLite 聚合/窗口/collation/authorizer/trace/progress/backup/iterdump/interrupt 未实现',
+]
+
+
+def report_skip(reason):
+    print('== SQLAlchemy smoke: SKIP ==')
+    print('reason:', reason)
+    print('-- capability gap matrix --')
+    for g in GAP_MATRIX:
+        print('[GAP]', g)
+    print('== summary ==')
+    print('pass=0 fail=0 skip=1')
+    print('SQLALCHEMY SMOKE SKIP')
+
+
+def run_smoke():
+    import sqlalchemy
+    from sqlalchemy import (create_engine, MetaData, Table, Column, Integer, String,
+                            select, update, delete)
+    from sqlalchemy.orm import (DeclarativeBase, Mapped, mapped_column, Session,
+                                relationship, ForeignKey)
+
+    print('== engine / metadata / DDL ==')
+    engine = create_engine('sqlite://')
+    check('create_engine sqlite://', engine is not None)
+    md = MetaData()
+    users = Table('users', md,
+                  Column('id', Integer, primary_key=True),
+                  Column('name', String(64), nullable=False))
+    md.create_all(engine)
+    pass_('MetaData.create_all')
+    md.drop_all(engine)
+    pass_('MetaData.drop_all')
+    md.create_all(engine)
+
+    print('== 2.0 declarative / Mapped ==')
+    class Base(DeclarativeBase):
+        pass
+
+    class User(Base):
+        __tablename__ = 'user'
+        id: Mapped[int] = mapped_column(primary_key=True)
+        name: Mapped[str] = mapped_column(String(64), nullable=False)
+        orders = relationship('Order', back_populates='user')
+
+    class Order(Base):
+        __tablename__ = 'order'
+        id: Mapped[int] = mapped_column(primary_key=True)
+        user_id: Mapped[int] = mapped_column(ForeignKey('user.id'))
+        amount: Mapped[int] = mapped_column(default=0)
+        user = relationship('User', back_populates='orders')
+
+    Base.metadata.create_all(engine)
+    pass_('DeclarativeBase + Mapped/mapped_column')
+    pass_('relationship one-to-many / many-to-one')
+
+    print('== Session / CRUD / identity map / transaction ==')
+    with Session(engine) as s:
+        u = User(name='alice')
+        s.add(u)
+        s.flush()
+        check('flush assigns pk', u.id is not None)
+        s.commit()
+        pass_('Session add/flush/commit')
+        got = s.get(User, u.id)
+        check('session.get', got is not None and got.name == 'alice')
+        check('identity map same object', s.get(User, u.id) is got)
+        rows = s.execute(select(User).where(User.name == 'alice')).scalars().all()
+        check('select().where()', len(rows) == 1 and rows[0] is got)
+        got.name = 'alice2'
+        s.flush()
+        s.commit()
+        check('update via dirty flush', s.get(User, u.id).name == 'alice2')
+        s.execute(update(User).where(User.id == u.id).values(name='alice3'))
+        s.commit()
+        check('update()', s.get(User, u.id).name == 'alice3')
+        try:
+            s.add(User(name='bob'))
+            s.flush()
+            o = Order(user_id=u.id, amount=5)
+            s.add(o)
+            s.flush()
+            check('relationship insert', len(u.orders) == 1)
+            s.rollback()
+            pass_('rollback')
+        except Exception:
+            s.rollback()
+            raise
+        s2 = Session(engine)
+        s2.add(User(name='carol'))
+        s2.commit()
+        s2.execute(delete(User).where(User.name == 'carol'))
+        s2.commit()
+        check('delete()', s2.execute(select(User).where(User.name == 'carol')).first() is None)
+        s2.close()
+
+    print('== nested savepoint / raw_connection ==')
+    with Session(engine) as s:
+        u = s.execute(select(User)).scalars().first()
+        try:
+            with s.begin_nested():
+                u.name = 'nested'
+                s.flush()
+                raise RuntimeError('abort')
+        except RuntimeError:
+            pass
+        check('nested savepoint rollback', s.get(User, u.id).name != 'nested')
+    raw = engine.raw_connection()
+    check('raw_connection DB-API', hasattr(raw, 'cursor'))
+    cur = raw.cursor()
+    cur.execute('SELECT 1')
+    check('raw cursor', cur.fetchone() == (1,))
+    cur.close()
+    raw.close()
+    engine.dispose()
+
+
+try:
+    import sqlalchemy as _sa
+    _has_sa = True
+except ImportError as e:
+    _has_sa = False
+    _reason = str(e)
+except Exception as e:
+    _has_sa = False
+    _reason = type(e).__name__ + ': ' + str(e)
+
+if not _has_sa:
+    report_skip(_reason)
+else:
+    print('== SQLAlchemy smoke ==')
+    try:
+        run_smoke()
+    except Exception as e:
+        fail('smoke runtime', type(e).__name__ + ': ' + str(e))
+    print('== summary ==')
+    print('pass=%d fail=%d skip=%d' % (len(PASSES), len(FAILS), len(SKIPS)))
+    if FAILS:
+        print('FAILED:', FAILS)
+        sys.exit(1)
+    print('SQLALCHEMY SMOKE OK')

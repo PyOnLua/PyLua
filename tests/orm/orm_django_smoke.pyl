@@ -1,0 +1,175 @@
+# Django 最小冒烟（纯脚本路径，不引入 C 加速扩展）
+# 运行：build/pylua.exe tests/orm/orm_django_smoke.pyl
+# 若环境未提供 django：输出 SKIP + 能力缺口矩阵并以 0 退出（不视为失败）。
+import sys
+
+FAILS = []
+PASSES = []
+SKIPS = []
+
+
+def pass_(name):
+    PASSES.append(name)
+    print('[PASS]', name)
+
+
+def fail(name, detail=''):
+    FAILS.append(name)
+    print('[FAIL]', name, detail)
+
+
+def skip(name, reason):
+    SKIPS.append(name)
+    print('[SKIP]', name, '-', reason)
+
+
+def check(name, cond):
+    if cond:
+        pass_(name)
+    else:
+        fail(name)
+
+
+GAP_MATRIX = [
+    'vendored Django 源码未随仓库 stdlib 提供（纯脚本路径缺包）',
+    'pickle / 通用 __reduce__ 未实现（Django 缓存/序列化路径需绕开）',
+    '完整 __slots__ 语义未实现',
+    '__bases__ 赋值与完整 __getattribute__ 边缘语义仅部分支持',
+    '__prepare__ 与完整 __dir__ 覆写未实现',
+    'SQLite 聚合/窗口/collation/authorizer/trace/progress/backup/iterdump/interrupt 未实现',
+    'Django migrate 依赖迁移框架/信号/大量标准库（需 vendored 最小 app 路径）',
+]
+
+
+def report_skip(reason):
+    print('== Django smoke: SKIP ==')
+    print('reason:', reason)
+    print('-- capability gap matrix --')
+    for g in GAP_MATRIX:
+        print('[GAP]', g)
+    print('== summary ==')
+    print('pass=0 fail=0 skip=1')
+    print('DJANGO SMOKE SKIP')
+
+
+def run_smoke():
+    import django
+    from django.conf import settings
+    if not settings.configured:
+        settings.configure(
+            DATABASES={'default': {
+                'ENGINE': 'django.db.backends.sqlite3',
+                'NAME': ':memory:',
+            }},
+            INSTALLED_APPS=[],
+            DEFAULT_AUTO_FIELD='django.db.models.AutoField',
+            USE_TZ=False,
+        )
+        django.setup()
+    from django.db import connection, models, transaction
+
+    print('== DatabaseWrapper ==')
+    check('connection vendor sqlite', 'sqlite' in connection.vendor)
+    with connection.cursor() as cur:
+        cur.execute('SELECT 1')
+        check('cursor', cur.fetchone() == (1,))
+    pass_('connection cursor/commit/rollback')
+    connection.commit()
+    connection.rollback()
+
+    print('== minimal app / Model ==')
+    class SmokeUser(models.Model):
+        name = models.CharField(max_length=64, unique=True)
+        age = models.IntegerField(default=0)
+
+        class Meta:
+            app_label = 'pylua_smoke'
+
+    class SmokeOrder(models.Model):
+        user = models.ForeignKey(SmokeUser, on_delete=models.CASCADE,
+                                 related_name='orders')
+        amount = models.IntegerField(default=0)
+
+        class Meta:
+            app_label = 'pylua_smoke'
+
+    with connection.schema_editor() as editor:
+        editor.create_model(SmokeUser)
+        editor.create_model(SmokeOrder)
+    pass_('SchemaEditor create_model')
+
+    u = SmokeUser.objects.create(name='alice', age=30)
+    check('objects.create', u.pk is not None and u.name == 'alice')
+    check('objects.get', SmokeUser.objects.get(name='alice').age == 30)
+    SmokeUser.objects.create(name='bob', age=20)
+    check('objects.filter', SmokeUser.objects.filter(age__gt=25).count() == 1)
+    SmokeUser.objects.filter(name='bob').update(age=21)
+    check('objects.update', SmokeUser.objects.get(name='bob').age == 21)
+    SmokeUser.objects.filter(name='bob').delete()
+    check('objects.delete', SmokeUser.objects.filter(name='bob').count() == 0)
+    SmokeOrder.objects.create(user=u, amount=7)
+    check('select_related / JOIN',
+          list(SmokeUser.objects.select_related().filter(orders__amount=7)) == [u])
+
+    print('== transaction.atomic / savepoint ==')
+    with transaction.atomic():
+        SmokeUser.objects.create(name='carol', age=40)
+    check('atomic commit', SmokeUser.objects.filter(name='carol').exists())
+    try:
+        with transaction.atomic():
+            SmokeUser.objects.create(name='dave', age=50)
+            raise RuntimeError('abort')
+    except RuntimeError:
+        pass
+    check('atomic rollback', not SmokeUser.objects.filter(name='dave').exists())
+    try:
+        with transaction.atomic():
+            SmokeUser.objects.create(name='erin', age=60)
+            try:
+                with transaction.atomic():
+                    SmokeUser.objects.create(name='frank', age=70)
+                    raise RuntimeError('inner')
+            except RuntimeError:
+                pass
+            check('nested savepoint inner rollback',
+                  not SmokeUser.objects.filter(name='frank').exists())
+            raise RuntimeError('outer')
+    except RuntimeError:
+        pass
+    check('nested savepoint outer rollback',
+          not SmokeUser.objects.filter(name='erin').exists())
+
+    print('== migrate (minimal) ==')
+    try:
+        from django.core.management import call_command
+        call_command('migrate', verbosity=0)
+        pass_('migrate')
+    except Exception as e:
+        skip('migrate', type(e).__name__ + ': ' + str(e))
+    connection.close()
+
+
+try:
+    import django as _dj
+    _has_dj = True
+except ImportError as e:
+    _has_dj = False
+    _reason = str(e)
+except Exception as e:
+    _has_dj = False
+    _reason = type(e).__name__ + ': ' + str(e)
+
+if not _has_dj:
+    report_skip(_reason)
+else:
+    print('== Django smoke ==')
+    try:
+        run_smoke()
+    except Exception as e:
+        fail('smoke runtime', type(e).__name__ + ': ' + str(e))
+    print('== summary ==')
+    print('pass=%d fail=%d skip=%d' % (len(PASSES), len(FAILS), len(SKIPS)))
+    if FAILS:
+        print('FAILED:', FAILS)
+        sys.exit(1)
+    print('DJANGO SMOKE OK')

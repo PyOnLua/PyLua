@@ -1346,6 +1346,66 @@ void Heap::finalizer_scan_cb(void *ctx, GCObject *obj) {
     (void)heap->resurrect_finalizer(obj);
 }
 
+// 只标老年代子对象：major 原子收尾保活“死亡年轻对象”引用的老对象。
+// 年轻代不随 major 清扫；若老对象（Type/Plugin 元数据等）仅被已死的年轻对象引用，
+// 本轮 major 释放后，后续 minor 的终结器预扫/__del__ 会通过死亡年轻对象读到悬垂指针。
+// 不标年轻子对象本身（死亡年轻对象仍由后续 minor 正常回收）。
+void Heap::visit_old_value_cb(void *ctx, Value *slot) {
+    auto *heap = static_cast<Heap *>(ctx);
+    if (!slot)
+        return;
+    Value v = *slot;
+    if (!v_is_ptr(v))
+        return;
+    GCObject *o = v_ptr(v);
+    if (!o)
+        return;
+    if (hb_is_forwarded(o)) {
+        GCObject *dst = hb_get_forward(o);
+        *slot = v_ptrv(dst);
+        if (dst && hb_is_old(dst))
+            heap->mark_object(dst);
+        return;
+    }
+    if (hb_is_old(o))
+        heap->mark_object(o);
+}
+
+void Heap::visit_old_object_cb(void *ctx, GCObject **slot) {
+    auto *heap = static_cast<Heap *>(ctx);
+    if (!slot || !*slot)
+        return;
+    GCObject *o = *slot;
+    if (hb_is_forwarded(o)) {
+        GCObject *dst = hb_get_forward(o);
+        *slot = dst;
+        if (dst && hb_is_old(dst))
+            heap->mark_object(dst);
+        return;
+    }
+    if (hb_is_old(o))
+        heap->mark_object(o);
+}
+
+void Heap::visit_old_values_cb(void *ctx, Value *slots, uint32_t count) {
+    if (!slots)
+        return;
+    for (uint32_t i = 0; i < count; i++)
+        visit_old_value_cb(ctx, &slots[i]);
+}
+
+void Heap::trace_old_children_cb(void *ctx, GCObject *obj) {
+    auto *heap = static_cast<Heap *>(ctx);
+    if (!obj || hb_is_forwarded(obj))
+        return;
+    const TypeDescriptor &td = heap->type_of(obj->tt);
+    if (!td.traverse || (td.flags & kTypeWeak))
+        return; // 弱引用对象不在此登记弱槽（避免死亡弱引用提前清 referent/入回调）
+    SlotVisitor visitor{heap, &Heap::visit_old_value_cb, &Heap::visit_old_object_cb,
+                        &Heap::visit_old_values_cb};
+    td.traverse(*heap, obj, visitor);
+}
+
 void Heap::pin_all_cb(void *ctx, GCObject *obj) {
     auto *heap = static_cast<Heap *>(ctx);
     if (!obj)
@@ -1961,6 +2021,12 @@ void Heap::atomic_finish() {
     }
 
     trace_roots();
+    // 保活死亡年轻对象引用的老对象（见 trace_old_children_cb 注释），再正常传播。
+    young_.for_each_object(&Heap::trace_old_children_cb, this);
+    for (GCObject *obj : large_young_) {
+        if (obj)
+            trace_old_children_cb(this, obj);
+    }
     propagate();
     // 增量窗口兜底（定向）：优先经钩子遍历协程表重扫 kTypeRetraceAtomic（T_COROUTINE），
     // 避免每次 major atomic 遍历整条老年代。

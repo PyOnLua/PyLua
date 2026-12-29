@@ -1,0 +1,119 @@
+-- connect options --
+ok apilevel
+ok paramstyle
+ok threadsafety int
+ok version
+ok exceptions identity
+uri (1,)
+uri off OperationalError
+timeout (1,)
+detect_types (1,)
+iso default 
+iso none None
+iso deferred DEFERRED
+iso immediate IMMEDIATE
+iso exclusive EXCLUSIVE
+iso bad ValueError
+iso non-str ValueError
+bad path OperationalError
+ok autocommit legacy
+autocommit false False True
+autocommit false after commit True
+autocommit false after rollback True
+autocommit true True False
+autocommit bad ValueError
+autocommit set true True False
+autocommit set false False True
+autocommit set legacy -1 True
+ok connect factory
+ok cursor factory
+-- DDL / CRUD / views / triggers --
+ok lastrowid
+ok rowcount insert
+ok executemany rowcount
+trigger qty [(3,), (3,)]
+view [(2, 7.0), (1, 10.0)]
+join agg [('alice', 2, 14.0), ('bob', 1, 7.0)]
+subquery exists [('alice',), ('bob',)]
+ok insert or ignore
+upsert (5,)
+returning (5, 'carol')
+ok total_changes
+ok update rowcount
+ok delete rowcount 0
+fetchone/many/all ('alice',) [('bob',), ('carol',)] [] None
+iterate ['alice', 'bob', 'carol']
+-- parameter binding --
+bound ['qmark', 'num1', 'num2', 'colon', 'at', 'dollar', 'list-ok', 'tuple-ok']
+special [(None,), ('',), (0,)]
+inject (0,)
+bind count ProgrammingError
+bind type ProgrammingError
+bind unsupported ProgrammingError
+-- types roundtrip --
+int64 overflow OverflowError
+types ('null', None) ('integer', 1) ('integer', 0) ('integer', 9223372036854775807) ('integer', -9223372036854775808) ('real', 3.5)
+ok text emoji
+ok text nul
+ok blob bytes
+ok blob bytearray
+ok blob memoryview
+date types date str datetime
+ok date roundtrip
+ok time default no converter
+parse colnames ('HI',)
+colnames desc [('x', None, None, None, None, None, None)]
+register_converter ('T:x',)
+register_adapter ('1,2',)
+text_factory bytes (b'hi',)
+text_factory callable ('HI',)
+-- cursor / rows --
+ok description 7 tuple
+arraysize fetchmany 1 [('abc',)]
+rowcount select -1
+ok select rowcount -1
+row access abc abc 5 2 ['abc', 5] ['code', 'qty']
+dict factory {'name': 'code', 'val': 'abc'}
+closed cursor ProgrammingError
+closed conn ProgrammingError ProgrammingError
+cascade close ProgrammingError
+-- transactions / savepoints --
+initial in_tx False
+implicit begin True
+rollback False (0,)
+commit False (1,)
+with commit False (2,)
+with rollback False (2,)
+isolation none False None
+isolation none rollback noop (1,)
+savepoint [(1,), (3,)]
+-- errors --
+pk IntegrityError:1555:SQLITE_CONSTRAINT_PRIMARYKEY
+unique IntegrityError:2067:SQLITE_CONSTRAINT_UNIQUE
+notnull IntegrityError:1299:SQLITE_CONSTRAINT_NOTNULL
+check IntegrityError:275:SQLITE_CONSTRAINT_CHECK
+fk IntegrityError:787:SQLITE_CONSTRAINT_FOREIGNKEY
+syntax OperationalError:1:SQLITE_ERROR
+no table OperationalError:1:SQLITE_ERROR
+no column OperationalError:1:SQLITE_ERROR
+multi ProgrammingError:None:None
+reuse after error ('after',)
+-- extensions --
+udf (42, '1-2.5', 42)
+udf types (1, b'ab', 1.5)
+udf error OperationalError
+complete True False True True
+ok Binary memoryview
+binary roundtrip (b'\x00\xff',)
+executescript (2,)
+-- file lifecycle --
+uncommitted close rollback [('committed',)]
+wal ('wal',)
+multi conn read [('committed',), ('second',)]
+multi conn after write [('committed',), ('second',), ('third',)]
+conn before cursor ProgrammingError
+gc ok True
+-- gc lifecycle --
+gc lifecycle ok True
+-- summary --
+SQLITE MATRIX OK

@@ -446,6 +446,10 @@ class Heap {
     static void visit_object_cb(void *ctx, GCObject **slot);
     static void visit_values_cb(void *ctx, Value *slots, uint32_t count);
     static void finalizer_scan_cb(void *ctx, GCObject *obj);
+    static void trace_old_children_cb(void *ctx, GCObject *obj);
+    static void visit_old_value_cb(void *ctx, Value *slot);
+    static void visit_old_object_cb(void *ctx, GCObject **slot);
+    static void visit_old_values_cb(void *ctx, Value *slots, uint32_t count);
     static void pin_all_cb(void *ctx, GCObject *obj);
     static void destroy_young_cb(void *ctx, GCObject *obj);
 #ifdef PYLUA_APICHECK

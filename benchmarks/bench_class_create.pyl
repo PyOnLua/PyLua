@@ -1,0 +1,32 @@
+# bench_class_create.pyl — 建类（含 __set_name__ 扫描）基线
+import time
+
+class SN:
+    def __set_name__(self, owner, name):
+        self.name = name
+
+def create_plain(n):
+    for i in range(n):
+        C = type('C', (), {'a': 1, 'b': 2, 'c': 3})
+    return C.a
+
+def create_setname(n):
+    for i in range(n):
+        C = type('C', (), {'a': SN(), 'b': SN(), 'c': SN()})
+    return C.a
+
+def best_of(fn, n):
+    best = 1e9
+    out = 0
+    for _ in range(3):
+        t0 = time.monotonic()
+        out = fn(n)
+        dt = time.monotonic() - t0
+        if dt < best:
+            best = dt
+    return best, out
+
+t, a = best_of(create_plain, 20000)
+print('class create plain 20k:', a, 'in %.4f s' % t)
+t2, a2 = best_of(create_setname, 20000)
+print('class create set_name 20k:', a2, 'in %.4f s' % t2, ' x%.2f' % (t2 / t))

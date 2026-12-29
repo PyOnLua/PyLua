@@ -1,0 +1,447 @@
+# 965_dbapi_core_ext — L1 DB-API 2.0 公共层与扩展层完整契约（纯脚本，不依赖驱动/原生库）。
+# 覆盖：模块属性/参数风格校验、异常层级、类型对象与构造器、ConnectionBase/CursorBase 默认形状、
+#       fetch* 边界、row_factory、上下文管理、dbapi.ext 全部抽象/数据对象与默认 NotSupportedError、
+#       dbapi.ext_conn Timeout/RetryPolicy。
+import asyncio
+import datetime
+import dbapi
+import db.dbapi
+from db.dbapi import ext, ext_conn
+
+
+def attempt(label, fn):
+    try:
+        r = fn()
+        print(label, '->', r)
+    except Exception as e:
+        print(label, '->', type(e).__name__)
+
+
+def etype(fn):
+    try:
+        fn()
+        return 'no-error'
+    except Exception as e:
+        return type(e).__name__
+
+
+print('-- module --')
+print(dbapi.apilevel, dbapi.threadsafety, dbapi.paramstyle,
+      dbapi.DEFAULT_PARAMSTYLE)
+print(dbapi.QMark, dbapi.Numeric, dbapi.Named, dbapi.Format, dbapi.PyFormat)
+for s in ('qmark', 'numeric', 'named', 'format', 'pyformat'):
+    print('style', s, dbapi.check_paramstyle(s))
+print('style bad', etype(lambda: dbapi.check_paramstyle('bogus')))
+print('style none', etype(lambda: dbapi.check_paramstyle(None)))
+
+print('-- exceptions --')
+print('warning', issubclass(dbapi.Warning, Exception),
+      issubclass(dbapi.Warning, dbapi.Error))
+print('error', issubclass(dbapi.Error, Exception))
+for n in ('InterfaceError', 'DatabaseError', 'DataError', 'OperationalError',
+          'IntegrityError', 'InternalError', 'ProgrammingError',
+          'NotSupportedError'):
+    cls = getattr(dbapi, n)
+    print(n, issubclass(cls, dbapi.Error), issubclass(cls, dbapi.DatabaseError))
+print('same-module', dbapi.Error is db.dbapi.Error,
+      dbapi.ext is ext, dbapi.ext_conn is ext_conn)
+print('names', dbapi.OperationalError.__name__, dbapi.NotSupportedError.__name__)
+
+print('-- type objects --')
+print(dbapi.STRING == str, dbapi.STRING == bytes, dbapi.STRING != bytes)
+print(dbapi.BINARY == bytes, dbapi.BINARY == memoryview)
+print(dbapi.NUMBER == int, dbapi.NUMBER == float, dbapi.NUMBER == str)
+print(dbapi.ROWID == int, dbapi.DATETIME == int, dbapi.DATETIME != int)
+print('typeobj repr', 'DBAPITypeObject' in repr(dbapi.STRING))
+print('typeobj hash', isinstance(hash(dbapi.NUMBER), int))
+
+print('-- constructors --')
+d = dbapi.Date(2024, 2, 29)
+t = dbapi.Time(1, 2, 3)
+ts = dbapi.Timestamp(2024, 1, 2, 3, 4, 5)
+print(type(d).__name__, d.isoformat())
+print(type(t).__name__, t.isoformat())
+print(type(ts).__name__, ts.isoformat())
+print('fromticks', type(dbapi.DateFromTicks(0)).__name__,
+      type(dbapi.TimeFromTicks(0)).__name__,
+      type(dbapi.TimestampFromTicks(0)).__name__)
+print('binary', dbapi.Binary(b'ab'), dbapi.Binary(bytearray(b'cd')),
+      dbapi.Binary(memoryview(b'ef')))
+
+print('-- connection base --')
+c = dbapi.ConnectionBase()
+print(c.closed, repr(c.isolation_level), c.row_factory)
+print('exc aliases',
+      c.Warning is dbapi.Warning, c.Error is dbapi.Error,
+      c.InterfaceError is dbapi.InterfaceError,
+      c.DatabaseError is dbapi.DatabaseError,
+      c.DataError is dbapi.DataError,
+      c.OperationalError is dbapi.OperationalError,
+      c.IntegrityError is dbapi.IntegrityError,
+      c.InternalError is dbapi.InternalError,
+      c.ProgrammingError is dbapi.ProgrammingError,
+      c.NotSupportedError is dbapi.NotSupportedError)
+for label, fn in (('cursor', lambda: c.cursor()),
+                  ('commit', lambda: c.commit()),
+                  ('rollback', lambda: c.rollback()),
+                  ('close', lambda: c.close()),
+                  ('transaction', lambda: c.transaction()),
+                  ('in_tx', lambda: c.in_transaction)):
+    print('base', label, etype(fn))
+
+
+class _Cur(dbapi.CursorBase):
+    def __init__(self, rows):
+        self.rows = list(rows)
+        self.closed = False
+        self.arraysize = 1
+
+    def _execute(self, sql, params):
+        self.sql = sql
+        self.params = params
+        return self
+
+    def _fetchmany(self, size):
+        out = self.rows[:size]
+        self.rows = self.rows[size:]
+        return out
+
+    def _close(self):
+        self.closed = True
+
+
+class _Conn(dbapi.ConnectionBase):
+    def __init__(self):
+        self.calls = []
+        self.last_cur = None
+
+    def cursor(self):
+        self.last_cur = _Cur([(1,), (2,)])
+        return self.last_cur
+
+    def commit(self):
+        self.calls.append('commit')
+
+    def rollback(self):
+        self.calls.append('rollback')
+
+
+cc = _Conn()
+cur = cc.execute('select ?', (7,))
+print('execute shortcut', cur.sql, cur.params, cur.fetchall())
+em = cc.executemany('insert', [(1,), (2,)])
+print('executemany shortcut', em.rowcount)
+with cc as got:
+    print('enter', got is cc)
+print('ctx ok', cc.calls)
+cc2 = _Conn()
+try:
+    with cc2:
+        raise ValueError('boom')
+except ValueError:
+    print('ctx exc reraised')
+print('ctx exc', cc2.calls, cc2.__exit__(None, None, None), cc2.calls)
+
+print('-- cursor base --')
+b = dbapi.CursorBase()
+print(b.arraysize, b.description, b.rowcount, b.lastrowid, b.row_factory)
+print('iter', iter(b) is b)
+print('defaults', etype(lambda: b.execute('select 1')),
+      etype(lambda: b.executemany('select 1', [(1,)])),
+      etype(lambda: b.fetchone()),
+      etype(lambda: b.fetchall()),
+      etype(lambda: b.close()))
+print('noop', b.setinputsizes([1]), b.setoutputsize(10), b.setoutputsize(10, 0))
+
+
+def new_cur(rows, arraysize=1):
+    c = _Cur(rows)
+    c.arraysize = arraysize
+    return c
+
+
+f = new_cur([(1,), (2,), (3,), (4,), (5,)], 2)
+print('fetchmany default', f.fetchmany(), f.fetchmany(1))
+print('fetchmany zero', f.fetchmany(0))
+f = new_cur([(1,), (2,), (3,)], 1)
+print('fetchmany neg', f.fetchmany(-1))
+f = new_cur([(1,), (2,)], 1)
+print('fetchmany big', f.fetchmany(99), f.fetchmany(99))
+f = new_cur([(1,), (2,)], 1)
+print('fetchone', f.fetchone(), f.fetchone(), f.fetchone())
+f = new_cur([('a',), ('b',)], 1)
+print('iterate', [r[0] for r in f])
+print('stopiteration', etype(lambda: next(new_cur([]))))
+f = new_cur([(1,), (2,)], 1)
+f.row_factory = lambda cursor, row: ('r',) + tuple(row)
+print('row_factory', f.fetchone(), f.fetchall())
+f = new_cur([(1,)], 1)
+print('closed before', f.closed, f.description)
+f.close()
+print('closed after', f.closed, f.close(), f.closed)
+print('closed fetch', etype(lambda: f.fetchone()),
+      etype(lambda: f.execute('select 1')))
+
+print('-- ext row/transaction/pool --')
+r = ext.RowBase()
+for label, fn in (('keys', lambda: r.keys()), ('len', lambda: len(r)),
+                  ('iter', lambda: list(r)), ('getitem', lambda: r[0]),
+                  ('as_tuple', lambda: r.as_tuple())):
+    print('rowbase', label, etype(fn))
+
+
+class DuckRow:
+    def keys(self):
+        return ['a']
+
+    def __getitem__(self, key):
+        return 1
+
+    def __len__(self):
+        return 1
+
+    def __iter__(self):
+        return iter([1])
+
+
+print('check_row', ext.check_row(r), ext.check_row(DuckRow()),
+      ext.check_row((1, 2)), ext.check_row(object()))
+tx = ext.TransactionBase()
+print('tx active', etype(lambda: tx.active), 'commit', etype(lambda: tx.commit()),
+      'rollback', etype(lambda: tx.rollback()),
+      'savepoint', etype(lambda: tx.savepoint()))
+print('tx repr', etype(lambda: repr(tx)))
+sp = ext.SavepointBase()
+print('sp', etype(lambda: sp.release()), etype(lambda: sp.rollback()),
+      sp.name, 'SavepointBase' in repr(sp))
+
+
+class FakeTx(ext.TransactionBase):
+    def __init__(self, fail=False):
+        self.calls = []
+        self.fail = fail
+
+    @property
+    def active(self):
+        return True
+
+    def commit(self):
+        self.calls.append('commit')
+
+    def rollback(self):
+        self.calls.append('rollback')
+
+
+ft = FakeTx()
+with ft:
+    pass
+print('tx ctx ok', ft.calls)
+ft2 = FakeTx()
+try:
+    with ft2:
+        raise RuntimeError('x')
+except RuntimeError:
+    pass
+print('tx ctx fail', ft2.calls)
+
+
+class FakeSp(ext.SavepointBase):
+    name = 'sp1'
+
+    def __init__(self):
+        self.calls = []
+
+    def release(self):
+        self.calls.append('release')
+
+    def rollback(self):
+        self.calls.append('rollback')
+
+
+fs = FakeSp()
+with fs:
+    pass
+print('sp ctx ok', fs.calls)
+fs2 = FakeSp()
+try:
+    with fs2:
+        raise RuntimeError('x')
+except RuntimeError:
+    pass
+print('sp ctx fail', fs2.calls)
+pool = ext.ConnectionPoolBase()
+print('pool', pool.closed, etype(lambda: pool.acquire()),
+      etype(lambda: pool.release(None)), etype(lambda: pool.close()),
+      'ConnectionPoolBase' in repr(pool))
+
+
+class FakePool(ext.ConnectionPoolBase):
+    def __init__(self):
+        self.log = []
+
+    def acquire(self, timeout=None):
+        self.log.append('acq')
+        return 'conn'
+
+    def release(self, connection):
+        self.log.append('rel:' + connection)
+
+
+fp = FakePool()
+with fp as got:
+    print('pool ctx', got, fp.log)
+print('pool ctx after', fp.log)
+
+print('-- ext describe/registry/info --')
+col = ext.Column('id', int, None, None, None, None, False)
+print('column', col.as_tuple(), col == ('id', int, None, None, None, None, False),
+      col != ext.Column('other'), isinstance(hash(col), int))
+desc = ext.describe([('a', int, None, None, None, None, True),
+                     ('B', None, None, None, None, None, False)])
+print('describe', len(desc), desc.names(), desc.by_name('b').name,
+      desc.as_tuples()[0][1] is int, etype(lambda: desc.by_name('zz')))
+print('describe none', len(ext.describe(None)), ext.describe(desc) is desc)
+reg = ext.TypeRegistry()
+print('registry', reg.adapt('x'), reg.convert('y', 'missing'))
+reg.register_adapter(bool, lambda v: int(v))
+reg.register_converter('up', lambda v: str(v).upper())
+print('registry reg', reg.adapt(True), reg.convert('ab', 'up'))
+print('registry typeerr', etype(lambda: reg.register_adapter(int, 1)),
+      etype(lambda: reg.register_converter('x', 1)))
+reg.unregister_adapter(bool)
+print('unregister', reg.adapt(True), 'adapters=0' in repr(reg))
+reg.clear()
+print('clear', 'adapters=0' in repr(reg), 'converters=0' in repr(reg))
+
+
+class Ad(ext.AdapterBase):
+    def adapt(self, value):
+        return 'ad:' + str(value)
+
+
+class Cv(ext.ConverterBase):
+    def convert(self, value):
+        return 'cv:' + str(value)
+
+
+reg.register_adapter(int, Ad()).register_converter('t', Cv())
+print('abc', reg.adapt(3), reg.convert(4, 't'))
+
+
+class FakeErr(Exception):
+    sqlite_errorcode = 19
+    sqlite_errorname = 'SQLITE_CONSTRAINT'
+    sqlstate = '23505'
+
+
+ei = ext.error_info(FakeErr('bad'))
+print('errorinfo', ei.code, ei.name, ei.sqlstate, ei.message, ei.detail,
+      ei == ext.ErrorInfo(19, 'SQLITE_CONSTRAINT', '23505', 'bad', None),
+      'ErrorInfo' in repr(ei))
+print('iso', ext.check_isolation(ext.IsolationLevel.SERIALIZABLE),
+      ext.IsolationLevel.AUTOCOMMIT in ext.IsolationLevel.ALL,
+      etype(lambda: ext.check_isolation('bogus')))
+di = ext.DriverInfo('sqlite3', '1.0', 'qmark', {'transaction': True})
+si = ext.ServerInfo('sqlite', '3.45', (3, 45), {'json': True})
+print('info', di.supports('transaction'), di.supports('backup'),
+      si.supports('json'), si.version_info, 'DriverInfo' in repr(di),
+      'ServerInfo' in repr(si))
+ps = ext.PreparedStatementBase()
+print('ps', ps.closed, etype(lambda: ps.prepare('x')),
+      etype(lambda: ps.execute()), etype(lambda: ps.close()),
+      'PreparedStatementBase' in repr(ps))
+
+
+class FakePs(ext.PreparedStatementBase):
+    def __init__(self):
+        self.closed = False
+
+    def close(self):
+        self.closed = True
+
+
+fps = FakePs()
+with fps:
+    pass
+print('ps ctx', fps.closed)
+
+
+async def async_shape():
+    ac = ext.AsyncConnectionBase()
+    acu = ext.AsyncCursorBase()
+    out = []
+    for label, fn in (('cursor', lambda: ac.cursor()),
+                      ('commit', lambda: ac.commit()),
+                      ('rollback', lambda: ac.rollback()),
+                      ('close', lambda: ac.close()),
+                      ('execute', lambda: ac.execute('select 1')),
+                      ('executemany', lambda: ac.executemany('x', [])),
+                      ('cur_execute', lambda: acu.execute('select 1')),
+                      ('cur_executemany', lambda: acu.executemany('x', [])),
+                      ('fetchone', lambda: acu.fetchone()),
+                      ('fetchmany', lambda: acu.fetchmany()),
+                      ('fetchall', lambda: acu.fetchall()),
+                      ('cur_close', lambda: acu.close())):
+        try:
+            await fn()
+            out.append(label + ':no-error')
+        except dbapi.NotSupportedError:
+            out.append(label + ':NotSupportedError')
+    try:
+        await ac.__aenter__()
+        out.append('aenter:ok')
+        await ac.__aexit__(None, None, None)
+    except dbapi.NotSupportedError:
+        out.append('aexit:NotSupportedError')
+    return out
+
+
+print('async', asyncio.run(async_shape()))
+
+print('-- ext_conn --')
+t0 = ext_conn.Timeout(None)
+print('timeout none', t0.remaining() is None, t0.expired(), float(t0))
+t1 = ext_conn.Timeout(0)
+print('timeout zero', t1.expired(), t1.remaining(), float(t1),
+      etype(lambda: t1.check()))
+t2 = ext_conn.Timeout(5)
+print('timeout 5', t2.remaining() is not None, 0.0 <= t2.remaining() <= 5.0,
+      t2.expired(), float(t2), 'Timeout' in repr(t2))
+with t2 as t3:
+    print('timeout ctx', t3 is t2, t2.remaining() is not None)
+print('timeout neg', etype(lambda: ext_conn.Timeout(-1)))
+
+p = ext_conn.RetryPolicy(max_attempts=3, delay=0)
+calls = [0]
+
+
+def flaky():
+    calls[0] += 1
+    if calls[0] < 3:
+        raise dbapi.OperationalError('busy')
+    return 'ok'
+
+
+print('retry', p.run(flaky), calls[0])
+print('should', p.should_retry(dbapi.OperationalError('x'), 1),
+      p.should_retry(ValueError('x'), 1),
+      p.should_retry(dbapi.OperationalError('x'), 3))
+calls2 = [0]
+
+
+def always():
+    calls2[0] += 1
+    raise dbapi.OperationalError('down')
+
+
+print('exhausted', etype(lambda: p.run(always)), calls2[0])
+p2 = ext_conn.RetryPolicy(max_attempts=4, delay=1.0, backoff=2.0, max_delay=3.0)
+print('delay', p2.delay_for(1), p2.delay_for(2), p2.delay_for(3), p2.delay_for(4))
+p3 = ext_conn.RetryPolicy(max_attempts=2, delay=0, retry_on=ValueError)
+print('retry_on', p3.should_retry(ValueError('x'), 1),
+      p3.should_retry(dbapi.OperationalError('x'), 1))
+print('bad policy', etype(lambda: ext_conn.RetryPolicy(max_attempts=0)),
+      etype(lambda: ext_conn.RetryPolicy(delay=-1)),
+      etype(lambda: ext_conn.RetryPolicy(backoff=0)),
+      etype(lambda: ext_conn.RetryPolicy(max_delay=-1)))
+print('DONE')

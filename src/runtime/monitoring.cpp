@@ -546,7 +546,8 @@ bool mon_frame_getattr(VM &vm, FrameObj *f, Str *name, Value *out) {
             *out = mon_frame_for(vm, prev, co);
             return true;
         }
-        if (co && co->prev && co->prev->ci && co->prev->ci != frame_stack_base(co->prev->fs)) {
+        if (co && co->prev && mon_co_alive(vm, (uintptr_t)co->prev) && co->prev->ci &&
+            co->prev->ci != frame_stack_base(co->prev->fs)) {
             *out = mon_frame_for(vm, co->prev->ci, co->prev);
             return true;
         }

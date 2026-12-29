@@ -1,0 +1,120 @@
+-- descriptor read matrix --
+ok data class access
+ok nd class access
+ok data read default
+ok data read after set
+ok data not stored in dict key
+ok nd read
+ok nd shadowed by dict
+ok nd after dict delete
+ok data priority over dict
+ok getattr default missing
+ok descriptor AttributeError to __getattr__
+ok three-arg getattr default
+ok hasattr false on AttributeError
+ok super descriptor
+ok metaclass descriptor on class
+ok metaclass descriptor on meta
+ok metaclass attr on class
+-- descriptor write/delete --
+ok set-only write
+ok set-only read returns descriptor
+ok del-only assign AttributeError
+ok del-only delete
+ok get-only assign writes dict
+ok get-only delete AttributeError
+ok __set__ exception propagates
+ok __delete__ exception propagates
+ok object.__setattr__ invokes data descriptor
+ok object.__delattr__ invokes data descriptor
+-- class creation pipeline --
+ok set_name order
+ok set_name before init_subclass
+ok init_subclass kwargs
+ok inheritance does not re-call set_name
+ok dynamic class dict does not call set_name
+ok __set_name__ exception fails class creation
+ok type() runs set_name
+ok metaclass path set_name
+ok type access metaclass attr
+-- object protocol --
+ok custom __setattr__
+ok object.__setattr__ bypasses hook
+ok object.__setattr__ writes dict
+ok object.__setattr__ runs data descriptor
+ok object.__setattr__ bypasses custom hook
+ok custom __getattribute__
+ok __class__ read
+ok __class__ assignment rejected
+-- storage contract --
+ok model-like dict identity
+ok descriptor stores outside dict
+ok model-like extra in dict
+ok model-like descriptor read
+ok model-like delete
+ok shape->dict materialization identity
+ok shape->dict materialization values
+-- weakref / finalize --
+ok weakref alive
+ok weakref cleared
+ok weakvaluemap hit
+ok weakvaluemap cleared
+ok finalize before weakref callback
+ok second finalize
+ok finalize exception ignored
+-- exception / context --
+ok implicit __context__
+ok no cause without from
+ok wrapped cause type
+ok wrapped args
+ok wrapped cause args
+ok suppress context
+-- typing / annotations --
+ok inherited annotation
+ok basic annotation
+ok list origin
+ok list args
+ok dict origin
+ok dict args
+ok optional origin
+ok annotated origin
+ok annotated stripped by get_type_hints
+ok Annotated direct origin
+ok Annotated direct args
+ok forward ref int
+ok forward ref list origin
+-- contextvars --
+ok cv default
+ok cv set
+ok cv reset
+ok cv with
+ok cv with exit
+ok cv copy empty
+ok cv copy run
+ok cv current isolated
+ok asyncio contextvars isolation
+ok contextvars unaffected after tasks
+-- asyncio primitives --
+ok asyncio primitives
+-- threading placeholder --
+ok threading RLock owned
+ok threading local
+-- stdlib integration --
+ok cached_property
+ok cached_property attrname
+ok dataclass init/default
+ok dataclass asdict
+ok dataclass astuple
+ok copy boundary copies dict
+ok copy boundary no getstate/setstate
+ok deepcopy boundary copies dict
+ok deepcopy boundary no getstate/setstate
+-- GC / reentry --
+ok descriptor get with gc.collect
+ok descriptor set with gc.collect
+ok descriptor delete with gc.collect
+ok class dict mutation during cache
+ok class dict mutation count
+ok gc loop ok
+-- summary --
+DESCR EDGE OK

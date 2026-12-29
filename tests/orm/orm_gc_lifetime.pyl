@@ -1,0 +1,235 @@
+# ORM GC / 生命周期专项：连接/游标/Row/Session/identity map 的回收与关闭顺序、
+# close 幂等/级联、UDF 与描述符回调内 gc.collect()、动态类 __del__ 终结、weakref.finalize
+# 运行：build/pylua.exe tests/orm/orm_gc_lifetime.pyl
+import gc
+import os
+import sqlite3
+import sys
+import tempfile
+import weakref
+
+FAILS = []
+
+
+def check(name, cond):
+    if cond:
+        print('[PASS]', name)
+    else:
+        print('[FAIL]', name)
+        FAILS.append(name)
+
+
+def eq(name, got, want):
+    if got != want:
+        print('       got=', got, 'want=', want)
+        check(name, False)
+    else:
+        check(name, True)
+
+
+def etype(fn):
+    try:
+        fn()
+        return 'no-error'
+    except Exception as e:
+        return type(e).__name__
+
+
+def rm_db(path):
+    for p in (path, path + '-wal', path + '-shm', path + '-journal'):
+        try:
+            if os.path.exists(p):
+                os.remove(p)
+        except OSError:
+            pass
+
+
+print('== connection / cursor / row lifecycle ==')
+con = sqlite3.connect(':memory:')
+cur = con.cursor()
+cur.execute('CREATE TABLE t (v TEXT)')
+cur.execute("INSERT INTO t VALUES ('x')")
+row = cur.execute('SELECT v FROM t').fetchone()
+eq('row value', row, ('x',))
+# 连接关闭级联关闭游标
+con.close()
+eq('conn close idempotent', etype(lambda: con.close()), 'no-error')
+eq('cursor closed after conn close', etype(lambda: cur.fetchone()), 'ProgrammingError')
+eq('cursor close idempotent', etype(lambda: cur.close()), 'no-error')
+eq('conn execute after close', etype(lambda: con.execute('SELECT 1')), 'ProgrammingError')
+del row
+gc.collect()
+check('row gc ok', True)
+
+print('== uncommitted rollback on close / GC ==')
+fd, path = tempfile.mkstemp(suffix='.db')
+os.close(fd)
+try:
+    c1 = sqlite3.connect(path)
+    c1.execute('CREATE TABLE f (v TEXT)')
+    c1.execute("INSERT INTO f VALUES ('committed')")
+    c1.commit()
+    c1.execute("INSERT INTO f VALUES ('uncommitted')")
+    c1.close()
+    c2 = sqlite3.connect(path)
+    eq('close rolls back uncommitted', c2.execute('SELECT v FROM f').fetchall(),
+       [('committed',)])
+    c2.close()
+finally:
+    rm_db(path)
+
+print('== GC with unreachable connection/cursor/session objects ==')
+class MiniSession:
+    def __init__(self, con):
+        self.con = con
+        self.identity = weakref.WeakValueDictionary()
+        self.closed = False
+    def close(self):
+        if not self.closed:
+            self.closed = True
+            self.con.close()
+
+
+class Item:
+    def __init__(self, v):
+        self.v = v
+
+
+for i in range(50):
+    c = sqlite3.connect(':memory:')
+    cur = c.cursor()
+    cur.execute('CREATE TABLE t (v INTEGER)')
+    cur.execute('INSERT INTO t VALUES (?)', (i,))
+    r = cur.execute('SELECT v FROM t').fetchone()
+    s = MiniSession(c)
+    it = Item(i)
+    s.identity[i] = it
+    del r, cur, it, s, c
+    if i % 10 == 0:
+        gc.collect()
+gc.collect()
+check('gc loop 50 ok', True)
+
+# identity map 随对象回收清理
+con = sqlite3.connect(':memory:')
+sess = MiniSession(con)
+obj = Item(1)
+sess.identity[1] = obj
+check('identity hit', sess.identity.get(1) is obj)
+del obj
+gc.collect()
+eq('identity cleared', sess.identity.get(1), None)
+sess.close()
+
+print('== UDF callback triggers gc.collect ==')
+con = sqlite3.connect(':memory:')
+con.create_function('gc_udf', 1, lambda x: (gc.collect(), x + 1)[1])
+check('udf gc collect', con.execute('SELECT gc_udf(41)').fetchone() == (42,))
+con.close()
+
+print('== descriptor / __set_name__ callbacks trigger gc.collect ==')
+setname_log = []
+
+
+class GCD:
+    def __set_name__(self, owner, name):
+        gc.collect()
+        setname_log.append(name)
+
+    def __get__(self, obj, owner):
+        if obj is None:
+            return self
+        gc.collect()
+        return obj._v
+
+    def __set__(self, obj, value):
+        gc.collect()
+        obj._v = value
+
+    def __delete__(self, obj):
+        gc.collect()
+        obj._v = 'deleted'
+
+
+class GCDModel:
+    x = GCD()
+
+
+m = GCDModel()
+eq('set_name gc callback', setname_log, ['x'])
+m.x = 7
+eq('descriptor set gc', m._v, 7)
+eq('descriptor get gc', m.x, 7)
+del m.x
+eq('descriptor delete gc', m._v, 'deleted')
+del m
+gc.collect()
+check('descriptor object gc ok', True)
+
+print('== dynamic class with __del__ finalizer (GC regression) ==')
+
+
+def make_and_drop():
+    class Ephemeral:
+        def __init__(self):
+            self.v = 1
+
+        def __del__(self):
+            self.v = -1
+
+    out = []
+    for i in range(20):
+        e = Ephemeral()
+        out.append(weakref.ref(e))
+        del e
+    return out
+
+
+refs = make_and_drop()
+gc.collect()
+gc.collect()
+eq('dynamic class instances collected', sum([1 for r in refs if r() is None]), 20)
+
+print('== weakref finalize order / exception safety ==')
+order = []
+
+
+class W:
+    pass
+
+
+w1 = W()
+w2 = W()
+weakref.finalize(w1, lambda: order.append('f1'))
+weakref.ref(w1, lambda r: order.append('r1'))
+weakref.finalize(w2, lambda: order.append('f2'))
+del w1
+gc.collect()
+eq('finalize before weakref callback', order, ['f1', 'r1'])
+del w2
+gc.collect()
+eq('second finalize', order, ['f1', 'r1', 'f2'])
+
+fin_err = []
+we = W()
+weakref.finalize(we, lambda: fin_err.append('ok'))
+weakref.finalize(we, lambda: (_ for _ in ()).throw(RuntimeError('boom')))
+del we
+gc.collect()
+eq('finalize exception isolated', fin_err, ['ok'])
+
+print('== session close / detached lifecycle ==')
+con = sqlite3.connect(':memory:')
+con.execute('CREATE TABLE a (id INTEGER PRIMARY KEY, v INTEGER)')
+con.execute('INSERT INTO a VALUES (1, 10)')
+con.commit()
+sess = MiniSession(con)
+sess.close()
+eq('session close idempotent', etype(lambda: sess.close()), 'no-error')
+eq('conn closed by session', etype(lambda: con.execute('SELECT 1')), 'ProgrammingError')
+
+print('== summary ==')
+if FAILS:
+    print('FAILED:', FAILS)
+    sys.exit(1)
+print('ORM GC LIFETIME OK')

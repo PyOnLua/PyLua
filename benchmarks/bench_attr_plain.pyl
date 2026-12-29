@@ -1,0 +1,37 @@
+# bench_attr_plain.pyl — 普通实例属性读写（GETFIELD/SETFIELD/SELF）基线
+# 口径同 benchmarks 其余脚本：time.monotonic、3 次取最小值、4 位小数。
+import time
+
+class Plain:
+    def __init__(self):
+        self.v = 0
+
+def read_plain():
+    p = Plain()
+    p.v = 1
+    acc = 0
+    for i in range(500000):
+        acc += p.v
+    return acc
+
+def write_plain():
+    p = Plain()
+    for i in range(500000):
+        p.v = i
+    return p.v
+
+def best_of(fn):
+    best = 1e9
+    out = 0
+    for _ in range(3):
+        t0 = time.monotonic()
+        out = fn()
+        dt = time.monotonic() - t0
+        if dt < best:
+            best = dt
+    return best, out
+
+t, a = best_of(read_plain)
+print('attr read plain  500k:', a, 'in %.4f s' % t)
+t2, a2 = best_of(write_plain)
+print('attr write plain 500k:', a2, 'in %.4f s' % t2)

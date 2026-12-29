@@ -1,0 +1,637 @@
+# 967_descr_edge — L3 ORM 协议/元编程边缘回归（确定性输出）。
+# 覆盖：描述符读写删矩阵、类访问/super/三参 getattr/元类描述符、__set_name__ 建类流水线、
+#       对象协议、__dict__/shape 存储契约、weakref/finalize、异常链、typing/注解、
+#       contextvars/asyncio/threading、cached_property/dataclasses/copy 边界、GC 回调重入。
+import asyncio
+import contextvars
+import copy
+import dataclasses
+import datetime
+import functools
+import gc
+import sys
+import threading
+import typing
+import weakref
+
+FAILS = []
+
+
+def check(name, cond):
+    if cond:
+        print('ok', name)
+    else:
+        print('FAIL', name)
+        FAILS.append(name)
+
+
+def eq(name, got, want):
+    if got != want:
+        print('FAIL', name, 'got=', got, 'want=', want)
+        FAILS.append(name)
+    else:
+        print('ok', name)
+
+
+def etype(fn):
+    try:
+        fn()
+        return 'no-error'
+    except Exception as e:
+        return type(e).__name__
+
+
+print('-- descriptor read matrix --')
+
+
+class DataDesc:
+    def __get__(self, obj, owner):
+        if obj is None:
+            return 'data-class'
+        return 'data:' + str(obj.__dict__.get('v', '?'))
+    def __set__(self, obj, value):
+        obj.__dict__['v'] = value
+    def __delete__(self, obj):
+        obj.__dict__.pop('v', None)
+
+
+class NonData:
+    def __get__(self, obj, owner):
+        if obj is None:
+            return 'nd-class'
+        return 'nd:' + obj.tag
+
+
+class Obj:
+    d = DataDesc()
+    n = NonData()
+    def __init__(self, tag='t'):
+        self.tag = tag
+
+
+o = Obj('x')
+eq('data class access', Obj.d, 'data-class')
+eq('nd class access', Obj.n, 'nd-class')
+eq('data read default', o.d, 'data:?')
+o.d = 5
+eq('data read after set', o.d, 'data:5')
+eq('data not stored in dict key', 'd' in o.__dict__, False)
+eq('nd read', o.n, 'nd:x')
+o.__dict__['n'] = 'shadow'
+eq('nd shadowed by dict', o.n, 'shadow')
+del o.__dict__['n']
+eq('nd after dict delete', o.n, 'nd:x')
+o.__dict__['d'] = 'dict-shadow'
+eq('data priority over dict', o.d, 'data:5')
+eq('getattr default missing', getattr(o, 'missing', 'default'), 'default')
+
+
+class RaiseAttr:
+    def __get__(self, obj, owner):
+        raise AttributeError('nope')
+
+
+class Fallback:
+    x = RaiseAttr()
+    def __getattr__(self, name):
+        return 'fallback:' + name
+
+
+eq('descriptor AttributeError to __getattr__', Fallback().x, 'fallback:x')
+
+
+class Fallback2:
+    x = RaiseAttr()
+
+
+eq('three-arg getattr default', getattr(Fallback2(), 'x', 'default'), 'default')
+eq('hasattr false on AttributeError', hasattr(Fallback2(), 'x'), False)
+
+
+class SB:
+    d = DataDesc()
+    def __init__(self):
+        self.v = 1
+class SC(SB):
+    d = DataDesc()
+    def read_super(self):
+        return super().d
+
+
+sc = SC()
+sc.v = 7
+eq('super descriptor', sc.read_super(), 'data:7')
+
+
+class MetaD:
+    def __get__(self, obj, owner):
+        return 'meta:' + (obj.__name__ if obj is not None else 'None') + ':' + owner.__name__
+class Meta(type):
+    m = MetaD()
+class MetaCls(metaclass=Meta):
+    pass
+
+
+eq('metaclass descriptor on class', MetaCls.m, 'meta:MetaCls:Meta')
+eq('metaclass descriptor on meta', Meta.m, 'meta:None:Meta')
+eq('metaclass attr on class', MetaCls.__name__, 'MetaCls')
+
+print('-- descriptor write/delete --')
+
+
+class SetOnly:
+    def __set__(self, obj, value):
+        obj._s = value
+
+
+class DelOnly:
+    def __delete__(self, obj):
+        obj._d = 'deleted'
+
+
+class GetOnly:
+    def __get__(self, obj, owner):
+        return 'g' if obj is not None else 'gc'
+
+
+class Half:
+    s = SetOnly()
+    d = DelOnly()
+    g = GetOnly()
+
+
+h = Half()
+h.s = 9
+eq('set-only write', h._s, 9)
+eq('set-only read returns descriptor', type(h.s).__name__, 'SetOnly')
+eq('del-only assign AttributeError', etype(lambda: setattr(h, 'd', 1)), 'AttributeError')
+del h.d
+eq('del-only delete', h._d, 'deleted')
+eq('get-only assign writes dict', (setattr(h, 'g', 2), h.g, h.__dict__['g'])[1:], (2, 2))
+eq('get-only delete AttributeError', etype(lambda: delattr(Half(), 'g')), 'AttributeError')
+
+
+class BoomSet:
+    def __set__(self, obj, value):
+        raise ValueError('set-boom')
+class BoomDel:
+    def __delete__(self, obj):
+        raise RuntimeError('del-boom')
+class Boom:
+    s = BoomSet()
+    d = BoomDel()
+
+
+eq('__set__ exception propagates', etype(lambda: setattr(Boom(), 's', 1)), 'ValueError')
+eq('__delete__ exception propagates', etype(lambda: delattr(Boom(), 'd')), 'RuntimeError')
+eq('object.__setattr__ invokes data descriptor', etype(lambda: object.__setattr__(Obj(), 'd', 3)), 'no-error')
+eq('object.__delattr__ invokes data descriptor', etype(lambda: object.__delattr__(Obj(), 'd')), 'no-error')
+
+print('-- class creation pipeline --')
+log = []
+class SN:
+    def __init__(self, tag):
+        self.tag = tag
+    def __set_name__(self, owner, name):
+        log.append(('set_name', self.tag, owner.__name__, name))
+
+
+class Base:
+    a = SN('a')
+    def __init_subclass__(cls, **kw):
+        log.append(('init_subclass', cls.__name__, kw.get('flag')))
+        super().__init_subclass__()
+
+
+class Child(Base, flag=7):
+    b = SN('b')
+    c = SN('c')
+
+
+eq('set_name order', [x for x in log if x[0] == 'set_name'],
+   [('set_name', 'a', 'Base', 'a'), ('set_name', 'b', 'Child', 'b'),
+    ('set_name', 'c', 'Child', 'c')])
+check('set_name before init_subclass', log.index(('init_subclass', 'Child', 7)) > 2)
+eq('init_subclass kwargs', [x for x in log if x[0] == 'init_subclass'],
+   [('init_subclass', 'Child', 7)])
+n_before = len([x for x in log if x[0] == 'set_name'])
+class SubChild(Child):
+    pass
+eq('inheritance does not re-call set_name', len([x for x in log if x[0] == 'set_name']), n_before)
+class Dyn:
+    pass
+setattr(Dyn, 'z', SN('z'))
+eq('dynamic class dict does not call set_name', len([x for x in log if x[0] == 'set_name']), n_before)
+
+
+class BadName:
+    def __set_name__(self, owner, name):
+        raise RuntimeError('bad set_name')
+eq('__set_name__ exception fails class creation',
+   etype(lambda: type('Bad', (), {'x': BadName()})), 'RuntimeError')
+
+made = type('Made', (), {'x': SN('made')})
+eq('type() runs set_name', made.x.tag, 'made')
+
+
+class Meta2(type):
+    def __new__(mcls, name, bases, ns):
+        return super().__new__(mcls, name, bases, ns)
+class M2(metaclass=Meta2):
+    x = SN('m2')
+eq('metaclass path set_name', M2.x.tag, 'm2')
+eq('type access metaclass attr', M2.__name__, 'M2')
+
+print('-- object protocol --')
+
+
+class Hook:
+    def __init__(self):
+        object.__setattr__(self, '_log', [])
+    def __setattr__(self, name, value):
+        object.__setattr__(self, 'hooked', name)
+        if name == 'x':
+            object.__setattr__(self, '_x', value)
+        else:
+            object.__setattr__(self, name, value)
+
+
+hk = Hook()
+hk.x = 1
+eq('custom __setattr__', (hk._x, hk.hooked), (1, 'x'))
+object.__setattr__(hk, 'x', 2)
+eq('object.__setattr__ bypasses hook', hk._x, 1)
+eq('object.__setattr__ writes dict', hk.__dict__['x'], 2)
+
+
+class DescOnly:
+    def __set__(self, obj, value):
+        obj._desc = value
+class HookDesc:
+    d = DescOnly()
+    def __setattr__(self, name, value):
+        if name.startswith('_'):
+            object.__setattr__(self, name, value)
+        else:
+            object.__setattr__(self, 'hook_seen', (name, value))
+            object.__setattr__(self, '_store', value)
+
+
+hd = HookDesc()
+object.__setattr__(hd, 'd', 5)
+eq('object.__setattr__ runs data descriptor', hd._desc, 5)
+eq('object.__setattr__ bypasses custom hook', hasattr(hd, 'hook_seen'), False)
+
+
+class GA:
+    def __init__(self):
+        self.v = 1
+    def __getattribute__(self, name):
+        if name == 'v':
+            return 99
+        return object.__getattribute__(self, name)
+
+
+ga = GA()
+eq('custom __getattribute__', (ga.v, object.__getattribute__(ga, 'v')), (99, 1))
+eq('__class__ read', ga.__class__ is GA, True)
+eq('__class__ assignment rejected', etype(lambda: setattr(ga, '__class__', Obj)), 'TypeError')
+
+print('-- storage contract --')
+
+
+class Col:
+    def __init__(self, key):
+        self.key = key
+    def __get__(self, obj, owner):
+        if obj is None:
+            return self
+        return obj._data.get(self.key, None)
+    def __set__(self, obj, value):
+        obj._data[self.key] = value
+    def __delete__(self, obj):
+        obj._data.pop(self.key, None)
+
+
+class ModelLike:
+    name = Col('name')
+    def __init__(self):
+        object.__setattr__(self, '_data', {})
+
+
+m1 = ModelLike()
+d0 = m1.__dict__
+m1.name = 'a'
+eq('model-like dict identity', m1.__dict__ is d0, True)
+eq('descriptor stores outside dict', 'name' in m1.__dict__, False)
+m1.extra = 1
+eq('model-like extra in dict', m1.__dict__['extra'], 1)
+eq('model-like descriptor read', m1.name, 'a')
+del m1.name
+eq('model-like delete', m1.name, None)
+
+
+class Plain:
+    pass
+
+
+p = Plain()
+p.a = 1
+pd = p.__dict__
+p.b = 2
+eq('shape->dict materialization identity', p.__dict__ is pd, True)
+eq('shape->dict materialization values', p.__dict__, {'a': 1, 'b': 2})
+
+print('-- weakref / finalize --')
+
+
+class W:
+    pass
+
+
+w = W()
+r = weakref.ref(w)
+eq('weakref alive', r() is w, True)
+del w
+gc.collect()
+eq('weakref cleared', r(), None)
+
+wvd = weakref.WeakValueDictionary()
+obj = Obj('im')
+wvd[1] = obj
+eq('weakvaluemap hit', wvd.get(1) is obj, True)
+del obj
+gc.collect()
+eq('weakvaluemap cleared', wvd.get(1), None)
+
+order = []
+w1 = W()
+w2 = W()
+weakref.finalize(w1, lambda: order.append('f1'))
+weakref.ref(w1, lambda rr: order.append('r1'))
+weakref.finalize(w2, lambda: order.append('f2'))
+del w1
+gc.collect()
+eq('finalize before weakref callback', order, ['f1', 'r1'])
+del w2
+gc.collect()
+eq('second finalize', order, ['f1', 'r1', 'f2'])
+
+fin_err = []
+we = W()
+weakref.finalize(we, lambda: fin_err.append('ok'))
+weakref.finalize(we, lambda: (_ for _ in ()).throw(RuntimeError('fin-boom')))
+del we
+gc.collect()
+eq('finalize exception ignored', fin_err, ['ok'])
+
+print('-- exception / context --')
+try:
+    try:
+        raise ValueError('inner')
+    except ValueError:
+        raise KeyError('outer')
+except KeyError as e:
+    eq('implicit __context__', type(e.__context__).__name__, 'ValueError')
+    eq('no cause without from', e.__cause__, None)
+
+import dbapi
+class ORMError(Exception):
+    pass
+caught = None
+try:
+    try:
+        raise dbapi.IntegrityError('dup')
+    except dbapi.IntegrityError as e:
+        raise ORMError('wrapped') from e
+except ORMError as e:
+    caught = e
+eq('wrapped cause type', type(caught.__cause__).__name__, 'IntegrityError')
+eq('wrapped args', caught.args, ('wrapped',))
+eq('wrapped cause args', caught.__cause__.args, ('dup',))
+eq('suppress context', caught.__suppress_context__, True)
+
+print('-- typing / annotations --')
+
+
+class TypedBase:
+    id: int
+
+
+class Typed(TypedBase):
+    name: str
+    items: typing.List[int]
+    pair: typing.Dict[str, int]
+    maybe: typing.Optional[str]
+    ann: typing.Annotated[int, 'meta']
+
+
+hints = typing.get_type_hints(Typed)
+eq('inherited annotation', hints['id'], int)
+eq('basic annotation', hints['name'], str)
+eq('list origin', typing.get_origin(hints['items']), list)
+eq('list args', typing.get_args(hints['items']), (int,))
+eq('dict origin', typing.get_origin(hints['pair']), dict)
+eq('dict args', typing.get_args(hints['pair']), (str, int))
+eq('optional origin', typing.get_origin(hints['maybe']), typing.Union)
+eq('annotated origin', typing.get_origin(hints['ann']), None)
+eq('annotated stripped by get_type_hints', hints['ann'], int)
+eq('Annotated direct origin', typing.get_origin(typing.Annotated[int, 'meta']), typing.Annotated)
+eq('Annotated direct args', typing.get_args(typing.Annotated[int, 'meta']), (int, 'meta'))
+
+
+class Fwd:
+    a: 'int'
+    b: typing.List['Fwd']
+
+
+fh = typing.get_type_hints(Fwd)
+eq('forward ref int', fh['a'], int)
+eq('forward ref list origin', typing.get_origin(fh['b']), list)
+
+print('-- contextvars --')
+cv = contextvars.ContextVar('cv967', default='d')
+eq('cv default', cv.get(), 'd')
+tok = cv.set('a')
+eq('cv set', cv.get(), 'a')
+cv.reset(tok)
+eq('cv reset', cv.get(), 'd')
+with cv.set('b'):
+    eq('cv with', cv.get(), 'b')
+eq('cv with exit', cv.get(), 'd')
+ctx = contextvars.copy_context()
+eq('cv copy empty', ctx.get(cv, 'absent'), 'absent')
+ctx.run(cv.set, 'ctx')
+eq('cv copy run', ctx[cv], 'ctx')
+eq('cv current isolated', cv.get(), 'd')
+
+
+async def cv_tasks():
+    async def w(name, out):
+        cv.set(name)
+        await asyncio.sleep(0)
+        out.append((name, cv.get()))
+    out = []
+    t1 = asyncio.create_task(w('t1', out))
+    t2 = asyncio.create_task(w('t2', out))
+    await asyncio.gather(t1, t2)
+    return sorted(out)
+
+
+eq('asyncio contextvars isolation', asyncio.run(cv_tasks()), [('t1', 't1'), ('t2', 't2')])
+eq('contextvars unaffected after tasks', cv.get(), 'd')
+
+print('-- asyncio primitives --')
+
+
+async def aprims():
+    out = []
+    lock = asyncio.Lock()
+    async with lock:
+        out.append('lock')
+    ev = asyncio.Event()
+    async def waiter():
+        await ev.wait()
+        return 'woke'
+    t = asyncio.create_task(waiter())
+    await asyncio.sleep(0)
+    ev.set()
+    out.append(await t)
+    q = asyncio.Queue()
+    await q.put(1)
+    await q.put(2)
+    out.append((await q.get(), await q.get()))
+    async def double(x):
+        await asyncio.sleep(0)
+        return x * 2
+    g = await asyncio.gather(double(1), double(2), double(3))
+    out.append((type(g).__name__, g))
+    async def slow():
+        await asyncio.sleep(10)
+    try:
+        await asyncio.wait_for(slow(), 0.01)
+        out.append('no-timeout')
+    except Exception as e:
+        out.append(type(e).__name__)
+    return out
+
+
+eq('asyncio primitives', asyncio.run(aprims()),
+   ['lock', 'woke', (1, 2), ('list', [2, 4, 6]), 'TimeoutError'])
+
+print('-- threading placeholder --')
+lock = threading.RLock()
+with lock:
+    eq('threading RLock owned', lock._is_owned(), True)
+loc = threading.local()
+loc.value = 1
+eq('threading local', loc.value, 1)
+
+print('-- stdlib integration --')
+
+
+class CP:
+    def __init__(self):
+        self.calls = 0
+    @functools.cached_property
+    def value(self):
+        self.calls += 1
+        return 42
+
+
+cp = CP()
+eq('cached_property', (cp.value, cp.value, cp.calls), (42, 42, 1))
+eq('cached_property attrname', CP.value.attrname, 'value')
+
+
+@dataclasses.dataclass
+class DC:
+    x: int
+    y: str = 'd'
+
+
+dc = DC(1)
+eq('dataclass init/default', (dc.x, dc.y), (1, 'd'))
+eq('dataclass asdict', dataclasses.asdict(dc), {'x': 1, 'y': 'd'})
+eq('dataclass astuple', dataclasses.astuple(dc), (1, 'd'))
+
+cp_log = []
+class Stateful:
+    def __init__(self, v):
+        self.v = v
+    def __getstate__(self):
+        cp_log.append('getstate')
+        return {'v': self.v + 100}
+    def __setstate__(self, st):
+        cp_log.append('setstate')
+        self.v = st['v']
+
+
+st = Stateful(5)
+cc = copy.copy(st)
+eq('copy boundary copies dict', cc.v, 5)
+eq('copy boundary no getstate/setstate', cp_log, [])
+dd = copy.deepcopy(st)
+eq('deepcopy boundary copies dict', dd.v, 5)
+eq('deepcopy boundary no getstate/setstate', cp_log, [])
+
+print('-- GC / reentry --')
+
+
+class GCD:
+    def __get__(self, obj, owner):
+        if obj is None:
+            return self
+        gc.collect()
+        return 'get'
+    def __set__(self, obj, value):
+        gc.collect()
+        obj._v = value
+    def __delete__(self, obj):
+        gc.collect()
+        obj._v = 'del'
+
+
+class GCObj:
+    x = GCD()
+
+
+gco = GCObj()
+eq('descriptor get with gc.collect', gco.x, 'get')
+gco.x = 5
+eq('descriptor set with gc.collect', gco._v, 5)
+del gco.x
+eq('descriptor delete with gc.collect', gco._v, 'del')
+
+mut_log = []
+class MutD:
+    def __get__(self, obj, owner):
+        if obj is None:
+            return self
+        if 'y' not in type(obj).__dict__:
+            type(obj).y = MutD()
+        mut_log.append('get')
+        return 'mut'
+
+
+class Mut:
+    x = MutD()
+
+
+mu = Mut()
+eq('class dict mutation during cache', (mu.x, mu.x, mu.y), ('mut', 'mut', 'mut'))
+eq('class dict mutation count', len(mut_log), 3)
+
+for i in range(200):
+    g = GCObj()
+    g.x = i
+    _ = g.x
+    if i % 50 == 0:
+        gc.collect()
+check('gc loop ok', True)
+
+print('-- summary --')
+if FAILS:
+    print('FAILED', FAILS)
+    raise SystemExit(1)
+print('DESCR EDGE OK')

@@ -970,7 +970,8 @@ Value pyl_resume(VM &vm, Coroutine *co, Value arg, bool *errored) {
     gc_barrier(vm, (GCObject *)co, co->saved_last_exc);
     vm.last_exc = caller->saved_last_exc;
     caller->saved_last_exc = VAL_NONE;
-    co->prev = nullptr;
+    if (co->status == CO_DEAD)
+        co->prev = nullptr; // 挂起生成器保留 caller 链供帧对象 f_back 读取（死亡后摘除）
     vm.co = caller;
     caller->status = CO_RUNNING;
     vm.resume_top = rf.prev;

@@ -477,6 +477,7 @@ struct Cur {
     std::string cur_sql;        // 当前语句 SQL（归还缓存时的 key）
     int closed = 0;
     int done = 0;
+    int row_ready = 0; // 语句已 step 到 SQLITE_ROW，当前列数据是尚未构造的下一行
     int is_dml = 0;
     int ncols = 0;
     int busy = 0;    // 本游标原生操作重入计数（execute/fetch/reset/close 互斥）
@@ -535,6 +536,7 @@ struct ConnActiveGuard {
 
 static void cur_set_stmt(Cur &cu, sqlite3_stmt *st) {
     cu.st.reset(st);
+    cu.row_ready = 0;
     cu.st_gen++;
 }
 static void cur_finalize_stmt(Cur &cu) {
@@ -576,6 +578,7 @@ static void cur_finalize_stmt(Cur &cu) {
             g.finalize(st);
     }
     cu.cur_sql.clear();
+    cu.row_ready = 0;
     cu.st_gen++;
 }
 // 回调/safepoint 后状态校验：closed、连接、语句身份与代际都必须未变。
@@ -1126,24 +1129,60 @@ static int step_into_row(const pyl_ApiV1 *api, pyl_vm *vm, Cur &cu, pyl_value *o
         *out = PYL_NONE;
         return 0;
     }
+    if (!cu.row_ready) {
+        rc = g.step(cu.st.get());
+        if (!cur_state_same(cu, st0, gen0)) {
+            raise_prog(api, vm, "Cannot operate on a closed cursor.");
+            return -2;
+        }
+        if (rc == SQL_ROW) {
+            cu.row_ready = 1;
+        } else if (rc == SQL_DONE) {
+            cu.done = 1;
+            if (g.reset) {
+                int rrc = g.reset(cu.st.get());
+                if (rrc != SQL_OK) {
+                    *err_rc = rrc;
+                    return -1;
+                }
+            }
+            *out = PYL_NONE;
+            return 0;
+        } else {
+            *err_rc = rc;
+            return -1;
+        }
+    }
+    // 当前语句停在未读行上：先构造行，再预推进到下一行（CPython 同）。末行取走后
+    // 立即 step 到 DONE 并 reset，避免写语句（INSERT ... RETURNING / PRAGMA 等）
+    // 停在 ROW 态导致后续 commit 报 "SQL statements in progress"。
+    *out = make_row(api, vm, cu);
+    if (api->pending(vm) || *out == PYL_UNDEF)
+        return -2;
     rc = g.step(cu.st.get());
     if (!cur_state_same(cu, st0, gen0)) {
         raise_prog(api, vm, "Cannot operate on a closed cursor.");
         return -2;
     }
     if (rc == SQL_ROW) {
-        *out = make_row(api, vm, cu);
-        if (api->pending(vm) || *out == PYL_UNDEF)
-            return -2;
-        return 1;
-    }
-    if (rc == SQL_DONE) {
+        cu.row_ready = 1;
+    } else if (rc == SQL_DONE) {
+        cu.row_ready = 0;
         cu.done = 1;
-        *out = PYL_NONE;
-        return 0;
+        if (g.reset) {
+            int rrc = g.reset(cu.st.get());
+            if (rrc != SQL_OK) {
+                *err_rc = rrc;
+                return -1;
+            }
+        }
+    } else {
+        cu.row_ready = 0;
+        cu.done = 1;
+        *err_rc = rc;
+        return -1;
     }
-    *err_rc = rc;
-    return -1;
+    return 1;
 }
 
 // ---------------------------------------------------------------- 游标方法
@@ -1194,6 +1233,7 @@ static pyl_value cur_execute(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int 
     if (cu.st)
         cur_finalize_stmt(cu);
     cu.done = 0;
+    cu.row_ready = 0;
     cu.is_dml = 0;
     cu.ncols = 0;
 
@@ -1361,6 +1401,7 @@ static pyl_value cur_executemany(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, 
     if (cu.st)
         cur_finalize_stmt(cu);
     cu.done = 0;
+    cu.row_ready = 0;
     cu.is_dml = 0;
     cu.ncols = 0;
 
@@ -1697,6 +1738,7 @@ static pyl_value cur_reset(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int na
         g.clear_bindings(cu.st.get());
     }
     cu.done = 0;
+    cu.row_ready = 0;
     return PYL_NONE;
 }
 

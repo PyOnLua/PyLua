@@ -1,0 +1,45 @@
+# bench_model_like.pyl — 声明式模型 CRUD 热路径（描述符 + 实例字典）
+import time
+
+class Col:
+    def __init__(self, key):
+        self.key = key
+    def __set_name__(self, owner, name):
+        self.key = name
+    def __get__(self, obj, owner):
+        if obj is None:
+            return self
+        return obj._data.get(self.key, None)
+    def __set__(self, obj, value):
+        obj._data[self.key] = value
+
+class Model:
+    id = Col('id')
+    name = Col('name')
+    age = Col('age')
+    def __init__(self, **kw):
+        object.__setattr__(self, '_data', {})
+        for k in kw:
+            setattr(self, k, kw[k])
+
+def crud(n):
+    total = 0
+    for i in range(n):
+        m = Model(id=i, name='n', age=0)
+        m.age = i
+        total += m.id + m.age
+    return total
+
+def best_of(fn, n):
+    best = 1e9
+    out = 0
+    for _ in range(3):
+        t0 = time.monotonic()
+        out = fn(n)
+        dt = time.monotonic() - t0
+        if dt < best:
+            best = dt
+    return best, out
+
+t, a = best_of(crud, 100000)
+print('model-like crud 100k:', a, 'in %.4f s' % t)

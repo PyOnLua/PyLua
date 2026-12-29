@@ -6,16 +6,20 @@
 #     ./build/pylua tests/db/test_sqlite.pyl
 # 文件库用例在系统临时目录创建独立 .db 文件，运行后删除。
 import datetime
+import gc
 import os
 import sqlite3
+import sys
 import tempfile
 import threads
+import dbapi
 
 CONC_T = 'concurrent_rows'
 
 
 def section(title):
     print('--', title, '--')
+    sys.stdout.flush()
 
 
 def remove_db(path):
@@ -427,6 +431,236 @@ def section_script_and_udf():
     cv.close()
 
 
+def section_connect_options():
+    section('connect options / factory / autocommit three-state / isolation_level')
+    assert sqlite3.apilevel == '2.0' and sqlite3.paramstyle == 'qmark'
+    assert sqlite3.Error is dbapi.Error
+    assert sqlite3.connect('file::memory:?cache=shared', uri=True).execute(
+        'SELECT 1').fetchone() == (1,)
+    try:
+        sqlite3.connect('file::memory:?cache=shared', uri=False)
+        raise AssertionError('expected uri=False open error')
+    except sqlite3.OperationalError:
+        pass
+    try:
+        sqlite3.connect(':memory:', isolation_level='BAD')
+        raise AssertionError('expected isolation_level ValueError')
+    except ValueError:
+        pass
+    try:
+        sqlite3.connect(':memory:', isolation_level=3)
+        raise AssertionError('expected non-str isolation_level ValueError')
+    except ValueError:
+        pass
+    try:
+        sqlite3.connect('Z:/pylua_no_such_dir_sqlite/x.db')
+        raise AssertionError('expected invalid path error')
+    except sqlite3.OperationalError:
+        pass
+
+    c = sqlite3.connect(':memory:', timeout=1.0, detect_types=0)
+    assert c.isolation_level == '' and c.autocommit == sqlite3.LEGACY_TRANSACTION_CONTROL == -1
+    assert sqlite3.connect(':memory:', isolation_level=None).isolation_level is None
+    for lvl in ('DEFERRED', 'IMMEDIATE', 'EXCLUSIVE'):
+        assert sqlite3.connect(':memory:', isolation_level=lvl).isolation_level == lvl
+
+    ac = sqlite3.connect(':memory:', autocommit=False)
+    assert ac.autocommit is False and ac.in_transaction is True
+    ac.commit()
+    assert ac.in_transaction is True
+    ac.rollback()
+    assert ac.in_transaction is True
+    ac.close()
+    ac = sqlite3.connect(':memory:', autocommit=True)
+    ac.execute('CREATE TABLE a (v INTEGER)')
+    ac.execute('INSERT INTO a VALUES (1)')
+    assert ac.in_transaction is False
+    ac.commit()
+    assert ac.execute('SELECT COUNT(*) FROM a').fetchone()[0] == 1
+    ac.close()
+    ac = sqlite3.connect(':memory:')
+    ac.execute('CREATE TABLE a (v INTEGER)')
+    ac.execute('INSERT INTO a VALUES (1)')
+    assert ac.in_transaction is True
+    ac.autocommit = True
+    assert ac.autocommit is True and ac.in_transaction is False
+    assert ac.execute('SELECT COUNT(*) FROM a').fetchone()[0] == 1
+    ac.autocommit = False
+    assert ac.autocommit is False and ac.in_transaction is True
+    ac.commit()
+    ac.autocommit = sqlite3.LEGACY_TRANSACTION_CONTROL
+    assert ac.autocommit == -1
+    ac.close()
+
+    class MyConn(sqlite3.Connection):
+        pass
+    fc = sqlite3.connect(':memory:', factory=MyConn)
+    assert type(fc) is MyConn
+    fc.close()
+
+    class MyCur(sqlite3.Cursor):
+        pass
+    c = sqlite3.connect(':memory:')
+    assert type(c.cursor(MyCur)) is MyCur
+    assert type(c.cursor()) is sqlite3.Cursor
+    c.close()
+    # 设置 isolation_level 属性
+    c = sqlite3.connect(':memory:')
+    c.isolation_level = None
+    assert c.isolation_level is None
+    c.isolation_level = 'DEFERRED'
+    assert c.isolation_level == 'DEFERRED'
+    try:
+        c.isolation_level = 'X'
+        raise AssertionError('expected setter ValueError')
+    except ValueError:
+        pass
+    c.close()
+
+
+def section_types_roundtrip():
+    section('types roundtrip / datetime / PARSE_DECLTYPES / PARSE_COLNAMES / text_factory')
+    con = sqlite3.connect(':memory:')
+    cur = con.cursor()
+    cur.execute('CREATE TABLE t (v)')
+    cur.execute('INSERT INTO t VALUES (?)', (None,))
+    cur.execute('INSERT INTO t VALUES (?)', (True,))
+    cur.execute('INSERT INTO t VALUES (?)', (False,))
+    cur.execute('INSERT INTO t VALUES (?)', (2 ** 63 - 1,))
+    cur.execute('INSERT INTO t VALUES (?)', (-(2 ** 63),))
+    try:
+        cur.execute('INSERT INTO t VALUES (?)', (2 ** 63,))
+        raise AssertionError('expected int64 overflow')
+    except OverflowError:
+        pass
+    cur.execute('INSERT INTO t VALUES (?)', (3.5,))
+    cur.execute('INSERT INTO t VALUES (?)', ('héllo 世界 😀',))
+    cur.execute('INSERT INTO t VALUES (?)', ('a\x00b',))
+    cur.execute('INSERT INTO t VALUES (?)', (b'\x00\xff',))
+    cur.execute('INSERT INTO t VALUES (?)', (bytearray(b'ba'),))
+    cur.execute('INSERT INTO t VALUES (?)', (memoryview(b'mv'),))
+    rows = cur.execute('SELECT typeof(v), v FROM t ORDER BY rowid').fetchall()
+    assert rows[0] == ('null', None)
+    assert rows[1] == ('integer', 1) and rows[2] == ('integer', 0)
+    assert rows[3][1] == 2 ** 63 - 1 and rows[4][1] == -(2 ** 63)
+    assert rows[5] == ('real', 3.5)
+    assert rows[6][1] == 'héllo 世界 😀' and rows[7][1] == 'a\x00b'
+    assert rows[8][1] == b'\x00\xff' and rows[9][1] == b'ba' and rows[10][1] == b'mv'
+    con.commit()
+    con.close()
+
+    dt = sqlite3.connect(':memory:', detect_types=sqlite3.PARSE_DECLTYPES)
+    dt.execute('CREATE TABLE d (a date, b time, c timestamp)')
+    d = datetime.date(2026, 1, 2)
+    t = datetime.time(3, 4, 5)
+    ts = datetime.datetime(2026, 1, 2, 3, 4, 5)
+    dt.execute('INSERT INTO d VALUES (?, ?, ?)', (d, t, ts))
+    row = dt.execute('SELECT a, b, c FROM d').fetchone()
+    assert row[0] == d and type(row[0]).__name__ == 'date'
+    assert row[1] == '03:04:05' and type(row[1]).__name__ == 'str'
+    assert row[2] == ts and type(row[2]).__name__ == 'datetime'
+    dt.close()
+
+    sqlite3.register_converter('upper_sqlite', lambda b: b.decode('utf-8').upper())
+    cn = sqlite3.connect(':memory:', detect_types=sqlite3.PARSE_COLNAMES)
+    assert cn.execute('select "hi" as "v [upper_sqlite]"').fetchone() == ('HI',)
+    assert cn.execute('select 1 as "x [upper_sqlite]"').description[0][0] == 'x'
+    cn.close()
+
+    tf = sqlite3.connect(':memory:')
+    tf.execute('CREATE TABLE tf (v TEXT)')
+    tf.execute("INSERT INTO tf VALUES ('hi')")
+    tf.text_factory = bytes
+    assert tf.execute('SELECT v FROM tf').fetchone() == (b'hi',)
+    tf.text_factory = lambda b: b.decode('utf-8').upper()
+    assert tf.execute('SELECT v FROM tf').fetchone() == ('HI',)
+    tf.close()
+
+
+def section_cursor_edges():
+    section('cursor edges / row factories / close cascade')
+    con = sqlite3.connect(':memory:')
+    con.execute('CREATE TABLE r (code TEXT, qty INTEGER)')
+    con.execute("INSERT INTO r VALUES ('abc', 5)")
+    cur = con.execute('SELECT code, qty FROM r')
+    assert len(cur.description) == 2 and len(cur.description[0]) == 7
+    assert cur.description[0][0] == 'code' and cur.description[0][1] is None
+    assert cur.rowcount == -1
+    cur = con.execute('SELECT code FROM r')
+    cur.arraysize = 1
+    assert cur.fetchmany() == [('abc',)]
+    cur = con.execute('SELECT code FROM r')
+    assert cur.fetchmany(0) == [('abc',)]
+    cur = con.execute('SELECT code FROM r')
+    assert cur.fetchmany(-1) == [('abc',)]
+    con.row_factory = sqlite3.Row
+    row = con.execute('SELECT code, qty FROM r').fetchone()
+    assert row['code'] == 'abc' and row['CODE'] == 'abc' and row[1] == 5
+    con.row_factory = lambda cursor, row: {'name': cursor.description[0][0], 'val': row[0]}
+    assert con.execute('SELECT code FROM r').fetchone() == {'name': 'code', 'val': 'abc'}
+    con.row_factory = None
+    c2 = con.cursor()
+    con.close()
+    try:
+        c2.fetchone()
+        raise AssertionError('expected cascade-closed cursor error')
+    except sqlite3.ProgrammingError:
+        pass
+    c2.close()
+    con.close()
+
+
+def section_savepoints():
+    section('savepoints / isolation levels / recovery')
+    con = sqlite3.connect(':memory:')
+    con.execute('CREATE TABLE s (v INTEGER)')
+    con.execute('BEGIN')
+    con.execute('INSERT INTO s VALUES (1)')
+    con.execute('SAVEPOINT sp1')
+    con.execute('INSERT INTO s VALUES (2)')
+    con.execute('ROLLBACK TO sp1')
+    con.execute('RELEASE sp1')
+    con.execute('INSERT INTO s VALUES (3)')
+    con.execute('COMMIT')
+    assert con.execute('SELECT v FROM s ORDER BY v').fetchall() == [(1,), (3,)]
+    con.close()
+
+    for lvl in ('DEFERRED', 'IMMEDIATE', 'EXCLUSIVE'):
+        c = sqlite3.connect(':memory:', isolation_level=lvl)
+        c.execute('CREATE TABLE x (v INTEGER)')
+        c.execute('INSERT INTO x VALUES (1)')
+        assert c.in_transaction is True
+        c.rollback()
+        assert c.execute('SELECT COUNT(*) FROM x').fetchone()[0] == 0
+        c.close()
+    c = sqlite3.connect(':memory:', isolation_level=None)
+    c.execute('CREATE TABLE x (v INTEGER)')
+    c.execute('INSERT INTO x VALUES (1)')
+    assert c.in_transaction is False
+    c.rollback()
+    assert c.execute('SELECT COUNT(*) FROM x').fetchone()[0] == 1
+    c.close()
+
+
+def section_views_triggers_udf():
+    section('views / triggers / UDF edges')
+    con = sqlite3.connect(':memory:')
+    con.executescript(
+        'CREATE TABLE v (a INTEGER);'
+        'CREATE VIEW vv AS SELECT a * 2 AS b FROM v;'
+        'CREATE TRIGGER tr AFTER INSERT ON v BEGIN '
+        'UPDATE v SET a = a + 1 WHERE rowid = NEW.rowid; END;'
+        'INSERT INTO v VALUES (1);'
+    )
+    assert con.execute('SELECT a FROM v').fetchall() == [(2,)]
+    assert con.execute('SELECT b FROM vv').fetchall() == [(4,)]
+    con.create_function('rn', 1, lambda x: None, deterministic=True)
+    con.create_function('rb', 1, lambda x: b'\x00\x01', deterministic=True)
+    con.create_function('rf', 1, lambda x: 1.5, deterministic=True)
+    assert con.execute('SELECT rn(1) IS NULL, rb(1), rf(1)').fetchone() == (1, b'\x00\x01', 1.5)
+    con.close()
+
+
 def section_file_persistence():
     section('file database persistence / uncommitted rollback')
     fd, path = tempfile.mkstemp(suffix='.db')
@@ -480,6 +714,47 @@ def section_concurrency():
         remove_db(path)
 
 
+def section_file_wal_multi_conn():
+    section('file lifecycle / WAL / multi-connection / GC')
+    fd, path = tempfile.mkstemp(suffix='.db')
+    os.close(fd)
+    try:
+        c1 = sqlite3.connect(path)
+        c1.execute('CREATE TABLE f (v TEXT)')
+        c1.execute("INSERT INTO f VALUES ('committed')")
+        c1.commit()
+        c1.execute("INSERT INTO f VALUES ('uncommitted')")
+        c1.close()
+        c2 = sqlite3.connect(path)
+        assert c2.execute('SELECT v FROM f').fetchall() == [('committed',)]
+        assert c2.execute('PRAGMA journal_mode=WAL').fetchone() == ('wal',)
+        c2.execute("INSERT INTO f VALUES ('second')")
+        c2.commit()
+        c3 = sqlite3.connect(path, timeout=5.0)
+        assert c3.execute('SELECT v FROM f ORDER BY rowid').fetchall() == [
+            ('committed',), ('second',)]
+        c3.execute("INSERT INTO f VALUES ('third')")
+        c3.commit()
+        assert c2.execute('SELECT v FROM f ORDER BY rowid').fetchall() == [
+            ('committed',), ('second',), ('third',)]
+        c3.close()
+        c2.close()
+        cu = sqlite3.connect('file:' + path + '?mode=rwc', uri=True, timeout=5.0)
+        cur = cu.cursor()
+        cu.close()
+        try:
+            cur.fetchone()
+            raise AssertionError('expected conn-before-cursor close error')
+        except sqlite3.ProgrammingError:
+            pass
+        cg = sqlite3.connect(path)
+        cgc = cg.cursor()
+        del cg, cgc
+        gc.collect()
+    finally:
+        remove_db(path)
+
+
 def main():
     section_meta_and_crud()
     section_params_and_types()
@@ -488,8 +763,15 @@ def main():
     section_transactions()
     section_errors()
     section_script_and_udf()
+    section_connect_options()
+    section_types_roundtrip()
+    section_cursor_edges()
+    section_savepoints()
+    section_views_triggers_udf()
     section_file_persistence()
+    section_file_wal_multi_conn()
     section_concurrency()
+    sys.stdout.flush()
     print('test_sqlite: ALL OK')
 
 
