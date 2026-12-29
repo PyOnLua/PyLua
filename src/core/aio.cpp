@@ -1528,6 +1528,16 @@ static void invoke_ext_cb(VM &vm, pyl_cfun_t fn, void *user, pyl_value payload, 
         vm.ext_kw = v_is_ptr(save_kw_v) ? (Dict *)v_ptr(save_kw_v) : nullptr;
         stack_shrink_top(vm.co, ab);
         throw;
+    } catch (...) {
+        pyl_land_recover(vm, co0, ci0, top0, entry_roots_n, pause_d0, addr_root_n0);
+        abi_frame_release(vm, abi_base);
+        vm.abi_temp_floor = save_abi_floor;
+        vm.ext_self = (v_is_ptr(save_self_v) && v_ptr(save_self_v)) ? (PluginObj *)v_ptr(save_self_v) : nullptr;
+        vm.ext_args_base = save_base;
+        vm.ext_nargs = save_n;
+        vm.ext_kw = v_is_ptr(save_kw_v) ? (Dict *)v_ptr(save_kw_v) : nullptr;
+        stack_shrink_top(vm.co, ab);
+        throw;
     }
     abi_frame_release(vm, abi_base);
     vm.abi_temp_floor = save_abi_floor;

@@ -280,6 +280,7 @@ static Module *ensure_package(VM &vm, const char *pkgname) {
     m->name = nullptr;
     m->globals = nullptr;
     m->name = key;
+    gc_barrier(vm, (GCObject *)m, v_ptrv(m->name));
     m->globals = pyl_new_dict(vm);
     gc_barrier(vm, (GCObject *)m, v_ptrv(m->globals)); // 清扫窗口：Module 为 OLD、globals 可为幼年
     dict_set_str(vm, ::pyl::root_arg(vm, m->globals), pyl_str_c(vm, "__name__"), v_ptrv(key));

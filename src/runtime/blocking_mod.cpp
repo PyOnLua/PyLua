@@ -125,9 +125,13 @@ Value pyl_native_invoke(VM &vm, Native *n, uint32_t args_base, int nargs, Handle
     if (nargs < 0 || nargs > 8)
         pyl_error(vm, EXC_TYPE, "blocking native supports at most 8 positional arguments");
     if (kw) {
-        NoGCGuard ng(vm); // 只读一次成员：不产生 GC 点
-        Dict *kd = kw.raw(ng);
-        if (kd && kd->esize)
+        bool has_kw = false;
+        {
+            NoGCGuard ng(vm); // 只读一次成员：不产生 GC 点
+            Dict *kd = kw.raw(ng);
+            has_kw = (kd && kd->elive != 0);
+        }
+        if (has_kw)
             pyl_error(vm, EXC_TYPE, "blocking native does not accept keyword arguments");
     }
 

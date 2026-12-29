@@ -748,9 +748,14 @@ static Proto *deser_proto(VM &vm, Reader &r, int depth) {
             }
         }
     }
+    std::vector<uint8_t> after_extend(ncode, 0);
+    for (uint32_t i = 1; i < ncode; i++) {
+        if (i_op(code_at(i - 1)) == OP_EXTEND)
+            after_extend[i] = 1;
+    }
     for (uint32_t i = 0; i < ntry; i++) {
         // handler == ncode 亦越界（pc 越过末指令执行）——>= 收口
-        if (tbs[i].start > tbs[i].end || tbs[i].end > ncode || tbs[i].handler >= ncode)
+        if (tbs[i].start > tbs[i].end || tbs[i].end > ncode || tbs[i].handler >= ncode || after_extend[tbs[i].handler])
             return nullptr;
         // hend 为区间终点（== ncode 合法：RERAISE 恰为末指令），仅界外拒收
         if (tbs[i].hend > ncode)
@@ -889,7 +894,7 @@ static Proto *deser_proto(VM &vm, Reader &r, int depth) {
         }
         case OP_JMP: {
             int64_t t = (int64_t)i + 1 + i_sj(inst);
-            if (t < 0 || t >= (int64_t)ncode)
+            if (t < 0 || t >= (int64_t)ncode || after_extend[(size_t)t])
                 return nullptr;
             break;
         }
@@ -897,7 +902,7 @@ static Proto *deser_proto(VM &vm, Reader &r, int depth) {
         case OP_JMPT:
         case OP_FORPREP: {
             int64_t t = (int64_t)i + 1 + i_sbx(inst);
-            if (t < 0 || t >= (int64_t)ncode)
+            if (t < 0 || t >= (int64_t)ncode || after_extend[(size_t)t])
                 return nullptr;
             break;
         }

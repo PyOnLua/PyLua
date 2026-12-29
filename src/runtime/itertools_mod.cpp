@@ -93,21 +93,28 @@ static Value tuple_from_pool(VM &vm, RootScope &s, RootScope::Slot pit, const in
     if (!(v_is_ptr(poolv) && v_ptr(poolv)->tt == T_LIST))
         pyl_error(vm, EXC_RUNTIME, "itertools pool corrupted");
     List *pl = (List *)v_ptr(poolv);
-    NoGCGuard ng(vm);
-    Tuple *t = rt.raw(ng);
-    for (int64_t i = 0; i < r; i++) {
-        int64_t k = idx[i];
-        if (k < 0 || (uint64_t)k >= pl->size)
-            pyl_error(vm, EXC_RUNTIME, "itertools index out of range");
-        Value v = pl->items[k];
-        t->items[i] = v;
-        if (v_is_ptr(v))
-            gc_barrier(vm, (GCObject *)t, v);
+    bool oob = false;
+    {
+        NoGCGuard ng(vm);
+        Tuple *t = rt.raw(ng);
+        for (int64_t i = 0; i < r; i++) {
+            int64_t k = idx[i];
+            if (k < 0 || (uint64_t)k >= pl->size) {
+                oob = true;
+                break;
+            }
+            Value v = pl->items[k];
+            t->items[i] = v;
+            if (v_is_ptr(v))
+                gc_barrier(vm, (GCObject *)t, v);
+        }
+        t->len = (uint32_t)r;
+        t->hash_ok = 0;
+        t->hash = 0;
     }
-    t->len = (uint32_t)r;
-    t->hash_ok = 0;
-    t->hash = 0;
-    return v_ptrv(t);
+    if (oob)
+        pyl_error(vm, EXC_RUNTIME, "itertools index out of range");
+    return rt.value();
 }
 
 // 多个池 + 每池一个下标 → 元组（product）
@@ -118,25 +125,36 @@ static Value tuple_from_pools(VM &vm, RootScope &s, RootScope::Slot pit, const i
     Root<Tuple> rt(vm, tp);
     NatIter *it = (NatIter *)v_ptr(s.get(pit));
     Value *its = ni_its(it);
-    NoGCGuard ng(vm);
-    Tuple *t = rt.raw(ng);
-    for (int32_t i = 0; i < n; i++) {
-        Value poolv = its[i];
-        if (!(v_is_ptr(poolv) && v_ptr(poolv)->tt == T_LIST))
-            pyl_error(vm, EXC_RUNTIME, "itertools pool corrupted");
-        List *pl = (List *)v_ptr(poolv);
-        int64_t k = idx[i];
-        if (k < 0 || (uint64_t)k >= pl->size)
-            pyl_error(vm, EXC_RUNTIME, "itertools index out of range");
-        Value v = pl->items[k];
-        t->items[i] = v;
-        if (v_is_ptr(v))
-            gc_barrier(vm, (GCObject *)t, v);
+    int bad_err = 0;
+    {
+        NoGCGuard ng(vm);
+        Tuple *t = rt.raw(ng);
+        for (int32_t i = 0; i < n; i++) {
+            Value poolv = its[i];
+            if (!(v_is_ptr(poolv) && v_ptr(poolv)->tt == T_LIST)) {
+                bad_err = 1;
+                break;
+            }
+            List *pl = (List *)v_ptr(poolv);
+            int64_t k = idx[i];
+            if (k < 0 || (uint64_t)k >= pl->size) {
+                bad_err = 2;
+                break;
+            }
+            Value v = pl->items[k];
+            t->items[i] = v;
+            if (v_is_ptr(v))
+                gc_barrier(vm, (GCObject *)t, v);
+        }
+        t->len = (uint32_t)n;
+        t->hash_ok = 0;
+        t->hash = 0;
     }
-    t->len = (uint32_t)n;
-    t->hash_ok = 0;
-    t->hash = 0;
-    return v_ptrv(t);
+    if (bad_err == 1)
+        pyl_error(vm, EXC_RUNTIME, "itertools pool corrupted");
+    if (bad_err == 2)
+        pyl_error(vm, EXC_RUNTIME, "itertools index out of range");
+    return rt.value();
 }
 
 static Value tuple_from_pool_raw(VM &vm, NatIter *it, const int64_t *idx, int64_t r) {

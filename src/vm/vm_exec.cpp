@@ -1333,12 +1333,12 @@ vm_handle_exception_landing(VM &vm, Frame *entry_ci, Coroutine *entry_co, uint32
             cur->inline_foriter = 0;
             cur->status = CO_DEAD;
             cur->prev = nullptr;
-            cur->ci = nullptr;
-            cur->pc = nullptr;
-            stack_shrink_top(cur, 0);
+            co_finalize_dead(vm, cur);
             if (caller) {
                 vm.co = caller;
                 caller->status = CO_RUNNING;
+                vm.last_exc = caller->saved_last_exc;
+                caller->saved_last_exc = VAL_NONE;
             } else {
                 break;
             }
@@ -7812,7 +7812,13 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                 Coroutine *caller = g->prev;
                 g->prev = nullptr;
                 co_finalize_dead(vm, g);
-                vm.co = caller ? caller : entry_co;
+                if (caller) {
+                    vm.co = caller;
+                    vm.last_exc = caller->saved_last_exc;
+                    caller->saved_last_exc = VAL_NONE;
+                } else {
+                    vm.co = entry_co;
+                }
                 vm.co->status = CO_RUNNING;
             }
             if (vm.co == entry_co)

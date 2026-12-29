@@ -1098,6 +1098,8 @@ struct IRBuilder {
                         res = fn->emit(IR_LEN_VAL, IRT_INT, a0, IR_NONE, 0, 0, snap);
                     } else if (ct.bi == BI_ABS) {
                         IRRef a0 = cur_regs[A + 1];
+                        if (a0 == IR_NONE)
+                            return false;
                         if (fn->insns[a0].type == IRT_DBL) {
                             res = fn->emit(IR_DABS, IRT_DBL, a0);
                         } else {
@@ -1110,6 +1112,8 @@ struct IRBuilder {
                     } else {
                         IRRef a0 = cur_regs[A + 1];
                         IRRef a1 = cur_regs[A + 2];
+                        if (a0 == IR_NONE || a1 == IR_NONE)
+                            return false;
                         if (fn->insns[a0].type == IRT_DBL || fn->insns[a1].type == IRT_DBL) {
                             IRRef d0 = as_dbl(a0, bail_pc);
                             IRRef d1 = as_dbl(a1, bail_pc);

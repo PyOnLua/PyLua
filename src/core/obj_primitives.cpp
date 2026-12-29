@@ -419,6 +419,8 @@ static StrPosEnt *str_pos_ensure_stride(VM &vm, Str *s) {
     try {
         uid = gc_obj_uid(vm, (GCObject *)s);
     } catch (...) {
+        vm.err_pending = 0;
+        vm.err = VAL_NONE;
         return nullptr;
     }
     if (!str_pos_make_room(vm, 1))

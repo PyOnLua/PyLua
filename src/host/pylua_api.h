@@ -968,7 +968,9 @@ class Engine {
             m->name = nullptr; // 字段先清（gc_alloc 不清零）
             m->globals = nullptr;
             m->name = pyl_str_c(*vm_, "__main__");
+            gc_barrier(*vm_, (GCObject *)m, v_ptrv(m->name));
             m->globals = d;
+            gc_barrier(*vm_, (GCObject *)m, v_ptrv(m->globals));
             dict_set_str(*vm_, ::pyl::root_arg(*vm_, vm_->modules), m->name, v_ptrv(m));
             env_perm_ = abi_handle_perm(*vm_, v_ptrv(d)); // 持久根：不受脚本删 sys.modules["__main__"] 影响
             env_ = d; // 全部可抛点之后才缓存：中途 OOM 长跳时缓存不指向未挂根的 dict
@@ -1513,14 +1515,15 @@ class Engine {
         n->name = nullptr;
         n->fn = nullptr;
         n->user = nullptr;
-        n->user_free = user_free; // nullptr = 宿主盒由 Engine 统一释放；非空由 Native 释放（M23）
+        n->user_free = nullptr;
         n->owner = VAL_NONE;      // gc_alloc 不清零：gc_trav_native 会读取该槽
         n->fn = fn;
-        n->user = user;
         Root<Native> rn(*vm_, n);
         rn->name = pyl_str_c(*vm_, name);
         gc_barrier(*vm_, (GCObject *)v_ptr(rn.value()), v_ptrv(rn->name));
         dict_set_str(*vm_, ::pyl::root_arg(*vm_, d), rn->name, rn.value());
+        rn->user = user;
+        rn->user_free = user_free; // 仅在入字典成功后挂接 user_free，避免异常路径二次释放 CtorBox
         vm_->type_dict_epoch++; // 类字典变更：使旧描述符/属性缓存失效（M14）
     }
     // 成员盒（平凡析构）登记：Engine 析构统一 operator delete

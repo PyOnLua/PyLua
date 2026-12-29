@@ -130,6 +130,7 @@ Native *make_ext_native(VM &vm, void *fn, void *user, const char *name) {
     n->name = nullptr;
     n->owner = VAL_NONE;
     n->name = pyl_str_c(vm, name ? name : "extfn");
+    gc_barrier(vm, (GCObject *)n, v_ptrv(n->name));
     n->fn = ext_trampoline;
     n->user = e;
     n->user_free = extfn_free;
@@ -535,6 +536,7 @@ static pyl_value x_new_module(pyl_vm *v, const char *name) {
         m->globals = nullptr;
         api_ret(vm, v_ptrv(m));
         m->name = pyl_str_c(vm, name ? name : "plugin");
+        gc_barrier(vm, (GCObject *)m, v_ptrv(m->name));
         m->globals = pyl_new_dict(vm);
         gc_barrier(vm, (GCObject *)m, v_ptrv(m->globals)); // 清扫期 Module 出生即 OLD、globals 可为幼年
         dict_set_str(vm, ::pyl::root_arg(vm, m->globals), pyl_str_c(vm, "__name__"), v_ptrv(m->name));

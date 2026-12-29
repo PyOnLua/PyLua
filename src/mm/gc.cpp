@@ -147,6 +147,9 @@ void Heap::for_each_object(ObjectFn fn, void *ctx) const {
     if (!fn)
         return;
     young_.for_each_object(fn, ctx);
+    for (GCObject *obj : large_young_)
+        if (obj)
+            fn(ctx, obj);
     old_.for_each_object(fn, ctx);
 }
 
@@ -154,6 +157,9 @@ void Heap::for_each_young_object(ObjectFn fn, void *ctx) const {
     if (!fn)
         return;
     young_.for_each_object(fn, ctx);
+    for (GCObject *obj : large_young_)
+        if (obj)
+            fn(ctx, obj);
 }
 
 // ===========================================================================

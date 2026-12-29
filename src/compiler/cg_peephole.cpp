@@ -1143,7 +1143,8 @@ void peephole(FnState *fs) {
                     if (cnt == 0 ? (a0 != g) : (g < a0 || g >= a0 + cnt))
                         continue;
                 }
-                if (cop == OP_MOVE && i_a(cj) != g && i_b(cj) != g)
+                if (cop == OP_MOVE && i_a(cj) != g && i_b(cj) != g &&
+                    (i_k(cj) != 0 || !pc.local_mask[i_b(cj)]))
                     continue;
                 break;
             }

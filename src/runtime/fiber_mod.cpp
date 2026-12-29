@@ -1243,14 +1243,21 @@ static Value nf_sched_wait(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) 
         if (!(v_is_ptr(tv) && v_ptr(tv)->tt == T_LIST))
             pyl_error(vm, EXC_TYPE, "_sched_wait expects list of GreenThread/Fiber");
         Root<List> rla(vm, (List *)v_ptr(tv));
-        NoGCGuard ng(vm); // 只读校验窗口：不产生 GC 点
-        List *la = rla.raw(ng);
-        for (uint32_t i = 0; i < la->size; ++i) {
-            Value x = la->items[i];
-            if (!(v_is_ptr(x) && v_ptr(x)->tt == T_COROUTINE))
-                pyl_error(vm, EXC_TYPE, "_sched_wait list item must be Fiber");
-            targets.push_back((Coroutine *)v_ptr(x));
+        bool bad_item = false;
+        {
+            NoGCGuard ng(vm); // 只读校验窗口：不产生 GC 点
+            List *la = rla.raw(ng);
+            for (uint32_t i = 0; i < la->size; ++i) {
+                Value x = la->items[i];
+                if (!(v_is_ptr(x) && v_ptr(x)->tt == T_COROUTINE)) {
+                    bad_item = true;
+                    break;
+                }
+                targets.push_back((Coroutine *)v_ptr(x));
+            }
         }
+        if (bad_item)
+            pyl_error(vm, EXC_TYPE, "_sched_wait list item must be Fiber");
     } else {
         if (!(v_is_ptr(tv) && v_ptr(tv)->tt == T_COROUTINE))
             pyl_error(vm, EXC_TYPE, "_sched_wait expects Fiber");
