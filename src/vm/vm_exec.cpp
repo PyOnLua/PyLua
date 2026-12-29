@@ -4588,17 +4588,15 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                         dict_reserve(vm, ::pyl::root_arg(vm, d), cap); // 纯 payload 分配：无 GC 点，d 不入根
                     if (n) {
                         // 本循环形态仅 crafted .plc 可达；dict_set 实例键重入下 d 与操作数均须护
-                        uint32_t pin = gc_pin(vm, v_ptrv(d));
+                        Root<Dict> pd(vm, d);
                         for (uint32_t i = 0; i < n; i++) { // B 轨：操作数经恒稳 ci 重取（重入可搬栈）
                             Value k = ci->base[i_a(inst) + 1 + i * 2];
                             Value v = ci->base[i_a(inst) + 2 + i * 2];
                             chk_def(vm, k);
                             chk_def(vm, v);
-                            dict_set(vm, ::pyl::root_arg(vm, (Dict *)v_ptr(vm.co->roots[pin])), k, v);
+                            dict_set(vm, pd.handle(), k, v);
                         }
-                        d = (Dict *)v_ptr(vm.co->roots[pin]);
-                        gc_unpin(vm, pin);
-                        ci->base[i_a(inst)] = v_ptrv(d);
+                        ci->base[i_a(inst)] = pd.value();
                     } else {
                         R(i_a(inst)) = v_ptrv(d);
                     }

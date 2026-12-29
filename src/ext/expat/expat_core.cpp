@@ -677,7 +677,12 @@ static pyl_value f_parse(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int narg
             // 再原样重抛该异常。
             po.p.reset();
             po.poisoned = 1;
-            api->raise_value(vm, e);
+            if (!api->pending(vm)) {
+                if (e != PYL_NONE && e != PYL_UNDEF)
+                    api->raise_value(vm, e);
+                else
+                    api->raise(vm, "pyexpat: parse aborted");
+            }
             return PYL_UNDEF;
         }
         rc = w.rc;

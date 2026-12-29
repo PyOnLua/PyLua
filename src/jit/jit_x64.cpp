@@ -149,7 +149,7 @@ struct X64 {
     }
     void store8(int base, int32_t disp, int src) {
         if ((src & 7) >= 4 || (src >> 3) || (base >> 3))
-            rex(0, src >> 3, 0, base >> 3);
+            u8(0x40 | ((src >> 3) << 2) | (base >> 3));
         u8(0x88);
         emit_mem_disp(src, base, disp);
     }
@@ -726,6 +726,9 @@ struct X64Emitter {
             }
             case IR_SLOAD_VAL:
                 a.load64(RAX, RSI, (int32_t)ins.aux * 8);
+                a.mov_ri64(R10, V_UNDEF);
+                a.alu_rr(0x39, RAX, R10);
+                bail_if(CC_E, ins.snap_id);
                 store_gpr(i, RAX);
                 break;
             case IR_UNBOX_INT:

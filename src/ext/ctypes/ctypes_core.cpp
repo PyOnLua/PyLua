@@ -113,8 +113,17 @@ static pyl_value ct_buf_box_result(const pyl_ApiV1 *api, pyl_vm *vm, std::unique
     if (pylua::new_object_protected(api, vm, &g_buf_hooks, b, &box))
         return PYL_UNDEF;
     pyl_value out = api->new_list(vm);
+    if (api->pending(vm))
+        return PYL_UNDEF;
     api->list_push(vm, out, box);
-    api->list_push(vm, out, api->new_int_u64(vm, (uint64_t)(uintptr_t)data));
+    if (api->pending(vm))
+        return PYL_UNDEF;
+    pyl_value addr_v = api->new_int_u64(vm, (uint64_t)(uintptr_t)data);
+    if (api->pending(vm))
+        return PYL_UNDEF;
+    api->list_push(vm, out, addr_v);
+    if (api->pending(vm))
+        return PYL_UNDEF;
     return out;
 }
 
@@ -673,11 +682,15 @@ static int make_struct_build(pyl_vm *vm, void *ud) {
         return -1;
     // box → new_list → list_push 之间只有分配、无 GC 安全点：建出即入结果列表
     pyl_value out = api->new_list(vm);
+    if (api->pending(vm))
+        return -1;
     api->list_push(vm, out, box);
     api->list_push(vm, out, api->new_int_u64(vm, (uint64_t)(uintptr_t)tp));
     api->list_push(vm, out, api->new_int(vm, (int64_t)tp->ft.size));
     api->list_push(vm, out, api->new_int(vm, (int64_t)tp->ft.alignment));
     api->list_push(vm, out, ol); // ol 经 out 持根
+    if (api->pending(vm))
+        return -1;
     c->out = out;
     return 0;
 }
@@ -700,11 +713,15 @@ static pyl_value f_make_struct(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, in
     if (api->pending(vm))
         return PYL_UNDEF;
     int64_t n = api->len(vm, api->arg(vm, 0), NULL);
+    if (api->pending(vm))
+        return PYL_UNDEF;
     if (n < 0 || n > (1 << 20)) { // 与 _mk_array 上限一致
         api->raise(vm, "make_struct: bad field count");
         return PYL_UNDEF;
     }
     int64_t n2 = api->len(vm, api->arg(vm, 1), NULL);
+    if (api->pending(vm))
+        return PYL_UNDEF;
     if (n != n2) {
         api->raise(vm, "make_struct: kinds/offs length mismatch");
         return PYL_UNDEF;
@@ -713,7 +730,12 @@ static pyl_value f_make_struct(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, in
     MakeStructCtx ctx = {api, vm, n, want_size, want_align, api->arg(vm, 0), api->arg(vm, 1), PYL_NONE};
     pyl_value exc = PYL_NONE;
     if (api->pcall_native(vm, make_struct_build, &ctx, &exc)) {
-        api->raise_value(vm, exc);
+        if (!api->pending(vm)) {
+            if (exc != PYL_NONE && exc != PYL_UNDEF)
+                api->raise_value(vm, exc);
+            else
+                api->raise(vm, "make_struct failed");
+        }
         return PYL_UNDEF; // C 帧正常返回；pending 由 ext 边界重抛
     }
     return ctx.out;
@@ -954,9 +976,14 @@ static pyl_value f_getfields_many(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab,
     }
     unsigned char *base = (unsigned char *)(uintptr_t)addr;
     pyl_value out = api->new_list(vm);
+    if (api->pending(vm))
+        return PYL_UNDEF;
     for (int64_t i = 0; i < n; i++) {
-        if ((i & 1023) == 0)
+        if ((i & 1023) == 0) {
             api->gc_poll(vm);
+            if (api->pending(vm))
+                return PYL_UNDEF;
+        }
         unsigned char *p = base + (size_t)i * (size_t)stride;
         switch (kind) {
         case K_I8:
@@ -997,6 +1024,8 @@ static pyl_value f_getfields_many(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab,
             api->raise(vm, "getfields_many: bad kind %lld", (long long)kind);
             return PYL_UNDEF;
         }
+        if (api->pending(vm))
+            return PYL_UNDEF;
     }
     return out;
 }
@@ -1162,7 +1191,11 @@ static pyl_value f_call_function(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, 
     if (api->pending(vm))
         return PYL_UNDEF;
     int64_t nt = api->len(vm, at_list, NULL);
+    if (api->pending(vm))
+        return PYL_UNDEF;
     int64_t na = api->len(vm, args_list, NULL);
+    if (api->pending(vm))
+        return PYL_UNDEF;
     if (nt < 0 || na < 0) {
         api->raise(vm, "call_function: argtypes/args must be lists");
         return PYL_UNDEF;
@@ -2046,6 +2079,8 @@ static pyl_value f_make_closure(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, i
     pyl_value callable = api->arg(vm, 2);
     pyl_value wrapper = api->arg(vm, 3);
     int64_t nt = api->len(vm, at_list, NULL);
+    if (api->pending(vm))
+        return PYL_UNDEF;
     if (nt < 0 || nt > 64) {
         api->raise(vm, "make_closure: bad argtype count");
         return PYL_UNDEF;
@@ -2126,7 +2161,12 @@ static pyl_value f_make_closure(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, i
         if (api->pcall_native(vm, clo_root_cb, &r, &e)) {
             // 根登记失败：交给既有回收状态机（ffi_call 窗内按 dead 链延迟释放），不再由本作用域持有
             ct_clo_free(c.release());
-            api->raise_value(vm, e);
+            if (!api->pending(vm)) {
+                if (e != PYL_NONE && e != PYL_UNDEF)
+                    api->raise_value(vm, e);
+                else
+                    api->raise(vm, "make_closure: root registration failed");
+            }
             return PYL_UNDEF; // C 帧正常返回；pending 由 ext 边界重抛
         }
     }
@@ -2355,6 +2395,8 @@ extern "C" pyl_value pyl_module__ctypes(const pyl_ApiV1 *api, pyl_vm *vm, uint32
         clo_roots = st->clo_roots;
     } else {
         clo_roots = api->new_list(vm);
+        if (api->pending(vm))
+            return PYL_UNDEF;
         if (!st) {
             // st_owner 持有状态直到登记成功（失败出口自动析构）；登记后归 VM（经 ct_state_free）
             std::unique_ptr<CtState> st_owner(new (std::nothrow) CtState());
@@ -2371,7 +2413,12 @@ extern "C" pyl_value pyl_module__ctypes(const pyl_ApiV1 *api, pyl_vm *vm, uint32
             st = st_owner.release(); // clo_roots 初值即 PYL_NONE（成员初始化），不会被当成句柄
         }
         st->clo_roots = clo_roots;
-        if (api->handle_retain_slot(vm, &st->clo_roots) < 0 || api->pending(vm)) {
+        if (api->handle_retain_slot(vm, &st->clo_roots) < 0) {
+            st->clo_roots = PYL_NONE;
+            return PYL_UNDEF;
+        }
+        if (api->pending(vm)) {
+            api->handle_release(vm, st->clo_roots);
             st->clo_roots = PYL_NONE;
             return PYL_UNDEF;
         }

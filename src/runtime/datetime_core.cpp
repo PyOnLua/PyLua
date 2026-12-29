@@ -433,8 +433,20 @@ Value pyl_timedelta_new(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw) 
     if (!anyf) {
         __int128 days = iv[0], seconds = iv[1], microseconds = iv[2], milliseconds = iv[3];
         __int128 minutes = iv[4], hours = iv[5], weeks = iv[6];
-        __int128 base = weeks * 604800 + days * 86400 + hours * 3600 + minutes * 60 + seconds;
-        us = base * 1000000 + milliseconds * 1000 + microseconds;
+        __int128 t0, t1, t2, t3, t4, base, us_base, us_ms;
+        if (__builtin_mul_overflow(weeks, (__int128)604800, &t0) ||
+            __builtin_mul_overflow(days, (__int128)86400, &t1) ||
+            __builtin_mul_overflow(hours, (__int128)3600, &t2) ||
+            __builtin_mul_overflow(minutes, (__int128)60, &t3) ||
+            __builtin_add_overflow(t0, t1, &t4) ||
+            __builtin_add_overflow(t4, t2, &t4) ||
+            __builtin_add_overflow(t4, t3, &t4) ||
+            __builtin_add_overflow(t4, seconds, &base) ||
+            __builtin_mul_overflow(base, (__int128)1000000, &us_base) ||
+            __builtin_mul_overflow(milliseconds, (__int128)1000, &us_ms) ||
+            __builtin_add_overflow(us_base, us_ms, &us) ||
+            __builtin_add_overflow(us, microseconds, &us))
+            pyl_error(vm, EXC_OVERFLOW, "timedelta # of days is too large");
     } else {
         double days = dv[0], seconds = dv[1], microseconds = dv[2], milliseconds = dv[3];
         double minutes = dv[4], hours = dv[5], weeks = dv[6];

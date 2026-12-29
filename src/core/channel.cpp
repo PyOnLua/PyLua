@@ -290,11 +290,15 @@ static void run_task_on_vm(VM *vm, ThreadStart *a) {
     WorkerCtx c{&a->mod, &a->qual, &a->args_ser, &a->cids, &a->script_dir, VAL_NONE, nullptr, nullptr, nullptr, false};
     ThreadImpl *ti = a->ti;
     // 结果/异常文本落缓冲。🔴 须在 vm_destroy 之前调：c.text/c.result 指向子 VM 内对象
+    char *local_buf = nullptr;
+    const char *local_text = "";
+    size_t local_len = 0;
+    bool local_ok = false;
     auto store_text = [&]() {
         if (c.fixed) {
-            ti->text = c.fixed;
-            ti->len = strlen(c.fixed);
-            ti->ok = false;
+            local_text = c.fixed;
+            local_len = strlen(c.fixed);
+            local_ok = false;
             return;
         }
         const char *src = "";
@@ -308,18 +312,18 @@ static void run_task_on_vm(VM *vm, ThreadStart *a) {
             src = c.text->data;
             n = c.text->len;
         }
-        ti->buf = (char *)malloc(n + 1);
-        if (ti->buf) {
+        local_buf = (char *)malloc(n + 1);
+        if (local_buf) {
             if (n)
-                memcpy(ti->buf, src, n);
-            ti->buf[n] = 0;
-            ti->text = ti->buf;
-            ti->len = n;
-            ti->ok = c.ok;
+                memcpy(local_buf, src, n);
+            local_buf[n] = 0;
+            local_text = local_buf;
+            local_len = n;
+            local_ok = c.ok;
         } else {
-            ti->text = "out of memory";
-            ti->len = 13;
-            ti->ok = false;
+            local_text = "out of memory";
+            local_len = 13;
+            local_ok = false;
         }
     };
     if (!vm) {
@@ -346,7 +350,11 @@ static void run_task_on_vm(VM *vm, ThreadStart *a) {
     {
         std::lock_guard<std::mutex> g(g_m);
         if (!ti->seized) {
-            // 文本字段（text/len/ok/buf）已在锁外写好
+            ti->buf = local_buf;
+            ti->text = local_text;
+            ti->len = local_len;
+            ti->ok = local_ok;
+            local_buf = nullptr;
             ti->done = true;
             wake_take(ti->wait_wakes, wakes);
             // 写端生命周期解绑：曾绑定且归零 → 排空存量后读者得 EOF
@@ -399,6 +407,10 @@ static void run_task_on_vm(VM *vm, ThreadStart *a) {
                 ti = nullptr;
             }
         }
+    }
+    if (local_buf) {
+        free(local_buf);
+        local_buf = nullptr;
     }
     g_thread_cv.notify_all();
     for (void *wk : wakes) {

@@ -950,20 +950,8 @@ struct IRBuilder {
             }
             case OP_GETGLOBAL: {
                 uint16_t ic_idx = cur_p->ic_map[pc];
-                if (depth > 0) {
-                    // 内联函数内仅支持通过全局 IC 读模块常量/函数（必须与调用方同 env；稳妥起见只允许 kind3 builtins）
-                    const ICSlot &ic = cur_p->ics[ic_idx];
-                    if (!ic_live(vm, ic) || ic.kind != 3)
-                        return false;
-                    IRRef kref = fn->emit(IR_KVAL, IRT_VAL, IR_NONE, IR_NONE, 0, (uint64_t)ic.val);
-                    if (jit_val_is_young_movable(ic.val))
-                        fn->uses_young_ic = true;
-                    else if (v_is_ptr(ic.val))
-                        fn->uses_old_ic = true;
-                    fn->uses_builtins_epoch = true;
-                    cur_regs[A] = kref;
-                    break;
-                }
+                if (depth > 0)
+                    return false; // 内联函数内模块 globals 可能被遮蔽，不烘焙无 env->gen 校验的常量
                 uint32_t snap = make_snap(bail_pc);
                 IRRef loaded = fn->emit(IR_GLOBAL_LOAD, IRT_VAL, IR_NONE, IR_NONE, pc, (uint64_t)ic_idx, snap);
                 if (cur_types[A] == IRT_INT)

@@ -113,11 +113,15 @@ struct LruSlotRollback {
     VM *vm;
     int32_t slot;
     uint64_t key_uid; // 槽位键的稳定身份（Value 跨搬迁可能变址，uid 不随搬移）
+    Value key_imm;    // 非指针键（如 int48）时的直接比对值
     ~LruSlotRollback() {
         // 只读 peek：析构可能跑在异常展开里，gc_obj_uid 的表扩容分配会 OOM 异常。
-        // key_uid==0（键不是指针）时不得按"未登记对象 peek 返回 0"误判。
-        if (c && key_uid && slot >= 0 && (uint32_t)slot < c->cap && v_is_ptr(c->slots[slot].key) &&
-            gc_obj_uid_peek(*vm, v_ptr(c->slots[slot].key)) == key_uid) {
+        if (!c || slot < 0 || (uint32_t)slot >= c->cap)
+            return;
+        bool match = key_uid ? (v_is_ptr(c->slots[slot].key) &&
+                                gc_obj_uid_peek(*vm, v_ptr(c->slots[slot].key)) == key_uid)
+                             : (!v_is_ptr(c->slots[slot].key) && c->slots[slot].key == key_imm);
+        if (match) {
             c->slots[slot].key = c->slots[slot].val = VAL_UNDEF;
             c->slots[slot].prev = -1;
             c->slots[slot].next = c->free_head;
@@ -219,7 +223,7 @@ Value lru_call(VM &vm, uint32_t func_idx, int nargs, Handle<Dict> kw) {
     c->slots[slot].key = key;
     c->slots[slot].val = r;
     uint64_t key_uid = v_is_ptr(key) ? gc_obj_uid(vm, v_ptr(key)) : 0;
-    LruSlotRollback rb{c, &vm, slot, key_uid};
+    LruSlotRollback rb{c, &vm, slot, key_uid, key};
     // 槽位数组不被 GC 遍历持有者单独登记：老年代缓存写幼年键/值须补写屏障（否则下轮 minor 误收）
     gc_barrier(vm, (GCObject *)c, key);
     gc_barrier(vm, (GCObject *)c, r);

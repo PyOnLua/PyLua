@@ -545,6 +545,9 @@ struct Arm64Emitter {
             }
             case IR_SLOAD_VAL:
                 a.ldr64(X9, X20, (int32_t)ins.aux * 8);
+                a.mov_i64(X10, V_UNDEF);
+                a.cmp_rr(X9, X10);
+                bail_if(AC_EQ, ins.snap_id);
                 store_gpr(i, X9);
                 break;
             case IR_UNBOX_INT:
