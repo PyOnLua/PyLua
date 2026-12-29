@@ -834,12 +834,11 @@ struct StFmtCacheEntry {
     uint64_t hash = 0;
     uint32_t len = 0;
     std::string fmt;
-    std::unique_ptr<const StFmt> val;
+    std::shared_ptr<const StFmt> val;
 };
 static thread_local StFmtCacheEntry g_st_cache[ST_FMT_CACHE_N];
-// 被替换的旧格式对象延后释放：调用方在 pack/unpack 期间可能因用户协议回调重入，仍持有裸指针。
-static thread_local std::vector<std::unique_ptr<const StFmt>> g_st_retired;
-static const StFmt *st_parse_cached(VM &vm, Value fmtv) {
+static thread_local std::vector<std::shared_ptr<const StFmt>> g_st_retired;
+static std::shared_ptr<const StFmt> st_parse_cached(VM &vm, Value fmtv) {
     if (!(v_is_ptr(fmtv) && v_ptr(fmtv)->tt == T_STR))
         pyl_error(vm, EXC_TYPE, "struct format must be a string");
     Str *fs = (Str *)v_ptr(fmtv);
@@ -850,8 +849,8 @@ static const StFmt *st_parse_cached(VM &vm, Value fmtv) {
     }
     StFmtCacheEntry &e = g_st_cache[h & (ST_FMT_CACHE_N - 1)];
     if (e.valid && e.val && e.hash == h && e.len == fs->len && (fs->len == 0 || memcmp(e.fmt.data(), fs->data, fs->len) == 0))
-        return e.val.get();
-    auto parsed = std::make_unique<StFmt>();
+        return e.val;
+    auto parsed = std::make_shared<StFmt>();
     st_parse(vm, fmtv, parsed.get());
     if (e.val) {
         g_st_retired.push_back(std::move(e.val));
@@ -861,9 +860,9 @@ static const StFmt *st_parse_cached(VM &vm, Value fmtv) {
     e.hash = h;
     e.len = fs->len;
     e.fmt.assign(fs->data, fs->len);
-    e.val = std::move(parsed);
+    e.val = parsed;
     e.valid = true;
-    return e.val.get();
+    return e.val;
 }
 // _heapq._nlargest_fast / _nsmallest_fast：精确 list/tuple 的纯 int/double 有界堆快路。
 // 其余输入返回 None 交回 heapq.pyl 的通用实现（保留自定义 key/对象比较/生成器语义）。
@@ -947,14 +946,14 @@ static Value n_heapq_nsmallest_fast(VM &vm, uint32_t ab, int nargs, Handle<Dict>
 static Value n_st_calcsize(VM &vm, uint32_t ab, int nargs, Handle<Dict>) {
     if (nargs < 1)
         pyl_error(vm, EXC_TYPE, "calcsize() missing argument");
-    const StFmt *fm_ptr = st_parse_cached(vm, PARG(0));
+    std::shared_ptr<const StFmt> fm_ptr = st_parse_cached(vm, PARG(0));
     const StFmt &fm = *fm_ptr;
     return pyl_int(vm, (int64_t)fm.size);
 }
 static Value n_st_pack(VM &vm, uint32_t ab, int nargs, Handle<Dict>) {
     if (nargs < 1)
         pyl_error(vm, EXC_TYPE, "pack() missing format");
-    const StFmt *fm_ptr = st_parse_cached(vm, PARG(0));
+    std::shared_ptr<const StFmt> fm_ptr = st_parse_cached(vm, PARG(0));
     const StFmt &fm = *fm_ptr;
     uint32_t got = (uint32_t)(nargs - 1);
     if (got != fm.nvalues)
@@ -1027,7 +1026,7 @@ static Value n_st_pack(VM &vm, uint32_t ab, int nargs, Handle<Dict>) {
 static Value st_unpack_common(VM &vm, uint32_t ab, int nargs, bool from, bool exact) {
     if (nargs < 2)
         pyl_error(vm, EXC_TYPE, "unpack() missing argument");
-    const StFmt *fm_ptr = st_parse_cached(vm, PARG(0));
+    std::shared_ptr<const StFmt> fm_ptr = st_parse_cached(vm, PARG(0));
     const StFmt &fm = *fm_ptr;
     Root<Value> pb(vm, PARG(1));
     Value bv = pb.get();

@@ -2,6 +2,7 @@
 // 无 Boost / 无第三方上下文库；FiberThreadState 在每次切换保存/恢复。
 
 #include "fiber_ctx.h"
+#include "../mm/conservative.h"
 
 #include <cerrno>
 #include <cstdio>
@@ -216,6 +217,13 @@ static void raw_switch_to(FiberContextImpl &from, FiberContextImpl &to, bool exi
 #endif
 }
 
+static inline void sync_conservative_stack_override(const FiberContextImpl &ctx) noexcept {
+    if (!ctx.is_main && ctx.stack_low < ctx.stack_high)
+        pyl::mm::set_conservative_stack_range_override({(void *)ctx.stack_low, (void *)ctx.stack_high});
+    else
+        pyl::mm::set_conservative_stack_range_override({nullptr, nullptr});
+}
+
 #ifdef _WIN32
 #ifndef FIBER_FLAG_FLOAT_SWITCH
 #define FIBER_FLAG_FLOAT_SWITCH 0x01
@@ -237,6 +245,7 @@ static void WINAPI win_fiber_entry(void *param) {
         std::abort();
     impl->thread_state.restore_current();
     capture_stack_bounds(*impl);
+    sync_conservative_stack_override(*impl);
 #if PYL_FIBER_ASAN
     {
         const void *old_bottom = nullptr;
@@ -299,6 +308,7 @@ static void posix_fiber_entry() {
     }
 #endif
     impl->thread_state.restore_current();
+    sync_conservative_stack_override(*impl);
     try {
         impl->entry(impl->arg);
     } catch (const std::exception &e) {
@@ -319,6 +329,7 @@ void FiberContextImpl::finish_and_switch() {
     FiberContext *rc = waiter;
     if (!rc || !rc->impl_ || !rc->impl_->valid)
         std::abort();
+    sync_conservative_stack_override(*rc->impl_);
     raw_switch_to(*this, *rc->impl_, true);
 }
 
@@ -467,6 +478,7 @@ void FiberContext::switch_to(FiberContext &target, bool is_yield) {
     // 仅在 resume 侧登记与消费 waiter；yield 切回时不得在醒来后解引用 dst（原调用方可能已销毁）。
     if (!is_yield && !dst.waiter)
         dst.waiter = this;
+    sync_conservative_stack_override(dst);
     raw_switch_to(*impl_, dst);
     if (!is_yield && dst.waiter == this)
         dst.waiter = nullptr;
@@ -478,6 +490,7 @@ void FiberContext::switch_to(FiberContext &target, bool is_yield) {
     if (impl_->is_main)
         capture_stack_bounds(*impl_);
 #endif
+    sync_conservative_stack_override(*impl_);
 }
 
 void FiberContext::destroy() {

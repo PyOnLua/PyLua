@@ -119,6 +119,7 @@ struct Arm64Asm {
     void add_rrr(int rd, int rn, int rm) { emit32(0x8B000000u | ((uint32_t)(rm & 31) << 16) | ((uint32_t)(rn & 31) << 5) | (uint32_t)(rd & 31)); }
     void sub_rrr(int rd, int rn, int rm) { emit32(0xCB000000u | ((uint32_t)(rm & 31) << 16) | ((uint32_t)(rn & 31) << 5) | (uint32_t)(rd & 31)); }
     void mul_rrr(int rd, int rn, int rm) { emit32(0x9B007C00u | ((uint32_t)(rm & 31) << 16) | ((uint32_t)(rn & 31) << 5) | (uint32_t)(rd & 31)); }
+    void smulh_rrr(int rd, int rn, int rm) { emit32(0x9B407C00u | ((uint32_t)(rm & 31) << 16) | ((uint32_t)(rn & 31) << 5) | (uint32_t)(rd & 31)); }
     void sdiv_rrr(int rd, int rn, int rm) { emit32(0x9AC00C00u | ((uint32_t)(rm & 31) << 16) | ((uint32_t)(rn & 31) << 5) | (uint32_t)(rd & 31)); }
     void neg_rr(int rd, int rm) { sub_rrr(rd, XZR, rm); }
     void and_rrr(int rd, int rn, int rm) { emit32(0x8A000000u | ((uint32_t)(rm & 31) << 16) | ((uint32_t)(rn & 31) << 5) | (uint32_t)(rd & 31)); }
@@ -427,7 +428,9 @@ struct Arm64Emitter {
             };
             auto do_copy = [&](const RegLoc &dl, const RegLoc &sl, bool is_dbl) {
                 if (is_dbl) {
-                    if (sl.is_spill)
+                    if (sl.reg == -1 && !sl.is_spill)
+                        a.fmov_dd(D0, D3);
+                    else if (sl.is_spill)
                         a.ldr_d(D0, 31, spill_disp(sl));
                     else
                         a.fmov_dd(D0, map_x86_fpr(sl.reg));
@@ -436,7 +439,9 @@ struct Arm64Emitter {
                     else
                         a.fmov_dd(map_x86_fpr(dl.reg), D0);
                 } else {
-                    if (sl.is_spill)
+                    if (sl.reg == -1 && !sl.is_spill)
+                        a.mov_rr(X9, X15);
+                    else if (sl.is_spill)
                         a.ldr64(X9, 31, spill_disp(sl));
                     else
                         a.mov_rr(X9, map_x86_gpr(sl.reg));
@@ -466,44 +471,23 @@ struct Arm64Emitter {
                     moves.erase(moves.begin() + ready);
                 } else {
                     Move cyc = moves.back();
+                    RegLoc tmp_loc{cyc.is_dbl, false, -1, 0};
                     if (cyc.is_dbl) {
                         if (cyc.dst.is_spill)
                             a.ldr_d(D3, 31, spill_disp(cyc.dst));
                         else
                             a.fmov_dd(D3, map_x86_fpr(cyc.dst.reg));
-                        do_copy(cyc.dst, cyc.src, true);
-                        moves.pop_back();
-                        for (int k = (int)moves.size() - 1; k >= 0; k--) {
-                            if (moves[k].is_dbl && loc_eq(moves[k].src, cyc.dst)) {
-                                if (moves[k].dst.is_spill)
-                                    a.str_d(D3, 31, spill_disp(moves[k].dst));
-                                else
-                                    a.fmov_dd(map_x86_fpr(moves[k].dst.reg), D3);
-                                moves.erase(moves.begin() + k);
-                            }
-                        }
                     } else {
-                        // 环打破：把 cyc.src 存到 X15，若后续有 move 读 cyc.src 则不会发生（每个 dst 唯一；src 可能被多个 PHI 读，
-                        // 但 ready 检查只阻挡 dst == 其他 move.src）。此处先把 cyc.dst 腾空：
-                        // 找谁读 cyc.dst（必存在，否则 ready），把 cyc.dst 保存到 X15，
-                        // 改写所有 src == cyc.dst 为从 X15 读，本 move 立即执行或留待环解开。
-                        // 更直接：保存 cyc.src 到 X15，把 cyc.dst 视为已写入暂存？不，应保存 cyc.dst 到 X15，先把所有 src==cyc.dst 移走：
                         if (cyc.dst.is_spill)
                             a.ldr64(X15, 31, spill_disp(cyc.dst));
                         else
                             a.mov_rr(X15, map_x86_gpr(cyc.dst.reg));
-                        do_copy(cyc.dst, cyc.src, false);
-                        moves.pop_back();
-                        // 将剩余以 cyc.dst 为 src 的项，直接从 X15 写出或若无环则继续
-                        for (int k = (int)moves.size() - 1; k >= 0; k--) {
-                            if (!moves[k].is_dbl && loc_eq(moves[k].src, cyc.dst)) {
-                                if (moves[k].dst.is_spill)
-                                    a.str64(X15, 31, spill_disp(moves[k].dst));
-                                else
-                                    a.mov_rr(map_x86_gpr(moves[k].dst.reg), X15);
-                                moves.erase(moves.begin() + k);
-                            }
-                        }
+                    }
+                    do_copy(cyc.dst, cyc.src, cyc.is_dbl);
+                    moves.pop_back();
+                    for (auto &m : moves) {
+                        if (m.is_dbl == cyc.is_dbl && loc_eq(m.src, cyc.dst))
+                            m.src = tmp_loc;
                     }
                 }
             }
@@ -632,8 +616,17 @@ struct Arm64Emitter {
             case IR_IMUL:
                 load_gpr(X9, ins.op1);
                 load_gpr(X10, ins.op2);
-                a.mul_rrr(X9, X9, X10);
-                store_gpr(i, X9);
+                if (ins.snap_id != 0xFFFFFFFFu) {
+                    a.mul_rrr(X11, X9, X10);
+                    a.smulh_rrr(X12, X9, X10);
+                    a.asr_ri(X13, X11, 63);
+                    a.cmp_rr(X12, X13);
+                    bail_if(AC_NE, ins.snap_id);
+                    store_gpr(i, X11);
+                } else {
+                    a.mul_rrr(X9, X9, X10);
+                    store_gpr(i, X9);
+                }
                 break;
             case IR_IDIV:
             case IR_IMOD: {
@@ -688,8 +681,19 @@ struct Arm64Emitter {
             case IR_ISHL:
                 load_gpr(X9, ins.op1);
                 load_gpr(X10, ins.op2);
-                a.lslv_rrr(X9, X9, X10);
-                store_gpr(i, X9);
+                if (ins.snap_id != 0xFFFFFFFFu) {
+                    a.mov_i64(X11, 48);
+                    a.cmp_rr(X10, X11);
+                    bail_if(AC_CS, ins.snap_id);
+                    a.lslv_rrr(X11, X9, X10);
+                    a.asrv_rrr(X12, X11, X10);
+                    a.cmp_rr(X12, X9);
+                    bail_if(AC_NE, ins.snap_id);
+                    store_gpr(i, X11);
+                } else {
+                    a.lslv_rrr(X9, X9, X10);
+                    store_gpr(i, X9);
+                }
                 break;
             case IR_ISHR:
                 load_gpr(X9, ins.op1);
@@ -766,6 +770,7 @@ struct Arm64Emitter {
                 load_fpr(D1, ins.op2);
                 a.fcmp(D0, D1);
                 int l_keep = a.new_label();
+                a.bcond_label(AC_VS, l_keep);
                 a.bcond_label(ins.op == IR_DMIN ? AC_LE : AC_GE, l_keep);
                 a.fmov_dd(D0, D1);
                 a.bind_label(l_keep);
@@ -779,8 +784,18 @@ struct Arm64Emitter {
                 bail_if(AC_NE, ins.snap_id);
                 break;
             case IR_GUARD_NZ:
-                load_gpr(X9, ins.op1);
-                a.cbz(X9, add_bail(ins.snap_id), false);
+                if (fn.insns[ins.op1].type == IRT_DBL) {
+                    load_fpr(D0, ins.op1);
+                    a.fmov_dx(D1, XZR);
+                    a.fcmp(D0, D1);
+                    int l_ok = a.new_label();
+                    a.bcond_label(AC_VS, l_ok);
+                    bail_if(AC_EQ, ins.snap_id);
+                    a.bind_label(l_ok);
+                } else {
+                    load_gpr(X9, ins.op1);
+                    a.cbz(X9, add_bail(ins.snap_id), false);
+                }
                 break;
             case IR_GUARD_ICMP: {
                 load_gpr(X9, ins.op1);

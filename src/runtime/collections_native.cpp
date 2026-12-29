@@ -990,32 +990,38 @@ Value n_collections_most_common(VM &vm, uint32_t args_base, int nargs, Handle<Di
         if (limit <= 0)
             return v_ptrv(pyl_new_list(vm));
     }
-    Dict *d = (Dict *)v_ptr(dv);
+    Root<Dict> rd(vm, (Dict *)v_ptr(dv));
+    RootScope scope(vm);
     struct Item {
-        Value k, v;
+        RootScope::Slot k_slot;
         int64_t c;
     };
     std::vector<Item> items;
-    items.reserve(d->elive);
-    for (uint32_t i = 0; i < d->esize; i++) {
+    items.reserve(rd->elive);
+    for (uint32_t i = 0;; i++) {
+        Dict *d = (Dict *)v_ptr(rd.value());
+        if (!d->entries || i >= d->esize)
+            break;
         Entry &e = d->entries[i];
         if (e.k == VAL_UNDEF)
             continue;
+        RootScope::Slot ks = scope.slot(e.k);
+        Value ev = e.v;
         int64_t c = 0;
-        if (!v_as_int64(vm, e.v, &c))
+        if (!v_as_int64(vm, ev, &c))
             c = 0;
-        items.push_back(Item{e.k, e.v, c});
+        items.push_back(Item{ks, c});
     }
     std::stable_sort(items.begin(), items.end(), [](const Item &a, const Item &b) { return a.c > b.c; });
     size_t outn = items.size();
     if (limit >= 0 && (uint64_t)limit < outn)
         outn = (size_t)limit;
-    List *out = outn ? pyl_new_list_n(vm, (uint32_t)outn) : pyl_new_list(vm);
+    Root<List> rout(vm, outn ? pyl_new_list_n(vm, (uint32_t)outn) : pyl_new_list(vm));
     for (size_t i = 0; i < outn; i++) {
-        Value kv[2] = {items[i].k, pyl_int(vm, items[i].c)};
-        list_push(vm, out, v_ptrv(pyl_new_tuple(vm, kv, 2)));
+        Value kv[2] = {scope.get(items[i].k_slot), pyl_int(vm, items[i].c)};
+        list_push(vm, (List *)v_ptr(rout.value()), v_ptrv(pyl_new_tuple(vm, kv, 2)));
     }
-    return v_ptrv(out);
+    return rout.value();
 }
 
 void rt_register_collections_native(VM &vm) {

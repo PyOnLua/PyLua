@@ -4396,13 +4396,13 @@ bool pyl_jit_try_run(VM &vm, Frame *ci, Proto *p, uint32_t entry_pc, uint32_t ba
         }
         pj->code = nullptr;
         vm.alloc_fn(vm.alloc_ud, pj, 0, 0);
+        pj = nullptr;
         slot->jit = nullptr;
         slot->bail_streak = 0;
         if (++slot->recompile_n >= 4)
             slot->hot |= 0x80000000u;
         else
             slot->hot = 0;
-        pj = nullptr;
     }
     if (!pj) {
         if (slot->hot & 0x80000000u)
@@ -4462,6 +4462,7 @@ bool pyl_jit_try_run(VM &vm, Frame *ci, Proto *p, uint32_t entry_pc, uint32_t ba
             }
             pj->code = nullptr;
             vm.alloc_fn(vm.alloc_ud, pj, 0, 0);
+            pj = nullptr;
             slot->jit = nullptr;
             slot->hot |= 0x80000000u;
         }

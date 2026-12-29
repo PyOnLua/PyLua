@@ -1381,7 +1381,10 @@ static bool vm_local_handler_covers(Proto *p, uint32_t fault) {
 static bool vm_try_land_same_frame(VM &vm, Coroutine *entry_co, uint32_t roots_n0, uint32_t addr_root_n0,
                                    uint32_t mon_cb0, Value exc, uint32_t fault, Frame *&ci, Value *&base,
                                    Proto *&proto, Instruction *&pc, bool already_prepared = false) {
-    Proto *p = ci->proto;
+    ci = vm.co->ci;
+    base = ci->base;
+    proto = ci->proto;
+    Proto *p = proto;
     if (!p || fault >= p->ncode)
         return false;
     TryBlock *tb = nullptr;
@@ -1400,6 +1403,10 @@ static bool vm_try_land_same_frame(VM &vm, Coroutine *entry_co, uint32_t roots_n
         vm.throw_count++;
         pyl_prepare_throw(vm, exc);
     }
+    ci = vm.co->ci;
+    base = ci->base;
+    proto = ci->proto;
+    p = proto;
     pyl_addr_root_land(vm, addr_root_n0);
     if (vm.mon)
         vm.mon->in_cb_mask = mon_cb0;
@@ -2326,7 +2333,8 @@ static inline int vm_foriter_try_fast(VM &vm, Instruction inst, Frame *&ci, Valu
                 caller->pc = pc;
                 caller->status = CO_NORMAL;
                 caller->saved_last_exc = vm.last_exc;
-                gc_barrier(vm, (GCObject *)caller, caller->saved_last_exc);
+                if (caller != &vm.main_co)
+                    gc_barrier(vm, (GCObject *)caller, caller->saved_last_exc);
                 vm.last_exc = g->saved_last_exc;
                 g->prev = caller;
                 g->status = CO_RUNNING;
@@ -2423,7 +2431,8 @@ static inline int vm_foriter_try_fast(VM &vm, Instruction inst, Frame *&ci, Valu
                     caller->pc = pc;
                     caller->status = CO_NORMAL;
                     caller->saved_last_exc = vm.last_exc;
-                    gc_barrier(vm, (GCObject *)caller, caller->saved_last_exc);
+                    if (caller != &vm.main_co)
+                        gc_barrier(vm, (GCObject *)caller, caller->saved_last_exc);
                     vm.last_exc = g->saved_last_exc;
                     g->prev = caller;
                     g->status = CO_RUNNING;

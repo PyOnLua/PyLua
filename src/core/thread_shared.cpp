@@ -241,7 +241,8 @@ static ThreadSharedRegion *ts_alloc_region(VM &vm, uint32_t kind, uint32_t elem_
     return r;
 }
 
-static void ts_register_region(VM &vm, ThreadSharedRegion *r, bool has_name) {
+static void ts_register_region(VM &vm, ThreadSharedRegion *r, bool has_name, uint64_t bind_mutex_id = 0,
+                               ThreadSharedRegion *bind_mutex = nullptr) {
     TsRegistry &reg = ts_reg();
     bool dup = false;
     {
@@ -254,6 +255,11 @@ static void ts_register_region(VM &vm, ThreadSharedRegion *r, bool has_name) {
             reg.by_id[r->id] = r;
             if (has_name)
                 reg.by_name[r->name] = r;
+            if (bind_mutex_id != 0 && bind_mutex != nullptr) {
+                auto mit = reg.by_id.find(bind_mutex_id);
+                if (mit != reg.by_id.end() && mit->second == bind_mutex && bind_mutex->magic == TS_REGION_MAGIC)
+                    bind_mutex->refs++;
+            }
         }
     }
     if (dup) {
@@ -873,8 +879,9 @@ static ThreadSharedRegion *ts_sync_alloc_begin(VM &vm, uint32_t kind, bool has_n
     return r;
 }
 
-static Value ts_sync_alloc_finish(VM &vm, SharedObj *s, ThreadSharedRegion *r, bool has_name) {
-    ts_register_region(vm, r, has_name);
+static Value ts_sync_alloc_finish(VM &vm, SharedObj *s, ThreadSharedRegion *r, bool has_name,
+                                    uint64_t bind_mutex_id = 0, ThreadSharedRegion *bind_mutex = nullptr) {
+    ts_register_region(vm, r, has_name, bind_mutex_id, bind_mutex);
     ts_handle_fill(s, r);
     return v_ptrv(s);
 }
@@ -1016,14 +1023,8 @@ static Value n_ts_create_condition(VM &vm, uint32_t args_base, int nargs, Handle
     TsConditionCtrl *c = ts_ctrl_of<TsConditionCtrl>(r);
     c->seq = 0;
     c->mutex_id = mid;
-    Value out = ts_sync_alloc_finish(vm, s, r, has_name);
-    // condition 额外持有绑定 mutex 的 region 引用（不依赖调用方继续持有 lock 句柄）
-    TsRegistry &reg = ts_reg();
-    std::lock_guard<std::mutex> lk(reg.mu);
-    auto mit = reg.by_id.find(mid);
-    if (mit != reg.by_id.end() && mit->second == mr && mr->magic == TS_REGION_MAGIC)
-        mr->refs++;
-    return out;
+    // condition 额外持有绑定 mutex 的 region 引用：与注册同锁原子递增，避免并发销毁竞态
+    return ts_sync_alloc_finish(vm, s, r, has_name, mid, mr);
 }
 
 static Value n_ts_create_barrier(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw) {

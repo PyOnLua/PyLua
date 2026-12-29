@@ -1056,12 +1056,11 @@ void Heap::drain_gray_overflow() {
         gray_overflow_ = false;
         DrainGrayCtx ctx{this, major, ep, false};
         young_.for_each_object(&Heap::drain_gray_cb, &ctx);
+        for (GCObject *obj : large_young_)
+            if (obj)
+                Heap::drain_gray_cb(&ctx, obj);
         if (major) {
             old_.for_each([&](GCObject *obj) { Heap::drain_gray_cb(&ctx, obj); });
-        } else {
-            for (GCObject *obj : large_young_)
-                if (obj)
-                    Heap::drain_gray_cb(&ctx, obj);
         }
         if (!ctx.progressed && gray_.empty() && !gray_overflow_)
             break;
