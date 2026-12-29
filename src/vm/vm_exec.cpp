@@ -3925,7 +3925,7 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                         if (idx < 0)
                             idx += (int64_t)n;
                         if (idx >= 0 && idx < (int64_t)n) {
-                            R(i_a(inst)) = pyl_int(vm, v_bl_data(ov)[idx]);
+                            R(i_a(inst)) = v_int48(v_bl_data(ov)[idx]);
                             DISPATCH_NEXT(); // bytes/bytearray[int]：纯 int48 返回
                         }
                     }
@@ -6398,8 +6398,12 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                     VM_BREAK();
                 } // B 轨 dst
                 VM_CASE(NOT) {
-                    SAVE_PC();
                     Value bv = R(i_b(inst));
+                    if (!v_is_ptr(bv) && bv != VAL_UNDEF) {
+                        R(i_a(inst)) = v_truthy_raw(bv) ? VAL_FALSE : VAL_TRUE;
+                        DISPATCH_NEXT();
+                    }
+                    SAVE_PC();
                     chk_def(vm, bv);
                     pyl_truthy(vm, bv, i_a(inst), true); // B 轨 dst（invert=true 写反转布尔）
 
@@ -7294,6 +7298,59 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                                 }
                                 DISPATCH_NEXT();
                             }
+                        } else if (ott == T_LIST || ott == T_TUPLE) {
+                            int64_t len = (ott == T_LIST) ? (int64_t)((List *)v_ptr(ov))->size
+                                                        : (int64_t)((Tuple *)v_ptr(ov))->len;
+                            int64_t lo = (stv == VAL_NONE) ? 0 : v_int(stv);
+                            int64_t hi = (spv == VAL_NONE) ? len : v_int(spv);
+                            if (lo < 0) {
+                                lo += len;
+                                if (lo < 0)
+                                    lo = 0;
+                            } else if (lo > len) {
+                                lo = len;
+                            }
+                            if (hi < 0) {
+                                hi += len;
+                                if (hi < 0)
+                                    hi = 0;
+                            } else if (hi > len) {
+                                hi = len;
+                            }
+                            uint32_t cnt = (hi > lo) ? (uint32_t)(hi - lo) : 0u;
+                            if (ott == T_TUPLE) {
+                                if (cnt == (uint32_t)len) {
+                                    R(_a) = base[i_b(inst)];
+                                    DISPATCH_NEXT();
+                                }
+                                if (cnt == 0) {
+                                    R(_a) = v_ptrv(vm.empty_tuple);
+                                    DISPATCH_NEXT();
+                                }
+                                Tuple *nt = pyl_new_tuple_n(vm, cnt);
+                                Tuple *srct = (Tuple *)v_ptr(base[i_b(inst)]);
+                                memcpy(nt->items, srct->items + lo, (size_t)cnt * sizeof(Value));
+                                nt->len = cnt;
+                                if (gc_fill_barrier_needed(vm, (GCObject *)nt)) {
+                                    for (uint32_t i = 0; i < cnt; i++)
+                                        gc_barrier(vm, (GCObject *)nt, nt->items[i]);
+                                }
+                                R(_a) = v_ptrv(nt);
+                                DISPATCH_NEXT();
+                            } else {
+                                List *nl = pyl_new_list_n(vm, cnt);
+                                List *srcl = (List *)v_ptr(base[i_b(inst)]);
+                                if (cnt)
+                                    memcpy(nl->items, srcl->items + lo, (size_t)cnt * sizeof(Value));
+                                nl->size = cnt;
+                                list_set_strat(nl, cnt ? list_strat(srcl) : LIST_STRAT_EMPTY);
+                                if (cnt && gc_fill_barrier_needed(vm, (GCObject *)nl)) {
+                                    for (uint32_t i = 0; i < cnt; i++)
+                                        gc_barrier_chunk(vm, (GCObject *)nl, i >> 6, nl->items[i]);
+                                }
+                                R(_a) = v_ptrv(nl);
+                                DISPATCH_NEXT();
+                            }
                         }
                     }
                     Value fastv;
@@ -7506,6 +7563,31 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                             if (idx == INT64_MAX)
                                 pyl_error(vm, EXC_OVERFLOW, "enumerate counter overflow");
                             if (i_fits48(idx) && vm_iter_fast_supported(inner)) {
+                                if (__builtin_expect(vm.mon_active == 0 &&
+                                                         (size_t)(pc + 1 - proto->code) < proto->ncode &&
+                                                         i_op(pc[1]) == OP_UNPACK_SEQUENCE && i_k(pc[1]) == 0 &&
+                                                         i_c(pc[1]) == 2 && i_b(pc[1]) == _b,
+                                                     1)) {
+                                    Value a;
+                                    int r = vm_fast_iter_next(inner, &a);
+                                    if (r < 0)
+                                        FORITER_DEOPT();
+                                    if (r == 0)
+                                        FORITER_STOP_TAIL();
+                                    ni->aux = idx + 1;
+                                    uint32_t dst = i_a(pc[1]);
+                                    base[dst] = v_int48(idx);
+                                    base[dst + 1] = a;
+                                    pc += 2;
+                                    if (__builtin_expect(gc_backedge_due(vm), 0)) {
+                                        ci->saved_pc = pc - 1;
+                                        gc_safepoint_blocked(vm);
+                                        if (pyl_green_preempt_take(vm, pc, ci))
+                                            return ExecOutcome{VAL_NONE, 1};
+                                        VM_BREAK();
+                                    }
+                                    DISPATCH_NEXT();
+                                }
                                 Tuple *t = pyl_new_tuple_n(vm, 2);
                                 Value *nb = vm.co->ci->base;
                                 Value itv2 = nb[i_a(inst)];
@@ -7541,6 +7623,36 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                                 ok = vm_iter_fast_supported(ni_its(ni)[j], ni->n);
                             if (ok) {
                                 int32_t n = ni->n;
+                                if (__builtin_expect(vm.mon_active == 0 &&
+                                                         (size_t)(pc + 1 - proto->code) < proto->ncode &&
+                                                         i_op(pc[1]) == OP_UNPACK_SEQUENCE && i_k(pc[1]) == 0 &&
+                                                         i_c(pc[1]) == (uint32_t)n && i_b(pc[1]) == _b,
+                                                     1)) {
+                                    Value vals[8];
+                                    bool stop = false;
+                                    for (int32_t j = 0; j < n; j++) {
+                                        int r = vm_fast_iter_next(ni_its(ni)[j], &vals[j]);
+                                        if (r <= 0) {
+                                            stop = true;
+                                            break;
+                                        }
+                                    }
+                                    if (!stop) {
+                                        uint32_t dst = i_a(pc[1]);
+                                        for (int32_t j = 0; j < n; j++)
+                                            base[dst + j] = vals[j];
+                                        pc += 2;
+                                        if (__builtin_expect(gc_backedge_due(vm), 0)) {
+                                            ci->saved_pc = pc - 1;
+                                            gc_safepoint_blocked(vm);
+                                            if (pyl_green_preempt_take(vm, pc, ci))
+                                                return ExecOutcome{VAL_NONE, 1};
+                                            VM_BREAK();
+                                        }
+                                        DISPATCH_NEXT();
+                                    }
+                                    FORITER_STOP_TAIL();
+                                }
                                 Tuple *t = pyl_new_tuple_n(vm, (uint32_t)n);
                                 Value *nb = vm.co->ci->base;
                                 Value itv2 = nb[i_a(inst)];

@@ -323,42 +323,6 @@ static void bind_args_impl(VM &vm, uint32_t func_idx, Function *fn, uint32_t nar
             }
         }
     }
-    // 必填实参复查（kw 匹配之后——纯 kw 调用的 x 等在此已填；哨兵 VAL_UNDEF = 必填，VAL_NONE 是合法默认值 None）。
-    {
-        const char *miss[256] = {};
-        uint32_t nmiss = 0;
-        for (uint32_t i = 0; i < params && nmiss < 256; i++) {
-            if (co->vs.slots[fb + i] != VAL_UNDEF)
-                continue;
-            const char *pname = "?";
-            if (p->param_names && i < p->nparam_names && p->param_names[i])
-                pname = p->param_names[i]->data;
-            miss[nmiss++] = pname;
-        }
-        if (nmiss) {
-            char names[480];
-            missing_names(names, sizeof names, miss, nmiss);
-            pyl_error(vm, EXC_TYPE, "%s() missing %u required positional argument%s: %s",
-                      p->qualname ? p->qualname->data : (p->name ? p->name->data : "<function>"), nmiss,
-                      nmiss == 1 ? "" : "s", names);
-        }
-        nmiss = 0;
-        for (uint32_t j = 0; j < nkw && nmiss < 256; j++) {
-            if (co->vs.slots[fb + firstfree + j] != VAL_UNDEF)
-                continue;
-            const char *kname = "?";
-            if (p->kwonly_names && j < p->nkwonly && p->kwonly_names[j])
-                kname = p->kwonly_names[j]->data;
-            miss[nmiss++] = kname;
-        }
-        if (nmiss) {
-            char names[480];
-            missing_names(names, sizeof names, miss, nmiss);
-            pyl_error(vm, EXC_TYPE, "%s() missing %u required keyword-only argument%s: %s",
-                      p->qualname ? p->qualname->data : (p->name ? p->name->data : "<function>"), nmiss,
-                      nmiss == 1 ? "" : "s", names);
-        }
-    }
     for (uint32_t i = firstfree + nkw; i < p->maxstack; i++)
         co->vs.slots[fb + i] = VAL_UNDEF;
 }
@@ -402,7 +366,7 @@ static int push_pyframe_impl(VM &vm, uint32_t func_idx, Function *fn, uint32_t n
         ci->flags |= 0x01;
     }
     // 快路径：定参无关键字无变参——直接单趟写 VAL_UNDEF 并抬升 stack_top，跳过 VAL_NONE 预清和 bind_args。
-    if (nargs == p->numparams && !kw && nkwp == 0 && !p->is_vararg && !p->has_kwargs && p->nkwonly == 0) {
+    if (nargs == p->numparams && !(kw && kw->elive) && nkwp == 0 && !p->is_vararg && !p->has_kwargs && p->nkwonly == 0) {
         const uint32_t from = func_idx + 1 + nargs;
         for (uint32_t i = from; i < ci->frame_top; i++)
             co->vs.slots[i] = VAL_UNDEF;
@@ -1517,6 +1481,9 @@ int precall(VM &vm, uint32_t func_idx, uint32_t nargs, Handle<Dict> kw, uint32_t
         if (!(kw && kw->elive) && v_is_ptr(b->func) && v_ptr(b->func)->tt == T_NATIVE &&
             vm_try_native_fast(vm, (Native *)v_ptr(b->func), func_idx, 1, nargs + 1))
             return PRE_NATIVE_DONE;
+        if (v_is_ptr(b->func) && v_ptr(b->func)->tt == T_FUNCTION &&
+            !(((Function *)v_ptr(b->func))->p->flags & PF_GENERATOR))
+            return push_pyframe(vm, func_idx, (Function *)v_ptr(b->func), nargs + 1, kw);
         return precall(vm, func_idx, nargs + 1, kw, hops + 1);
     }
     case T_FUNCTION: {
