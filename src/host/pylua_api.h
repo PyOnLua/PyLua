@@ -1449,18 +1449,20 @@ class Engine {
             n->user = nullptr;
             n->user_free = nullptr; // box 由 Engine 的 keep_raw_ 统一释放，不归 Native
             n->owner = VAL_NONE;    // gc_alloc 不清零：gc_trav_native 会读取该槽
-            n->name = pyl_str_c(*eng_.vm_, fname);
-            gc_barrier(*eng_.vm_, (GCObject *)n, v_ptrv(n->name));
             n->fn = FieldThunk<T, F>::call;
             n->user = box;
+            Root<Native> rn(*eng_.vm_, n);
+            rn->name = pyl_str_c(*eng_.vm_, fname);
+            gc_barrier(*eng_.vm_, (GCObject *)v_ptr(rn.value()), v_ptrv(rn->name));
             Wrapper *w = (Wrapper *)gc_alloc(*eng_.vm_, T_WRAPPER, sizeof(Wrapper));
             w->kind = W_PROPERTY;
-            w->a = v_ptrv(n); // fget
-            w->b = VAL_NONE;  // 无 setter
-            w->c = VAL_NONE;  // 无 fdel（gc_alloc 不清零：四槽逐一写全）
-            w->d = VAL_NONE;  // 无 doc
-            gc_barrier(*eng_.vm_, (GCObject *)w, v_ptrv(n));
-            dict_set_str(*eng_.vm_, ::pyl::root_arg(*eng_.vm_, type()->dict), pyl_str_c(*eng_.vm_, fname), v_ptrv(w));
+            w->a = rn.value(); // fget
+            w->b = VAL_NONE;   // 无 setter
+            w->c = VAL_NONE;   // 无 fdel（gc_alloc 不清零：四槽逐一写全）
+            w->d = VAL_NONE;   // 无 doc
+            gc_barrier(*eng_.vm_, (GCObject *)w, rn.value());
+            Root<Wrapper> rw(*eng_.vm_, w);
+            dict_set_str(*eng_.vm_, ::pyl::root_arg(*eng_.vm_, type()->dict), pyl_str_c(*eng_.vm_, fname), rw.value());
             eng_.vm_->type_dict_epoch++; // 类字典变更：使旧属性/描述符 IC 失效（M14）
             return *this;
         }
@@ -1513,10 +1515,12 @@ class Engine {
         n->user = nullptr;
         n->user_free = user_free; // nullptr = 宿主盒由 Engine 统一释放；非空由 Native 释放（M23）
         n->owner = VAL_NONE;      // gc_alloc 不清零：gc_trav_native 会读取该槽
-        n->name = pyl_str_c(*vm_, name);
         n->fn = fn;
         n->user = user;
-        dict_set_str(*vm_, ::pyl::root_arg(*vm_, d), n->name, v_ptrv(n));
+        Root<Native> rn(*vm_, n);
+        rn->name = pyl_str_c(*vm_, name);
+        gc_barrier(*vm_, (GCObject *)v_ptr(rn.value()), v_ptrv(rn->name));
+        dict_set_str(*vm_, ::pyl::root_arg(*vm_, d), rn->name, rn.value());
         vm_->type_dict_epoch++; // 类字典变更：使旧描述符/属性缓存失效（M14）
     }
     // 成员盒（平凡析构）登记：Engine 析构统一 operator delete

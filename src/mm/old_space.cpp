@@ -581,6 +581,24 @@ bool OldSpace::mark_large_young(GCObject *obj, bool young) noexcept {
     return true;
 }
 
+bool OldSpace::can_release_large_object(const GCObject *obj) const noexcept {
+    if (!obj)
+        return false;
+    OldPage *pg = nullptr;
+    if (track_page_map_)
+        pg = map_find_for_addr(obj);
+    if (!pg) {
+        for (OldPage *p : pages_) {
+            if (p && p->class_id == kOldLargeClass && p->base == reinterpret_cast<const uint8_t *>(obj)) {
+                pg = p;
+                break;
+            }
+        }
+    }
+    return pg && pg->class_id == kOldLargeClass && pg->base == reinterpret_cast<const uint8_t *>(obj) &&
+           !pg->in_sweep && !pg->pending_free;
+}
+
 bool OldSpace::release_large_object(GCObject *obj) noexcept {
     if (!obj)
         return false;
@@ -999,7 +1017,7 @@ void OldSpace::begin_sweep() {
     // 保留原本已完全空闲的页在 free_page_head_，清扫窗口内可立即复用（避免被迫开新页/新 Arena）。
     // 原始块页必须最先跳过：下面的 in_free_list/next_free 改写会拆掉原始块页链，sweep 也会把裸块当对象读头。
     for (OldPage *pg : pages_) {
-        if (!pg || pg->is_raw)
+        if (!pg || pg->is_raw || pg->young_large)
             continue;
         if (pg->class_id != kOldLargeClass && pg->live_count == 0 && !pg->in_free_list) {
             pg->in_sweep = 0;

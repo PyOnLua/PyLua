@@ -2,9 +2,11 @@
 
 #include "vm_internal.h"
 #include "../core/fiber_event.h"
+#include "../mm/conservative.h"
 
 #include <memory>
 #include <new>
+#include <optional>
 
 namespace pyl {
 
@@ -792,6 +794,11 @@ static void coroutine_entry_body(VM &vm, Coroutine *co, bool stackless) {
             uint32_t mon0 = vm.mon ? vm.mon->in_cb_mask : 0;
             ExecOutcome ex;
             {
+                std::optional<pyl::mm::ConservativeStackRangeGuard> fiber_stack_guard;
+                if (!stackless && co->fiber_ctx && co->fiber_ctx->stack_low() < co->fiber_ctx->stack_high()) {
+                    fiber_stack_guard.emplace(pyl::mm::StackRange{(void *)co->fiber_ctx->stack_low(),
+                                                                  (void *)co->fiber_ctx->stack_high()});
+                }
                 ExecDepthGuard eg(vm);
                 ex = pylV_execute(vm, start_pc, frame_stack_base(co->fs));
             }

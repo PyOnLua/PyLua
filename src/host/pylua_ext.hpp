@@ -220,7 +220,12 @@ int new_object_protected(const pyl_ApiV1* api, pyl_vm* vm, const pyl_obj_hooks* 
   detail::NewObjReq r{api, hooks, owner.get(), PYL_NONE};
   pyl_value e = PYL_NONE;
   if (api->pcall_native(vm, detail::new_obj_cb, &r, &e)) {
-    api->raise_value(vm, e);  // v9：只登记 pending（已有 pending 时不覆盖 OOM 异常）
+    if (!api->pending(vm)) {
+      if (e != PYL_NONE && e != PYL_UNDEF)
+        api->raise_value(vm, e);
+      else
+        api->raise(vm, "new_object_protected: failed");
+    }
     return 1;
   }
   if (r.box == PYL_UNDEF || r.box == PYL_NONE) {  // 防御：盒未建出即失败，属主不得 release

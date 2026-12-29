@@ -316,6 +316,8 @@ struct IRBuilder {
     }
 
     IRRef as_int(IRRef r, uint32_t snap_pc) {
+        if (r == IR_NONE)
+            return IR_NONE;
         IRType t = fn->insns[r].type;
         if (t == IRT_INT)
             return r;
@@ -327,6 +329,8 @@ struct IRBuilder {
     }
 
     IRRef as_dbl(IRRef r, uint32_t snap_pc) {
+        if (r == IR_NONE)
+            return IR_NONE;
         IRType t = fn->insns[r].type;
         if (t == IRT_DBL)
             return r;
@@ -340,6 +344,8 @@ struct IRBuilder {
     }
 
     IRRef as_val(IRRef r, uint32_t snap_pc = 0xFFFFFFFFu) {
+        if (r == IR_NONE)
+            return IR_NONE;
         IRType t = fn->insns[r].type;
         if (t == IRT_VAL)
             return r;
@@ -1167,6 +1173,8 @@ struct IRBuilder {
                 }
                 for (uint32_t k = 0; k < eff_nargs; k++) {
                     IRRef ar = cur_regs[A + 1 + (int)k];
+                    if (ar == IR_NONE)
+                        return false;
                     child_regs[k] = ar;
                     child_types[k] = fn->insns[ar].type;
                 }

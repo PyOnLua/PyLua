@@ -1327,6 +1327,22 @@ vm_handle_exception_landing(VM &vm, Frame *entry_ci, Coroutine *entry_co, uint32
         vm.err_pending = 1;
     }
     if (!handled) {
+        while (vm.co && vm.co != entry_co && vm.co->inline_foriter) {
+            Coroutine *cur = vm.co;
+            Coroutine *caller = cur->prev;
+            cur->inline_foriter = 0;
+            cur->status = CO_DEAD;
+            cur->prev = nullptr;
+            cur->ci = nullptr;
+            cur->pc = nullptr;
+            stack_shrink_top(cur, 0);
+            if (caller) {
+                vm.co = caller;
+                caller->status = CO_RUNNING;
+            } else {
+                break;
+            }
+        }
         if (vm.co == entry_co) {
             while (vm.co->ci != entry_ci && vm.co->ci != frame_stack_base(vm.co->fs)) {
                 Frame *bad = vm.co->ci;

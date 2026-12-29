@@ -498,7 +498,7 @@ static void reset_vm_for_pool(VM *&vm, const std::unordered_set<std::string> &ba
     vm->err_pending = 0;
     vm->last_exc = VAL_NONE;
     vm->co = &vm->main_co;
-    vm->main_co.vs.top = 0;
+    stack_shrink_top(&vm->main_co, 0);
     vm->gc.user_pause = 0;
     free(vm->script_dir);
     vm->script_dir = nullptr;

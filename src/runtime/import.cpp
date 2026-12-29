@@ -548,6 +548,7 @@ static Module *exec_module_proto(VM &vm, Str *name, Proto *p, const char *file =
     fn->nupvals = 0; // 计数字段先行归零（垃圾上界=trav 越界读；upvals[0] 预空配 trav 判空）
     fn->upvals[0] = nullptr;
     fn->p = p;
+    gc_barrier(vm, (GCObject *)fn, v_ptrv(fn->p));
     fn->nupvals = 1;
     fn->defaults = nullptr;
     fn->kw_defaults = nullptr;
@@ -560,6 +561,7 @@ static Module *exec_module_proto(VM &vm, Str *name, Proto *p, const char *file =
     u->slot = &u->closed;
     u->next_open = nullptr;
     fn->upvals[0] = u;
+    gc_barrier(vm, (GCObject *)fn, v_ptrv(u));
     // 本地收口：模块体抛错时从 modules/父包摘除，避免半初始化模块留在缓存。
     Coroutine *volatile entry_co = vm.co;
     Frame *volatile entry_ci = vm.co->ci;

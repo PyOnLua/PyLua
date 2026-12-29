@@ -1671,11 +1671,19 @@ void Heap::sweep_large_young() noexcept {
             continue;
         const TypeDescriptor &td = type_of(obj->tt);
         if (hb_color(obj) != OBJ_BLACK) {
+            const uint32_t sz = obj->size;
+            if (!old_.can_release_large_object(obj)) {
+                old_.mark_large_young(obj, false);
+                obj->marked = static_cast<uint16_t>(current_white_ | OBJ_OLD | OBJ_AGE_OLD);
+                if (td.traverse)
+                    register_remembered(obj);
+                large_young_bytes_ = large_young_bytes_ >= sz ? large_young_bytes_ - sz : 0;
+                continue;
+            }
             if (td.free_payload &&
                 ((td.flags & (kTypeHasPayload | kTypeHasInteriorPointers)) || (obj->flags & OBJ_FLAG_HAS_UID)))
                 td.free_payload(*this, obj);
             note_old_object_freed(obj);
-            const uint32_t sz = obj->size;
             if (old_.release_large_object(obj)) {
                 large_young_bytes_ = large_young_bytes_ >= sz ? large_young_bytes_ - sz : 0;
             } else {

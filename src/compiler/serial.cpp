@@ -215,6 +215,7 @@ static void ser_proto(Writer &w, Proto *p, bool strip) {
             break;
         case OP_FORITER_LIST:
         case OP_FORITER_TUPLE:
+        case OP_FORITER_STR:
         case OP_FORITER_BYTES:
         case OP_FORITER_BYTEARRAY:
             ci = (Instruction)((ci & ~0x7Fu) | OP_FORITER);
@@ -246,7 +247,7 @@ static void ser_proto(Writer &w, Proto *p, bool strip) {
         w.w32(ci);
     }
     for (uint32_t i = 0; i < p->ncode; i++)
-        w.w32(strip ? 0 : p->lines[i]);
+        w.w32((strip || !p->lines) ? 0 : p->lines[i]);
     // 常量池（int48/double/str；不支持其他类型——编译产物只含这三类）
     w.w32(p->nk);
     for (uint32_t i = 0; i < p->nk; i++) {
@@ -918,6 +919,10 @@ static Proto *deser_proto(VM &vm, Reader &r, int depth) {
             if (i_op(code_at(i + 1)) != OP_JMPF && i_op(code_at(i + 1)) != OP_JMPT)
                 return nullptr;
             break;
+        case OP_CONCAT:
+            if (i_b(inst) > i_c(inst))
+                return nullptr;
+            break;
         default:
             break;
         }
@@ -1086,7 +1091,8 @@ Proto *pyl_deserialize_buf(VM &vm, const uint8_t *data, size_t sz, const char *o
                     uint32_t keytag = crc32_buf((const uint8_t *)k, sizeof(k));
                     if ((crc ^ keytag) != tag_stored) {
                         fprintf(vm.errout ? vm.errout : stderr,
-                                "pylua: %s: bytecode integrity check failed (corrupted or tampered)\n", origin);
+                                "pylua: %s: bytecode integrity check failed (corrupted or tampered)\n",
+                                origin ? origin : "<buffer>");
                         body_ok = false;
                     } else {
                         body_ptr = body.data();
@@ -1098,7 +1104,7 @@ Proto *pyl_deserialize_buf(VM &vm, const uint8_t *data, size_t sz, const char *o
             uint32_t crc_stored = rd_u32le(buf + sz - 4);
             if (crc_stored != crc32_buf(buf + 8, (size_t)sz - 12)) {
                 fprintf(vm.errout ? vm.errout : stderr, "pylua: %s: bytecode CRC mismatch (corrupted or tampered)\n",
-                        origin);
+                        origin ? origin : "<buffer>");
                 body_ok = false;
             } else {
                 body_ptr = buf + 8;

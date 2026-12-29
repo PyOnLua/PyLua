@@ -1376,6 +1376,7 @@ void Codegen::collect_targets(Node *t, std::vector<Node *> &out) {
         out.push_back(t);
 }
 void Codegen::compr_loops(FnState *fs, Node *e, size_t ci, int acc, int pre_src, int pre_val) {
+    GenGuard gg(exp_depth, &err, e->line);
     if (err.msg.size())
         return;
     if (ci >= e->kids.size()) {

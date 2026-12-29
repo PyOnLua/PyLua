@@ -3217,25 +3217,26 @@ void pyl_inst_setattr_generic(VM &vm, Value obj, Str *name, Value v) {
 // __get__ 形态）不前置 self——CPython 同。
 static Value bind_setattro_hook(VM &vm, Value obj, Handle<Instance> hin, Value hook) {
     Root<Instance> in(vm, hin.value());
-    if (!v_is_ptr(hook))
-        return hook;
-    uint32_t dk = pyl_descr_kind(vm, hook);
+    Root<Value> phook(vm, hook);
+    if (!v_is_ptr(phook.get()))
+        return phook.get();
+    uint32_t dk = pyl_descr_kind(vm, phook.get());
     if (dk & TF_HAS_GET) {
         Value out, exc;
-        int rc = descr_get_call(vm, hook, obj, v_ptrv(in->type), &out, &exc);
+        int rc = descr_get_call(vm, phook.get(), obj, v_ptrv(in->type), &out, &exc);
         if (rc > 0)
             return out;
         if (rc < 0)
             pyl_throw(vm, exc);
     }
     if (dk)
-        return hook; // 数据描述符无 __get__：被调体即对象本身
-    switch (v_ptr(hook)->tt) {
+        return phook.get(); // 数据描述符无 __get__：被调体即对象本身
+    switch (v_ptr(phook.get())->tt) {
     case T_FUNCTION:
     case T_NATIVE:
-        return bind_method(vm, obj, hook);
+        return bind_method(vm, obj, phook.get());
     default:
-        return hook;
+        return phook.get();
     }
 }
 

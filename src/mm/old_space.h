@@ -84,6 +84,7 @@ class OldSpace {
     // young-large 大对象页标记/清除（Heap 在 minor 回收/晋升时维护）。
     bool mark_large_young(GCObject *obj, bool young) noexcept;
     // 立即回收一个已判死的大对象页（young-large minor 清扫专用；归还复用池或释放）。
+    bool can_release_large_object(const GCObject *obj) const noexcept;
     bool release_large_object(GCObject *obj) noexcept;
     // 每轮 GC 结束推进老化 epoch：大对象空闲页超过两轮 GC 未被复用才真正释放。
     void note_gc_cycle() noexcept;

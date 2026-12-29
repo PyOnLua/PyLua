@@ -81,6 +81,7 @@ int pyl_inst_reg_hi(Instruction inst) {
     case OP_FORITER:
     case OP_FORITER_LIST:
     case OP_FORITER_TUPLE:
+    case OP_FORITER_STR:
     case OP_FORITER_BYTES:
     case OP_FORITER_BYTEARRAY:
     case OP_FORITER_SPEC: // C=子类型（非寄存器）

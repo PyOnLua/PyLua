@@ -1151,7 +1151,7 @@ static Value create_class_impl(VM &vm, uint32_t args_base, int nargs, Handle<Dic
     // ③ __set_name__：本类字典中定义了 __set_name__ 的值按字典序回调（CPython type_new_set_names 同型）。
     //    只扫本类字典（继承来的不补调）；回调可任意分配/改类字典——先快照名字并把值挂根。
     {
-        Str *ksn = pyl_str_c(vm, "__set_name__");
+        Root<Str> rksn(vm, pyl_str_c(vm, "__set_name__"));
         Root<Value> pcd(vm, v_ptrv(D())); // 类字典可搬：快照期间每次按根槽重取
         // H-40：名字（类字典键）也在回调可删键后被 GC 回收/复用，必须与值一样挂根槽。
         std::vector<RootScope::Slot> nslots;
@@ -1166,14 +1166,14 @@ static Value create_class_impl(VM &vm, uint32_t args_base, int nargs, Handle<Dic
             Value tv = pyl_type_of(vm, e.v);
             if (!(v_is_ptr(tv) && v_ptr(tv)->tt == T_TYPE))
                 continue;
-            if (type_find_attr(vm, (Type *)v_ptr(tv), ksn) == VAL_UNDEF)
+            if (type_find_attr(vm, (Type *)v_ptr(tv), (Str *)v_ptr(rksn.value())) == VAL_UNDEF)
                 continue;                      // 类字典非 generic：无重入
             nslots.push_back(scope.slot(e.k)); // 名字挂根：回调删键后仍保活/更新
             vslots.push_back(scope.slot(e.v)); // 值可搬：回调前按根槽取现地址
         }
         for (size_t i = 0; i < nslots.size(); i++) {
             Value val = scope.get(vslots[i]); // 值可搬：按根槽取现地址
-            Value fn = pyl_lookup_special(vm, val, ksn);
+            Value fn = pyl_lookup_special(vm, val, (Str *)v_ptr(rksn.value()));
             if (fn == VAL_UNDEF)
                 continue; // 快照后被改掉（防御）
             Root<Value> pf(vm, fn);

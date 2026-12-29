@@ -1637,34 +1637,38 @@ bool dict_del_int_no_rehash(VM &vm, Handle<Dict> hd, int64_t k) {
     Value kv = pyl_int(vm, k);
     if (hd->generic || hd->icap == 0 || hd->elive == 0)
         return dict_del(vm, hd, kv);
-    NoGCGuard ng(vm);
-    Dict *d = hd.raw(ng);
-    uint64_t h = hash_plain(vm, kv);
-    uint32_t mask = d->icap - 1, j = (uint32_t)h & mask;
-    for (uint32_t n = 0; n < d->icap; n++, j = (j + 1) & mask) {
-        uint32_t s = d->index[j];
-        if (!s)
-            return false;
-        if (s == DICT_TOMB)
-            continue;
-        uint32_t ei = s - 1;
-        Value ek = d->entries[ei].k;
-        if (ek == VAL_UNDEF)
-            continue;
-        if (!dict_key_plain(ek))
-            return dict_del(vm, hd, kv); // 罕见：保守走原路径
-        if (pyl_eq(vm, ek, kv)) {
-            d->entries[ei].k = VAL_UNDEF;
-            d->index[j] = DICT_TOMB;
-            dict_ctrl_set(dict_ctrl(d), d->icap, j, DICT_CTRL_DELETED);
-            d->elive--;
-            d->dead++;
-            d->gen++;
-            d->version++;
-            return true;
+    {
+        NoGCGuard ng(vm);
+        Dict *d = hd.raw(ng);
+        uint64_t h = hash_plain(vm, kv);
+        uint32_t mask = d->icap - 1, j = (uint32_t)h & mask;
+        for (uint32_t n = 0; n < d->icap; n++, j = (j + 1) & mask) {
+            uint32_t s = d->index[j];
+            if (!s)
+                return false;
+            if (s == DICT_TOMB)
+                continue;
+            uint32_t ei = s - 1;
+            Value ek = d->entries[ei].k;
+            if (ek == VAL_UNDEF)
+                continue;
+            if (!dict_key_plain(ek))
+                goto fallback_del;
+            if (pyl_eq(vm, ek, kv)) {
+                d->entries[ei].k = VAL_UNDEF;
+                d->index[j] = DICT_TOMB;
+                dict_ctrl_set(dict_ctrl(d), d->icap, j, DICT_CTRL_DELETED);
+                d->elive--;
+                d->dead++;
+                d->gen++;
+                d->version++;
+                return true;
+            }
         }
+        return false;
     }
-    return false;
+fallback_del:
+    return dict_del(vm, hd, kv); // 罕见：离开 NoGCGuard 后再走原路径
 }
 // ---- 批量 plain 字典复制/合并（dict(d) / update / | / {**} 快路径） ----
 // 限制到 hash_plain 不分配、不跑用户代码的键类型；其余（函数/模块/自定义等）回退逐项路径。
