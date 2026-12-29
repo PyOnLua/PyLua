@@ -1466,15 +1466,18 @@ static bool vm_raise_in_vm_msg(VM &vm, ExcKind kind, const char *msg, Frame *&ci
 static bool vm_land_current_error(VM &vm, Frame *entry_ci, Coroutine *entry_co, uint32_t roots_n0,
                                   uint32_t addr_root_n0, uint32_t mon_cb0, uint32_t pause_depth0, Frame *&ci,
                                   Value *&base, Proto *&proto, Instruction *&pc) {
+    Frame *orig_ci = ci;
     ci = vm.co->ci;
     base = ci->base;
     proto = ci->proto;
     if (!proto || !proto->code)
         return false;
-    uint32_t fault = (pc > proto->code) ? (uint32_t)(pc - 1 - proto->code) : 0;
+    if (ci == orig_ci && pc > proto->code && pc <= proto->code + proto->ncode) {
+        uint32_t fault = (uint32_t)(pc - 1 - proto->code);
     if (vm_try_land_same_frame(vm, entry_co, roots_n0, addr_root_n0, mon_cb0, vm.err, fault, ci, base, proto, pc,
                                true))
         return true;
+    }
     return vm_handle_exception_landing(vm, entry_ci, entry_co, roots_n0, addr_root_n0, mon_cb0, pause_depth0, true,
                                        ci, base, proto, pc);
 }

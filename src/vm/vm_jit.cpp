@@ -715,6 +715,16 @@ uint8_t *arena_publish(const uint8_t *src, size_t sz, JitSlab **out_slab) {
         s->used = 0;
     }
     bool is_new_slab = false;
+    if (s && s->live.load(std::memory_order_acquire) > 1) {
+        size_t next_pg = (s->used + pg_mask) & ~pg_mask;
+        if (next_pg + aligned <= s->cap) {
+            s->used = next_pg;
+        } else {
+            arena_release(s);
+            tl_jit_slab.cur = nullptr;
+            s = nullptr;
+        }
+    }
     if (!s || s->used + aligned > s->cap) {
         if (s) {
             arena_release(s);
@@ -1167,10 +1177,12 @@ struct JitCompiler {
         a.mov_ri64(RAX, (uint64_t)(uintptr_t)&pyl_jit_backedge_due);
 #ifndef _WIN32
         a.store64_rsp(32, RSI);
+        a.store64_rsp(48, RDI);
 #endif
         a.mov_rr(ARG0_REG, RBX);
         a.call_rax();
 #ifndef _WIN32
+        a.load64_rsp(RDI, 48);
         a.load64_rsp(RSI, 32);
 #endif
         a.test_rr(RAX, RAX);

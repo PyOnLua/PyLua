@@ -2586,8 +2586,10 @@ static void arr_assign_slice_impl(VM &vm, Value selfv, Slice *sl, Value val) {
             if (A()->exports && need != (int64_t)A()->size)
                 pyl_error(vm, EXC_BUFFER, "Existing exports of data: object cannot be re-sized");
             arr_reserve(vm, A(), (uint32_t)need);
-            memmove(A()->data + (size_t)(lo + (int64_t)src->size) * isz, A()->data + (size_t)hi * isz,
-                    (size_t)((int64_t)A()->size - hi) * isz);
+            size_t tail_bytes = (size_t)((int64_t)A()->size - hi) * isz;
+            if (tail_bytes > 0)
+                memmove(A()->data + (size_t)(lo + (int64_t)src->size) * isz, A()->data + (size_t)hi * isz,
+                        tail_bytes);
             A()->size = (uint32_t)need;
             for (uint32_t i = 0; i < src->size; i++)
                 arr_set_elem(vm, A(), (uint32_t)lo + i, src->items[i]);
@@ -2604,10 +2606,11 @@ static void arr_assign_slice_impl(VM &vm, Value selfv, Slice *sl, Value val) {
         }
         return;
     }
-    // 同型 array 源：无用户代码，边界可先算
-    Array *src = (Array *)v_ptr(val);
+    // 同型 array 源：slice_bounds 可触发 __index__ 并导致 moving GC
+    Root<Value> psrc(vm, val);
     int64_t lo, hi, st;
-    slice_bounds(vm, (int64_t)A()->size, ::pyl::root_arg(vm, sl), &lo, &hi, &st);
+    slice_bounds(vm, (int64_t)A()->size, ::pyl::root_arg(vm, rsl), &lo, &hi, &st);
+    Array *src = (Array *)v_ptr(psrc.get());
     if (st == 1 && hi < lo)
         hi = lo; // 同 list_assign_slice：空正向区间按插入处理
     if (st == 1) {
@@ -2618,9 +2621,13 @@ static void arr_assign_slice_impl(VM &vm, Value selfv, Slice *sl, Value val) {
         if (A()->exports && need != (int64_t)A()->size)
             pyl_error(vm, EXC_BUFFER, "Existing exports of data: object cannot be re-sized");
         arr_reserve(vm, A(), (uint32_t)need);
-        memmove(A()->data + (size_t)(lo + (int64_t)src->size) * isz, A()->data + (size_t)hi * isz,
-                (size_t)((int64_t)A()->size - hi) * isz);
-        memmove(A()->data + (size_t)lo * isz, src->data, (size_t)src->size * isz); // memmove：src==a 自赋值重叠安全
+        src = (Array *)v_ptr(psrc.get());
+        size_t tail_bytes = (size_t)((int64_t)A()->size - hi) * isz;
+        if (tail_bytes > 0)
+            memmove(A()->data + (size_t)(lo + (int64_t)src->size) * isz, A()->data + (size_t)hi * isz, tail_bytes);
+        size_t copy_bytes = (size_t)src->size * isz;
+        if (copy_bytes > 0)
+            memmove(A()->data + (size_t)lo * isz, src->data, copy_bytes); // memmove：src==a 自赋值重叠安全
         A()->size = (uint32_t)need;
         return;
     }
@@ -2657,7 +2664,9 @@ static void arr_del_slice_impl(VM &vm, Value selfv, Slice *sl) {
         pyl_error(vm, EXC_BUFFER, "Existing exports of data: object cannot be re-sized");
     uint8_t isz = arr_itemsize(A());
     if (st == 1) {
-        memmove(A()->data + (size_t)lo * isz, A()->data + (size_t)hi * isz, (size_t)((int64_t)A()->size - hi) * isz);
+        size_t tail_bytes = (size_t)((int64_t)A()->size - hi) * isz;
+        if (tail_bytes > 0)
+            memmove(A()->data + (size_t)lo * isz, A()->data + (size_t)hi * isz, tail_bytes);
         A()->size = (uint32_t)((int64_t)A()->size - (hi - lo));
         return;
     }

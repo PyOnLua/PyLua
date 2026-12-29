@@ -257,6 +257,13 @@ static void pass_gvn_licm(IRFunc &fn) {
             }
         }
     }
+    for (uint32_t i = 0; i < n; i++) {
+        IRInst &ins = fn.insns[i];
+        if (!(ins.flags & 1u) && ins.op == IR_PHI) {
+            ins.op1 = norm(ins.op1);
+            ins.op2 = norm(ins.op2);
+        }
+    }
     if (fn.is_bridge && fn.bridge_exit_snap < fn.snaps.size()) {
         for (IRSnapEntry &e : fn.snaps[fn.bridge_exit_snap].entries)
             e.ref = norm(e.ref);

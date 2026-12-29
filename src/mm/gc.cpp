@@ -1775,6 +1775,12 @@ bool Heap::collect_minor(bool promote_all, bool no_move) {
     // is_black() 早退漏标新增子对象（UAF），不可达陈旧黑对象也会被误留。
     if (saved_phase != Phase::Idle) {
         young_.clear_marks(current_white_);
+        for (GCObject *obj : large_young_) {
+            if (obj) {
+                obj->marked &= static_cast<uint16_t>(~(OBJ_COLOR_MASK | OBJ_PINNED | OBJ_REMEMBERED | OBJ_EPOCH_MASK));
+                obj->marked |= current_white_;
+            }
+        }
     }
     young_.begin_collection();
 
@@ -1862,6 +1868,10 @@ bool Heap::collect_minor(bool promote_all, bool no_move) {
                 mark_object(obj);
         }
         young_.for_each_object(&remark_young_cb, this);
+        for (GCObject *obj : large_young_) {
+            if (obj)
+                mark_object(obj);
+        }
     } else if (saved_phase == Phase::MajorSweep) {
         sweep_window_alloc_ += promoted_bytes_;
     }

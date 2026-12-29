@@ -1475,7 +1475,8 @@ void pyl_aio_close(VM &vm, int fd) { aio_close_fd(*aio_get(vm), fd); }
 size_t pyl_aio_pending(VM &vm) { return aio_pending(*aio_get(vm)); }
 // v6：在 owner 线程执行一次插件回调（ext 实参 = [payload]）。
 // 本地 catch 落点保护：回调抛错时恢复 VM 上下文后重抛给脚本层（循环顶层口径）。
-static void invoke_ext_cb(VM &vm, pyl_cfun_t fn, void *user, pyl_value payload, PluginObj *owner_obj = nullptr) {
+static void invoke_ext_cb(VM &vm, pyl_cfun_t fn, void *user, pyl_value payload, PluginObj *owner_obj = nullptr,
+                          bool is_abi_handle = true) {
     if (!fn)
         return;
     uint32_t ab = vm.co->vs.top;
@@ -1505,7 +1506,7 @@ static void invoke_ext_cb(VM &vm, pyl_cfun_t fn, void *user, pyl_value payload, 
         {
             // ABI v8：payload 是"立即数或句柄"，ext 实参槽必须放解码后的 Value（api->arg 直接读栈）。
             // 解码放在受保护落点内：陈旧句柄 pyl_error 走本层 catch，不穿透插件 C 栈帧（审计-11 M8）。
-            Value pv = abi_handle_get(vm, payload);
+            Value pv = is_abi_handle ? abi_handle_get(vm, payload) : payload;
             stack_ensure(vm, vm.co, ab + 1);
             vm.co->vs.slots[ab] = pv;
             vm.co->vs.top = ab + 1;
@@ -1559,7 +1560,7 @@ void pyl_aio_poll_take(VM &vm, int timeout_ms, Handle<List> hout) {
             if (v_is_ptr(ov) && v_ptr(ov))
                 own = (PluginObj *)v_ptr(ov);
         }
-        invoke_ext_cb(vm, f.fn, f.user, scope.get(stok), own);
+        invoke_ext_cb(vm, f.fn, f.user, scope.get(stok), own, false);
     }
     while (!st.events.empty()) {
         AioEvent &e = st.events.front();
@@ -1615,7 +1616,7 @@ size_t pyl_aio_poll_events(VM &vm, int timeout_ms, PylAioEventFn cb, void *ud) {
             if (v_is_ptr(ov) && v_ptr(ov))
                 own = (PluginObj *)v_ptr(ov);
         }
-        invoke_ext_cb(vm, f.fn, f.user, scope.get(stok), own);
+        invoke_ext_cb(vm, f.fn, f.user, scope.get(stok), own, false);
     }
     if (st.events.empty())
         return 0;

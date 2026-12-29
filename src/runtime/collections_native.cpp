@@ -474,6 +474,8 @@ static Value m_deque_remove(VM &vm, uint32_t args_base, int nargs, Handle<Dict>)
     if (pos < 0)
         pyl_error(vm, EXC_VALUE, "deque.remove(x): x not in deque");
     Deque *dq = (Deque *)v_ptr(pself.get());
+    if ((uint64_t)pos >= dq->size || dq->cap == 0)
+        return VAL_NONE;
     uint32_t mask = dq->cap - 1;
     for (uint32_t j = (uint32_t)pos; j + 1 < dq->size; j++)
         dq->items[(dq->head + j) & mask] = dq->items[(dq->head + j + 1) & mask];
@@ -893,9 +895,10 @@ static Value m_dd_pop(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
     DefaultDict *dd = dd_of(vm, pself.get(), "pop");
     Value out;
     if (dict_get(vm, ::pyl::root_arg(vm, dd->d), pkey.get(), &out)) {
+        Root<Value> pout(vm, out);
         dd = dd_of(vm, pself.get(), "pop");
         dict_del(vm, ::pyl::root_arg(vm, dd->d), pkey.get());
-        return out;
+        return pout.get();
     }
     if (nargs == 3)
         return MARG(2);

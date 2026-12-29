@@ -431,6 +431,7 @@ struct TlsConn {
     int handshake_done = 0;
     int verify_peer = 0;
     int check_hostname = 0;
+    int is_async = 0;
 };
 
 } // namespace
@@ -471,7 +472,7 @@ static int tls_handshake_step(redisContext &c, TlsConn &t) {
     }
     int e = g.SSL_get_error(t.ssl.get(), r);
     if (e == TLS_SSL_ERROR_WANT_READ || e == TLS_SSL_ERROR_WANT_WRITE) {
-        if (!(c.flags & REDIS_BLOCK)) {
+        if (t.is_async) {
             redisAsyncContext *ac = (redisAsyncContext *)&c;
             if (e == TLS_SSL_ERROR_WANT_READ) {
                 if (ac->ev.addRead)
@@ -517,7 +518,7 @@ static ssize_t tls_read(redisContext *c, char *buf, size_t cap) {
         return (ssize_t)n;
     int e = g.SSL_get_error(t->ssl.get(), n);
     if (e == TLS_SSL_ERROR_WANT_READ || e == TLS_SSL_ERROR_WANT_WRITE) {
-        if (!(c->flags & REDIS_BLOCK)) {
+        if (t->is_async) {
             redisAsyncContext *ac = (redisAsyncContext *)c;
             if (e == TLS_SSL_ERROR_WANT_WRITE && ac->ev.addWrite)
                 ac->ev.addWrite(ac->ev.data);
@@ -602,7 +603,7 @@ static ssize_t tls_write(redisContext *c) {
         return (ssize_t)n;
     int e = g.SSL_get_error(t->ssl.get(), n);
     if (e == TLS_SSL_ERROR_WANT_READ || e == TLS_SSL_ERROR_WANT_WRITE) {
-        if (!(c->flags & REDIS_BLOCK)) {
+        if (t->is_async) {
             redisAsyncContext *ac = (redisAsyncContext *)c;
             if (e == TLS_SSL_ERROR_WANT_WRITE && ac->ev.addWrite)
                 ac->ev.addWrite(ac->ev.data);
@@ -993,6 +994,7 @@ int redis_tls_attach(redisContext &c, const RedisTlsConfig &cfg, const char *hos
     }
     tc.verify_peer = cfg.verify_peer;
     tc.check_hostname = cfg.check_hostname;
+    tc.is_async = (do_handshake == 0) ? 1 : 0;
     c.funcs = &TLS_FUNCS;
     c.privctx = t.release();
     if (do_handshake) {

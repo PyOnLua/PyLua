@@ -177,6 +177,10 @@ struct FiberContextImpl {
 };
 
 static thread_local FiberContextImpl *tls_running = nullptr;
+#ifdef _WIN32
+static thread_local uint32_t tls_main_fiber_refs = 0;
+static thread_local bool tls_thread_converted_by_us = false;
+#endif
 
 static inline bool align_up_checked(size_t v, size_t a, size_t *out) {
     if (a == 0 || v > SIZE_MAX - (a - 1))
@@ -345,7 +349,9 @@ bool FiberContext::init_as_main() {
             return false;
         impl->handle = h;
         impl->converted_main = true;
+        tls_thread_converted_by_us = true;
     }
+    tls_main_fiber_refs++;
     capture_stack_bounds(*impl);
 #else
     if (getcontext(&impl->uc) != 0)
@@ -445,8 +451,12 @@ void FiberContext::switch_to(FiberContext &target, bool is_yield) {
     FiberContextImpl &dst = *target.impl_;
     if (dst.finished)
         return;
-    if (tls_running != impl_.get())
-        return; // 只能从当前运行上下文切出
+    if (tls_running != impl_.get()) {
+        if (impl_->is_main && (tls_running == nullptr || tls_running->is_main))
+            tls_running = impl_.get();
+        else
+            return; // 只能从当前运行上下文切出
+    }
     impl_->thread_state.capture_current();
     if (!dst.started) {
         dst.started = true;
@@ -489,8 +499,12 @@ void FiberContext::destroy() {
 #ifdef _WIN32
     if (impl->handle) {
         if (impl->is_main) {
-            if (impl->converted_main)
+            if (tls_main_fiber_refs > 0)
+                tls_main_fiber_refs--;
+            if (tls_main_fiber_refs == 0 && tls_thread_converted_by_us) {
                 ConvertFiberToThread();
+                tls_thread_converted_by_us = false;
+            }
         } else {
             DeleteFiber(impl->handle);
         }
