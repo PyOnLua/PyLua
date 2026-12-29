@@ -17,6 +17,7 @@ from decimal import Decimal
 
 import MySQLdb
 import threads
+import online_compliance as oc
 
 URI = os.environ.get('PYLUA_TEST_MYSQL') or ''
 T = 'pylua_mysql_online'
@@ -277,19 +278,103 @@ def section_threads(conn):
     cur.close()
 
 
+def _cursor_extra(c, con):
+    dc = con.cursor(MySQLdb.cursors.DictCursor)
+    dc.execute('SELECT 1 AS a')
+    c.eq('DictCursor', dc.fetchone()['a'], 1)
+    dc.close()
+    sc = con.cursor(MySQLdb.cursors.SSCursor)
+    sc.execute('SELECT 1 AS a')
+    c.eq('SSCursor', oc.norm_val(sc.fetchall()), oc.norm_val([(1,)]))
+    sc.close()
+    sd = con.cursor(MySQLdb.cursors.SSDictCursor)
+    sd.execute('SELECT 1 AS a')
+    c.eq('SSDictCursor', sd.fetchone()['a'], 1)
+    sd.close()
+    con.rollback()
+
+
+def _extra(c, con):
+    cur = con.cursor()
+    try:
+        cur.execute('CREATE TEMPORARY TABLE pylua_online_json (j JSON)')
+        cur.execute('INSERT INTO pylua_online_json VALUES (%s)', ('{"k": 1}',))
+        cur.execute('SELECT j FROM pylua_online_json')
+        got = cur.fetchone()[0]
+        c.check('json column roundtrip', 'k' in str(got) and '1' in str(got))
+    finally:
+        try:
+            cur.close()
+        except Exception:
+            pass
+        con.rollback()
+
+
+def _conn_attrs(c, con):
+    c.check('connection open/closed', con.open is True and con.closed is False)
+    c.check('server_info str', isinstance(con.get_server_info(), str))
+    c.check('proto info', con.get_proto_info() > 0)
+    c.check('host_info str', isinstance(con.get_host_info(), str))
+    c.check('port', con.port > 0)
+
+
+def make_profile():
+    p = oc.Profile('mysqlclient', MySQLdb, 'format', 'own')
+    p.connect = connect_sync
+    p.conn_attrs_fn = _conn_attrs
+    p.ph = lambda i: '%s'
+    p.param_cases = [
+        ('format positional', 'SELECT %s, %s', (1, 'a'), (1, 'a')),
+        ('format named', 'SELECT %(a)s, %(b)s', {'a': 7, 'b': 'x'}, (7, 'x')),
+    ]
+    p.error_code = lambda e: e.args[0] if e.args else None
+    p.error_cases = [
+        ('duplicate', 'INSERT INTO pylua_online_err (id, name, qty) VALUES (2, %s, 1)',
+         ('base',), 'IntegrityError', 1062),
+        ('missing table', 'SELECT * FROM pylua_missing_table_online', (),
+         'ProgrammingError', 1146),
+        ('syntax', 'SELEC 1', (), 'ProgrammingError', 1064),
+    ]
+    p.type_columns = ['i INT', 'bi BIGINT', 'd DOUBLE', 'dec DECIMAL(10,2)',
+                      's VARCHAR(64)', 'b VARBINARY(64)', 'dt DATE', 'ts DATETIME', 'tm TIME']
+    p.type_values = (42, 1234567890123, 1.5, Decimal('12.34'), 'héllo', b'\x00\xff',
+                     datetime.date(2024, 1, 2), datetime.datetime(2024, 1, 2, 3, 4, 5),
+                     datetime.timedelta(hours=1, minutes=2, seconds=3))
+    p.type_expected = p.type_values
+    p.cursor_extra_fn = _cursor_extra
+    p.extra_fn = _extra
+    return p
+
+
 def main():
-    need_uri()
+    if oc.skip_if_missing('PYLUA_TEST_MYSQL', 'test_mysql_online'):
+        return
+    c = oc.Checker('test_mysql_online')
+    profile = make_profile()
     cleanup_tables()
     conn = connect_sync()
     try:
+        oc.run_common_matrix(c, profile, conn)
         section_basic(conn)
+        c.pass_('existing: basic/DDL/CRUD/mogrify')
         section_cursors_and_tx(conn)
+        c.pass_('existing: cursors/transactions')
         section_errors(conn)
+        c.pass_('existing: errors/multi statements')
         section_threads(conn)
+        c.pass_('existing: threads')
+    except Exception as e:
+        c.fail('online runtime', type(e).__name__ + ': ' + str(e))
     finally:
-        conn.close()
-    cleanup_tables()
-    print('test_mysql_online: ALL OK')
+        try:
+            conn.close()
+        except Exception:
+            pass
+    try:
+        cleanup_tables()
+    except Exception:
+        pass
+    c.summary('test_mysql_online: ALL OK')
 
 
 if __name__ == '__main__':

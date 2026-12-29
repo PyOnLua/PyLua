@@ -17,6 +17,7 @@ from decimal import Decimal
 import psycopg
 from psycopg import errors, pq, rows
 import threads
+import online_compliance as oc
 
 URI = os.environ.get('PYLUA_TEST_POSTGRES') or ''
 T = 'pylua_pg_online_test'
@@ -320,16 +321,106 @@ async def async_main():
     assert res2 == [20, 20, 20, 20], res2
 
 
+def _cursor_extra(c, con):
+    dc = con.cursor(row_factory=rows.dict_row)
+    dc.execute('SELECT 1 AS a')
+    c.eq('dict_row', dc.fetchone()['a'], 1)
+    dc.close()
+    nc = con.cursor(row_factory=rows.namedtuple_row)
+    nc.execute('SELECT 1 AS a')
+    c.eq('namedtuple_row', nc.fetchone().a, 1)
+    nc.close()
+    sc = con.cursor(row_factory=rows.scalar_row)
+    sc.execute('SELECT 42')
+    c.eq('scalar_row', sc.fetchone(), 42)
+    sc.close()
+    con.rollback()
+
+
+def _extra(c, con):
+    from uuid import UUID
+    from psycopg.types.json import Jsonb
+    cur = con.cursor()
+    try:
+        u = UUID('12345678-1234-5678-1234-567812345678')
+        cur.execute('SELECT %s::uuid, %s::jsonb, %s::int4[]',
+                    (u, Jsonb({'k': 1}), [1, None, 3]))
+        r = cur.fetchone()
+        c.eq('uuid', str(r[0]), str(u))
+        c.eq('jsonb', oc.norm_val(r[1]), oc.norm_val({'k': 1}))
+        c.eq('array', oc.norm_val(r[2]), oc.norm_val([1, None, 3]))
+        cur.execute("SELECT '[1,5)'::int4range")
+        rg = cur.fetchone()[0]
+        c.check('range', getattr(rg, 'lower', None) == 1 and getattr(rg, 'upper', None) == 5)
+    finally:
+        try:
+            cur.close()
+        except Exception:
+            pass
+        con.rollback()
+
+
+def _conn_attrs(c, con):
+    c.check('closed/broken false', con.closed is False and con.broken is False)
+    c.check('pgconn ok', con.pgconn.status == pq.ConnStatus.OK)
+    cur = con.cursor()
+    cur.execute('SELECT current_database(), current_user, 1 + 1')
+    r = cur.fetchone()
+    c.check('current_database/user str', isinstance(r[0], str) and isinstance(r[1], str))
+    c.eq('server arithmetic', r[2], 2)
+    cur.close()
+    con.rollback()
+
+
+def make_profile():
+    p = oc.Profile('psycopg', psycopg, 'pyformat', 'subclass')
+    p.connect = connect_sync
+    p.conn_attrs_fn = _conn_attrs
+    p.ph = lambda i: '%s'
+    p.param_cases = [
+        ('pyformat positional', 'SELECT %s, %s', (1, 'a'), (1, 'a')),
+        ('pyformat named', 'SELECT %(a)s, %(b)s', {'a': 7, 'b': 'x'}, (7, 'x')),
+        ('binary %b', 'SELECT %b::int4, %b::text', (5, 'z'), (5, 'z')),
+    ]
+    p.error_code = lambda e: e.sqlstate
+    p.error_cases = [
+        ('duplicate', 'INSERT INTO pylua_online_err (id, name, qty) VALUES (2, %s, 1)',
+         ('base',), 'IntegrityError', '23505'),
+        ('missing table', 'SELECT * FROM pylua_missing_table_online', (),
+         'ProgrammingError', '42P01'),
+        ('syntax', 'SELEC 1', (), 'ProgrammingError', '42601'),
+        ('division by zero', 'SELECT 1 / 0', (), 'DataError', '22012'),
+    ]
+    p.type_columns = ['i INT', 'bi BIGINT', 'd DOUBLE PRECISION', 'dec NUMERIC(10,2)',
+                      's TEXT', 'b BYTEA', 'dt DATE', 'ts TIMESTAMP', 'tm TIME']
+    p.type_values = (42, 1234567890123, 1.5, Decimal('12.34'), 'héllo', b'\x00\xff',
+                     datetime.date(2024, 1, 2), datetime.datetime(2024, 1, 2, 3, 4, 5),
+                     datetime.time(1, 2, 3))
+    p.type_expected = p.type_values
+    p.cursor_extra_fn = _cursor_extra
+    p.extra_fn = _extra
+    return p
+
+
 def main():
-    need_uri()
+    if oc.skip_if_missing('PYLUA_TEST_POSTGRES', 'test_postgresql_online'):
+        return
+    c = oc.Checker('test_postgresql_online')
+    profile = make_profile()
     cleanup_tables()
     conn = connect_sync()
     try:
+        oc.run_common_matrix(c, profile, conn)
         section_basic(conn)
+        c.pass_('existing: basic/DDL/CRUD/row factories')
         section_transactions(conn)
+        c.pass_('existing: transactions/savepoints')
         section_errors(conn)
+        c.pass_('existing: errors')
         section_advanced(conn)
+        c.pass_('existing: server cursor/COPY/NOTIFY')
         section_threads(conn)
+        c.pass_('existing: threads')
 
         cur = conn.cursor()
         cur.execute('SELECT count(*) FROM ' + T)
@@ -338,6 +429,7 @@ def main():
         conn.commit()
 
         asyncio.run(async_main())
+        c.pass_('existing: asyncio AsyncConnection/gather')
 
         cur.execute('SELECT val FROM ' + C + ' WHERE id = 1')
         assert cur.fetchone()[0] == 80
@@ -346,10 +438,18 @@ def main():
         cur.execute('SELECT count(*) FROM ' + T + " WHERE name LIKE 'async-%'")
         assert cur.fetchone()[0] == 80
         conn.commit()
+    except Exception as e:
+        c.fail('online runtime', type(e).__name__ + ': ' + str(e))
     finally:
-        conn.close()
-    cleanup_tables()
-    print('test_postgresql_online: ALL OK')
+        try:
+            conn.close()
+        except Exception:
+            pass
+    try:
+        cleanup_tables()
+    except Exception:
+        pass
+    c.summary('test_postgresql_online: ALL OK')
 
 
 if __name__ == '__main__':

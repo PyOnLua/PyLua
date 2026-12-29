@@ -1,0 +1,45 @@
+# test_online_compliance_template — 用 SQLite 内存库离线自检 online_compliance 统一合规模板
+# 运行：build/pylua.exe tests/db/test_online_compliance_template.pyl
+import datetime
+import sqlite3
+from decimal import Decimal
+
+import online_compliance as oc
+
+
+def make_profile():
+    p = oc.Profile('sqlite3-selftest', sqlite3, 'qmark', 'identity')
+    p.connect = lambda: sqlite3.connect(':memory:')
+    p.ph = lambda i: '?'
+    p.param_cases = [
+        ('qmark', 'SELECT ?, ?', (1, 'a'), (1, 'a')),
+        ('named', 'SELECT :a, :b', {'a': 7, 'b': 'x'}, (7, 'x')),
+    ]
+    p.error_code = lambda e: e.sqlite_errorcode
+    p.error_cases = [
+        ('duplicate', 'INSERT INTO pylua_online_err (id, name, qty) VALUES (2, ?, 1)',
+         ('base',), 'IntegrityError', 2067),
+        ('missing table', 'SELECT * FROM pylua_missing_table_online', (),
+         'OperationalError', 1),
+        ('syntax', 'SELEC 1', (), 'OperationalError', 1),
+    ]
+    p.type_columns = ['i INTEGER', 'd REAL', 's TEXT', 'b BLOB']
+    p.type_values = (42, 1.5, 'héllo', b'\x00\xff')
+    p.type_expected = p.type_values
+    return p
+
+
+def main():
+    c = oc.Checker('online_compliance_template')
+    con = sqlite3.connect(':memory:')
+    try:
+        oc.run_common_matrix(c, make_profile(), con)
+    except Exception as e:
+        c.fail('template runtime', type(e).__name__ + ': ' + str(e))
+    finally:
+        con.close()
+    c.summary('ONLINE COMPLIANCE TEMPLATE OK')
+
+
+if __name__ == '__main__':
+    main()

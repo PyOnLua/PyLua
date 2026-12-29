@@ -1,0 +1,383 @@
+# online_compliance — 联机驱动合规断言统一模板（辅助模块，无 .out，不算用例）
+# ============================================================================
+# 供 test_mariadb_online / test_mysql_online / test_postgresql_online 复用：
+#   * 统一的 PASS/FAIL/SKIP 记录与汇总（确定性输出，不打印服务器版本/端口/时间戳）；
+#   * 环境变量缺失时输出明确 SKIP 并以 0 退出（非失败）；
+#   * 模块属性/异常层级、连接与游标生命周期、参数风格、事务/保存点、错误映射、
+#     类型往返矩阵的通用断言；驱动差异通过 Profile 回调/数据提供。
+# ============================================================================
+import datetime
+import os
+import sys
+from decimal import Decimal
+
+import dbapi
+
+
+EXC_NAMES = ('Warning', 'Error', 'InterfaceError', 'DatabaseError', 'DataError',
+             'OperationalError', 'IntegrityError', 'InternalError',
+             'ProgrammingError', 'NotSupportedError')
+DB_ERRORS = ('DataError', 'OperationalError', 'IntegrityError', 'InternalError',
+             'ProgrammingError', 'NotSupportedError')
+
+
+class Checker:
+    def __init__(self, label):
+        self.label = label
+        self.passed = 0
+        self.failed = []
+        self.skipped = []
+
+    def section(self, title):
+        print('--', title, '--')
+
+    def pass_(self, name):
+        self.passed += 1
+        print('[PASS]', name)
+
+    def fail(self, name, detail=''):
+        self.failed.append(name)
+        if detail:
+            print('[FAIL]', name, '-', detail)
+        else:
+            print('[FAIL]', name)
+
+    def check(self, name, cond, detail=''):
+        if cond:
+            self.pass_(name)
+        else:
+            self.fail(name, detail)
+
+    def eq(self, name, got, want):
+        if got == want:
+            self.pass_(name)
+        else:
+            self.fail(name, 'got=' + str(got) + ' want=' + str(want))
+
+    def skip(self, name, reason):
+        self.skipped.append(name)
+        print('[SKIP]', name, '-', reason)
+
+    def raises(self, name, exc_type, fn):
+        try:
+            fn()
+        except Exception as e:
+            if isinstance(e, exc_type):
+                self.pass_(name)
+            else:
+                self.fail(name, type(e).__name__ + ': ' + str(e))
+            return
+        self.fail(name, 'no error')
+
+    def summary(self, ok_text):
+        print('== summary ==')
+        print('pass=%d fail=%d skip=%d' % (self.passed, len(self.failed), len(self.skipped)))
+        if self.failed:
+            print('FAILED:', self.failed)
+            sys.exit(1)
+        print(ok_text)
+        return 0
+
+
+def skip_if_missing(env_name, label):
+    if os.environ.get(env_name):
+        return False
+    print('== ' + label + ': SKIP ==')
+    print('reason:', env_name, 'is not set')
+    print('== summary ==')
+    print('pass=0 fail=0 skip=1')
+    print(label + ' SKIP')
+    return True
+
+
+def norm_val(v):
+    """把驱动返回值规范成可比较的确定性形态（类型 + 值）。"""
+    if v is None:
+        return ('None',)
+    if isinstance(v, bool):
+        return ('bool', v)
+    if isinstance(v, int):
+        return ('int', v)
+    if isinstance(v, float):
+        return ('float', '%.6f' % v)
+    if isinstance(v, str):
+        return ('str', v)
+    if isinstance(v, (bytes, bytearray, memoryview)):
+        return ('bytes', bytes(v).hex())
+    if isinstance(v, Decimal):
+        return ('Decimal', str(v))
+    if isinstance(v, (datetime.date, datetime.time, datetime.datetime)):
+        return (type(v).__name__, v.isoformat())
+    if isinstance(v, datetime.timedelta):
+        return ('timedelta', v.total_seconds())
+    if isinstance(v, (list, tuple)):
+        return ('seq', [norm_val(x) for x in v])
+    if isinstance(v, dict):
+        pairs = []
+        for k in sorted(v.keys()):
+            pairs.append((str(k), norm_val(v[k])))
+        return ('dict', pairs)
+    return (type(v).__name__, str(v))
+
+
+class Profile:
+    def __init__(self, name, mod, paramstyle, exc_mode):
+        self.name = name
+        self.mod = mod
+        self.dbapi_mod = dbapi
+        self.paramstyle = paramstyle
+        self.exc_mode = exc_mode          # identity | subclass | own
+        self.connect = None               # callable(**kw) -> new connection
+        self.ph = None                    # callable(index) -> placeholder string
+        self.param_cases = []             # [(label, sql, params, expected)]
+        self.error_code = None            # callable(exception) -> code
+        self.error_cases = []             # [(label, sql, params, exc_name, code)]
+        self.type_columns = []            # ['i INT', ...]
+        self.type_values = ()             # 插入值
+        self.type_expected = ()           # 期望值（按 norm_val 比较）
+        self.table_prefix = 'pylua_online_'
+        self.conn_attrs_fn = None         # callable(c, con)
+        self.cursor_extra_fn = None       # callable(c, con)
+        self.extra_fn = None              # callable(c, con)
+
+
+def cleanup_table(con, table):
+    try:
+        con.rollback()
+    except Exception:
+        pass
+    cur = con.cursor()
+    try:
+        cur.execute('DROP TABLE IF EXISTS ' + table)
+        con.commit()
+    finally:
+        try:
+            cur.close()
+        except Exception:
+            pass
+
+
+def check_module_contract(c, p):
+    c.section('compliance: module / exceptions')
+    mod = p.mod
+    dba = p.dbapi_mod
+    c.eq('apilevel', mod.apilevel, '2.0')
+    c.eq('paramstyle', mod.paramstyle, p.paramstyle)
+    c.check('threadsafety', isinstance(mod.threadsafety, int) and mod.threadsafety >= 1)
+    c.eq('check_paramstyle', dba.check_paramstyle(mod.paramstyle), mod.paramstyle)
+    c.check('Warning is Exception', issubclass(mod.Warning, Exception))
+    c.check('Error is Exception', issubclass(mod.Error, Exception))
+    c.check('InterfaceError < Error', issubclass(mod.InterfaceError, mod.Error))
+    c.check('DatabaseError < Error', issubclass(mod.DatabaseError, mod.Error))
+    for n in DB_ERRORS:
+        c.check(n + ' < DatabaseError', issubclass(getattr(mod, n), mod.DatabaseError))
+    for n in EXC_NAMES:
+        have = hasattr(mod, n)
+        c.check('exports ' + n, have)
+        if not have:
+            continue
+        if p.exc_mode == 'identity':
+            c.check('identity ' + n, getattr(mod, n) is getattr(dba, n))
+        elif p.exc_mode == 'subclass':
+            c.check('subclass ' + n, issubclass(getattr(mod, n), getattr(dba, n)))
+        else:
+            c.check('own hierarchy ' + n, issubclass(getattr(mod, n), Exception))
+
+
+def check_connection_contract(c, p, con):
+    c.section('compliance: connection / cursor lifecycle')
+    if p.conn_attrs_fn is not None:
+        p.conn_attrs_fn(c, con)
+    cur = con.cursor()
+    cur.execute('SELECT 1')
+    c.eq('cursor basic select', norm_val(cur.fetchone()), norm_val((1,)))
+    cur.close()
+    cur.close()
+    c.raises('closed cursor execute raises', Exception, lambda: cur.execute('SELECT 1'))
+    try:
+        con.rollback()
+    except Exception:
+        pass
+    # 独立连接验证 close 幂等与关闭后报错
+    c2 = p.connect()
+    c2.close()
+    c2.close()
+    c.raises('closed connection execute raises', Exception,
+             lambda: c2.cursor().execute('SELECT 1'))
+    c2.close()
+
+
+def check_paramstyle_contract(c, p, con):
+    c.section('compliance: parameter styles')
+    cur = con.cursor()
+    try:
+        for label, sql, params, expected in p.param_cases:
+            cur.execute(sql, params)
+            got = cur.fetchone()
+            c.eq('param ' + label, norm_val(got), norm_val(expected))
+    finally:
+        try:
+            cur.close()
+        except Exception:
+            pass
+        try:
+            con.rollback()
+        except Exception:
+            pass
+
+
+def check_cursor_contract(c, p, con):
+    c.section('compliance: cursor / result shapes')
+    cur = con.cursor()
+    try:
+        cur.execute('SELECT 1 AS a, 2 AS b')
+        desc = [d[0].lower() for d in cur.description]
+        c.eq('description names', desc, ['a', 'b'])
+        c.eq('description 2 columns', len(cur.description), 2)
+        c.eq('fetchone shape', norm_val(cur.fetchone()), norm_val((1, 2)))
+        cur.execute('SELECT 1 AS n UNION ALL SELECT 2 UNION ALL SELECT 3')
+        c.eq('fetchone', norm_val(cur.fetchone()), norm_val((1,)))
+        nxt = cur.fetchmany(2)
+        c.eq('fetchmany count', len(nxt), 2)
+        c.eq('fetchmany values', norm_val(nxt), norm_val([(2,), (3,)]))
+        c.eq('fetchall exhausted', cur.fetchall(), [])
+        c.check('arraysize int', isinstance(cur.arraysize, int))
+    finally:
+        try:
+            cur.close()
+        except Exception:
+            pass
+        try:
+            con.rollback()
+        except Exception:
+            pass
+    if p.cursor_extra_fn is not None:
+        p.cursor_extra_fn(c, con)
+
+
+def check_transaction_contract(c, p, con):
+    c.section('compliance: transaction / savepoint')
+    table = p.table_prefix + 'tx'
+    cleanup_table(con, table)
+    cur = con.cursor()
+    ph = p.ph
+    try:
+        cur.execute('CREATE TABLE ' + table +
+                    ' (id INT PRIMARY KEY, name VARCHAR(64) NOT NULL, qty INT NOT NULL DEFAULT 0)')
+        con.commit()
+        cur.execute('INSERT INTO ' + table + ' (id, name, qty) VALUES (' +
+                    ph(0) + ', ' + ph(1) + ', ' + ph(2) + ')', (1, 'rb', 1))
+        con.rollback()
+        cur.execute('SELECT COUNT(*) FROM ' + table)
+        c.eq('rollback discards insert', cur.fetchone()[0], 0)
+        cur.execute('INSERT INTO ' + table + ' (id, name, qty) VALUES (' +
+                    ph(0) + ', ' + ph(1) + ', ' + ph(2) + ')', (2, 'ok', 2))
+        con.commit()
+        cur.execute('SELECT COUNT(*) FROM ' + table)
+        c.eq('commit persists insert', cur.fetchone()[0], 1)
+        cur.execute('INSERT INTO ' + table + ' (id, name, qty) VALUES (' +
+                    ph(0) + ', ' + ph(1) + ', ' + ph(2) + ')', (3, 'outer', 3))
+        cur.execute('SAVEPOINT pylua_sp')
+        cur.execute('INSERT INTO ' + table + ' (id, name, qty) VALUES (' +
+                    ph(0) + ', ' + ph(1) + ', ' + ph(2) + ')', (4, 'inner', 4))
+        cur.execute('ROLLBACK TO SAVEPOINT pylua_sp')
+        cur.execute('RELEASE SAVEPOINT pylua_sp')
+        con.commit()
+        cur.execute('SELECT COUNT(*) FROM ' + table + ' WHERE id = ' + str(4))
+        c.eq('savepoint rollback', cur.fetchone()[0], 0)
+        cur.execute('SELECT COUNT(*) FROM ' + table + ' WHERE id = ' + str(3))
+        c.eq('savepoint outer kept', cur.fetchone()[0], 1)
+    finally:
+        try:
+            cur.close()
+        except Exception:
+            pass
+        cleanup_table(con, table)
+
+
+def check_error_contract(c, p, con):
+    c.section('compliance: error mapping / recovery')
+    table = p.table_prefix + 'err'
+    cleanup_table(con, table)
+    cur = con.cursor()
+    ph = p.ph
+    try:
+        cur.execute('CREATE TABLE ' + table +
+                    ' (id INT PRIMARY KEY, name VARCHAR(64) NOT NULL UNIQUE, '
+                    'qty INT NOT NULL DEFAULT 0)')
+        cur.execute('INSERT INTO ' + table + ' (id, name, qty) VALUES (' +
+                    ph(0) + ', ' + ph(1) + ', ' + ph(2) + ')', (1, 'base', 1))
+        con.commit()
+        for label, sql, params, exc_name, want_code in p.error_cases:
+            try:
+                cur.execute(sql, params)
+                c.fail('error ' + label, 'no error')
+                con.rollback()
+                continue
+            except Exception as e:
+                exc_cls = getattr(p.mod, exc_name)
+                c.check('error ' + label + ' class', isinstance(e, exc_cls),
+                        type(e).__name__)
+                code = p.error_code(e)
+                c.eq('error ' + label + ' code', str(code), str(want_code))
+                con.rollback()
+        cur.execute('SELECT COUNT(*) FROM ' + table)
+        c.eq('recovery after errors', cur.fetchone()[0], 1)
+        con.commit()
+    finally:
+        try:
+            cur.close()
+        except Exception:
+            pass
+        cleanup_table(con, table)
+
+
+def check_type_contract(c, p, con):
+    if not p.type_columns:
+        return
+    c.section('compliance: type roundtrip')
+    table = p.table_prefix + 'types'
+    cleanup_table(con, table)
+    cur = con.cursor()
+    ph = p.ph
+    try:
+        cur.execute('CREATE TABLE ' + table + ' (' + ', '.join(p.type_columns) + ')')
+        marks = ', '.join([ph(i) for i in range(len(p.type_values))])
+        cur.execute('INSERT INTO ' + table + ' VALUES (' + marks + ')', p.type_values)
+        con.commit()
+        cur.execute('SELECT * FROM ' + table)
+        row = cur.fetchone()
+        c.eq('type column count', len(row), len(p.type_values))
+        for i in range(len(p.type_expected)):
+            c.eq('type ' + str(i), norm_val(row[i]), norm_val(p.type_expected[i]))
+    finally:
+        try:
+            cur.close()
+        except Exception:
+            pass
+        cleanup_table(con, table)
+
+
+def check_extra_contract(c, p, con):
+    if p.extra_fn is None:
+        return
+    c.section('compliance: driver extras')
+    try:
+        p.extra_fn(c, con)
+    except Exception as e:
+        c.fail('driver extras', type(e).__name__ + ': ' + str(e))
+        try:
+            con.rollback()
+        except Exception:
+            pass
+
+
+def run_common_matrix(c, p, con):
+    check_module_contract(c, p)
+    check_connection_contract(c, p, con)
+    check_paramstyle_contract(c, p, con)
+    check_cursor_contract(c, p, con)
+    check_transaction_contract(c, p, con)
+    check_error_contract(c, p, con)
+    check_type_contract(c, p, con)
+    check_extra_contract(c, p, con)

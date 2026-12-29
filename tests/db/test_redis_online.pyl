@@ -16,6 +16,7 @@ import redis
 import redis.asyncio as aioredis
 import redis.exceptions as rexc
 import threads
+import online_compliance as oc
 
 URI = os.environ.get('PYLUA_TEST_REDIS') or ''
 P = 'pylua:test:online:'
@@ -289,19 +290,69 @@ async def async_main():
         await ar.aclose()
 
 
+def section_sync_pubsub(c, r):
+    section('sync pubsub')
+    ps = r.pubsub()
+    pub = None
+    try:
+        try:
+            ps.subscribe(P + 'sch')
+            ack = ps.get_message(timeout=5)
+        except rexc.RedisError as e:
+            if 'NOPERM' in str(e):
+                c.skip('sync pubsub', 'ACL NOPERM')
+                return
+            raise
+        c.check('sync subscribe ack', ack is not None and ack['type'] == 'subscribe')
+        pub = connect_sync()
+        receivers = pub.publish(P + 'sch', 'hello-sync')
+        c.check('sync publish receivers', receivers >= 1)
+        got = None
+        for _ in range(10):
+            m = ps.get_message(timeout=5)
+            if m is not None and m['type'] == 'message':
+                got = m['data']
+                break
+        c.eq('sync pubsub message', got, 'hello-sync')
+        ps.unsubscribe(P + 'sch')
+        m = ps.get_message(timeout=5)
+        c.check('sync unsubscribe ack', m is not None and m['type'] == 'unsubscribe')
+    finally:
+        if pub is not None:
+            try:
+                pub.close()
+            except Exception:
+                pass
+        try:
+            ps.close()
+        except Exception:
+            pass
+
+
 def main():
-    need_uri()
+    if oc.skip_if_missing('PYLUA_TEST_REDIS', 'test_redis_online'):
+        return
+    c = oc.Checker('test_redis_online')
     r = connect_sync()
     try:
         clean_prefix(r)
         section_sync(r)
+        c.pass_('existing: sync data structures/streams/pipeline/lua/errors')
         section_threads(r)
+        c.pass_('existing: threads independent VMs')
         asyncio.run(async_main())
+        c.pass_('existing: asyncio concurrent operations')
+        section_sync_pubsub(c, r)
         section('cleanup')
         clean_prefix(r)
+    except Exception as e:
+        c.fail('online runtime', type(e).__name__ + ': ' + str(e))
     finally:
-        r.close()
-    print('test_redis_online: ALL OK')
+        try:
+            r.close()
+        except Exception:
+            pass
+    c.summary('test_redis_online: ALL OK')
 
 
 if __name__ == '__main__':

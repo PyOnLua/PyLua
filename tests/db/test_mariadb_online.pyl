@@ -18,6 +18,7 @@ from decimal import Decimal
 
 import mariadb
 import threads
+import online_compliance as oc
 
 URI = os.environ.get('PYLUA_TEST_MARIADB') or ''
 T = 'pylua_mariadb_online'
@@ -339,16 +340,99 @@ async def async_main():
         await pool.close()
 
 
+def _conn_attrs(c, con):
+    con.ping()
+    c.check('connection open', con.open is True)
+    c.check('server_version_info tuple', isinstance(con.server_version_info, tuple)
+            and len(con.server_version_info) == 3)
+    c.check('server_info str', isinstance(con.server_info, str))
+
+
+def _extra(c, con):
+    cur = con.cursor()
+    try:
+        cur.execute('CREATE TEMPORARY TABLE pylua_online_json (j JSON)')
+        cur.execute('INSERT INTO pylua_online_json VALUES (?)', ('{"k": 1}',))
+        cur.execute('SELECT j FROM pylua_online_json')
+        got = cur.fetchone()[0]
+        c.check('json column roundtrip', 'k' in str(got) and '1' in str(got))
+    finally:
+        try:
+            cur.close()
+        except Exception:
+            pass
+        con.rollback()
+
+
+def make_profile():
+    p = oc.Profile('mariadb', mariadb, 'qmark', 'identity')
+    p.connect = connect_sync
+    p.conn_attrs_fn = _conn_attrs
+    p.ph = lambda i: '?'
+    p.param_cases = [
+        ('qmark one', 'SELECT ?', (7,), (7,)),
+        ('qmark many', 'SELECT ?, ?, ?', (1, 'a', None), (1, 'a', None)),
+        ('format s', 'SELECT %s, %d', ('x', 8), ('x', 8)),
+        ('pyformat named', 'SELECT %(a)s, %(b)s', {'a': True, 'b': 'y'}, (True, 'y')),
+    ]
+    p.error_code = lambda e: e.errno
+    p.error_cases = [
+        ('duplicate', 'INSERT INTO pylua_online_err (id, name, qty) VALUES (2, ?, 1)',
+         ('base',), 'IntegrityError', 1062),
+        ('missing table', 'SELECT * FROM pylua_missing_table_online', (),
+         'ProgrammingError', 1146),
+        ('syntax', 'SELEC 1', (), 'ProgrammingError', 1064),
+    ]
+    p.type_columns = ['i INT', 'bi BIGINT', 'd DOUBLE', 'dec DECIMAL(10,2)',
+                      's VARCHAR(64)', 'b VARBINARY(64)', 'dt DATE', 'ts DATETIME', 'tm TIME']
+    p.type_values = (42, 1234567890123, 1.5, Decimal('12.34'), 'héllo', b'\x00\xff',
+                     datetime.date(2024, 1, 2), datetime.datetime(2024, 1, 2, 3, 4, 5),
+                     datetime.timedelta(hours=1, minutes=2, seconds=3))
+    p.type_expected = p.type_values
+    p.cursor_extra_fn = _cursor_extra
+    p.extra_fn = _extra
+    return p
+
+
+def _cursor_extra(c, con):
+    dc = con.cursor(dictionary=True)
+    dc.execute('SELECT 1 AS a')
+    c.eq('dict cursor', dc.fetchone()['a'], 1)
+    dc.close()
+    nc = con.cursor(named_tuple=True)
+    nc.execute('SELECT 1 AS a')
+    c.eq('named tuple cursor', nc.fetchone().a, 1)
+    nc.close()
+    uc = con.cursor(buffered=False)
+    uc.execute('SELECT 1')
+    c.eq('unbuffered cursor', oc.norm_val(uc.fetchall()), oc.norm_val([(1,)]))
+    uc.close()
+    pc = con.cursor(prepared=True)
+    pc.execute('SELECT ?', (5,))
+    c.eq('prepared cursor', oc.norm_val(pc.fetchone()), oc.norm_val((5,)))
+    pc.close()
+    con.rollback()
+
+
 def main():
-    need_uri()
+    if oc.skip_if_missing('PYLUA_TEST_MARIADB', 'test_mariadb_online'):
+        return
+    c = oc.Checker('test_mariadb_online')
+    profile = make_profile()
     cleanup_tables()
     conn = connect_sync()
     try:
+        oc.run_common_matrix(c, profile, conn)
         section_basic(conn)
+        c.pass_('existing: basic/DDL/CRUD/cursors')
         section_transactions(conn)
+        c.pass_('existing: transactions')
         section_errors(conn)
+        c.pass_('existing: errors')
         section_pool()
+        c.pass_('existing: pool')
         section_threads(conn)
+        c.pass_('existing: threads')
 
         cur = conn.cursor()
         cur.execute('SELECT COUNT(*) FROM ' + T)
@@ -357,6 +441,7 @@ def main():
         conn.commit()
 
         asyncio.run(async_main())
+        c.pass_('existing: asyncio asyncConnect/gather/async pool')
 
         cur.execute('SELECT val FROM ' + C + ' WHERE id = 1')
         assert cur.fetchone()[0] == 80
@@ -366,10 +451,18 @@ def main():
         assert cur.fetchone()[0] == 80
         conn.commit()
         cur.close()
+    except Exception as e:
+        c.fail('online runtime', type(e).__name__ + ': ' + str(e))
     finally:
-        conn.close()
-    cleanup_tables()
-    print('test_mariadb_online: ALL OK')
+        try:
+            conn.close()
+        except Exception:
+            pass
+    try:
+        cleanup_tables()
+    except Exception:
+        pass
+    c.summary('test_mariadb_online: ALL OK')
 
 
 if __name__ == '__main__':
