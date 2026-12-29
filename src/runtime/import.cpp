@@ -881,7 +881,6 @@ static void frame_module(VM &vm, std::string &mod, bool &is_pkg) {
     if (!ci)
         return;
     Str *k_name = pyl_str_c(vm, "__name__");
-    Str *k_path = pyl_str_c(vm, "__path__");
     if (ci->func && v_is_ptr(*ci->func) && v_ptr(*ci->func)->tt == T_FUNCTION) {
         Function *fn = (Function *)v_ptr(*ci->func);
         if (fn->nupvals > 0 && fn->upvals[0]) {
@@ -892,7 +891,7 @@ static void frame_module(VM &vm, std::string &mod, bool &is_pkg) {
                 if (dict_get_str(vm, ::pyl::root_arg(vm, (Dict *)v_ptr(ev)), k_name, &nv) && v_is_ptr(nv) &&
                     v_ptr(nv)->tt == T_STR)
                     mod.assign(((Str *)v_ptr(nv))->data, ((Str *)v_ptr(nv))->len);
-                is_pkg = dict_get_str(vm, ::pyl::root_arg(vm, (Dict *)v_ptr(ev)), k_path, &nv);
+                is_pkg = dict_get_str(vm, ::pyl::root_arg(vm, (Dict *)v_ptr(ev)), pyl_str_c(vm, "__path__"), &nv);
             }
         }
     }

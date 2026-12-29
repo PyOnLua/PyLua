@@ -2635,14 +2635,28 @@ static void arr_assign_slice_impl(VM &vm, Value selfv, Slice *sl, Value val) {
             // 导出门禁：变长即拒绝（等长替换可过——与 resize 判定同口径）
             if (A()->exports && need != (int64_t)A()->size)
                 pyl_error(vm, EXC_BUFFER, "Existing exports of data: object cannot be re-sized");
-            arr_reserve(vm, A(), (uint32_t)need);
+            // 先预编码全部元素再扩容/改写 size：若途中 arr_encode_elem 抛 TypeError/OverflowError，
+            // Array 保持原状不暴露未初始化堆内存。
+            RawBufOwner staged;
+            staged.vm = &vm;
+            size_t staged_bytes = (size_t)src->size * isz;
+            if (staged_bytes > 0) {
+                staged.p = (char *)vm.alloc_fn(vm.alloc_ud, nullptr, 0, staged_bytes);
+                if (!staged.p)
+                    pyl_throw_oom(vm, staged_bytes);
+                uint8_t tc = A()->tc;
+                for (uint32_t i = 0; i < src->size; i++)
+                    arr_encode_elem(vm, tc, (uint8_t *)staged.p + (size_t)i * isz, src->items[i]);
+            }
+            if (need != (int64_t)A()->size)
+                arr_reserve(vm, A(), (uint32_t)need);
             size_t tail_bytes = (size_t)((int64_t)A()->size - hi) * isz;
             if (tail_bytes > 0)
                 memmove(A()->data + (size_t)(lo + (int64_t)src->size) * isz, A()->data + (size_t)hi * isz,
                         tail_bytes);
+            if (staged_bytes > 0)
+                memcpy(A()->data + (size_t)lo * isz, staged.p, staged_bytes);
             A()->size = (uint32_t)need;
-            for (uint32_t i = 0; i < src->size; i++)
-                arr_set_elem(vm, A(), (uint32_t)lo + i, src->items[i]);
             return;
         }
         // 步长切片：等长替换
@@ -2670,7 +2684,8 @@ static void arr_assign_slice_impl(VM &vm, Value selfv, Slice *sl, Value val) {
             pyl_error(vm, EXC_OVERFLOW, "array size overflow");
         if (A()->exports && need != (int64_t)A()->size)
             pyl_error(vm, EXC_BUFFER, "Existing exports of data: object cannot be re-sized");
-        arr_reserve(vm, A(), (uint32_t)need);
+        if (need != (int64_t)A()->size)
+            arr_reserve(vm, A(), (uint32_t)need);
         src = (Array *)v_ptr(psrc.get());
         size_t tail_bytes = (size_t)((int64_t)A()->size - hi) * isz;
         if (tail_bytes > 0)

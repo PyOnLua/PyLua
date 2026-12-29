@@ -131,7 +131,7 @@ Value arr_get_elem(VM &vm, Array *a, uint32_t i) {
     return pyl_int(vm, v);
 }
 
-static void arr_encode_elem(VM &vm, uint8_t tc, uint8_t *p, Value v) {
+void arr_encode_elem(VM &vm, uint8_t tc, uint8_t *p, Value v) {
     const ArrTcDef &d = k_tcs[tc];
     if (d.is_float) {
         double x;

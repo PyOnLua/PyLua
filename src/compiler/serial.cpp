@@ -873,6 +873,8 @@ static Proto *deser_proto(VM &vm, Reader &r, int depth) {
             break;
         }
         case OP_TAILCALL:
+            if (flags & PF_GENERATOR)
+                return nullptr;
             if (i_b(inst) == 0 || (i_k(inst) && i_b(inst) < 2))
                 return nullptr;
             for (uint32_t ti = 0; ti < ntry; ti++) {

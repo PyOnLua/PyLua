@@ -96,6 +96,8 @@ static void pass_loop_peeling(IRFunc &fn) {
             fn.vtuples.push_back(std::move(nvt));
         }
         pre.snap_id = clone_snap(fn, orig.snap_id, remap);
+        if (ir_has_deopt_snap(orig))
+            pre.aux = clone_snap(fn, orig.aux, remap);
         IRRef dst_id = (IRRef)new_insns.size();
         new_insns.push_back(pre);
         remap[i] = dst_id;
@@ -144,6 +146,8 @@ static void pass_loop_peeling(IRFunc &fn) {
             fn.vtuples.push_back(std::move(nvt));
         }
         b.snap_id = clone_snap(fn, orig.snap_id, body_remap);
+        if (ir_has_deopt_snap(orig))
+            b.aux = clone_snap(fn, orig.aux, body_remap);
         IRRef dst_id = (IRRef)new_insns.size();
         new_insns.push_back(b);
         body_remap[i] = dst_id;
@@ -231,6 +235,10 @@ static void pass_gvn_licm(IRFunc &fn) {
         }
         if (ins.snap_id < fn.snaps.size()) {
             for (IRSnapEntry &e : fn.snaps[ins.snap_id].entries)
+                e.ref = norm(e.ref);
+        }
+        if (ir_has_deopt_snap(ins) && ins.aux < fn.snaps.size()) {
+            for (IRSnapEntry &e : fn.snaps[ins.aux].entries)
                 e.ref = norm(e.ref);
         }
 
@@ -458,6 +466,10 @@ static void pass_dce(IRFunc &fn) {
         }
         if (ins.snap_id < fn.snaps.size()) {
             for (const IRSnapEntry &e : fn.snaps[ins.snap_id].entries)
+                self(self, e.ref);
+        }
+        if (ir_has_deopt_snap(ins) && ins.aux < fn.snaps.size()) {
+            for (const IRSnapEntry &e : fn.snaps[ins.aux].entries)
                 self(self, e.ref);
         }
     };

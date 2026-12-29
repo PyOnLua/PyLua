@@ -11,8 +11,22 @@ void Codegen::scan_yield(Node *n, bool &found, bool ignore_await) {
     GenGuard gg(exp_depth, &err, n->line); // 表达式树按树深递归——护栏见 GenGuard
     if (!gg.ok)
         return;
-    if (n->kind == NK_Def || n->kind == NK_Class || n->kind == NK_Lambda)
+    if (n->kind == NK_Def || n->kind == NK_Lambda) {
+        // 函数体是嵌套作用域，但参数默认值在定义处（外层函数）求值
+        for (int i = 0; i < (int)n->ival && i < (int)n->kids.size(); i++)
+            scan_yield(n->kids[i]->b, found, ignore_await);
         return;
+    }
+    if (n->kind == NK_Class) {
+        // 类体是嵌套作用域，但基类与关键字参数在定义处（外层函数）求值
+        for (Node *k : n->kids)
+            scan_yield(k, found, ignore_await);
+        return;
+    }
+    if (n->kind == NK_FStr) {
+        for_each_fstr_sub(n, [&](Node *sub) { scan_yield(sub, found, ignore_await); });
+        return;
+    }
     if (n->kind == NK_Yield && !(ignore_await && n->op == 2)) {
         found = true;
         return;

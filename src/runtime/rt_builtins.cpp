@@ -1037,7 +1037,8 @@ Value n_count_elements(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) { //
     Root<Value> pit(vm, pyl_getiter(vm, ARG(1))); // 仅迭代器挂根；当前元素仅慢路径才挂根
     Value k;
     while (pyl_iternext(vm, pit.get(), &k)) {
-        bool simple_key = v_is_int(k) || (v_is_ptr(k) && v_ptr(k)->tt == T_STR);
+        bool simple_key = !((Dict *)v_ptr(pm.value()))->generic &&
+                          (v_is_int(k) || (v_is_ptr(k) && v_ptr(k)->tt == T_STR));
         if (simple_key) {
             // 简单键无用户 hash/__eq__：单次 find 探询直接命中（免 dict_get+find 双查 & 逐元素挂根）
             int32_t ei = dict_find_index(vm, ::pyl::root_arg(vm, pm), k);

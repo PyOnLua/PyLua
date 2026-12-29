@@ -2568,6 +2568,7 @@ const char *pyl_native_doc(const char *owner, const char *name);
 ByteArray *pyl_new_bytearray(VM &vm, const void *p, uint32_t n);
 Array *pyl_new_array(VM &vm, char tc);
 Value arr_get_elem(VM &vm, Array *a, uint32_t i);
+void arr_encode_elem(VM &vm, uint8_t tc, uint8_t *p, Value v);
 void arr_set_elem(VM &vm, Array *a, uint32_t i, Value v);
 uint8_t arr_itemsize(const Array *a);
 char arr_typecode_char(const Array *a);

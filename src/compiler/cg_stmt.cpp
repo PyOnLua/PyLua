@@ -394,6 +394,7 @@ int Codegen::gen_yf_seq(FnState *fs, int dst, int src, const char *iter_helper) 
     // 子产出 → r=值, a=TRUE；子耗尽 → r=return 值/NONE, a=FALSE。
     fs->emit(mk_misc(MISC_YIELD_FROM, it));
     uint32_t jdone = fs->emit(mk_iAsBx(OP_JMPF, a, 0));
+    uint32_t y_pc = fs->here();
     fs->emit(mk_misc(MISC_YIELD, r));     // 挂起值上浮（逐项产出 / Future / 嵌套链）
     fs->emit(mk_misc(MISC_RESUMEVAL, v)); // 外层 send 值 / loop send 回的结果 → 转投子侧
     fs->emit(mk_iJ(OP_JMP, (int32_t)(head - fs->here() - 1)));
@@ -414,9 +415,7 @@ int Codegen::gen_yf_seq(FnState *fs, int dst, int src, const char *iter_helper) 
     fs->emit(mk_iABC(OP_MOVE, a + 1, it, 0));
     fs->emit(mk_iABC(OP_CALL, a, 2, 0));
     uint32_t jdone2 = fs->emit(mk_iAsBx(OP_JMPF, a, 0));
-    fs->emit(mk_misc(MISC_YIELD, r));            // throw 后子侧可能产出恢复值
-    fs->emit(mk_misc(MISC_RESUMEVAL, v));
-    fs->emit(mk_iJ(OP_JMP, (int32_t)(head - fs->here() - 1)));
+    fs->emit(mk_iJ(OP_JMP, (int32_t)(y_pc - fs->here() - 1))); // 跳回受保护的 MISC_YIELD，使后续 .throw() 仍受 TryBlock 委托
     uint32_t hdead = fs->here();
     fs->set_sbx(jdead, OP_JMPF, v, (int32_t)(hdead - jdead - 1));
     fs->emit(mk_misc(MISC_RERAISE, depth));

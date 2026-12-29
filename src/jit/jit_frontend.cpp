@@ -629,6 +629,8 @@ struct IRBuilder {
             int A = i_a(inst), Bv = i_b(inst), C = i_c(inst);
             switch (op) {
             case OP_LOADI: {
+                if (cur_types[A] == IRT_DBL)
+                    return false;
                 IRRef kv = fn->emit(IR_KINT, IRT_INT, IR_NONE, IR_NONE, 0, (uint64_t)(int64_t)i_sbx(inst));
                 cur_regs[A] = (cur_types[A] == IRT_VAL) ? as_val(kv) : kv;
                 break;
@@ -637,6 +639,8 @@ struct IRBuilder {
                 int64_t kv = 0;
                 Value dv = 0;
                 if (k_int(cur_p, i_bx(inst), &kv)) {
+                    if (cur_types[A] == IRT_DBL)
+                        return false;
                     IRRef r = fn->emit(IR_KINT, IRT_INT, IR_NONE, IR_NONE, 0, (uint64_t)kv);
                     cur_regs[A] = (cur_types[A] == IRT_VAL) ? as_val(r) : r;
                 } else if (k_dbl(cur_p, i_bx(inst), &dv)) {
@@ -669,6 +673,8 @@ struct IRBuilder {
             case OP_IADDI:
             case OP_ISUBI:
             case OP_IMULI: {
+                if (cur_types[A] == IRT_DBL)
+                    return false;
                 IRRef a = as_int(cur_regs[A], bail_pc);
                 if (a == IR_NONE)
                     return false;
@@ -689,6 +695,8 @@ struct IRBuilder {
                     IRRef res = i_k(inst) ? b : fn->emit(IR_DNEG, IRT_DBL, b);
                     cur_regs[A] = (cur_types[A] == IRT_VAL) ? as_val(res) : res;
                 } else {
+                    if (cur_types[A] == IRT_DBL)
+                        return false;
                     IRRef b = as_int(cur_regs[Bv], bail_pc);
                     if (b == IR_NONE)
                         return false;
@@ -700,6 +708,8 @@ struct IRBuilder {
                 break;
             }
             case OP_BNOT: {
+                if (cur_types[A] == IRT_DBL)
+                    return false;
                 IRRef b = as_int(cur_regs[Bv], bail_pc);
                 if (b == IR_NONE)
                     return false;
@@ -763,6 +773,8 @@ struct IRBuilder {
                     IRRef res = fn->emit(dop, IRT_DBL, b, c);
                     cur_regs[A] = (cur_types[A] == IRT_VAL) ? as_val(res) : res;
                 } else {
+                    if (cur_types[A] == IRT_DBL)
+                        return false;
                     IRRef b = as_int(cur_regs[Bv], bail_pc);
                     IRRef c = isk ? fn->emit(IR_KINT, IRT_INT, IR_NONE, IR_NONE, 0, (uint64_t)kv)
                                   : as_int(cur_regs[C], bail_pc);
@@ -976,6 +988,8 @@ struct IRBuilder {
                 break;
             }
             case OP_LEN: {
+                if (cur_types[A] == IRT_DBL)
+                    return false;
                 IRRef raw_obj = cur_regs[Bv];
                 if (raw_obj != IR_NONE && fn->insns[raw_obj].op == IR_VTUPLE) {
                     uint64_t vlen = (uint64_t)fn->vtuples[fn->insns[raw_obj].aux].elems.size();
@@ -1377,6 +1391,25 @@ struct IRBuilder {
                 } else if (op == OP_NEG) {
                     if (reg_type[Bv] == IRT_DBL && reg_type[A] != IRT_VAL)
                         reg_type[A] = IRT_DBL;
+                    else if (reg_type[A] == IRT_DBL)
+                        reg_type[A] = IRT_VAL;
+                } else if (op == OP_LOADI || op == OP_ADDI || op == OP_SUBI || op == OP_MULI ||
+                           op == OP_IADDI || op == OP_ISUBI || op == OP_IMULI || op == OP_BNOT ||
+                           op == OP_IDIV || op == OP_IDIVK || op == OP_MOD || op == OP_MODK ||
+                           op == OP_BAND || op == OP_BANDK || op == OP_BOR || op == OP_BORK ||
+                           op == OP_BXOR || op == OP_BXORK || op == OP_SHL || op == OP_SHLK ||
+                           op == OP_SHR || op == OP_SHRK || op == OP_LEN) {
+                    if (reg_type[A] == IRT_DBL)
+                        reg_type[A] = IRT_VAL;
+                } else if (op == OP_LOADK) {
+                    int64_t kv_tmp = 0;
+                    if (k_int(p, i_bx(inst), &kv_tmp) && reg_type[A] == IRT_DBL)
+                        reg_type[A] = IRT_VAL;
+                } else if (op == OP_FORLOOP_II) {
+                    if (reg_type[A] == IRT_DBL)
+                        reg_type[A] = IRT_VAL;
+                    if (Bv < 256 && reg_type[Bv] == IRT_DBL)
+                        reg_type[Bv] = IRT_VAL;
                 }
             }
         }
@@ -1468,7 +1501,8 @@ struct IRBuilder {
 
         for (int r = 0; r < 256; r++) {
             if (phi_refs[r] != IR_NONE) {
-                if (reg_val[r] == IR_NONE || fn->insns[reg_val[r]].type == IRT_VTUPLE)
+                if (reg_val[r] == IR_NONE || fn->insns[reg_val[r]].type == IRT_VTUPLE ||
+                    fn->insns[reg_val[r]].type != fn->insns[phi_refs[r]].type)
                     return false;
                 fn->insns[phi_refs[r]].op2 = reg_val[r];
             }

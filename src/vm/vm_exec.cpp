@@ -1550,6 +1550,8 @@ __attribute__((noinline)) static int vm_op_tailcall(VM &vm, Instruction inst, In
     Coroutine *co = vm.co;
     for (int gd = 0; gd < 4 && v_is_ptr(fv) && v_ptr(fv)->tt == T_BOUND; gd++) {
         Bound *b = (Bound *)v_ptr(fv);
+        if (b->h.flags & mm::OBJ_FLAG_CMPKEY)
+            pyl_error(vm, EXC_TYPE, "'KeyWrapper' object is not callable");
         stack_grow(vm, co, fi + nargs + 3 + 64);
         base = co->ci->base;
         if (co->vs.top < fi + nargs + 3)

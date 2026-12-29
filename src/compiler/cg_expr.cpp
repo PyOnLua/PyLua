@@ -25,6 +25,15 @@ Node *Codegen::parse_fstr_part(const FStrPart &part, uint32_t line) {
     auto it = fstr_cache.find(&part.expr);
     if (it != fstr_cache.end())
         return it->second;
+    if (fstr_depth >= FSTR_MAX_DEPTH) {
+        if (err.msg.empty())
+            err = {line, "f-string nesting too deep"};
+        return nullptr;
+    }
+    struct FstrDepthGuard {
+        int &d;
+        ~FstrDepthGuard() { d--; }
+    } fg{(fstr_depth++, fstr_depth)};
     Node *sub = parse_subexpr(part.expr, line);
     fstr_cache.emplace(&part.expr, sub);
     return sub;
@@ -2010,6 +2019,14 @@ int Codegen::gen_fspec(FnState *fs, const std::string &spec, uint32_t line, int 
 }
 
 int Codegen::gen_fstr(FnState *fs, Node *e) {
+    if (fstr_depth >= FSTR_MAX_DEPTH) {
+        *fs->err = {e->line, "f-string nesting too deep"};
+        return 0;
+    }
+    struct FstrDepthGuard {
+        int &d;
+        ~FstrDepthGuard() { d--; }
+    } fg{(fstr_depth++, fstr_depth)};
     int dst = fs->reg();
     int start = dst + 1;
     if (err.msg.size())

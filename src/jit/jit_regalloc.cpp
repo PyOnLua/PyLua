@@ -57,6 +57,15 @@ void jit_ir_regalloc(const IRFunc &fn, RegAllocResult *out) {
                 }
             }
         }
+        if (ir_has_deopt_snap(ins) && ins.aux < fn.snaps.size()) {
+            for (const IRSnapEntry &e : fn.snaps[ins.aux].entries) {
+                mark_use(e.ref, i);
+                if (e.ref < n && fn.insns[e.ref].op == IR_VTUPLE && fn.insns[e.ref].aux < fn.vtuples.size()) {
+                    for (IRRef er : fn.vtuples[fn.insns[e.ref].aux].elems)
+                        mark_use(er, i);
+                }
+            }
+        }
     }
     if (fn.is_bridge && fn.bridge_exit_snap < fn.snaps.size()) {
         for (const IRSnapEntry &e : fn.snaps[fn.bridge_exit_snap].entries) {

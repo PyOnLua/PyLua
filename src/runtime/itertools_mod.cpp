@@ -324,9 +324,20 @@ bool itertools_natiter_next(VM &vm, Value self, Value *out) {
         NatIter *it = it0;
         Value src = ni_its(it)[0];
         bool src_fast = pyl_iter_fast_builtin(src);
-        bool src_count = !src_fast && v_is_ptr(src) && v_ptr(src)->tt == T_NATITER &&
-                         ((NatIter *)v_ptr(src))->kind == IT_COUNT && v_is_int(((NatIter *)v_ptr(src))->fn) &&
-                         v_is_int(((NatIter *)v_ptr(src))->sentinel);
+        bool src_count = false;
+        if (!src_fast && v_is_ptr(src) && v_ptr(src)->tt == T_NATITER &&
+            ((NatIter *)v_ptr(src))->kind == IT_COUNT && v_is_int(((NatIter *)v_ptr(src))->fn) &&
+            v_is_int(((NatIter *)v_ptr(src))->sentinel)) {
+            NatIter *ci = (NatIter *)v_ptr(src);
+            int64_t skip_steps = (it->strict == 0) ? it->aux4 : 0;
+            int64_t max_steps = 0;
+            if (skip_steps >= 0 && it->aux3 > 0 && skip_steps <= (1LL << 46) && it->aux3 <= (1LL << 46)) {
+                max_steps = skip_steps + it->aux3;
+                __int128 end_v = (__int128)v_int(ci->fn) + (__int128)v_int(ci->sentinel) * (__int128)max_steps;
+                if (end_v >= -((__int128)1 << 47) && end_v <= ((__int128)1 << 47) - 1)
+                    src_count = true;
+            }
+        }
         if (src_fast || src_count) {
             auto step = [&](Value *x) -> bool {
                 if (src_fast)

@@ -235,6 +235,8 @@ struct Codegen {
     int exp_depth = 0;   // exp / scan_yield 的递归深度（GenGuard）
     int stmt_depth = 0;  // stmt 的递归深度（与表达式分开计：elif 链的层数不该被条件表达式的几层挤占）
     int bound_depth = 0; // collect_bound 递归深度
+    int fstr_depth = 0;  // 嵌套 f-string 子表达式编译/分析深度（防绕过 Parser::MAX_NEST 栈溢出）
+    static constexpr int FSTR_MAX_DEPTH = 64;
 
     Codegen(VM &v, NodeArena &ar, const char *name) : vm(v), arena(ar), chunkname(name) {}
 

@@ -125,6 +125,10 @@ struct IRInst {
     int64_t max_val = INT64_MAX;
 };
 
+inline bool ir_has_deopt_snap(const IRInst &ins) {
+    return (ins.op == IR_GUARD_TRUE || ins.op == IR_GUARD_FALSE) && (ins.flags & 8u) != 0;
+}
+
 struct IRSnapEntry {
     uint8_t bc_reg = 0;
     IRRef ref = IR_NONE;

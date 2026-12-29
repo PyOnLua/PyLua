@@ -10115,6 +10115,107 @@ static void test_audit_2026_12_27_phase1() {
   mark("[audit27-p1] done\n");
 }
 
+static void test_audit_2026_12_30_fixes() {
+  mark("[audit30] enter\n");
+  VM* vm = vm_create();
+  const char* src =
+      "import array, collections, functools, gc, itertools\n"
+      "# 1. JIT deopt_snap (ins.aux) across loop peeling / opt / regalloc\n"
+      "def jit_deopt_snap():\n"
+      "    arr = [1] * 80 + ['s'] + [2] * 10\n"
+      "    acc = 0\n"
+      "    for x in arr:\n"
+      "        if x:\n"
+      "            acc += 1\n"
+      "    return acc\n"
+      "assert jit_deopt_snap() == 91\n"
+      "# 2. JIT IRT_INT written into IRT_DBL variable inside hot loop\n"
+      "def jit_int_in_dbl():\n"
+      "    x = 0.5\n"
+      "    for i in range(100):\n"
+      "        if i >= 70:\n"
+      "            x = 1\n"
+      "    return x\n"
+      "r_jid = jit_int_in_dbl()\n"
+      "assert r_jid == 1 and type(r_jid) is int\n"
+      "# 3. n_count_elements (Counter) with generic dict + custom __eq__ triggering GC\n"
+      "class EvilKey:\n"
+      "    def __hash__(self):\n"
+      "        return hash('target_young_str')\n"
+      "    def __eq__(self, other):\n"
+      "        gc.collect()\n"
+      "        return False\n"
+      "def make_young_strs():\n"
+      "    for i in range(3):\n"
+      "        yield 'target_' + 'young_str'\n"
+      "c = collections.Counter({EvilKey(): 1})\n"
+      "c.update(make_young_strs())\n"
+      "assert c['target_young_str'] == 3\n"
+      "# 4. itertools.islice(itertools.count(...)) crossing int48 boundary\n"
+      "got_ic = list(itertools.islice(itertools.count((1 << 47) - 2, 1), 10, 15))\n"
+      "assert got_ic == [(1 << 47) + 8, (1 << 47) + 9, (1 << 47) + 10, (1 << 47) + 11, (1 << 47) + 12]\n"
+      "# 5. array failed slice assignment must not expose uninitialized memory or mutate size\n"
+      "a = array.array('Q', [42])\n"
+      "arr_ok = False\n"
+      "try:\n"
+      "    a[0:1] = ['bad'] + [0] * 100\n"
+      "except TypeError:\n"
+      "    arr_ok = True\n"
+      "assert arr_ok and len(a) == 1 and a[0] == 42\n"
+      "# 6. OP_TAILCALL on KeyWrapper must raise TypeError\n"
+      "kw_obj = functools.cmp_to_key(lambda a, b: a - b)(1)\n"
+      "def tail_kw(k):\n"
+      "    return k()\n"
+      "kw_ok = False\n"
+      "try:\n"
+      "    tail_kw(kw_obj)\n"
+      "except TypeError:\n"
+      "    kw_ok = True\n"
+      "assert kw_ok\n"
+      "# 7. yield from double .throw() after recovery yield\n"
+      "def sub_yf():\n"
+      "    try:\n"
+      "        yield 1\n"
+      "    except ValueError:\n"
+      "        try:\n"
+      "            yield 2\n"
+      "        except KeyError:\n"
+      "            yield 3\n"
+      "def outer_yf():\n"
+      "    yield from sub_yf()\n"
+      "g_yf = outer_yf()\n"
+      "assert next(g_yf) == 1\n"
+      "assert g_yf.throw(ValueError('e1')) == 2\n"
+      "assert g_yf.throw(KeyError('e2')) == 3\n"
+      "# 8. scan_yield with yield in inner default arg / class base / f-string\n"
+      "def outer_def_yield(cond):\n"
+      "    if cond:\n"
+      "        return (lambda: 99)()\n"
+      "    def inner(x=(yield 7)):\n"
+      "        return x\n"
+      "    return inner()\n"
+      "g_dy = outer_def_yield(False)\n"
+      "assert next(g_dy) == 7\n"
+      "try:\n"
+      "    g_dy.send(8)\n"
+      "except StopIteration as si:\n"
+      "    assert si.value == 8\n"
+      "assert list(outer_def_yield(True)) == []\n";
+  CHECK(pyl_run_source(*vm, src, (uint32_t)strlen(src), "<audit30>") == 0);
+
+  // 9. Deeply nested f-string cleanly fails with SyntaxError instead of C stack overflow
+  std::string deep_f;
+  const int depth = 80;
+  for (int i = 0; i < depth; i++)
+    deep_f += (i % 2 == 0) ? "f\"{" : "f'{";
+  deep_f += "1";
+  for (int i = depth - 1; i >= 0; i--)
+    deep_f += (i % 2 == 0) ? "}\"" : "}'";
+  CHECK(pyl_run_source(*vm, deep_f.data(), (uint32_t)deep_f.size(), "<audit30-fstr>") != 0);
+  vm_destroy(vm);
+  mark("[audit30] done\n");
+}
+
 int main(int argc, char** argv) {
   setvbuf(stdout, nullptr, _IONBF, 0);
   setvbuf(stderr, nullptr, _IONBF, 0);  // 2026-11-25：重定向到文件时 fprintf(stderr) 有缓冲，崩溃前的用例名会丢
@@ -10313,6 +10414,7 @@ int main(int argc, char** argv) {
     {"jit_phase3c_arm64_backend", test_jit_phase3c_arm64_backend},
     {"audit_2026_12_26_fixes", test_audit_2026_12_26_fixes},
     {"audit_2026_12_27_phase1", test_audit_2026_12_27_phase1},
+    {"audit_2026_12_30_fixes", test_audit_2026_12_30_fixes},
   };
   int ran_tests = 0;
   for (const Entry& e : T) {

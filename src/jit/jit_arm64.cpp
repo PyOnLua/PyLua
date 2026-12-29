@@ -292,7 +292,7 @@ struct Arm64Emitter {
 
     // 栈帧布局（SP + off，16B 对齐）：
     // [0..63]    vtuple 刮擦区（8 个 Value）
-    // [64..95]   saved ctx: [64]=JitCtx*, [72]=VM*, [80]=env, [88]=pad
+    // [64..95]   saved ctx: [64]=JitCtx*, [72]=VM*, [80]=env, [88]=poll_cnt
     // [96..]     spill slots
     int32_t spill_disp(const RegLoc &loc) const { return 96 + loc.spill_off * 8; }
 
@@ -389,6 +389,8 @@ struct Arm64Emitter {
         a.str64(X9, 31, 72);
         a.ldr64(X9, X0, (int32_t)offsetof(JitCtx, env));
         a.str64(X9, 31, 80);
+        a.mov_i64(X9, 64);
+        a.str64(X9, 31, 88); // poll_cnt = 64
         a.ldr64(X20, X0, (int32_t)offsetof(JitCtx, base));
         a.ldr64(X21, X0, (int32_t)offsetof(JitCtx, breaker));
 
@@ -418,7 +420,7 @@ struct Arm64Emitter {
                 RegLoc dl = ra.locs[i];
                 RegLoc sl = ra.locs[sref];
                 if (dl.is_spill == sl.is_spill &&
-                    (dl.is_spill ? (dl.spill_off == sl.spill_off) : (dl.reg == sl.reg)))
+                    (dl.is_spill ? (dl.spill_off == sl.spill_off) : (dl.is_xmm == sl.is_xmm && dl.reg == sl.reg)))
                     continue;
                 moves.push_back({dl, sl, phi.type == IRT_DBL});
             }
@@ -1234,9 +1236,15 @@ struct Arm64Emitter {
             case IR_PHI:
                 break;
             case IR_POLL: {
-                a.ldr8z(X9, X21, 0);
+                a.ldr64(X9, 31, 88);
+                a.sub_ri12(X9, X9, 1);
+                a.str64(X9, 31, 88);
                 int l_ok = a.new_label();
-                a.cbz(X9, l_ok, false);
+                a.cbz(X9, l_ok, true); // poll_cnt != 0 → 跳过轮询
+                a.mov_i64(X9, 64);
+                a.str64(X9, 31, 88);
+                a.ldr8z(X9, X21, 0);
+                a.cbz(X9, add_bail(ins.snap_id), true); // *breaker != 0 → 退出
                 a.ldr64(X0, 31, 72);
                 a.mov_i64(X9, (uint64_t)(uintptr_t)&pyl_jit_backedge_due);
                 a.blr(X9);

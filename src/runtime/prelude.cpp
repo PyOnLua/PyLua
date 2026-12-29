@@ -440,25 +440,27 @@ static Module *exec_std_module(VM &vm, const char *name, Proto *p, const char *f
     struct StdModRollback {
         VM *vm = nullptr;
         Module *m = nullptr;
-        Str *name = nullptr;
         RootScope *rs = nullptr;
         RootScope::Slot parent_slot{0};
         bool has_parent = false;
-        Str *pseg = nullptr;
+        RootScope::Slot pseg_slot{0};
         ~StdModRollback() {
             if (!vm || !m)
                 return;
             // 析构可能在异常展开期运行：清理失败/重入抛错不得逸出（否则 std::terminate）。
             try {
                 Value cur;
+                Str *name = m->name;
                 if (name && dict_get_str(*vm, ::pyl::root_arg(*vm, vm->modules), name, &cur) && v_is_ptr(cur) &&
                     v_ptr(cur) == (GCObject *)m)
                     dict_del_str(*vm, ::pyl::root_arg(*vm, vm->modules), name);
-                if (rs && has_parent && pseg) {
-                    // parent 从根槽每次重取（GC 搬迁/回收后裸指针可能失效；H25）。
+                if (rs && has_parent) {
+                    // parent 与 pseg 从根槽每次重取（GC 搬迁/回收后裸指针可能失效；H25）。
                     Value pv = rs->get(parent_slot);
-                    if (v_is_ptr(pv) && v_ptr(pv)->tt == T_MODULE) {
+                    Value segv = rs->get(pseg_slot);
+                    if (v_is_ptr(pv) && v_ptr(pv)->tt == T_MODULE && v_is_ptr(segv) && v_ptr(segv)->tt == T_STR) {
                         Module *parent = (Module *)v_ptr(pv);
+                        Str *pseg = (Str *)v_ptr(segv);
                         if (dict_get_str(*vm, ::pyl::root_arg(*vm, parent->globals), pseg, &cur) && v_is_ptr(cur) &&
                             v_ptr(cur) == (GCObject *)m)
                             dict_del_str(*vm, ::pyl::root_arg(*vm, parent->globals), pseg);
@@ -471,7 +473,6 @@ static Module *exec_std_module(VM &vm, const char *name, Proto *p, const char *f
     StdModRollback mod_rb;
     mod_rb.vm = &vm;
     mod_rb.m = m;
-    mod_rb.name = m->name;
     mod_rb.rs = &scope;
     { // 父包挂接：a.b 加载后包 a 获得属性 b（与 import.cpp exec_module_proto 同型）
         std::string full(name);
@@ -484,11 +485,10 @@ static Module *exec_std_module(VM &vm, const char *name, Proto *p, const char *f
                 v_ptr(pv)->tt == T_MODULE) {
                 Str *ps = pyl_str_c(vm, seg.c_str());
                 if (ps) {
-                    scope.pin(v_ptrv(ps));
+                    mod_rb.pseg_slot = scope.slot(v_ptrv(ps));
                     mod_rb.parent_slot = scope.slot(pv);
                     mod_rb.has_parent = true;
-                    mod_rb.pseg = ps;
-                    pyl_setattr(vm, scope.get(mod_rb.parent_slot), ps, v_ptrv(m));
+                    pyl_setattr(vm, scope.get(mod_rb.parent_slot), (Str *)v_ptr(scope.get(mod_rb.pseg_slot)), v_ptrv(m));
                 }
             }
         }
