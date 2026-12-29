@@ -7968,6 +7968,7 @@ static void test_spawn_oom_cleanup() {
   std::vector<std::string> before = spawn_tmp_files();
   FailAlloc fa; fa.fail = 0;
   VM* vm = vm_create(fa_alloc, &fa);
+  CHECK(pyl_run_source(*vm, "import _os", 10, "<spoom-init>") == 0);
   Value spawn = VAL_UNDEF, out = VAL_NONE;
   CHECK(dict_get_str(*vm, ::pyl::root_arg(*vm, vm->builtins), pyl_str_c(*vm, "__sub_spawn"), &spawn));
   if (v_is_ptr(spawn)) {
