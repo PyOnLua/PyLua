@@ -177,10 +177,10 @@ bool FiberStackAllocator::grow_commit(FiberStack &stack, size_t need_bytes) {
     if (need_bytes <= stack.committed)
         return true;
     size_t ps = page_size();
-    if (!align_up_size_checked(need_bytes, ps, &need_bytes))
-        need_bytes = stack.reserve;
-    if (need_bytes > stack.reserve)
-        need_bytes = stack.reserve;
+    if (!align_up_size_checked(need_bytes, ps, &need_bytes) || need_bytes > stack.reserve) {
+        stats_.overflow_hits++;
+        return false;
+    }
     if (need_bytes <= stack.committed)
         return true;
     if (!stack.os_reserved) {

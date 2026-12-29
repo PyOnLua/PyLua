@@ -521,7 +521,10 @@ Value pyl_arith_inplace(VM &vm, Op op, Value a, Value b) {
                 }
             }
         }
-        if (o->tt == T_INSTANCE) { // __iXxx__ 优先（CPython 语义：返回值即新绑定）
+        if (v_is_ptr(pa.get()) && v_ptr(pa.get())->tt == T_INSTANCE) { // __iXxx__ 优先（CPython 语义：返回值即新绑定）
+            a = pa.get();
+            b = pb.get();
+            o = v_ptr(a);
             Rid ir = iop_rid(op);
             if (ir != RID_COUNT) {
                 Root<Value> lpa(RootLocalTag{}, vm, a), lpb(RootLocalTag{}, vm, b);
@@ -534,6 +537,8 @@ Value pyl_arith_inplace(VM &vm, Op op, Value a, Value b) {
                 }
             }
         }
+        a = pa.get();
+        b = pb.get();
     }
     return pyl_arith(vm, op, a, b); // 回落：数值/不可变（str/bytes/tuple）重绑
 }
@@ -1317,6 +1322,7 @@ Value pyl_unary(VM &vm, Op op, Value a) {
         if (v_is_decimal(a))
             return dec_unary(vm, OP_ADD, a);
         if (v_is_ptr(a) && v_ptr(a)->tt == T_INSTANCE) {
+            Root<Value> pa(RootLocalTag{}, vm, a);
             Instance *in = (Instance *)v_ptr(a);
             Value f = type_find_attr(vm, in->type, pyl_str_c(vm, "__pos__"));
             if (f != VAL_UNDEF)
@@ -1342,6 +1348,7 @@ Value pyl_unary(VM &vm, Op op, Value a) {
         if (v_is_ptr(a) && v_ptr(a)->tt == T_TIMEDELTA)
             return pyl_timedelta_neg(vm, a);
         if (v_is_ptr(a) && v_ptr(a)->tt == T_INSTANCE) {
+            Root<Value> pa(RootLocalTag{}, vm, a);
             Instance *in = (Instance *)v_ptr(a);
             Value f = type_find_attr(vm, in->type, pyl_str_c(vm, "__neg__"));
             if (f != VAL_UNDEF)
@@ -1356,11 +1363,11 @@ Value pyl_unary(VM &vm, Op op, Value a) {
         if (v_as_int64(vm, a, &i))
             return pyl_int(vm, ~i);
         if (v_is_ptr(a) && v_ptr(a)->tt == T_INSTANCE) {
+            Root<Value> pa(RootLocalTag{}, vm, a);
             Instance *in = (Instance *)v_ptr(a);
-            Value self = a;
             Value f = type_find_attr(vm, in->type, pyl_str_c(vm, "__invert__"));
             if (f != VAL_UNDEF)
-                return pyl_call(vm, f, &self, 1); // 同 __neg__：NotImplemented 原样返回
+                return pyl_call(vm, f, &a, 1); // 同 __neg__：NotImplemented 原样返回
         }
         pyl_error(vm, EXC_TYPE, "bad operand type for unary ~: '%s'", pyl_type_name(vm, a));
     }

@@ -514,65 +514,65 @@ static inline void vm_call_native_fast_store(VM &vm, Native *n, uint32_t fi, uin
     vm.co->vs.slots[fi] = r;
 }
 
-bool vm_try_native_fast(VM &vm, Native *n, uint32_t fi, uint32_t arg_off, uint32_t eff_nargs) {
+int vm_try_native_fast(VM &vm, Native *n, uint32_t fi, uint32_t arg_off, uint32_t eff_nargs) {
     if (__builtin_expect(n->fast_id == NAT_FAST_NONE || vm.co->green_mode || vm.mon_any != 0, 0))
-        return false;
+        return 0;
     Value *slots = vm.co->vs.slots;
     switch (n->fast_id) {
     case NAT_FAST_LEN: {
         if (eff_nargs != 1)
-            return false;
+            return 0;
         Value a0 = slots[fi + arg_off];
         if (!v_is_ptr(a0))
-            return false;
+            return 0;
         GCObject *o = v_ptr(a0);
         switch (o->tt) {
         case T_LIST:
             slots[fi] = v_int48(((List *)o)->size);
-            return true;
+            return 1;
         case T_TUPLE:
             slots[fi] = v_int48(((Tuple *)o)->len);
-            return true;
+            return 1;
         case T_DICT:
             slots[fi] = v_int48(((Dict *)o)->elive);
-            return true;
+            return 1;
         case T_SET:
             slots[fi] = v_int48(((Set *)o)->items ? ((Set *)o)->items->elive : 0);
-            return true;
+            return 1;
         case T_BYTES:
             slots[fi] = v_int48(((Bytes *)o)->len);
-            return true;
+            return 1;
         case T_BYTEARRAY:
             slots[fi] = v_int48(((ByteArray *)o)->size);
-            return true;
+            return 1;
         case T_STR:
             if (((Str *)o)->h.marked & mm::OBJ_ASCII) {
                 slots[fi] = v_int48(((Str *)o)->len);
-                return true;
+                return 1;
             }
-            return false;
+            return 0;
         default:
-            return false;
+            return 0;
         }
     }
     case NAT_FAST_ISINSTANCE: {
         if (eff_nargs != 2)
-            return false;
+            return 0;
         Value x = slots[fi + arg_off];
         Value cls = slots[fi + arg_off + 1];
         if (!v_is_ptr(cls) || v_ptr(cls)->tt != T_TYPE)
-            return false;
+            return 0;
         Type *c = (Type *)v_ptr(cls);
         Type *meta = c->meta ? c->meta : vm.prim_types[PK_TYPE];
         if (meta != vm.prim_types[PK_TYPE])
-            return false;
+            return 0;
         uint8_t cpk = c->prim_kind;
         if (cpk != 0xFF) {
             if (!v_is_ptr(x)) {
                 if ((cpk == PK_INT && v_is_int(x)) || (cpk == PK_FLOAT && v_is_double(x)) ||
                     (cpk == PK_NONE && v_is_none(x)) || (cpk == PK_BOOL && v_is_bool(x))) {
                     slots[fi] = VAL_TRUE;
-                    return true;
+                    return 1;
                 }
             } else {
                 uint8_t xtt = v_ptr(x)->tt;
@@ -583,7 +583,7 @@ bool vm_try_native_fast(VM &vm, Native *n, uint32_t fi, uint32_t arg_off, uint32
                     ((xtt == T_INT64 || xtt == T_BIGINT) && cpk == PK_INT) ||
                     (xtt == T_TYPE && cpk == PK_TYPE)) {
                     slots[fi] = VAL_TRUE;
-                    return true;
+                    return 1;
                 }
             }
         }
@@ -591,91 +591,91 @@ bool vm_try_native_fast(VM &vm, Native *n, uint32_t fi, uint32_t arg_off, uint32
             Type *xt = ((Instance *)v_ptr(x))->type;
             if (xt == c) {
                 slots[fi] = VAL_TRUE;
-                return true;
+                return 1;
             }
             for (uint32_t i = 0; i < xt->nmro; i++) {
                 if (xt->mro[i] == c) {
                     slots[fi] = VAL_TRUE;
-                    return true;
+                    return 1;
                 }
             }
             slots[fi] = VAL_FALSE;
-            return true;
+            return 1;
         }
-        return false;
+        return 0;
     }
     case NAT_FAST_ABS: {
         if (eff_nargs != 1)
-            return false;
+            return 0;
         Value x = slots[fi + arg_off];
         if (v_is_int(x)) {
             int64_t v = v_int(x);
             int64_t av = v < 0 ? -v : v;
             if (i_fits48(av)) {
                 slots[fi] = v_int48(av);
-                return true;
+                return 1;
             }
-            return false;
+            return 0;
         }
         if (v_is_double(x)) {
             slots[fi] = v_dblv(fabs(v_dbl(x)));
-            return true;
+            return 1;
         }
-        return false;
+        return 0;
     }
     case NAT_FAST_ORD: {
         if (eff_nargs != 1)
-            return false;
+            return 0;
         Value x = slots[fi + arg_off];
         if (v_is_ptr(x) && v_ptr(x)->tt == T_STR) {
             Str *s = (Str *)v_ptr(x);
             if (s->len == 1 && (uint8_t)s->data[0] < 0x80) {
                 slots[fi] = v_int48((uint8_t)s->data[0]);
-                return true;
+                return 1;
             }
         }
-        return false;
+        return 0;
     }
     case NAT_FAST_ID: {
         if (eff_nargs != 1)
-            return false;
+            return 0;
         Value x = slots[fi + arg_off];
         if (!v_is_ptr(x)) {
             int64_t v = (int64_t)x;
             if (i_fits48(v)) {
                 slots[fi] = v_int48(v);
-                return true;
+                return 1;
             }
-            return false;
+            return 0;
         }
         uint64_t uid = gc_obj_uid(vm, v_ptr(x));
         if (i_fits48((int64_t)uid)) {
             slots[fi] = v_int48((int64_t)uid);
-            return true;
+            return 1;
         }
-        return false;
+        return 0;
     }
     case NAT_FAST_STR_STARTSWITH: {
         if (eff_nargs != 2)
-            return false;
+            return 0;
         Value sv = slots[fi + arg_off];
         Value pv = slots[fi + arg_off + 1];
         if (!v_is_ptr(sv) || v_ptr(sv)->tt != T_STR || !v_is_ptr(pv) || v_ptr(pv)->tt != T_STR)
-            return false;
+            return 0;
         Str *s = (Str *)v_ptr(sv);
         Str *p = (Str *)v_ptr(pv);
         slots[fi] = (p->len <= s->len && pyl_bytes_prefix_equal(s->data, p->data, p->len)) ? VAL_TRUE : VAL_FALSE;
-        return true;
+        return 1;
     }
     case NAT_FAST_STR_STRIP: {
         if (eff_nargs != 1)
-            return false;
+            return 0;
         Value sv = slots[fi + arg_off];
         if (!v_is_ptr(sv) || v_ptr(sv)->tt != T_STR)
-            return false;
+            return 0;
         Str *s = (Str *)v_ptr(sv);
         if (!(s->h.marked & mm::OBJ_ASCII))
-            return false;
+            return 0;
         uint32_t b = 0, e = s->len;
         auto isws = [](char c) {
             return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\v' || c == '\f';
@@ -686,23 +686,23 @@ bool vm_try_native_fast(VM &vm, Native *n, uint32_t fi, uint32_t arg_off, uint32
             e--;
         if (b == 0 && e == s->len) {
             slots[fi] = sv;
-            return true;
+            return 1;
         }
         slots[fi] = v_ptrv(pyl_str_new_ascii(vm, s->data + b, e - b));
         gc_safepoint_blocked(vm);
-        return true;
+        return 2;
     }
     case NAT_FAST_STR_ENCODE: {
         if (eff_nargs != 1 && eff_nargs != 2)
-            return false;
+            return 0;
         if (eff_nargs == 2) {
             Value ev = slots[fi + arg_off + 1];
             if (!v_is_ptr(ev) || v_ptr(ev)->tt != T_STR || !pyl_enc_is_utf8((Str *)v_ptr(ev)))
-                return false;
+                return 0;
         }
         Value sv = slots[fi + arg_off];
         if (!v_is_ptr(sv) || v_ptr(sv)->tt != T_STR)
-            return false;
+            return 0;
         Str *s = (Str *)v_ptr(sv);
         const bool ascii = (s->h.marked & mm::OBJ_ASCII) != 0;
         Bytes *b = pyl_new_bytes(vm, s->data, s->len);
@@ -710,22 +710,22 @@ bool vm_try_native_fast(VM &vm, Native *n, uint32_t fi, uint32_t arg_off, uint32
             b->h.marked |= mm::OBJ_ASCII;
         slots[fi] = v_ptrv(b);
         gc_safepoint_blocked(vm);
-        return true;
+        return 2;
     }
     case NAT_FAST_BYTES_DECODE: {
         if (eff_nargs != 1 && eff_nargs != 2)
-            return false;
+            return 0;
         if (eff_nargs == 2) {
             Value ev = slots[fi + arg_off + 1];
             if (!v_is_ptr(ev) || v_ptr(ev)->tt != T_STR || !pyl_enc_is_utf8((Str *)v_ptr(ev)))
-                return false;
+                return 0;
         }
         Value bv = slots[fi + arg_off];
         if (!v_is_ptr(bv) || v_ptr(bv)->tt != T_BYTES)
-            return false;
+            return 0;
         Bytes *b = (Bytes *)v_ptr(bv);
         if (!(b->h.marked & mm::OBJ_ASCII) && !::pyl::simd::is_ascii(b->data, b->len))
-            return false;
+            return 0;
         if (b->len > 64) {
             Str *s = pyl_str_alloc(vm, b->len, false);
             b = (Bytes *)v_ptr(slots[fi + arg_off]);
@@ -735,114 +735,114 @@ bool vm_try_native_fast(VM &vm, Native *n, uint32_t fi, uint32_t arg_off, uint32
             slots[fi] = v_ptrv(pyl_str_new_ascii(vm, b->data, b->len));
         }
         gc_safepoint_blocked(vm);
-        return true;
+        return 2;
     }
     case NAT_FAST_DICT_GET: {
         if (eff_nargs != 2 && eff_nargs != 3)
-            return false;
+            return 0;
         Value dv = slots[fi + arg_off];
         if (!v_is_ptr(dv) || v_ptr(dv)->tt != T_DICT)
-            return false;
+            return 0;
         Dict *d = (Dict *)v_ptr(dv);
         if (d->elive == 0) {
             slots[fi] = (eff_nargs == 3) ? slots[fi + arg_off + 2] : VAL_NONE;
-            return true;
+            return 1;
         }
         Value out;
         if (dict_try_get_fast(d, slots[fi + arg_off + 1], &out)) {
             slots[fi] = out;
-            return true;
+            return 1;
         }
-        return false;
+        return 0;
     }
     case NAT_FAST_DICT_SETDEFAULT: {
         if (eff_nargs != 2 && eff_nargs != 3)
-            return false;
+            return 0;
         Value dv = slots[fi + arg_off];
         if (!v_is_ptr(dv) || v_ptr(dv)->tt != T_DICT)
-            return false;
+            return 0;
         Value def = (eff_nargs == 3) ? slots[fi + arg_off + 2] : VAL_NONE;
         Value out;
         if (dict_try_setdefault_fast(vm, (Dict *)v_ptr(dv), slots[fi + arg_off + 1], def, &out)) {
             slots[fi] = out;
-            return true;
+            return 1;
         }
-        return false;
+        return 0;
     }
     case NAT_FAST_DICT_POP: {
         if (eff_nargs != 2 && eff_nargs != 3)
-            return false;
+            return 0;
         Value dv = slots[fi + arg_off];
         if (!v_is_ptr(dv) || v_ptr(dv)->tt != T_DICT)
-            return false;
+            return 0;
         Dict *d = (Dict *)v_ptr(dv);
         Value k = slots[fi + arg_off + 1];
         if (d->elive == 0) {
             if (eff_nargs == 3) {
                 slots[fi] = slots[fi + arg_off + 2];
-                return true;
+                return 1;
             }
-            return false;
+            return 0;
         }
         Value out;
         if (dict_try_get_fast(d, k, &out)) {
             bool found = false;
             if (dict_try_del_fast(vm, d, k, &found) && found) {
                 slots[fi] = out;
-                return true;
+                return 1;
             }
         }
-        return false;
+        return 0;
     }
     case NAT_FAST_LIST_APPEND: {
         if (eff_nargs != 2)
-            return false;
+            return 0;
         Value lv = slots[fi + arg_off];
         if (!v_is_ptr(lv) || v_ptr(lv)->tt != T_LIST)
-            return false;
+            return 0;
         List *l = (List *)v_ptr(lv);
         if (l->size >= l->cap)
-            return false;
+            return 0;
         Value v = slots[fi + arg_off + 1];
         list_observe_val(l, v);
         uint32_t idx = l->size++;
         l->items[idx] = v;
         gc_barrier_chunk(vm, (GCObject *)l, idx >> 6, v);
         slots[fi] = VAL_NONE;
-        return true;
+        return 1;
     }
     case NAT_FAST_DEQUE_APPEND: {
         if (eff_nargs != 2)
-            return false;
+            return 0;
         Value dv = slots[fi + arg_off];
         if (!v_is_ptr(dv) || v_ptr(dv)->tt != T_DEQUE)
-            return false;
+            return 0;
         Deque *dq = (Deque *)v_ptr(dv);
         if (dq->maxlen == 0) {
             slots[fi] = VAL_NONE;
-            return true;
+            return 1;
         }
         if (dq->maxlen > 0 && (int64_t)dq->size >= dq->maxlen)
-            return false;
+            return 0;
         if (dq->size >= dq->cap)
-            return false;
+            return 0;
         Value v = slots[fi + arg_off + 1];
         dq->items[(dq->head + dq->size) & (dq->cap - 1)] = v;
         dq->size++;
         if (v_is_ptr(v))
             gc_barrier(vm, (GCObject *)dq, v);
         slots[fi] = VAL_NONE;
-        return true;
+        return 1;
     }
     case NAT_FAST_DEQUE_POPLEFT: {
         if (eff_nargs != 1)
-            return false;
+            return 0;
         Value dv = slots[fi + arg_off];
         if (!v_is_ptr(dv) || v_ptr(dv)->tt != T_DEQUE)
-            return false;
+            return 0;
         Deque *dq = (Deque *)v_ptr(dv);
         if (!dq->size)
-            return false;
+            return 0;
         uint32_t mask = dq->cap - 1;
         Value v = dq->items[dq->head];
         dq->items[dq->head] = VAL_UNDEF;
@@ -851,57 +851,57 @@ bool vm_try_native_fast(VM &vm, Native *n, uint32_t fi, uint32_t arg_off, uint32
         if (!dq->size)
             dq->head = 0;
         slots[fi] = v;
-        return true;
+        return 1;
     }
     case NAT_FAST_SET_ADD: {
         if (eff_nargs != 2)
-            return false;
+            return 0;
         Value sv = slots[fi + arg_off];
         if (!v_is_ptr(sv) || v_ptr(sv)->tt != T_SET)
-            return false;
+            return 0;
         Set *s = (Set *)v_ptr(sv);
         if (!s->frozen && dict_try_set_fast(vm, s->items, slots[fi + arg_off + 1], VAL_NONE) != 0) {
             slots[fi] = VAL_NONE;
-            return true;
+            return 1;
         }
-        return false;
+        return 0;
     }
     case NAT_FAST_SET_DISCARD: {
         if (eff_nargs != 2)
-            return false;
+            return 0;
         Value sv = slots[fi + arg_off];
         if (!v_is_ptr(sv) || v_ptr(sv)->tt != T_SET)
-            return false;
+            return 0;
         Set *s = (Set *)v_ptr(sv);
         if (!s->frozen) {
             if (s->items && s->items->elive == 0) {
                 slots[fi] = VAL_NONE;
-                return true;
+                return 1;
             }
             bool found = false;
             if (dict_try_del_fast(vm, s->items, slots[fi + arg_off + 1], &found)) {
                 slots[fi] = VAL_NONE;
-                return true;
+                return 1;
             }
         }
-        return false;
+        return 0;
     }
     case NAT_FAST_STR_ZFILL: {
         if (eff_nargs != 2)
-            return false;
+            return 0;
         Value sv = slots[fi + arg_off], wv = slots[fi + arg_off + 1];
         if (!v_is_ptr(sv) || v_ptr(sv)->tt != T_STR || !v_is_int(wv))
-            return false;
+            return 0;
         Str *s = (Str *)v_ptr(sv);
         if (!(s->h.marked & mm::OBJ_ASCII))
-            return false;
+            return 0;
         int64_t w = v_int(wv);
         if (w <= (int64_t)s->len) {
             slots[fi] = sv;
-            return true;
+            return 1;
         }
         if (w > (1 << 24))
-            return false; // 慢路径按原语义报 ValueError
+            return 0; // 慢路径按原语义报 ValueError
         uint32_t pad = (uint32_t)(w - (int64_t)s->len);
         uint32_t out_len = s->len + pad;
         bool neg = s->len > 0 && (s->data[0] == '-' || s->data[0] == '+');
@@ -917,24 +917,24 @@ bool vm_try_native_fast(VM &vm, Native *n, uint32_t fi, uint32_t arg_off, uint32
             memcpy(dst, s->data + (neg ? 1u : 0u), tail);
         slots[fi] = v_ptrv(pyl_str_finalize(vm, out, out_len, true, 0u));
         gc_safepoint_blocked(vm);
-        return true;
+        return 2;
     }
     case NAT_FAST_STR_CENTER: {
         if (eff_nargs != 2)
-            return false;
+            return 0;
         Value sv = slots[fi + arg_off], wv = slots[fi + arg_off + 1];
         if (!v_is_ptr(sv) || v_ptr(sv)->tt != T_STR || !v_is_int(wv))
-            return false;
+            return 0;
         Str *s = (Str *)v_ptr(sv);
         if (!(s->h.marked & mm::OBJ_ASCII))
-            return false;
+            return 0;
         int64_t w = v_int(wv);
         if (w <= (int64_t)s->len) {
             slots[fi] = sv;
-            return true;
+            return 1;
         }
         if (w > (1 << 24))
-            return false;
+            return 0;
         uint32_t pad = (uint32_t)(w - (int64_t)s->len);
         uint32_t out_len = s->len + pad;
         uint32_t left = pad / 2 + (pad & (uint32_t)w & 1u);
@@ -950,80 +950,80 @@ bool vm_try_native_fast(VM &vm, Native *n, uint32_t fi, uint32_t arg_off, uint32
             memset(dst + left + s->len, ' ', right);
         slots[fi] = v_ptrv(pyl_str_finalize(vm, out, out_len, true, 0u));
         gc_safepoint_blocked(vm);
-        return true;
+        return 2;
     }
     case NAT_FAST_FORMAT: {
         if (eff_nargs != 1 && eff_nargs != 2)
-            return false;
+            return 0;
         Value v = slots[fi + arg_off];
         Str *spec = nullptr;
         if (eff_nargs == 2) {
             Value sp = slots[fi + arg_off + 1];
             if (!v_is_ptr(sp) || v_ptr(sp)->tt != T_STR)
-                return false;
+                return 0;
             spec = (Str *)v_ptr(sp);
         }
         if (v_is_ptr(v) && v_ptr(v)->tt == T_STR) {
             if (!spec || spec->len == 0) {
                 slots[fi] = v;
-                return true;
+                return 1;
             }
             slots[fi] = v_ptrv(format_value(vm, v, spec));
             gc_safepoint_blocked(vm);
-            return true;
+            return 2;
         }
         if (v_is_int(v)) {
             if (!spec || spec->len == 0) {
                 slots[fi] = v_ptrv(int_to_str(vm, v_int(v)));
                 gc_safepoint_blocked(vm);
-                return true;
+                return 2;
             }
             slots[fi] = v_ptrv(format_value(vm, v, spec));
             gc_safepoint_blocked(vm);
-            return true;
+            return 2;
         }
         if (v_is_double(v)) {
             if (!spec || spec->len == 0) {
                 slots[fi] = v_ptrv(dbl_repr(vm, v_dbl(v)));
                 gc_safepoint_blocked(vm);
-                return true;
+                return 2;
             }
             slots[fi] = v_ptrv(format_value(vm, v, spec));
             gc_safepoint_blocked(vm);
-            return true;
+            return 2;
         }
-        return false;
+        return 0;
     }
     case NAT_FAST_DELITEM: {
         if (eff_nargs != 2)
-            return false;
+            return 0;
         Value ov = slots[fi + arg_off], kv = slots[fi + arg_off + 1];
         if (!v_is_ptr(ov) || v_ptr(ov)->tt != T_DICT)
-            return false;
+            return 0;
         bool found = false;
         if (dict_try_del_fast(vm, (Dict *)v_ptr(ov), kv, &found)) {
             if (!found)
-                return false; // 交给慢路径抛 KeyError
+                return 0; // 交给慢路径抛 KeyError
             slots[fi] = VAL_NONE;
-            return true;
+            return 1;
         }
-        return false;
+        return 0;
     }
     case NAT_FAST_DICT_KEYS:
     case NAT_FAST_DICT_VALUES:
     case NAT_FAST_DICT_ITEMS: {
         if (eff_nargs != 1)
-            return false;
+            return 0;
         Value dv = slots[fi + arg_off];
         if (!v_is_ptr(dv) || v_ptr(dv)->tt != T_DICT)
-            return false;
+            return 0;
         uint8_t kind = n->fast_id == NAT_FAST_DICT_KEYS ? 0 : (n->fast_id == NAT_FAST_DICT_VALUES ? 1 : 2);
         slots[fi] = v_ptrv(pyl_new_dictview(vm, (Dict *)v_ptr(dv), kind));
         gc_safepoint_blocked(vm);
-        return true;
+        return 2;
     }
     default:
-        return false;
+        return 0;
     }
 }
 
@@ -1634,6 +1634,7 @@ __attribute__((noinline)) static int vm_op_tailcall(VM &vm, Instruction inst, In
                 for (uint32_t i = 0; i <= la->size; i++)
                     g->vs.slots[i] = VAL_NONE;
                 g->vs.slots[1 + la->size] = kw.value();
+                gc_barrier(vm, (GCObject *)g, kw.value());
                 stack_raise_top(g, 2 + la->size, 2 + la->size);
             }
             r = v_ptrv(g);
@@ -2298,7 +2299,8 @@ static inline int vm_foriter_try_fast(VM &vm, Instruction inst, Frame *&ci, Valu
                 itv = base[i_a(inst)];
                 g = (v_is_ptr(itv) && v_ptr(itv)->tt == T_COROUTINE) ? (Coroutine *)v_ptr(itv) : nullptr;
             }
-            if (g && g->status == CO_SUSPENDED && g->ci && g->ci != frame_stack_base(g->fs)) {
+            if (g && g->stackless && !g->asyncgen && g->status == CO_SUSPENDED && !g->green_mode && !g->err_flag &&
+                g->gen_func == VAL_NONE && g->ci && g->ci != frame_stack_base(g->fs)) {
                 Coroutine *caller = vm.co;
                 caller->ci = ci;
                 ci->saved_pc = pc;
@@ -3489,6 +3491,9 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                                 uint32_t dk;
                                 if (pyl_descr_cache_get(vm, td, name, &descr, &getf, &setf, &delf, &dk) &&
                                     (dk & TF_HAS_GET)) {
+                                    base = vm.co->ci->base;
+                                    obj = base[i_b(inst)];
+                                    name = (Str *)v_ptr(proto->k[kx]);
                                     bool data = (dk & (TF_HAS_SET | TF_HAS_DELETE)) != 0;
                                     if (data || inst_attrs_miss_str(vm, obj, name)) {
                                         uint32_t ep0 = vm.type_dict_epoch;
@@ -4055,7 +4060,7 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                             Value mv = pyl_defaultdict_missing(vm, ov, kv);
                             base = vm.co->ci->base;
                             R(i_a(inst)) = mv;
-                            DISPATCH_NEXT();
+                            VM_BREAK();
                         }
                     }
                     SAVE_PC();
@@ -4064,12 +4069,14 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                     if (vm.mon_any == 0 && v_is_ptr(ov) && v_ptr(ov)->tt == T_INSTANCE) {
                         Type *ot = ((Instance *)v_ptr(ov))->type;
                         Value f = type_find_attr(vm, ot, pyl_rstr(vm, RID_GETITEM));
+                        base = vm.co->ci->base;
+                        ov = base[i_b(inst)];
+                        kv = base[i_c(inst)];
                         if (v_is_ptr(f) && v_ptr(f)->tt == T_FUNCTION) {
                             Function *gf = (Function *)v_ptr(f);
                             Proto *gp = gf->p;
                             if (!(gp->flags & PF_GENERATOR) && gp->numparams == 2 && !gp->is_vararg &&
                                 !gp->has_kwargs && gp->nkwonly == 0) {
-                                base = vm.co->ci->base;
                                 uint32_t ab = (uint32_t)(base - vm.co->vs.slots);
                                 uint32_t ai[2] = {ab + (uint32_t)i_b(inst), ab + (uint32_t)i_c(inst)};
                                 Frame *nci = vm_push_cont(vm, gf, ai, 2, ab + (uint32_t)i_a(inst));
@@ -4296,23 +4303,29 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                     if (v_is_ptr(obj)) {
                         GCObject *oo = v_ptr(obj);
                         if (oo->tt == T_SUPER) {
+                            SAVE_PC();
                             Super *sp = (Super *)oo;
                             Value fn = VAL_UNDEF, sv = VAL_NONE;
                             if (pyl_super_method_lookup(vm, sp, name, &fn, &sv)) {
-                                Type *obt = (v_is_ptr(sp->obj) && v_ptr(sp->obj)->tt == T_INSTANCE)
-                                                ? ((Instance *)v_ptr(sp->obj))->type
-                                                : nullptr;
-                                if (obt) {
-                                    ic->key1 = ic_ptr_key((const GCObject *)sp->cls);
-                                    ic->key2 = (uintptr_t)name;
-                                    ic->ver1 = (uintptr_t)obt;
-                                    ic->ver2 = type_mro_stamp(vm, obt);
-                                    ic->val = fn;
-                                    ic->kind = 15;
-                                    ic_fill(vm, ic);
-                                    gc_barrier(vm, (GCObject *)proto, fn);
-                                }
                                 base = vm.co->ci->base;
+                                obj = base[i_b(inst)];
+                                name = (Str *)v_ptr(proto->k[kx]);
+                                if (v_is_ptr(obj) && v_ptr(obj)->tt == T_SUPER) {
+                                    sp = (Super *)v_ptr(obj);
+                                    Type *obt = (v_is_ptr(sp->obj) && v_ptr(sp->obj)->tt == T_INSTANCE)
+                                                    ? ((Instance *)v_ptr(sp->obj))->type
+                                                    : nullptr;
+                                    if (obt) {
+                                        ic->key1 = ic_ptr_key((const GCObject *)sp->cls);
+                                        ic->key2 = (uintptr_t)name;
+                                        ic->ver1 = (uintptr_t)obt;
+                                        ic->ver2 = type_mro_stamp(vm, obt);
+                                        ic->val = fn;
+                                        ic->kind = 15;
+                                        ic_fill(vm, ic);
+                                        gc_barrier(vm, (GCObject *)proto, fn);
+                                    }
+                                }
                                 vm.co->ci->base[i_a(inst)] = fn;
                                 vm.co->ci->base[i_a(inst) + 1] = sv;
                                 continue;
@@ -4321,7 +4334,9 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                             Type *t16 = (Type *)oo;
                             Type *mt16 = t16->meta ? t16->meta : vm.prim_types[PK_TYPE];
                             if (mt16 == vm.prim_types[PK_TYPE]) {
+                                SAVE_PC();
                                 Value cv = type_find_attr(vm, t16, name);
+                                name = (Str *)v_ptr(proto->k[kx]);
                                 Value rawf = VAL_UNDEF;
                                 bool needs = false, ok = false;
                                 if (v_is_ptr(cv)) {
@@ -4530,10 +4545,13 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                     uint32_t cap = i_c(inst); // C=预留条目数（codegen 字面量；crafted .plc 恒 0）
                     if (n == 0 && cap <= DICT_INLINE_ECAP) {
                         R(i_a(inst)) = v_ptrv(d);
-                        gc_safepoint_blocked(vm);
-                        if (__builtin_expect(vm.co->green_mode && vm.co->green_due, 0)) {
-                            if (pyl_green_preempt_take(vm, pc, ci))
-                                return ExecOutcome{VAL_NONE, 1};
+                        if (__builtin_expect(gc_backedge_due(vm), 0)) {
+                            gc_safepoint_blocked(vm);
+                            if (__builtin_expect(vm.co->green_mode && vm.co->green_due, 0)) {
+                                if (pyl_green_preempt_take(vm, pc, ci))
+                                    return ExecOutcome{VAL_NONE, 1};
+                            }
+                            VM_BREAK();
                         }
                         DISPATCH_NEXT();
                     }
@@ -4641,7 +4659,7 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                         base = vm.co->ci->base; // 子侧用户代码/GC 可搬栈
                         base[a + 2] = outv;
                         base[a + 3] = (st == 1) ? VAL_TRUE : VAL_FALSE;
-                        DISPATCH_NEXT();
+                        VM_BREAK();
                     } else if (sub == MISC_YIELD) {
                         SAVE_PC();
                         Coroutine *co = vm.co;
@@ -4847,8 +4865,11 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                     GCObject *co_ = v_ptr(callee);
                     uint32_t arg_off = noself_skip ? 2 : 1;
                     uint32_t eff_nargs = noself_skip ? (nargs - 1) : nargs;
-                    if (vm_try_native_fast(vm, (Native *)co_, fi, arg_off, eff_nargs))
+                    if (int nfr = vm_try_native_fast(vm, (Native *)co_, fi, arg_off, eff_nargs)) {
+                        if (nfr == 2)
+                            VM_BREAK();
                         DISPATCH_NEXT();
+                    }
                     stack_grow(vm, vm.co, fi + nargs + 2 + 64);
                     if (vm.co->vs.top < fi + nargs + 2)
                         stack_raise_top(vm.co, fi + nargs + 2, fi + 1 + nargs);
@@ -4904,8 +4925,11 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                         GCObject *co_ = v_ptr(callee);
                         uint32_t arg_off = noself_skip ? 2 : 1;
                         uint32_t eff_nargs = noself_skip ? (nargs - 1) : nargs;
-                        if (vm_try_native_fast(vm, (Native *)co_, fi, arg_off, eff_nargs))
+                        if (int nfr = vm_try_native_fast(vm, (Native *)co_, fi, arg_off, eff_nargs)) {
+                            if (nfr == 2)
+                                VM_BREAK();
                             DISPATCH_NEXT();
+                        }
                         stack_grow(vm, vm.co, fi + nargs + 2 + 64);
                         if (vm.co->vs.top < fi + nargs + 2)
                             stack_raise_top(vm.co, fi + nargs + 2, fi + 1 + nargs);
@@ -7391,11 +7415,11 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                                 FORITER_STOP_TAIL();
                             }
                             Entry e0 = d->entries[p];
-                            Instruction next_inst = pc[1];
-                            if (__builtin_expect(vm.mon_active == 0 && i_op(next_inst) == OP_UNPACK_SEQUENCE &&
-                                                     i_k(next_inst) == 0 && i_c(next_inst) == 2 &&
-                                                     i_b(next_inst) == _b,
+                            if (__builtin_expect(vm.mon_active == 0 && (size_t)(pc + 1 - proto->code) < proto->ncode &&
+                                                     i_op(pc[1]) == OP_UNPACK_SEQUENCE && i_k(pc[1]) == 0 &&
+                                                     i_c(pc[1]) == 2 && i_b(pc[1]) == _b,
                                                  1)) {
+                                Instruction next_inst = pc[1];
                                 it->pos = p + 1;
                                 uint32_t dst = i_a(next_inst);
                                 base[dst] = e0.k;

@@ -959,13 +959,15 @@ static Value prim_type_call(VM &vm, Type *t, uint32_t args_base, int nargs, Hand
             return pyl_error_soft(vm, EXC_VALUE, "invalid literal for int() with base 10: '%s'", s->data);
         }
         if (v_is_ptr(a0) && v_ptr(a0)->tt == T_INSTANCE) {
+            Root<Value> pa0(RootLocalTag{}, vm, a0);
             Instance *in = (Instance *)v_ptr(a0);
-            Value self = a0;
             Value f = type_find_attr(vm, in->type, pyl_str_c(vm, "__int__"));
-            if (f == VAL_UNDEF)
+            if (f == VAL_UNDEF) {
+                in = (Instance *)v_ptr(a0);
                 f = type_find_attr(vm, in->type, pyl_rstr(vm, RID_INDEX));
+            }
             if (f != VAL_UNDEF)
-                return pyl_call(vm, f, &self, 1);
+                return pyl_call(vm, f, &a0, 1);
         }
         return pyl_error_soft(vm, EXC_TYPE, "int() argument must be a number or a string, not '%s'",
                               pyl_type_name(vm, a0));
@@ -990,13 +992,15 @@ static Value prim_type_call(VM &vm, Type *t, uint32_t args_base, int nargs, Hand
         if (v_as_int64(vm, a0, &i))
             return v_dblv((double)i);
         if (v_is_ptr(a0) && v_ptr(a0)->tt == T_INSTANCE) {
+            Root<Value> pa0(RootLocalTag{}, vm, a0);
             Instance *in = (Instance *)v_ptr(a0);
-            Value self = a0;
             Value f = type_find_attr(vm, in->type, pyl_str_c(vm, "__float__"));
-            if (f == VAL_UNDEF)
+            if (f == VAL_UNDEF) {
+                in = (Instance *)v_ptr(a0);
                 f = type_find_attr(vm, in->type, pyl_str_c(vm, "__int__"));
+            }
             if (f != VAL_UNDEF)
-                return pyl_call(vm, f, &self, 1);
+                return pyl_call(vm, f, &a0, 1);
         }
         return pyl_error_soft(vm, EXC_TYPE, "float() argument must be a number or a string, not '%s'",
                               pyl_type_name(vm, a0));
@@ -1555,6 +1559,7 @@ int precall(VM &vm, uint32_t func_idx, uint32_t nargs, Handle<Dict> kw, uint32_t
                 // P0：初栈/扩容段已 nil 填充（pyl_new_coroutine_tmp/stack_grow），占位区[0..size] 不再是未初始化
                 // malloc——纯抬升即可
                 g->vs.slots[1 + la->size] = kw.value();
+                gc_barrier(vm, (GCObject *)g, kw.value());
                 stack_raise_top(g, 2 + la->size, 2 + la->size);
             }
             co->vs.slots[func_idx] = v_ptrv(g);
@@ -1680,12 +1685,14 @@ int precall(VM &vm, uint32_t func_idx, uint32_t nargs, Handle<Dict> kw, uint32_t
         }
         Type *inst_t = ((Instance *)v_ptr(instv))->type;
         Value init = type_find_attr(vm, inst_t, pyl_rstr(vm, RID_INIT));
+        instv = co->vs.slots[func_idx];
         Type *cls = (Type *)v_ptr(pt.get()); // 重入后从 Root 槽重取（Type 非搬运，防御性）
         // 内置/默认异常构造快路：继承 BaseException.__init__ 且无自定义 __setattr__/args 属性时，
         // 直接把 args 元组写入 shape 槽，免压 Python __init__ 帧执行 self.args = args。
         if (init == vm.exc_default_init && vm.exc_default_init != VAL_UNDEF && !(cls->vm_flags & TF_HAS_NEW) &&
             !pyl_type_has_custom_setattr(vm, inst_t) && !(kw && kw->elive) &&
             type_find_attr(vm, inst_t, pyl_rstr(vm, RID_ARGS)) == VAL_UNDEF) {
+            instv = co->vs.slots[func_idx];
             bool is_exc = false;
             for (uint32_t mi = 0; mi < inst_t->nmro; mi++)
                 if (inst_t->mro[mi] == vm.exc_types[EXC_BASE]) {
@@ -1700,6 +1707,7 @@ int precall(VM &vm, uint32_t func_idx, uint32_t nargs, Handle<Dict> kw, uint32_t
             }
         }
         if (init != VAL_UNDEF) {
+            instv = co->vs.slots[func_idx];
             // __init__(self, ...)：实例作为首参
             stack_grow(vm, co, func_idx + nargs + 3);
             for (uint32_t i = nargs; i >= 1; i--)
@@ -1736,8 +1744,10 @@ int precall(VM &vm, uint32_t func_idx, uint32_t nargs, Handle<Dict> kw, uint32_t
     case T_INSTANCE: {
         Instance *in = (Instance *)o;
         Value c = type_find_attr(vm, in->type, pyl_rstr(vm, RID_CALL));
-        if (c == VAL_UNDEF)
+        if (c == VAL_UNDEF) {
+            f = co->vs.slots[func_idx];
             pyl_error(vm, EXC_TYPE, "'%s' object is not callable", pyl_type_name(vm, f));
+        }
         Value self = co->vs.slots[func_idx];
         in = (Instance *)v_ptr(self);
         if (v_is_ptr(c)) {
@@ -1911,20 +1921,22 @@ int pyl_call_status(VM &vm, Value f, Value *args, uint32_t nargs, Handle<Dict> k
             co->vs.slots[top] = VAL_NONE;
         stack_shrink_top(co, top);
     } catch (const PylThrown &) {
-        while (co->ci && co->ci != entry) {
-            Frame *bad = co->ci;
-            if (vm.mon_frames)
-                mon_frame_pop_dead(vm, bad);
-            close_upvals_from(vm, bad->base);
-            co->ci = bad->prev;
-            if (co->active_frames)
-                co->active_frames--;
-            if (co->ci)
-                co->ci->next = nullptr;
-            ci_free(vm, bad);
+        if (vm.co == co) {
+            while (co->ci && co->ci != entry) {
+                Frame *bad = co->ci;
+                if (vm.mon_frames)
+                    mon_frame_pop_dead(vm, bad);
+                close_upvals_from(vm, bad->base);
+                co->ci = bad->prev;
+                if (co->active_frames)
+                    co->active_frames--;
+                if (co->ci)
+                    co->ci->next = nullptr;
+                ci_free(vm, bad);
+            }
+            if (co->vs.top > top)
+                stack_shrink_top(co, top);
         }
-        if (co->vs.top > top)
-            stack_shrink_top(co, top);
         co->roots_n = roots0;
         *out = vm.err;
         return 1;

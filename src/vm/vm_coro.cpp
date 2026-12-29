@@ -199,7 +199,7 @@ void stack_grow_slow(VM &vm, Coroutine *co, uint32_t need) {
         pyl_error(vm, EXC_MEMORY, "fiber value stack limit exceeded (%u)", vm.fiber_limits.max_value_stack);
     if (need > PYL_MAX_STACK)
         pyl_error(vm, EXC_RECURSION, "maximum recursion depth exceeded (stack overflow)");
-    uint32_t nsz = co->vs.size;
+    uint32_t nsz = co->vs.size ? co->vs.size : 16u;
     while (nsz < need)
         nsz *= 2;
     if (nsz > PYL_MAX_STACK)
@@ -769,7 +769,10 @@ static void coroutine_entry_body(VM &vm, Coroutine *co, bool stackless) {
                 co->vs.slots[1 + n] = VAL_NONE;
             }
             Handle<Dict> kw = kwr.handle();
-            stack_shrink_top(co, 1 + n);
+            if (co->vs.top < 1 + n)
+                stack_raise_top(co, 1 + n, 1 + n);
+            else
+                stack_shrink_top(co, 1 + n);
             co->gen_func = VAL_NONE;
             co->gen_args = nullptr;
             co->gen_nargs = 0;
@@ -930,6 +933,8 @@ Value pyl_resume(VM &vm, Coroutine *co, Value arg, bool *errored) {
     vm.last_exc = co->saved_last_exc;
 
     uint32_t addr_root_n0 = vm.addr_root_n;
+    uint32_t call_d0 = vm.call_depth;
+    uint32_t reentry_d0 = vm.reentry_depth;
     uint16_t exec_d0 = vm.gc.exec_depth;
     uint32_t const mon_cb0 = vm.mon ? vm.mon->in_cb_mask : 0;
 
@@ -944,20 +949,37 @@ Value pyl_resume(VM &vm, Coroutine *co, Value arg, bool *errored) {
     if (stackless) {
         coroutine_entry_body(vm, co, true);
     } else {
+        vm.call_depth = call_d0 + co->saved_call_depth;
+        vm.reentry_depth = reentry_d0 + co->saved_reentry_depth;
+        vm.gc.exec_depth = (uint16_t)(exec_d0 + co->saved_exec_depth);
         g_fiber_vm = &vm;
         caller_ctx->switch_to(*co_ctx);
     }
 
     // 已切回 caller（yield 或死亡）；恢复 caller 的 VM/根水位。
+    if (!stackless && co->status == CO_SUSPENDED) {
+        co->saved_call_depth = (uint16_t)(vm.call_depth >= call_d0 ? vm.call_depth - call_d0 : 0);
+        co->saved_reentry_depth = (uint16_t)(vm.reentry_depth >= reentry_d0 ? vm.reentry_depth - reentry_d0 : 0);
+        co->saved_exec_depth = (uint16_t)(vm.gc.exec_depth >= exec_d0 ? vm.gc.exec_depth - exec_d0 : 0);
+    } else {
+        co->saved_call_depth = 0;
+        co->saved_reentry_depth = 0;
+        co->saved_exec_depth = 0;
+    }
     co->saved_last_exc = (co->status == CO_DEAD) ? VAL_NONE : vm.last_exc;
     gc_barrier(vm, (GCObject *)co, co->saved_last_exc);
     vm.last_exc = caller->saved_last_exc;
+    caller->saved_last_exc = VAL_NONE;
+    co->prev = nullptr;
     vm.co = caller;
     caller->status = CO_RUNNING;
     vm.resume_top = rf.prev;
     if (vm.mon)
         vm.mon->in_cb_mask = mon_cb0;
-    pyl_addr_root_land(vm, addr_root_n0);
+    if (stackless || co->status == CO_DEAD)
+        pyl_addr_root_land(vm, addr_root_n0);
+    vm.call_depth = call_d0;
+    vm.reentry_depth = reentry_d0;
     vm.gc.exec_depth = exec_d0;
     caller->roots_n = rf.roots_n0;
     *errored = co->err_flag != 0;

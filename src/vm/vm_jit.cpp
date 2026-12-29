@@ -1526,7 +1526,6 @@ struct JitCompiler {
     void emit_getglobal(uint32_t pc, int A, uint32_t bx, int vm_disp, int env_disp, bool cached_target) {
         static_assert(sizeof(Entry) == 16, "Entry size must be 16");
         uint16_t slot_idx = p->ic_map[pc];
-        Value kval = p->k[bx];
         a.load64_rsp(R9, env_disp);
         a.test_rr(R9, R9);
         emit_return_if(CC_E, pc);
@@ -1555,7 +1554,10 @@ struct JitCompiler {
         a.load64(R10, RDX, (int32_t)offsetof(ICSlot, key1));
         a.alu_rr(0x39, RAX, R10);
         emit_return_if(CC_NE, pc);
-        a.mov_ri64(R10, (uint64_t)(uintptr_t)v_ptr(kval));
+        a.mov_ri64(R10, (uint64_t)(uintptr_t)(p->k + bx));
+        a.load64(R10, R10, 0);
+        a.shl_ri8(R10, 16);
+        a.shr_ri8(R10, 16);
         a.load64(RAX, RDX, (int32_t)offsetof(ICSlot, key2));
         a.alu_rr(0x39, RAX, R10);
         emit_return_if(CC_NE, pc);
@@ -1578,7 +1580,8 @@ struct JitCompiler {
         a.shl_ri8(RAX, 4);
         a.lea_rr(R9, R9, RAX);
         a.load64(RAX, R9, (int32_t)offsetof(Entry, k));
-        a.mov_ri64_opt(R10, (uint64_t)kval);
+        a.mov_ri64(R10, (uint64_t)(uintptr_t)(p->k + bx));
+        a.load64(R10, R10, 0);
         a.alu_rr(0x39, RAX, R10);
         emit_return_if(CC_NE, pc);
         a.load64(RAX, R9, (int32_t)offsetof(Entry, v));

@@ -132,11 +132,14 @@ bool fiber_runtime_yield(Value value, Value *resumed) {
 void fiber_runtime_destroy(FiberCore *f) {
     if (!f)
         return;
-    if (tls_current_fiber == f)
+    bool is_self = (tls_current_fiber == f);
+    if (is_self)
         tls_current_fiber = nullptr;
     if (f->fiber_ctx) {
+        bool is_main = f->fiber_ctx->is_main();
         f->fiber_ctx->destroy();
-        delete f->fiber_ctx;
+        if (!is_self || is_main)
+            delete f->fiber_ctx;
         f->fiber_ctx = nullptr;
     }
     vs_free(f->vs);

@@ -1453,6 +1453,9 @@ struct FiberCore {
     uint8_t finalizer_registered = 0; // 1 = 已登记到 old_finalizable，避免每次 yield 重复登记
     uint8_t inline_foriter = 0;       // 1 = 由 pylV_execute FORITER/FORLOOP 内联驱动，OP_YIELD/RETURN 直接切回 caller
     uint16_t gen_nargs = 0;           // 内联存于 vs.slots[1..gen_nargs] 的初始位置实参数（免分配 gen_args List）
+    uint16_t saved_call_depth = 0;
+    uint16_t saved_reentry_depth = 0;
+    uint16_t saved_exec_depth = 0;
     uint32_t inline_ret_slot = 0;     // inline_foriter=1 时写回 caller 的绝对槽位下标
     uint32_t co_roots_idx; // 在 vm.gc.co_roots 中的下标（O(1) 摘除；UINT32_MAX = 未登记）
     Upvalue *open_upvals;  // 本协程栈上的开放 upvalue 降序链（per-Coroutine）
