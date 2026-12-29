@@ -423,14 +423,18 @@ struct Arm64Emitter {
                 moves.push_back({dl, sl, phi.type == IRT_DBL});
             }
             auto loc_eq = [](const RegLoc &a1, const RegLoc &a2) {
-                return a1.is_spill == a2.is_spill &&
-                       (a1.is_spill ? (a1.spill_off == a2.spill_off) : (a1.reg == a2.reg));
+                if (a1.is_spill || a2.is_spill)
+                    return a1.is_spill && a2.is_spill && a1.spill_off == a2.spill_off;
+                return a1.is_xmm == a2.is_xmm && a1.reg == a2.reg;
             };
             auto do_copy = [&](const RegLoc &dl, const RegLoc &sl, bool is_dbl) {
                 if (is_dbl) {
-                    if (sl.reg == -1 && !sl.is_spill)
-                        a.fmov_dd(D0, D3);
-                    else if (sl.is_spill)
+                    if (sl.reg == -1 && !sl.is_spill) {
+                        if (sl.is_xmm)
+                            a.fmov_dd(D0, D3);
+                        else
+                            a.fmov_dx(D0, X15);
+                    } else if (sl.is_spill)
                         a.ldr_d(D0, 31, spill_disp(sl));
                     else
                         a.fmov_dd(D0, map_x86_fpr(sl.reg));
@@ -439,9 +443,12 @@ struct Arm64Emitter {
                     else
                         a.fmov_dd(map_x86_fpr(dl.reg), D0);
                 } else {
-                    if (sl.reg == -1 && !sl.is_spill)
-                        a.mov_rr(X9, X15);
-                    else if (sl.is_spill)
+                    if (sl.reg == -1 && !sl.is_spill) {
+                        if (sl.is_xmm)
+                            a.fmov_xd(X9, D3);
+                        else
+                            a.mov_rr(X9, X15);
+                    } else if (sl.is_spill)
                         a.ldr64(X9, 31, spill_disp(sl));
                     else
                         a.mov_rr(X9, map_x86_gpr(sl.reg));
@@ -456,7 +463,7 @@ struct Arm64Emitter {
                 for (int k = 0; k < (int)moves.size(); k++) {
                     bool blocked = false;
                     for (int m = 0; m < (int)moves.size(); m++) {
-                        if (k != m && moves[k].is_dbl == moves[m].is_dbl && loc_eq(moves[k].dst, moves[m].src)) {
+                        if (k != m && loc_eq(moves[k].dst, moves[m].src)) {
                             blocked = true;
                             break;
                         }
@@ -486,7 +493,7 @@ struct Arm64Emitter {
                     do_copy(cyc.dst, cyc.src, cyc.is_dbl);
                     moves.pop_back();
                     for (auto &m : moves) {
-                        if (m.is_dbl == cyc.is_dbl && loc_eq(m.src, cyc.dst))
+                        if (loc_eq(m.src, cyc.dst))
                             m.src = tmp_loc;
                     }
                 }

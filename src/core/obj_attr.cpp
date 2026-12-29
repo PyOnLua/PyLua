@@ -629,6 +629,7 @@ bool pyl_descr_cache_get(VM &vm, Type *t, Str *name, Value *descr_out, Value *ge
         return false;
     Root<Value> pcv(RootLocalTag{}, vm, cv);
     Value g = VAL_UNDEF, s = VAL_UNDEF, d = VAL_UNDEF;
+    Root<Value> pg(RootLocalTag{}, vm, g), ps(RootLocalTag{}, vm, s), pd(RootLocalTag{}, vm, d);
     if (dk & TF_HAS_GET)
         g = descr_dunder(vm, pcv.get(), "__get__");
     if (dk & TF_HAS_SET)
@@ -666,12 +667,12 @@ bool pyl_descr_cache_get(VM &vm, Type *t, Str *name, Value *descr_out, Value *ge
 // 其余异常原样上抛。显式传 self，避免构造 T_BOUND；descr 可搬 → Root<Value> + 调用后按槽重取。
 static int descr_get_call(VM &vm, Value descr, Value obj, Value objtype, Value *out, Value *exc) {
     ReentryGuard reentry_guard(vm, "descr_get_call");
-    Root<Value> pd(vm, descr);
+    Root<Value> pd(vm, descr), pobj(vm, obj), pot(vm, objtype);
     Value fn = descr_dunder(vm, pd.get(), "__get__");
     if (fn == VAL_UNDEF)
         return 0;
     Root<Value> pf(vm, fn);
-    Value args[3] = {pd.get(), obj, objtype};
+    Value args[3] = {pd.get(), pobj.get(), pot.get()};
     Value r;
     if (pyl_pcall(vm, pf.get(), args, 3, &r) == 0) {
         *out = r;
@@ -712,12 +713,12 @@ Value pyl_lookup_special(VM &vm, Value self, Str *name) {
 
 static void descr_set_call(VM &vm, Value descr, Value obj, Value v) {
     ReentryGuard reentry_guard(vm, "descr_set_call");
-    Root<Value> pd(vm, descr);
+    Root<Value> pd(vm, descr), pobj(vm, obj), pv(vm, v);
     Value fn = descr_dunder(vm, pd.get(), "__set__");
     if (fn == VAL_UNDEF)
         pyl_error(vm, EXC_ATTRIBUTE, "__set__");
-    Root<Value> pf(vm, fn), pv(vm, v);
-    Value args[3] = {pd.get(), obj, pv.get()};
+    Root<Value> pf(vm, fn);
+    Value args[3] = {pd.get(), pobj.get(), pv.get()};
     pyl_call(vm, pf.get(), args, 3); // 返回值丢弃（CPython 同）
 }
 
@@ -738,12 +739,12 @@ static void descr_del_call_fn(VM &vm, Value descr, Value fn, Value obj) {
 
 static void descr_del_call(VM &vm, Value descr, Value obj) {
     ReentryGuard reentry_guard(vm, "descr_del_call");
-    Root<Value> pd(vm, descr);
+    Root<Value> pd(vm, descr), pobj(vm, obj);
     Value fn = descr_dunder(vm, pd.get(), "__delete__");
     if (fn == VAL_UNDEF)
         pyl_error(vm, EXC_ATTRIBUTE, "__delete__");
     Root<Value> pf(vm, fn);
-    Value args[2] = {pd.get(), obj};
+    Value args[2] = {pd.get(), pobj.get()};
     pyl_call(vm, pf.get(), args, 2); // 返回值丢弃（CPython 同）
 }
 
@@ -1169,13 +1170,13 @@ static Value super_getattr(VM &vm, Handle<Super> hsp, Str *name) {
             break;
         }
     // 取到的方法绑定到谁：常规是 obj；元类方法里的 super.__call__ 绑定到首参 cls
-    Value self_v = v_is_ptr(sp->bind) ? sp->bind : sp->obj;
     for (uint32_t j = from; j < t->nmro; j++) { // nogc: 命中即返回，至多产出一个绑定方法
         Dict *d = t->mro[j]->dict;
         name = NAME();
         if (!(d && dict_get_str(vm, ::pyl::root_arg(vm, d), name, &out)))
             continue;
         name = NAME();
+        Value self_v = v_is_ptr(sp->bind) ? sp->bind : sp->obj;
         // 描述符统一协议（P4）：沿 MRO 取到即调 __get__(descr, self, type(self))；
         // 数据描述符无 __get__ 时返回对象本身（CPython super 同型）。三件套/脚本描述符同一路径。
         if (v_is_ptr(out)) {
@@ -2615,13 +2616,14 @@ static Value pyl_getattr_impl(VM &vm, Value obj, Str *name, bool use_getattr, bo
                 Value code = pyl_code_from_proto(vm, f->p);
                 if (!v_is_ptr(code))
                     pyl_error(vm, EXC_ATTRIBUTE, "'function' object has no attribute '__code__'");
+                Root<Value> pcode(vm, code);
                 f = (Function *)v_ptr(pf.get());
                 if (!f->slots) {
                     f->slots = pyl_new_dict(vm);
                     gc_barrier(vm, (GCObject *)f, v_ptrv(f->slots)); // 首建边屏障（同实例 attrs 的 B2）
                 }
-                dict_set_str(vm, ::pyl::root_arg(vm, f->slots), (Str *)v_ptr(pname.get()), code);
-                return code;
+                dict_set_str(vm, ::pyl::root_arg(vm, f->slots), (Str *)v_ptr(pname.get()), pcode.get());
+                return pcode.get();
             }
             if (f->attrs && dict_get_str(vm, ::pyl::root_arg(vm, f->attrs), name, &fav))
                 return fav;
@@ -3337,8 +3339,9 @@ void pyl_setattr(VM &vm, Value obj, Str *name, Value v) {
             PluginObj *po = (PluginObj *)o;
             const pyl_obj_hooks *hk = po->hooks;
             Root<Value> pval(vm, v); // 值可搬：钩子返回后回落到属性字典时须取搬迁后地址
-            const char *tn =
-                hk && hk->type_name ? hk->type_name : (po->type && po->type->name ? po->type->name->data : "plugin");
+            char tn_buf[128];
+            snprintf(tn_buf, sizeof(tn_buf), "%s",
+                     hk && hk->type_name ? hk->type_name : (po->type && po->type->name ? po->type->name->data : "plugin"));
             bool attrs_ok = plugin_allows_attrs(hk);
             if (hk && hk->setattr) {
                 int rc = pyl_ext_hook_setattr(vm, po, NAME(), pval.get());
@@ -3346,11 +3349,11 @@ void pyl_setattr(VM &vm, Value obj, Str *name, Value v) {
                 if (rc == 0)
                     return;
                 if (!(rc == -1 && attrs_ok)) // -1 = 回落脚本属性字典（仅 ALLOW_ATTRS）
-                    pyl_error(vm, EXC_ATTRIBUTE, "cannot set attribute '%s' on '%s' object", name->data, tn);
+                    pyl_error(vm, EXC_ATTRIBUTE, "cannot set attribute '%s' on '%s' object", name->data, tn_buf);
             }
             // 无钩子（或钩子回落）且允许属性 → 宿主托管的属性字典；否则保持 v4 只读
             if (!attrs_ok)
-                pyl_error(vm, EXC_ATTRIBUTE, "'%s' object does not support attribute assignment", tn);
+                pyl_error(vm, EXC_ATTRIBUTE, "'%s' object does not support attribute assignment", tn_buf);
             if (!po->attrs) {
                 po->attrs = pyl_new_dict(vm);
                 gc_barrier(vm, o, v_ptrv(po->attrs)); // 首建边屏障
@@ -3362,12 +3365,15 @@ void pyl_setattr(VM &vm, Value obj, Str *name, Value v) {
             // 元类覆盖了 __setattr__
             Type *meta = ((Type *)o)->meta ? ((Type *)o)->meta : vm.prim_types[PK_TYPE];
             if (meta != vm.prim_types[PK_TYPE]) {
+                Root<Value> pval(RootLocalTag{}, vm, v);
                 Value f = type_find_attr(vm, meta, pyl_str_c(vm, "__setattr__"));
                 if (v_is_ptr(f) && v_ptr(f)->tt == T_FUNCTION) {
-                    Value sargs[3] = {obj, pname.get(), v};
+                    Value sargs[3] = {obj, pname.get(), pval.get()};
                     pyl_call(vm, f, sargs, 3); // 返回值忽略（CPython：__setattr__ 的返回值被丢弃）
                     return;
                 }
+                type_setattr_default(vm, obj, NAME(), pval.get());
+                return;
             }
             type_setattr_default(vm, obj, NAME(), v);
             return;

@@ -1217,11 +1217,19 @@ static pyl_value f_reader(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int nar
             throw std::bad_alloc();
         owner->api = api;
         owner->vm = vm;
-        owner->input_iter = it;
-        if (api->handle_retain_slot(vm, &owner->input_iter) < 0 || api->pending(vm))
+        if (api->pending(vm))
             throw ExtFail{};
-        owner->dialect = dialv;
-        if (api->handle_retain_slot(vm, &owner->dialect) < 0 || api->pending(vm))
+        pyl_value h_it = it;
+        if (api->handle_retain_slot(vm, &h_it) < 0)
+            throw ExtFail{};
+        owner->input_iter = h_it;
+        if (api->pending(vm))
+            throw ExtFail{};
+        pyl_value h_dial = dialv;
+        if (api->handle_retain_slot(vm, &h_dial) < 0)
+            throw ExtFail{};
+        owner->dialect = h_dial;
+        if (api->pending(vm))
             throw ExtFail{};
         pyl_value obj = PYL_NONE;
         if (pylua::new_object_protected(api, vm, &READER_HOOKS, owner, &obj))
@@ -1291,11 +1299,19 @@ static pyl_value f_writer(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int nar
             throw std::bad_alloc();
         owner->api = api;
         owner->vm = vm;
-        owner->write_fn = wv;
-        if (api->handle_retain_slot(vm, &owner->write_fn) < 0 || api->pending(vm))
+        if (api->pending(vm))
             throw ExtFail{};
-        owner->dialect = dialv;
-        if (api->handle_retain_slot(vm, &owner->dialect) < 0 || api->pending(vm))
+        pyl_value h_wf = wv;
+        if (api->handle_retain_slot(vm, &h_wf) < 0)
+            throw ExtFail{};
+        owner->write_fn = h_wf;
+        if (api->pending(vm))
+            throw ExtFail{};
+        pyl_value h_dial = dialv;
+        if (api->handle_retain_slot(vm, &h_dial) < 0)
+            throw ExtFail{};
+        owner->dialect = h_dial;
+        if (api->pending(vm))
             throw ExtFail{};
         pyl_value obj = PYL_NONE;
         if (pylua::new_object_protected(api, vm, &WRITER_HOOKS, owner, &obj))

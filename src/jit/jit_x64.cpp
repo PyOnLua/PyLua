@@ -539,8 +539,9 @@ struct X64Emitter {
             moves.push_back({dl, sl, dl.is_xmm});
         }
         auto same_loc = [](const RegLoc &a, const RegLoc &b) {
-            return a.is_xmm == b.is_xmm && a.is_spill == b.is_spill &&
-                   (a.is_spill ? a.spill_off == b.spill_off : a.reg == b.reg);
+            if (a.is_spill || b.is_spill)
+                return a.is_spill && b.is_spill && a.spill_off == b.spill_off;
+            return a.is_xmm == b.is_xmm && a.reg == b.reg;
         };
         auto emit_mv = [&](const RegLoc &d, const RegLoc &s) {
             if (d.is_xmm) {
@@ -550,6 +551,11 @@ struct X64Emitter {
                         a.movsd_store(RSP, spill_disp(d), XMM1);
                     else
                         a.movsd_xx(d.reg, XMM1);
+                } else if (!s.is_xmm) {
+                    if (d.is_spill)
+                        a.store64(RSP, spill_disp(d), s.reg);
+                    else
+                        a.movq_xmm_r64(d.reg, s.reg);
                 } else if (d.is_spill) {
                     a.movsd_store(RSP, spill_disp(d), s.reg);
                 } else {
@@ -562,6 +568,11 @@ struct X64Emitter {
                         a.store64(RSP, spill_disp(d), R10);
                     else
                         a.mov_rr(d.reg, R10);
+                } else if (s.is_xmm) {
+                    if (d.is_spill)
+                        a.movsd_store(RSP, spill_disp(d), s.reg);
+                    else
+                        a.movq_r64_xmm(d.reg, s.reg);
                 } else if (d.is_spill) {
                     a.store64(RSP, spill_disp(d), s.reg);
                 } else {

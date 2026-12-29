@@ -195,7 +195,8 @@ static Value n_fmt_iso(VM &vm, uint32_t ab, int nargs, Handle<Dict>) {
                      (long long)mo, (long long)d, sepch, (long long)h, (long long)mi, (long long)s);
     if (n <= 0)
         return VAL_NONE;
-    return v_ptrv(pyl_str_new(vm, buf, (uint32_t)n, false));
+    uint32_t out_len = (size_t)n < sizeof(buf) ? (uint32_t)n : (uint32_t)(sizeof(buf) - 1);
+    return v_ptrv(pyl_str_new(vm, buf, out_len, false));
 }
 
 } // namespace

@@ -81,8 +81,8 @@ uint64_t pyl_hash(VM &vm, Value v) {
             pyl_error(vm, EXC_TYPE, "unhashable type: '%s'", in->type->name ? in->type->name->data : "?");
         }
         if (v_is_ptr(f) && v_ptr(f)->tt == T_FUNCTION) {
-            // 传不钉：v 只作为实参传给 pyl_call（入口先压栈成根），调用后不再解引用——无需 pin
-            Value r = pyl_call(vm, f, &v, 1);
+            Value self_v = pin.get();
+            Value r = pyl_call(vm, f, &self_v, 1);
             int64_t i;
             if (v_as_int64(vm, r, &i))
                 return mix64((uint64_t)i);
@@ -903,14 +903,13 @@ bool pyl_eq(VM &vm, Value a, Value b) {
     // payload_for_eq 已换好载荷，这里直接走同标签容器比较（勿重复调用：MRO 查找有成本）。
     if (!v_is_ptr(a) || !v_is_ptr(b)) {
         // 实例与其他：调用 __eq__（左侧优先，右侧反射兜底）
-        auto try_eq = [&](Value lhs, Value rhs) -> bool {
+        auto try_eq = [&](Value &lhs, Value &rhs) -> bool {
             if (v_is_ptr(lhs) && v_ptr(lhs)->tt == T_INSTANCE) {
+                Root<Value> pl(RootLocalTag{}, vm, lhs), pr(RootLocalTag{}, vm, rhs);
                 Instance *in = (Instance *)v_ptr(lhs);
                 Value f = type_find_attr(vm, in->type, pyl_rstr(vm, RID_EQ));
                 if (v_is_ptr(f) && v_ptr(f)->tt == T_FUNCTION) {
                     Value args[2] = {lhs, rhs};
-                    // 传不钉：双侧操作数只作为实参传出（入口压栈成根），调用后不再解引用——无需 pin；rhs 为调用方 fresh
-                    // 容器时同样成立
                     Value r = pyl_call(vm, f, args, 2);
                     // NotImplemented：本侧未实现——视同假，交反射/恒等兜底
                     return !v_is_notimpl(vm, r) && v_truthy_raw(r);
@@ -918,6 +917,7 @@ bool pyl_eq(VM &vm, Value a, Value b) {
             }
             return false;
         };
+        Root<Value> pa(RootLocalTag{}, vm, a), pb(RootLocalTag{}, vm, b);
         if (try_eq(a, b))
             return true;
         if (v_is_ptr(b) && v_ptr(b)->tt == T_INSTANCE && (!v_is_ptr(a) || v_ptr(a)->tt != T_INSTANCE))
@@ -927,13 +927,14 @@ bool pyl_eq(VM &vm, Value a, Value b) {
     GCObject *oa = v_ptr(a), *ob = v_ptr(b);
     if (oa->tt != ob->tt) {
         // 左侧实例 __eq__ 优先，失败后右侧实例反射（Python 反射协议近似）
-        auto try_eq_one = [&](Value lhs, Value rhs) -> bool {
+        auto try_eq_one = [&](Value &lhs, Value &rhs) -> bool {
             if (v_is_ptr(lhs) && v_ptr(lhs)->tt == T_INSTANCE) {
+                Root<Value> pl(RootLocalTag{}, vm, lhs), pr(RootLocalTag{}, vm, rhs);
                 Instance *in = (Instance *)v_ptr(lhs);
                 Value f = type_find_attr(vm, in->type, pyl_rstr(vm, RID_EQ));
                 if (v_is_ptr(f) && v_ptr(f)->tt == T_FUNCTION) {
                     Value args[2] = {lhs, rhs};
-                    Value r = pyl_call(vm, f, args, 2);             // 传不钉：同 try_eq
+                    Value r = pyl_call(vm, f, args, 2);
                     return !v_is_notimpl(vm, r) && v_truthy_raw(r); // NotImplemented：同 try_eq
                 }
             }
@@ -1126,7 +1127,8 @@ bool pyl_eq(VM &vm, Value a, Value b) {
     }
     case T_INSTANCE: {
         Root<Value> pa(RootLocalTag{}, vm, a), pb(RootLocalTag{}, vm, b); // 搬迁后 a/b 自动更新，反射调用不再用旧局部
-        auto try_eq_inst = [&](Value lhs, Value rhs) -> bool {
+        auto try_eq_inst = [&](Value &lhs, Value &rhs) -> bool {
+            Root<Value> pl(RootLocalTag{}, vm, lhs), pr(RootLocalTag{}, vm, rhs);
             Instance *in = (Instance *)v_ptr(lhs);
             Value f = type_find_attr(vm, in->type, pyl_rstr(vm, RID_EQ));
             if (v_is_ptr(f) && v_ptr(f)->tt == T_FUNCTION) {
@@ -2560,7 +2562,8 @@ Value pyl_getitem(VM &vm, Value obj, Value key) {
             return r;
         }
         case T_INSTANCE: {
-            Instance *in = (Instance *)o;
+            Root<Value> po(RootLocalTag{}, vm, obj), pk(RootLocalTag{}, vm, key);
+            Instance *in = (Instance *)v_ptr(obj);
             Value f = type_find_attr(vm, in->type, pyl_rstr(vm, RID_GETITEM));
             if (f == VAL_UNDEF)
                 pyl_error(vm, EXC_TYPE, "'%s' object is not subscriptable", pyl_type_name(vm, obj));
@@ -2568,6 +2571,7 @@ Value pyl_getitem(VM &vm, Value obj, Value key) {
             return pyl_call(vm, f, args, 2);
         }
         case T_TYPE: {
+            Root<Value> pk(RootLocalTag{}, vm, key);
             // 元类覆盖了 __getitem__
             {
                 Type *mt = ((Type *)o)->meta ? ((Type *)o)->meta : vm.prim_types[PK_TYPE];
@@ -2990,7 +2994,8 @@ void pyl_setitem(VM &vm, Value obj, Value key, Value v) {
             pyl_error(vm, EXC_TYPE, "memoryview: invalid slice key");
         }
         if (o->tt == T_INSTANCE) {
-            Instance *in = (Instance *)o;
+            Root<Value> po(RootLocalTag{}, vm, obj), pk(RootLocalTag{}, vm, key), pv(RootLocalTag{}, vm, v);
+            Instance *in = (Instance *)v_ptr(obj);
             Value f = type_find_attr(vm, in->type, pyl_rstr(vm, RID_SETITEM));
             if (f == VAL_UNDEF)
                 pyl_error(vm, EXC_TYPE, "'%s' object does not support item assignment", pyl_type_name(vm, obj));
@@ -3108,7 +3113,8 @@ void pyl_delitem(VM &vm, Value obj, Value key) {
             return;
         }
         if (o->tt == T_INSTANCE) {
-            Instance *in = (Instance *)o;
+            Root<Value> po(RootLocalTag{}, vm, obj), pk(RootLocalTag{}, vm, key);
+            Instance *in = (Instance *)v_ptr(obj);
             Value f = type_find_attr(vm, in->type, pyl_rstr(vm, RID_DELITEM));
             if (f != VAL_UNDEF) {
                 Value args[2] = {obj, key};
