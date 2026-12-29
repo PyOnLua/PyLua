@@ -23,7 +23,7 @@ STRICT = "--strict" in sys.argv
 RELEASE_RE = re.compile(r"\b(free|fclose)\s*\(\s*([A-Za-z_]\w*)\s*\)|\bdelete\s+(?! \()([A-Za-z_]\w*)\s*;|\bdelete\s*\[\]\s+([A-Za-z_]\w*)\s*;")
 ALLOC_RE = re.compile(r"\b(\w+)\s*=\s*\([^)]*\)\s*vm\s*\.\s*alloc_fn\s*\([^;]*?\b\1\b[^;]*\)")
 NULLIFY_RE = re.compile(r"^\s*(?:if\s*\(\s*!?\s*\w+\s*\)\s*)?\w+(?:\.\w+|->\w+)?\s*=\s*(?:nullptr|NULL|0)\s*;")
-MEMBER_RE = re.compile(r"^\s+(?:const\s+)?(?:unsigned\s+|struct\s+)?[\w:]+\s*\*\s*\*?\s*([A-Za-z_]\w*)\s*;\s*(?://.*)?$")
+MEMBER_RE = re.compile(r"^\s+(?!return\b|delete\b|throw\b|case\b|else\b|co_return\b|co_yield\b)(?:const\s+)?(?:unsigned\s+|struct\s+)?[\w:]+\s*\*\s*\*?\s*([A-Za-z_]\w*)\s*;\s*(?://.*)?$")
 CLASS_RE = re.compile(r"^\s*(?:class|struct)\s+\w+[^;]*\{")
 # P1 免报：释放即函数尾/仅注释（后续引用只出现在同一语句行内）
 SKIP_TOKENS = {"this", "p", "q"}  # 过短名不单独豁免——按位置判断

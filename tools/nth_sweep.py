@@ -31,8 +31,7 @@ print 等的脚本会懒加载更多标准库模块，装载期实际延伸到�
   1. 本工具只注入不投毒——验构造窗须在外层 shell 另设 PYLUA_GC_POISON=1（子进程
      继承；Windows 的 free 不投毒，悬垂读到的仍是旧值，不加投毒会骗绿）；
   2. 概率性异常（如 list.sort 归并缓冲错序约 1/4 命中）单次扫描会漏——同一 N 须重复；
-  3. 不要同时开 PYLUA_GC_GUARD=1（guard_snap 扩容中止是假阳性）。
-  4. 窗口随版本漂移，上文的数字只是当时的值（2026-11-25 实测引导段 ≈13945）。细扫之前
+  3. 窗口随版本漂移，上文的数字只是当时的值（2026-11-25 实测引导段 ≈13945）。细扫之前
      先用粗步长（step 25~250）跑一遍，看"PASS-干净致命 → PASS-自愈"的边界在哪：全是
      自愈＝注入点根本没触发，等于空扫（2026-11-25 按旧窗口 14300..17000 扫了 2701 个
      探针全绿，实际一个都没触发）。要扫 GC 数组增长、终结器、弱引用这类路径，用会造
@@ -70,8 +69,7 @@ def classify(res, baseline_out):
     return "FAIL-其他", f"rc={rc} out={out[:40]!r} err={err[:80]!r}"
 
 
-FORENSIC_SIGS = ("VALIDATE FAIL", "LEAK-PATH", "traverse dispatch failed", "CRASH code=",
-                 "ERROR: AddressSanitizer")  # asan 档二进制跑法（2026-11-24）：自愈形态 stderr 渗出 ASan 报告即法证红灯
+FORENSIC_SIGS = ("CRASH code=", "ERROR: AddressSanitizer", "[apicheck]")  # 崩溃/ASan/apicheck 断言红灯
 
 
 def bootstrap_allocs(exe):
@@ -106,13 +104,11 @@ def main():
     ap.add_argument("--code", default="print(sum(range(5000)))")
     # ---- C 组开关（2026-11-24 GC 中止定谳轮，方法论固化）----
     ap.add_argument("--poison", action="store_true",
-                    help="子进程叠 PYLUA_GC_POISON=1（Win free 不投毒，悬垂读旧值会骗绿；"
-                         "勿同时开 PYLUA_GC_GUARD——guard_snap 中止是假阳性）")
+                    help="子进程叠 PYLUA_GC_POISON=1（Win free 不投毒，悬垂读旧值会骗绿）")
     ap.add_argument("--repeat", type=int, default=1,
                     help="同 N 重复次数（概率性异常如 list.sort 错序仅 ~1/4 命中，须 ≥4）")
     ap.add_argument("--forensics", action="store_true",
-                    help="stderr 含 VALIDATE FAIL / LEAK-PATH / traverse dispatch failed "
-                         "即 FAIL（gdb 掩盖型腐坏靠 validate 显影）")
+                    help="stderr 含 CRASH code= / AddressSanitizer / [apicheck] 即 FAIL")
     ap.add_argument("--auto-window", action="store_true",
                     help="先探引导段分配数，把 start 自动抬到脚本体窗口（默认区间只盖引导段）")
     args = ap.parse_args()
@@ -121,7 +117,6 @@ def main():
     child_env_base = dict(os.environ)
     if args.poison:
         child_env_base["PYLUA_GC_POISON"] = "1"
-        child_env_base.pop("PYLUA_GC_GUARD", None)
 
     if args.auto_window:
         b = bootstrap_allocs(args.exe)

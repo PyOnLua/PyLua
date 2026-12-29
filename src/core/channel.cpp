@@ -262,7 +262,6 @@ static void worker_run(VM &vm, void *ud) {
     // 传不钉：argv 只作为实参传出（pyl_call 入口先压栈成根）——无需 pin
     Value out = pyl_call(vm, th_main, argv, 4); // 异常直接上抛（落点在外层 thread_body）
     // 结果必须是 v4 编码 bytes（__th_main 返回 serialize.dumps(...)）。
-    Root<Value> pout(vm, out);
     if (!v_is_ptr(out) || v_ptr(out)->tt != T_BYTES) {
         c.fixed = "thread result is not bytes";
         c.ok = false;

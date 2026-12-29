@@ -21,7 +21,7 @@ gc_trav_* 函数覆盖**。本脚本在源码层做 grep 级 diff：
      创建即入保活表，跨重入自动保活——R5 只查**不入表**的产物：pyl_new_*_tmp 与
      gc_alloc_tmp 赋值局部（含强转形态），活跃窗（定义→末次提及）内存在重入调用（可跑
      用户 __hash__/__eq__/__str__/__next__ 的入口，见 REENTRY_CALLS）而首个重入行之前
-     无 var 级保护事件（gc_pin 提及该 var / Rooted/PinGuard/IterGuard 构造 /
+     无 var 级保护事件（gc_pin 提及该 var / Root<T>/IterGuard 构造 /
      gc_pin_frame 水位 / 写入栈槽/寄存器/已根对象字段 / 首个重入行自身即挂入容器值位）
      → 报。字段写定义形态（`X->f = pyl_new_dict_tmp`）天然通过。豁免：行内
      `// nopin: 理由` 或 FUNC_WHITELIST（freeze 窗等，须写理由）。
@@ -31,16 +31,16 @@ gc_trav_* 函数覆盖**。本脚本在源码层做 grep 级 diff：
   R6 迭代器（2026-11-25 退役）：原查 pyl_getiter 结果局部无根。现 pyl_getiter 建出的
      迭代器经 gc_alloc 入保活表、用户 __iter__ 的返回值经 pyl_call 收养——自动保活，
      规则无对象可查。
-  R7 StrBuf：声明局部 StrBuf 的函数须有 pyl_sb_register/SbGuard（codec.cpp 文件
+  R7 StrBuf：声明局部 StrBuf 的函数须有 SbGuard（codec.cpp 文件
      级白名单=手工 free_buf 纪律；行内 `// nosb: 理由` 豁免；StrBuf 成员函数签名
      引用不算局部声明）。
-  R8 OP 体裸 base 写：vm.cpp pylV_execute 内 `R(..) =` 作左值且同行含重入调用
+  R8 OP 体裸 base 写：vm/vm_exec.cpp pylV_execute 内 `R(..) =` 作左值且同行含重入调用
      （注释行除外）→ 报（B 轨 dst 重载纪律执法）。
 
 【R9-R11（2026-11-24 GC 中止定谳轮，用户裁定实施）——本轮实战缺陷的规则化】
   R9 _tmp 元组实参窗：pyl_new_tuple(vm, arr, n) 的实参数组/标量含**不入表**的 fresh
      值（由 _tmp 构造 / gc_alloc_tmp 直接填充、或引用"定义行含 _tmp 构造"的局部变量）
-     而填充与元组创建之间无 pin/Rooted/PinGuard → 报。历史根因族=make_exc（args 元组
+     而填充与元组创建之间无 pin/Root<T>/RootScope → 报。历史根因族=make_exc（args 元组
      自身 gc_alloc 失败的 emergency GC 扫走 fresh 消息串——2026-11-24 移除 emergency GC
      后纯分配窗不再成立，R9_HAZARD_CALL 收窄为重入调用）。pyl_int 不计入 hazard。
      2026-11-25 保活表轮：重入调用的返回值已自动收养入表，危险源只剩 _tmp 产物，
@@ -80,12 +80,15 @@ TAG_STRUCT = {
     "T_PROTO": "Proto", "T_FUNCTION": "Function", "T_NATIVE": "Native",
     "T_BOUND": "Bound", "T_WRAPPER": "Wrapper", "T_UPVAL": "Upvalue",
     "T_TYPE": "Type", "T_INSTANCE": "Instance", "T_MODULE": "Module",
-    "T_COROUTINE": "FiberCore", "T_ITER": "Iter", "T_SET": "Set",
+    "T_COROUTINE": "FiberCore", "T_ITER": "Iter", "T_NATITER": "NatIter", "T_SET": "Set",
     "T_BYTES": "Bytes", "T_BYTEARRAY": "ByteArray", "T_FILE": "File",
     "T_REGEX": "Regex", "T_REMATCH": "ReMatch", "T_DICTVIEW": "DictView",
     "T_SUPER": "Super", "T_WEAKREF": "WeakRef", "T_PLUGIN": "PluginObj",
     "T_CHANNEL": "Channel", "T_THREAD": "ThreadH",
     "T_DECIMAL": "Decimal", "T_DECCTX": "DecCtx",
+    "T_MAPPINGPROXY": "MappingProxy", "T_MEMVIEW": "MemView",
+    "T_FRAME": "FrameObj", "T_MONITOR": "MonitorState", "T_SHAPE": "Shape",
+    "T_PARTIAL": "Partial", "T_DEQUE": "Deque", "T_DEFAULTDICT": "DefaultDict",
     "T_ARRAY": "Array",  # 2026-11-28 批次3b：数据面 raw 字节（uint8_t* 非托管）——trav_none 同 ByteArray,
     "T_LRU": "LruCache",  # 2026-11-28 批次5B-B8：fn/map/槽位 key·val（gc_trav_lru）
     "T_SHARED": "SharedObj",  # thread_shared 轮：region 数据在 GC 堆外，句柄无 GC 子引用（trav_none）
@@ -102,7 +105,7 @@ WHITELIST = {
     "Heap::process_weak_slots 在标记收尾经 note_weak_slot 专用路径判定（弱键表/WKD 同族）",
     ("FiberCore", "prev"): "恢复者链：协程全体经 co_roots 注册表每轮 mark_obj_gray 强保活"
     "（永续重扫设计），prev 所指协程必活；唯一读取点=YIELD 返回路径（此刻恢复者必在执行链上）",
-    ("List", "inline_items"): "内联小列表槽：cap<=4 时 items 指向本数组（object.cpp 的 "
+    ("List", "inline_items"): "内联小列表槽：cap<=4 时 items 指向本数组（obj_containers.cpp 的 "
     "list_is_inline 判定），gc_trav_list 逐元素扫 items[0,size)——同一块存储，字段名不出现在 "
     "trav 体里；增长后 items 改指堆块、本数组内容作废且无人再读（只比指针）",
     ("Instance", "inline_slots"): "内联实例槽：slot_cap<=4 时 slots 指向本数组（pyl.h 的 "
@@ -650,12 +653,12 @@ def check_strbuf(files_text):
         for header, body in split_functions(text):
             if not re.search(r"^\s*StrBuf\s+\w+\s*;", body, re.M):
                 continue  # 无局部 StrBuf 声明（成员函数签名/参数引用不算）
-            if "pyl_sb_register" in body or "SbGuard" in body or "// nosb:" in body:
+            if "SbGuard" in body or "// nosb:" in body:
                 continue
             fn = fn_name_of(header) or "?"
             fails.append(
                 f"[R7 StrBuf] {fname_short} {fn}(): 局部 StrBuf 未登记"
-                f"（SbGuard/register 或 `// nosb: 理由`）")
+                f"（SbGuard 或 `// nosb: 理由`）")
     return fails
 
 
@@ -674,7 +677,7 @@ def check_vm_op_bare_base(files_text):
                     continue
                 if re.search(r"\bR\(.*\)\s*=[^=]", stripped) and \
                         any(re.search(rf"\b{c}\s*\(", stripped) for c in REENTRY_CALLS):
-                    fails.append(f"[R8 OP 裸 base 写] vm.cpp pylV_execute +{i}: {stripped[:90]}")
+                    fails.append(f"[R8 OP 裸 base 写] vm/vm_exec.cpp pylV_execute +{i}: {stripped[:90]}")
     return fails
 
 
@@ -704,6 +707,7 @@ def check_call_entry_prologue(files_text):
         if not (path.replace("\\", "/").endswith("vm/vm_call.cpp") or
                 path.replace("\\", "/").endswith("vm/vm_coro.cpp")):
             continue
+        fname_short = Path(path).name
         for header, body in split_functions(text):
             name = fn_name_of(header)
             for entry, anchor_re, allowed in R18_ENTRIES:
@@ -712,7 +716,7 @@ def check_call_entry_prologue(files_text):
                 lines = [ln.split("//")[0] for ln in body.split("\n")]
                 idx = next((i for i, ln in enumerate(lines) if anchor_re.search(ln)), None)
                 if idx is None:
-                    fails.append(f"[R18 调用入口前序] vm.cpp {entry}: 找不到锚点行——函数被改写？"
+                    fails.append(f"[R18 调用入口前序] {fname_short} {entry}: 找不到锚点行——函数被改写？"
                                  f"更新 R18_ENTRIES（fail-closed）")
                     continue
                 for i in range(1, idx):
@@ -721,7 +725,7 @@ def check_call_entry_prologue(files_text):
                         if (callee in allowed or callee in R18_CXX_KEYWORDS
                                 or R18_APICHECK_RE.match(callee)):
                             continue
-                        fails.append(f"[R18 调用入口前序] vm.cpp {entry} +{i}: 实参成根之前调了 "
+                        fails.append(f"[R18 调用入口前序] {fname_short} {entry} +{i}: 实参成根之前调了 "
                                      f"`{callee}`——{lines[i].strip()[:70]}")
     return fails
 
@@ -734,185 +738,10 @@ def check_call_entry_prologue(files_text):
 # 因此连同判定实现（reentry_map.check_keep_loops 与 trav_check.check_vm_keep_trim）和对照用例
 # 一并删除；编号不前移（同 R6/R13 退役先例），R21 起保持原号。
 
-# ---- R21（2026-11-25 禁 GC 守卫轮）：每个 setjmp 落点都恢复 GcPause 登记 ----
-# 禁 GC 计数漏恢复一次，那个 VM 的自动回收就永久停用；而 native 的错误走 longjmp，恰好跳过
-# 守卫的析构。所以每个带 setjmp 的函数都要：① 在 setjmp 之前记下登记栈深度（= vm.pause_n）；
-# ② 落点调 pyl_gc_pause_land(vm, 那个深度）。漏掉恢复的后果不是崩溃，是那个 VM 从此不再回收
-# ——静态检查与常规测试都看不出来，所以立规则。
-# 例外：CLI 的装载期致命锚（落点之后打印并退出进程）。
-# fail-closed：识别出的带 setjmp 的函数数少于下限同样报（写法被改写 / 切分器失灵）。
-# 扫描范围比其它规则多两个目录：src/compiler（编译期本地 setjmp）与 cli。
-R21_SCAN = ("src/core", "src/runtime", "src/vm", "src/host", "src/compiler", "cli")
-R21_SKIP_FILES = {"pylua_main.cpp": "装载期致命锚：落点之后打印并退出进程"}
-# 落点恢复委托给另一个函数的（函数名 → 被委托函数名）：规则沿委托链查到确有恢复调用为止
-#（2026-11-26：pcall 的收口动作抽成 pyl_land_recover——pcall_land 与宿主侧 guarded_from 都委托给它）
-R21_DELEGATE = {
-    "pyl_pcall": "pcall_land",
-    "pyl_pcall_native": "pcall_land",
-    "pcall_land": "pyl_land_recover",
-    "guarded_from": "pyl_land_recover",
-    "pyl_deserialize": "pyl_land_recover",
-    "exec_module_proto": "pyl_land_recover",  # 模块体抛错的本地落点（import.cpp，摘缓存后重抛）
-    "m_list_sort": "pyl_land_recover",
-    "js_dumps": "pyl_land_recover",
-    "js_loads": "pyl_land_recover",
-    "csv_writerow_val": "pyl_land_recover",
-    "pyl_ser_dumps": "pyl_land_recover",
-    "pyl_ser_loads": "pyl_land_recover",
-    "ext_trampoline": "pyl_land_recover",
-    "pyl_ext_plugin_call": "pyl_land_recover",  # ABI v5 插件 __call__ 钩子落点（loadlib.cpp 跨文件委托）
-}
-# 被委托函数不在同一文件时：只有这些文件里的委托可以跨文件去找（按 R21_DELEGATE_FILE 定位）。
-# 收窄到具体文件，合成文本的对照用例才不会被真实源码"接力"救成假阴性
-#（serial.cpp：pyl_deserialize 的本地落点；import.cpp：exec_module_proto 的本地落点，2026-11-26）
-R21_CROSS_FILE_FROM = {"pylua_api.h", "serial.cpp", "import.cpp", "methods.cpp", "stdlib.cpp", "csv_mod.cpp", "serialize.cpp", "loadlib.cpp"}
-R21_DELEGATE_FILE = {"pyl_land_recover": "src/vm/vm_call.cpp"}
-R21_DELEGATE_MAX_DEPTH = 4
-R21_MIN_FUNCTIONS = 16
-R21_DEPTH_RE = re.compile(r"=\s*vm\.pause_n\s*;")
-
-
-def _fn_body_named(text, name):
-    """按名字找函数定义，返回它的函数体（第一个 '{' 到配对的 '}'）；找不到返回空串。
-    不走 split_functions：pcall_land 这类签名带属性注记、参数表中间夹注释的，切分器不认。"""
-    m = re.search(r"(?:^|\n)[^\n;]*?\b" + re.escape(name) + r"\([^;]*?\)\s*\{", text, flags=re.S)
-    if not m:
-        return ""
-    i = m.end() - 1
-    depth = 0
-    for j in range(i, len(text)):
-        c = text[j]
-        if c == "{":
-            depth += 1
-        elif c == "}":
-            depth -= 1
-            if depth == 0:
-                return text[i:j + 1]
-    return ""
-
-
-def _delegated_recovers(text, callee, fname_short, _depth=0, _seen=None):
-    """被委托函数里是否确有恢复调用：先在当前文件找；找不到再按 R21_DELEGATE_FILE 跨文件找
-   （仅 R21_CROSS_FILE_FROM 里的文件）；它自己还可以再委托（有界深度、防环）。"""
-    if _depth > R21_DELEGATE_MAX_DEPTH or not callee:
-        return False
-    _seen = _seen if _seen is not None else set()
-    if callee in _seen:
-        return False
-    _seen.add(callee)
-    body = _fn_body_named(text, callee)
-    if not body and fname_short in R21_CROSS_FILE_FROM and callee in R21_DELEGATE_FILE:
-        try:
-            ext = (ROOT / R21_DELEGATE_FILE[callee]).read_text(encoding="utf-8")
-            body = _fn_body_named(ext, callee)
-        except OSError:
-            body = ""
-    if not body:
-        return False
-    code = "\n".join(ln.split("//")[0] for ln in body.split("\n"))
-    if "pyl_gc_pause_land(" in code:
-        return True
-    return _delegated_recovers(text, R21_DELEGATE.get(callee), fname_short, _depth + 1, _seen)
-
-
-def pause_landing_hits(text, fname_short):
-    """R21 判定主体（供 check_pause_landings 与阳性对照调用）。返回 (问题清单, 带 setjmp 的函数数)。
-    pyl_resume 这类一个函数里有多个 setjmp 的：只要求"恢复调用之前最近的那一个 setjmp"之前记了
-    栈深（生成器 yield 的落点不是异常落点，不需要恢复）。"""
-    fails, seen = [], 0
-    blocks = {fn_name_of(h) or "?": b for h, b in split_functions(text)}
-    for fn, body in blocks.items():
-        code = [ln.split("//")[0] for ln in body.split("\n")]
-        joined = "\n".join(code)
-        if "setjmp(" not in joined:
-            continue
-        seen += 1
-        if fname_short in R21_SKIP_FILES:
-            continue
-        if "pyl_gc_pause_land(" not in joined:
-            if _delegated_recovers(text, R21_DELEGATE.get(fn), fname_short):
-                continue  # 恢复在共用的落点函数里（已沿委托链核对其函数体）
-            fails.append(f"{fn}(): 带 setjmp，却没有调 pyl_gc_pause_land(vm, 记下的深度)——"
-                         f"落点第一句调它（guarded_from 这类落点之后还会跑脚本的，尤其要放在最前）")
-            continue
-        land = next((i for i, ln in enumerate(code) if "pyl_gc_pause_land(" in ln), 0)
-        # 对应的 setjmp：恢复调用所在行之前的最后一个；与恢复调用同一行时，须在该行里位于它之前
-        #（`if (setjmp(jb)) { pyl_gc_pause_land(vm, pause_d0); ... }` 这种写法）
-        anchors = [i for i, ln in enumerate(code) if "setjmp(" in ln and
-                   (i < land or ln.index("setjmp(") < ln.index("pyl_gc_pause_land("))]
-        first = anchors[-1] if anchors else 0
-        if not any(R21_DEPTH_RE.search(ln) for ln in code[:first]):
-            fails.append(f"{fn}(): 调了 pyl_gc_pause_land，但对应的 setjmp 之前没有记栈深"
-                         f"（`uint32_t pause_d0 = vm.pause_n;`，且 setjmp 之后不再改它）")
-    return fails, seen
-
-
-def check_pause_landings():
-    """R21（供 trav_check 调用）：每个带 setjmp 的函数都要在落点恢复 GcPause 登记。"""
-    fails, total = [], 0
-    for sub in R21_SCAN:
-        d = ROOT / sub
-        for p in sorted(d.glob("*.cpp")) + sorted(d.glob("*.h")):
-            hits, seen = pause_landing_hits(p.read_text(encoding="utf-8"), p.name)
-            total += seen
-            rel = p.relative_to(ROOT).as_posix()
-            fails.extend(f"[R21 setjmp 落点未恢复 GcPause] {rel} {h}" for h in hits)
-    if total == 0 and not fails:
-        return []  # 新轨（PylThrown）已无 setjmp：规则语义空
-    if total < R21_MIN_FUNCTIONS:
-        fails.append(f"[R21 setjmp 落点未恢复 GcPause] 全仓只识别出 {total} 个带 setjmp 的函数"
-                     f"（下限 {R21_MIN_FUNCTIONS}）——切分器失灵或写法被改写？更新 R21（fail-closed）")
-    return fails
-
-
-# ---- R22（2026-11-26 第二轮审计）：本地 setjmp 落点统一走 pyl_land_recover ----
-# 除 VM 执行主循环（pylV_execute/pyl_resume）、不跑脚本的纯编译/内部反序列化函数、以及 CLI 致命锚外，
-# 所有本地 setjmp 落点必须调 pyl_land_recover（或经 pcall_land 委托），确保 recover/co/ci/stack_top/
-# host_calls/pause_n/StrBuf 七项状态无遗漏恢复。
-R22_ALLOW = {
-    ("vm.cpp", "pylV_execute"): "主调度循环自带完整异常分派与恢复",
-    ("vm.cpp", "pyl_resume"): "协程恢复器自带双 setjmp（yield/异常）与完整栈/host_calls 恢复",
-    ("cg_driver.cpp", "pyl_compile"): "纯编译期落点，不执行用户脚本",
-    ("cg_driver.cpp", "pyl_repl_is_expr"): "纯编译期落点，不执行用户脚本",
-    ("serial.cpp", "pyl_deserialize_buf"): "内部反序列化辅助，不执行用户脚本",
-}
-R22_MIN_FUNCTIONS = 16
-
-
-def local_setjmp_recover_hits(text, fname_short):
-    """R22 判定主体（供 check_local_setjmp_recover 与对照测试调用）。返回 (问题清单, setjmp 函数数)。"""
-    fails, seen = [], 0
-    for h, body in split_functions(text):
-        fn = fn_name_of(h) or "?"
-        code = "\n".join(ln.split("//")[0] for ln in body.split("\n"))
-        if "setjmp(" not in code:
-            continue
-        seen += 1
-        if fname_short in R21_SKIP_FILES or (fname_short, fn) in R22_ALLOW:
-            continue
-        if "pyl_land_recover(" in code or "pcall_land(" in code:
-            continue
-        fails.append(f"{fn}(): 带本地 setjmp，但未调用 pyl_land_recover / pcall_land——"
-                     f"统一走 pyl_land_recover 恢复 recover/co/ci/stack_top/host_calls/pause_n/StrBuf")
-    return fails, seen
-
-
-def check_local_setjmp_recover():
-    """R22（供 trav_check 调用）：本地 setjmp 落点统一走 pyl_land_recover。"""
-    fails, total = [], 0
-    for sub in R21_SCAN:
-        d = ROOT / sub
-        for p in sorted(d.glob("*.cpp")) + sorted(d.glob("*.h")):
-            hits, seen = local_setjmp_recover_hits(p.read_text(encoding="utf-8"), p.name)
-            total += seen
-            rel = p.relative_to(ROOT).as_posix()
-            fails.extend(f"[R22 本地 setjmp 未走 pyl_land_recover] {rel} {h}" for h in hits)
-    if total == 0 and not fails:
-        return []  # 新轨（PylThrown）已无 setjmp：规则语义空
-    if total < R22_MIN_FUNCTIONS:
-        fails.append(f"[R22 本地 setjmp 未走 pyl_land_recover] 全仓只识别出 {total} 个带 setjmp 的函数"
-                     f"（下限 {R22_MIN_FUNCTIONS}）——切分器失灵？更新 R22（fail-closed）")
-    return fails
+# ---- R21 / R22 已退役（2026-12-17，C++ PylThrown 异常轨全面替代 setjmp）----
+# 内核已彻底移除 setjmp/jmp_buf 异常传播，GcPause 与资源清理全部走 C++ RAII 析构；
+# 原 R21（setjmp 落点恢复 GcPause）与 R22（本地 setjmp 统一走 pyl_land_recover）已无判定对象，
+# 规则与死存根一并移除，编号不前移（R23 起保持原号）。
 
 
 # ---- R23（2026-11-26 第二轮审计）：native 函数下标读参须做 nargs 校验 ----
@@ -1171,10 +1000,8 @@ def main():
     r12 = check_ptr_null_discipline(src_files)
     # R18 调用入口前序（2026-11-25「传不钉」契约）：实参成根之前不得重入
     r18 = check_call_entry_prologue(src_files)
-    # R21 每个 setjmp 落点都恢复 GcPause 登记（2026-11-25 禁 GC 守卫轮）：对照同在 r16_r17_controls.py
-    r21 = check_pause_landings()
-    # R22 本地 setjmp 统一走 pyl_land_recover / R23 native 下标读参须做 nargs 校验（2026-11-26 第二轮审计）
-    r22 = check_local_setjmp_recover()
+    # R21/R22 已退役（2026-12-17，C++ PylThrown 异常轨全面替代 setjmp）
+    # R23 native 下标读参须做 nargs 校验（2026-11-26 第二轮审计）
     r23 = check_native_nargs()
     # R25 T_STR 分配门禁（2026-12-22 Str 码点长度槽）：分配点集中在 string.cpp + CONCAT 链
     r25 = check_str_alloc_gate(src_files)
@@ -1204,7 +1031,7 @@ def main():
           f"R9 命中 {len(r9)}；R10 命中 {len(r10)}；R11 命中 {len(r11)}；R12 命中 {len(r12)}；"
           f"R13 已退役；R14 命中 {len(r14)}{'' if R14_ENABLED else '（未启用）'}；R15 命中 {len(r15)}；"
           f"R16 命中 {len(r16)}；R17 命中 {len(r17)}；R18 命中 {len(r18)}；R19 已退役；"
-          f"R20 已退役；R21 命中 {len(r21)}；R22 命中 {len(r22)}；R23 命中 {len(r23)}；"
+          f"R20 已退役；R21 已退役；R22 已退役；R23 命中 {len(r23)}；"
           f"R24 命中 {len(r24)}；R25 命中 {len(r25)}；R26 命中 {len(r26)}")
     fails.extend(r5r6)
     fails.extend(r7)
@@ -1218,8 +1045,6 @@ def main():
     fails.extend(r16)
     fails.extend(r17)
     fails.extend(r18)
-    fails.extend(r21)
-    fails.extend(r22)
     fails.extend(r23)
     fails.extend(r24)
     fails.extend(r25)

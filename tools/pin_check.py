@@ -33,11 +33,13 @@ CONST_IDS = {"VAL_NONE", "VAL_UNDEF", "VAL_TRUE", "VAL_FALSE", "nullptr", "NULL"
 REENTRY = [
     "pyl_call", "pyl_call_kw", "pyl_pcall", "pyl_pcall_native", "pyl_hash",
     "pyl_eq", "pyl_ne", "pyl_cmp", "pyl_strvalue", "pyl_repr", "dict_set",
-    "dict_get", "dict_del", "dict_find_index", "pyl_contains", "pyl_arith",
-    "format_value", "pyl_getattr", "pyl_setattr", "pyl_delattr", "pyl_getitem",
-    "pyl_setitem", "pyl_delitem", "pyl_truthy", "pyl_len", "pyl_iternext",
-    "pyl_getiter", "pyl_resume", "gc_check", "gc_safepoint", "gc_full",
-    "gc_minor", "pyl_gc_poll",
+    "dict_get", "dict_del", "dict_find_index", "set_add", "set_has", "set_del",
+    "set_discard", "set_pop", "pyl_contains", "pyl_arith", "pyl_unary",
+    "format_value", "pyl_getattr", "pyl_trygetattr", "pyl_lookup_attr",
+    "pyl_setattr", "pyl_delattr", "pyl_getitem", "pyl_setitem", "pyl_delitem",
+    "pyl_truthy", "pyl_len", "pyl_iternext", "pyl_getiter", "pyl_resume",
+    "gc_check", "gc_safepoint", "gc_safepoint_blocked", "gc_collect",
+    "gc_full", "gc_minor", "pyl_gc_poll",
 ]
 REENTRY_RE = re.compile(r"\b(?:" + "|".join(REENTRY) + r")\s*\(")
 GUARD_RE = re.compile(r"\bRoot\s*<[^;{}()]*>\s+([A-Za-z_]\w*)\s*\(\s*\*?vm\s*,\s*([A-Za-z_]\w*)\s*\)")

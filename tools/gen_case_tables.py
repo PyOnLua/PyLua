@@ -128,7 +128,7 @@ for name, segs in (("uni_id_start", ids), ("uni_id_cont", idc)):
     lsout, sz = emit_flag(name, segs)
     lines += lsout + [""]; total += sz
 
-out_path = "src/core/case_tables.inc"
+out_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src", "core", "case_tables.inc")
 tmp_path = out_path + ".tmp"
 try:
     with io.open(tmp_path, "w", encoding="utf-8", newline="\n") as f:

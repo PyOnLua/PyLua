@@ -76,7 +76,7 @@ CTORED = """Value g(VM& vm, Value b) {
   list_push(vm, out, b);
   return v_ptrv(out);
 }""".split("\n")
-expect("Rooted 构造形态（out 被使用，不得报）", rm.passthrough_hits(CTORED, {3}), [])
+expect("Root 构造形态（out 被使用，不得报）", rm.passthrough_hits(CTORED, {3}), [])
 
 SCOPE = """Value g(VM& vm, Value b) {
   RootScope scope(vm);

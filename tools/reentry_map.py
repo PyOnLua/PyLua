@@ -37,6 +37,8 @@ ROOT = Path(__file__).resolve().parent.parent
 FILES = []
 for d in ("src/core", "src/runtime", "src/vm"):
     FILES += sorted((ROOT / d).glob("*.cpp")) + sorted((ROOT / d).glob("*.h"))
+for d in ("src/mm", "src/simd", "src/jit"):
+    FILES += sorted((ROOT / d).glob("*.h"))
 FILES.append(ROOT / "src/pyl.h")
 # src 根目录的内部实现头（nat_args.h 等）：不扫的话其中的宏进不了宏表——ARG 类
 # 宏解析失败会把使用它的函数保守判重入（2026-11-28 重构轮 osp_join/arg_str 误报实证）
@@ -47,6 +49,8 @@ NOSTR = "nostr:"   # R15 豁免注记：`// nostr: 理由`
 ROOT_PATTERNS = [
     re.compile(r"\bpyl_call\w*\s*\("), re.compile(r"\bpyl_pcall\s*\("),
     re.compile(r"\bpyl_resume\s*\("), re.compile(r"\bpylV_execute\s*\("),
+    re.compile(r"\bgc_(?:check|safepoint|safepoint_blocked|minor|full)\s*\("),
+    re.compile(r"\bpyl_gc_poll\s*\("),
     re.compile(r"->\s*fn\s*\("), re.compile(r"\bext_trampoline\b"),
     re.compile(r"hooks->\s*(?!free\b|type_name\b)\w+\s*\("),
     re.compile(r"\bapi->\w+\s*\("), re.compile(r"\(\s*\*\s*[A-Za-z_]\w*\s*\)\s*\("),
@@ -60,7 +64,7 @@ QUAL_RE = re.compile(r"\b(const|noexcept|override|final)\s*$")
 TRAIL_RE = re.compile(r"\)\s*->\s*[^>]+\s*$")
 
 # 外部白名单：定义在 src 之外（libc/std/系统 API/第三方库），不可能跑脚本
-EXTERNAL_PREFIX = ("yyjson_", "mz_", "tinfl_", "tdefl_", "mpd_", "mpd", "ffi_", "MPIR_")
+EXTERNAL_PREFIX = ("yyjson_", "mz_", "tinfl_", "tdefl_", "mpd_", "mpd", "ffi_", "MPIR_", "_mm_", "__builtin_", "__sanitizer_")
 EXTERNAL = set("""
 memcpy memset memmove memcmp strlen strcmp strncmp strcpy strncpy snprintf vsnprintf
 sprintf fprintf printf fputs fgets fopen fclose fread fwrite fseek ftell fflush ferror feof
@@ -111,7 +115,7 @@ is_regular_file is_directory exists readlink last_write_time file_size create_di
 create_directory current_path is_symlink absolute lexically_normal filename remove swap
 store load join detach joinable thread increment replace first pop_front push_front
 find_last_of find_first_not_of full quiet_NaN time_since_epoch
-setjmp longjmp va_start va_end alloca __builtin_bit_cast void int
+va_start va_end alloca void int offsetof static_assert alignas
 pyl_compile pyl_deserialize_buf pyl_serialize
 fcntl iconv_open iconv iconv_close EV_SET MAKEWORD WSAIoctl WSARecv WSASend FD_ZERO FD_ISSET FD_SET
 fgetc memchr strncasecmp atan2 utime fileno fdopen _wfopen _wopen _wfdopen _chsize_s _wgetenv
@@ -120,11 +124,16 @@ DeleteFileW CreateProcessW GetExitCodeProcess GetTempPathW GetTempFileNameW fork
 WIFEXITED WTERMSIG WIFSIGNALED WEXITSTATUS dup2 execl readfd _wremove _wchdir _wstat64 _wutime
 unsafe_yyjson_get_next wcschr FreeEnvironmentStringsW GetEnvironmentStringsW
 ChanImpl AioState ThreadImpl ZipState RNode RParser REmitter RegexProg ProfState
-# gc 法证/trace 冷路径（gc_forensic.cpp）：_write/snprintf 纯打印，模板仿函数只做
-# 指针比对不重入（2026-11-28 gc 轮：#ifdef 内联改函数调用后被判 unres:f，毒化
-# mark_obj_gray→gc_barrier→dict_set_str→…→gc_alloc 全链 568 函数——当年 R19 连锁误报；
-# R19 已退役，但分类器同一精度限制仍会毒化 R14/R17 的判定，故豁免保持）
-gc_trace_mark_dead forensic_each_ref
+isinf isnan isfinite signbit nextafter remainder tgamma lgamma hypot
+fetch_add fetch_sub exchange compare_exchange_strong compare_exchange_weak test_and_set
+lock unlock owns_lock notify_one wait_for sleep_for
+VirtualAlloc VirtualFree GetSystemInfo SwitchToFiber CreateFiberEx DeleteFiber
+GetCurrentFiber ConvertThreadToFiberEx IsThreadAFiber ConvertFiberToThread
+GetCurrentThreadStackLimits swapcontext getcontext makecontext FlushInstructionCache
+pyl_jit_backedge_due jit_ir_compile_loop jit_ir_compile_bridge
+call_depth_guard reentry_guard NoGCGuard
+is_young major_marking major_active write_barrier_value write_barrier_holder
+write_barrier_dirty_chunk note_weak_slot note_old_finalizable note_allocation
 """.split())
 # 豁免叶：具名函数但按"调用点不产生重入边"处理（与 EXTERNAL_MORE 的区别：那些是
 # 未解析名；这些是图内真函数）。gc 法证/trace 冷路径——_write/snprintf 纯打印、
@@ -135,7 +144,7 @@ gc_trace_mark_dead forensic_each_ref
 # 只释放资源，不跑脚本、不产 GC 对象（2026-11-30 起由 pyl_throw 在抛出点调用；
 # 若按 ROOT_PATTERNS 的间接调用判重入，会经 pyl_throw→pyl_error 毒化全链致连锁误报；
 # 当年由 R19 首先暴露，R19 退役后仍按同一理由豁免）
-EXEMPT_LEAF = set("gc_trace_mark_dead forensic_each_ref pyl_cxx_cleanup".split())
+EXEMPT_LEAF = set()
 LAMBDA_DEF_RE = r"(?:\bauto\s+|\b[{,;(]\s*)%s\s*=\s*\[[^\]]*\]\s*\("
 # 条件重入函数：键是 str/int 时不跑用户代码，只有实例键才走 __hash__/__eq__。
 # 值=键实参在调用实参里的下标。调用点键实参"显然为 str/int"则不算重入边（见 evident_key）。
@@ -451,11 +460,15 @@ def analyze(extra_allow=()):
         #——IterGuard 构造即 pyl_getiter（可跑 __iter__，重入）；其余仅 gc_pin/登记链
         #（RootScope 构造只记水位、不取栈；gc_pin 是它进入闭包后的首个真实调用）
         for gtype, real in (("Root", "gc_pin"),
-                            ("IterGuard", "pyl_getiter"), ("SbGuard", "pyl_sb_register"),
+                            ("IterGuard", "pyl_getiter"),
                             ("RootScope", "gc_pin")):
             gm = re.compile(r"\b%s(?:<[^<>]*>)?\s+[A-Za-z_]\w*\s*\(" % gtype)
             if gm.search(bt):
                 callees.add(real)
+                bt = gm.sub(" ", bt)
+        for gtype in ("SbGuard", "NoGCGuard", "std::lock_guard", "std::unique_lock"):
+            gm = re.compile(r"\b%s(?:<[^<>]*>)?\s+[A-Za-z_]\w*\s*\(" % re.escape(gtype))
+            if gm.search(bt):
                 bt = gm.sub(" ", bt)
         svars = str_typed_names(bt)
         # 调用点行号（0 基文件行）：pin 活窗分析（analyze_pins）要按行判危险调用
@@ -560,6 +573,8 @@ def analyze_pins():
     code = {p: t.split("\n") for p, (t, _lo) in analyze.texts.items()}
     sites, manual, covered = [], [], {p: set() for p in code}
     for f in funcs:
+        if _rel(f["path"]).startswith("src/mm/"):
+            continue  # mm/*.h 自身定义 Root/RootScope 原语，不作业务 pin 点检查
         if f["name"] == "VM_CASE":
             continue  # 调度循环指令体被切成嵌套块：由外层 pylV_execute 统一覆盖（免重复计数）
         if f["name"] in ("gc_pin_frame", "gc_unpin_frame", "root_arg"):
@@ -708,6 +723,8 @@ def analyze_pins():
     # 不在任何已解析函数区间内的 pin 行（宿主模板 / 类内联等）：无法判，列给人工
     pin_any = re.compile(r"\bgc_pin\s*\(|\b(?:Root<|RootScope\b)")
     for p, lines in code.items():
+        if _rel(p).startswith("src/mm/"):
+            continue
         spans = [(f["line"], f["end"]) for f in funcs if f["path"] == p]
         # pyl.h 的 pin/守卫类自身定义（gc_pin、PinGuard/Rooted/IterGuard 的 ctor）不是 pin 点
         start = 0
@@ -741,7 +758,7 @@ def check_pins():
 # fail-closed：清单里的函数若已不含裸 pin 同样报——清单须与代码同步，防它腐烂成摆设。
 RAW_PIN_RE = re.compile(r"\bgc_(?:un)?pin(?:_frame)?\s*\(")
 RAW_PIN_ALLOW = {
-    ("methods_seq.cpp", "m_list_sort"): "本地 setjmp 且落点后继续执行——禁 RAII，手工水位",
+    ("methods_seq.cpp", "m_list_sort"): "使用 gc_pin_frame / gc_unpin_frame 手工水位管理排序临时缓冲",
 }
 PIN_ANCHOR = "// ---------------- GC pin"
 
@@ -772,7 +789,7 @@ def check_raw_pin_allowlist():
             else:
                 where = f"{fn[2]}()" if fn else "函数体之外"
                 fails.append(f"[R16 裸 pin 例外清单] {_rel(sp)}:{i + 1} 裸 pin/unpin 不在例外清单内"
-                             f"（{where}）——改用 PinGuard / Rooted / IterGuard / RootScope")
+                             f"（{where}）——改用 Root<T> / Handle<T> / IterGuard / RootScope")
     for key in RAW_PIN_ALLOW:
         if key not in hit:
             fails.append(f"[R16 裸 pin 例外清单] {key[0]} {key[1]}() 已不含裸 pin——"
@@ -903,6 +920,8 @@ def check_passthrough():
     funcs, re_names = analyze()
     fails = []
     for f in funcs:
+        if _rel(f["path"]).startswith("src/mm/"):
+            continue  # mm/*.h 自身定义 Root/RootScope 原语，不作业务 pin 点检查
         if f["name"] == "VM_CASE":
             continue  # 调度循环指令体由外层 pylV_execute 统一覆盖
         a, b = f["line"], f["end"]
