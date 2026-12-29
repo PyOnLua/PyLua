@@ -1455,6 +1455,19 @@ void gc_drain_weak_callbacks(VM &vm) {
     done = true;
 }
 
+// ===== 终结器 drain（GC 状态机之外）=====
+// GC 内核（Heap::collect_minor / major_step / collect_full）只把死亡可终结对象入 final_queue_
+// （精确根），不执行 on_finalize 用户回调。引擎在收集返回后、phase == Idle 的安全点统一排空，
+// 回调可分配/重入 GC；增量 major 活跃期不跑（待收尾后的安全点再排空）。
+static void gc_drain_finalizers_outside_gc(VM &vm) {
+    GC &g = vm.gc;
+    if (!g.heap || !g.heap->has_pending_finalizers())
+        return;
+    if (g.heap->phase() != mm::Heap::Phase::Idle)
+        return;
+    g.heap->drain_pending_finalizers();
+}
+
 // ---- v0.12 P1/P2/P4 新入口 ----
 // P1-4 协程根链登记（pyl_new_coroutine_tmp 调用；释放侧 sweep_release 摘除）
 void gc_track_coroutine(VM &vm, GCObject *co) {
@@ -2210,6 +2223,9 @@ void gc_minor(VM &vm) {
     // 地址键代际推进入 Heap::on_collection_end 钩子（清扫/搬迁完成后、终结器 drain 之前），
     // 失败/抛错路径也不会跳过（审计-16 C3）。
     (void)g.heap->collect_minor(false, no_move);
+    // 终结器 drain 在 GC 状态机之外（collect_minor 已复位 phase/in_gc_）执行；
+    // 增量 major 活跃期跳过，待收尾后的安全点再排空。
+    gc_drain_finalizers_outside_gc(vm);
     // 增长基线仅由 gc_note_major_end() 更新（并在初始为 0 时建档）：每次 minor 覆写会把
     // 持续晋升到老年代的垃圾/循环引用不断抬进基线，使 major_growth_pct 永不触发。
     if (g.live_bytes_last_major == 0 && g.live_payload_last_major == 0) {
@@ -2246,7 +2262,9 @@ void gc_full(VM &vm) {
     while (g.heap->major_step(SIZE_MAX)) {
     }
     // 地址键代际、gc_note_major_end、pool_sweep 与栈收缩已由 on_collection_end(true) 钩子
-    // 在 drain_finalizers 之前完成（__del__ 抛错或开启新周期均不会漏掉或错算）。
+    // 在 drain 之前完成（__del__ 抛错或开启新周期均不会漏掉或错算）。
+    // 终结器回调在 GC 状态机复位后由引擎层排空，随后再排弱回调。
+    gc_drain_finalizers_outside_gc(vm);
     gc_drain_weak_callbacks(vm);
 #ifdef PYLUA_APICHECK
     pyl_str_pos_check(vm);
@@ -2312,6 +2330,8 @@ void gc_check(VM &vm) {
             }
             if (more)
                 g.heap->reset_step_debt();
+            // major 刚收尾（phase == Idle）时排空本轮入队的终结器；活跃期内部直接跳过。
+            gc_drain_finalizers_outside_gc(vm);
             gc_drain_weak_callbacks(vm);
         }
         return;
@@ -2362,6 +2382,9 @@ void gc_check(VM &vm) {
         }
         g.minor_since_major = 0;
         gc_update_thresholds(vm);
+        // start_major 内 full-minor 入队的终结器若本轮 major 尚未活跃则在此排空；
+        // 活跃期跳过，待 major 收尾后的安全点再排空。
+        gc_drain_finalizers_outside_gc(vm);
         return;
     }
     // 只有确实到期才做 minor（gc_check 也会被 finalizer/弱回调/payload 等条件唤醒；
@@ -2374,10 +2397,9 @@ void gc_check(VM &vm) {
         ++g.minor_since_major;
     } else {
         gc_drain_weak_callbacks(vm);
-        // Heap 的终结器 drain 只挂在回收收尾；若上一次 drain 因异常留下队列，这里补排，
-        // 避免 has_pending_finalizers() 让每个安全点都进 gc_check 却永不执行。
-        if (g.heap->has_pending_finalizers())
-            g.heap->drain_pending_finalizers();
+        // 终结器入队只发生在回收；若上一次 drain 因异常留下队列（或 major 活跃期延后），
+        // 这里补排，避免 has_pending_finalizers() 让每个安全点都进 gc_check 却永不执行。
+        gc_drain_finalizers_outside_gc(vm);
     }
     gc_update_thresholds(vm);
 }

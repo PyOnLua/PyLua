@@ -1522,8 +1522,10 @@ void Heap::process_weak_slots() {
 void Heap::drain_finalizers() {
     if (final_queue_.empty())
         return;
+    // 由引擎在 GC 状态机之外（phase == Idle 的安全点）调用；GC 内核 collect_minor /
+    // major_step / collect_full 本身不执行用户回调，只把死亡可终结对象入 final_queue_。
     // __del__ 内再次 gc.collect() 会嵌套 drain；限制 C 栈递归深度，超限时把队列留在
-    // final_queue_（它是精确根），下一轮收尾继续。
+    // final_queue_（它是精确根），下一轮安全点继续。
     if (finalizer_depth_ >= kMaxFinalizerDepth)
         return;
     struct DepthGuard {
@@ -1963,17 +1965,16 @@ bool Heap::collect_minor(bool promote_all, bool no_move) {
     // 每轮回收后由引擎 gc_update_thresholds 重新计算；内核无条件覆盖会让
     // Heap::safepoint 的判定与引擎策略脱节。
 
-    // 6) 终结回调必须在 GC 状态复位之后：回调是用户代码，可分配/触发 GC；
-    // 若在 in_gc_/phase 未复位时抛出，GC 会永久卡死（后续回收全部跳过）。
-    // 地址键代际必须在回调前推进：清扫/搬迁已完成，回调可能抛错跳过引擎侧后置收尾（审计-16 C3）。
+    // 6) 收集收尾钩子必须在 GC 状态复位之后执行（引擎钩子只推进代际/统计，不跑用户代码）。
+    // 地址键代际必须在收尾前推进：清扫/搬迁已完成（审计-16 C3）。
+    // 终结器回调不再由 GC 内核执行：死亡可终结对象已入 final_queue_（精确根），
+    // 由引擎在 GC 状态机之外（phase == Idle 的安全点）调用 drain_pending_finalizers() 排空。
 #if defined(PYLUA_APICHECK)
     verify_forwarding(true);
 #endif
-    minor_timer.stop(); // 暂停口径只计回收本体，不含终结器/后置回调的用户代码
+    minor_timer.stop(); // 暂停口径只计回收本体，不含收集收尾/用户回调
     if (hooks_.on_collection_end)
         hooks_.on_collection_end(hooks_.user, false);
-    if (saved_phase == Phase::Idle)
-        drain_finalizers();
     return true;
 }
 
@@ -2153,9 +2154,10 @@ bool Heap::major_step(size_t budget_bytes) {
         gc_metadata_abort("exception escaped Heap::major_step with GC state active");
     }
 
-    step_timer.stop(); // 暂停口径只计回收步进，不含终结器/后置回调的用户代码
-    // 终结回调在状态复位之后、try 之外：它是用户代码，允许合法抛 PylThrown。
-    // 地址键代际必须在回调前推进（清扫已释放/复用老对象地址；审计-16 C3）。
+    step_timer.stop(); // 暂停口径只计回收步进，不含收集收尾/用户回调
+    // 收集收尾钩子在状态复位之后、try 之外执行（引擎钩子，不跑用户代码）。
+    // 地址键代际必须在收尾前推进（清扫已释放/复用老对象地址；审计-16 C3）。
+    // 终结器回调已移至引擎层（GC 状态机之外的安全点），GC 内核只入队不执行回调。
     if (finished) {
         old_.note_gc_cycle();
 #if defined(PYLUA_APICHECK)
@@ -2163,7 +2165,6 @@ bool Heap::major_step(size_t budget_bytes) {
 #endif
         if (hooks_.on_collection_end)
             hooks_.on_collection_end(hooks_.user, true);
-        drain_finalizers();
     }
     return false;
 }

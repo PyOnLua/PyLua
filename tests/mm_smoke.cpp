@@ -72,7 +72,9 @@ static Status mm_try(int x, int* out) {
 }
 
 static int g_fin_count = 0;
-static void throwing_finalize(void*, Value) {
+static void throwing_finalize(void* user, Value) {
+  auto* heap = static_cast<Heap*>(user);
+  assert(heap->phase() == Heap::Phase::Idle); // drain 必须在 GC 状态机之外执行
   ++g_fin_count;
   throw PylThrown{};
 }
@@ -466,20 +468,25 @@ int main() {
     fin.flags = kTypeMovable | kTypeFinalizable;
     heap.register_type(1, fin);
     HeapHooks hooks{};
+    hooks.user = &heap;
     hooks.on_finalize = &throwing_finalize;
     heap.set_hooks(hooks);
 
     const uint32_t before = heap.stats().minor_count;
     (void)make_box(heap, VAL_NONE);  // 无根、可终结
+    // 优化后：GC 内核 collect_minor 只入队，不执行 on_finalize 用户回调。
+    heap.collect_minor(false);
+    assert(g_fin_count == 0);
+    assert(heap.has_pending_finalizers());
     bool thrown = false;
     try {
-      heap.collect_minor(false);
+      heap.drain_pending_finalizers(); // 引擎层在 GC 外排空（回调内断言 phase == Idle）
     } catch (const PylThrown&) {
       thrown = true;
     }
     assert(thrown);
     assert(g_fin_count == 1);
-    // 修复前 in_gc_ 永久为 true：这里 collect_minor 会直接 return，minor_count 不增。
+    // 回调抛异常不得冻结 GC：in_gc_/phase 已复位，后续 collect_minor 正常递增计数。
     heap.collect_minor(false);
     assert(heap.stats().minor_count == before + 2);
     assert(g_fin_count == 1);  // GC_FINALIZED 防重复入队
@@ -811,8 +818,11 @@ int main() {
     o->marked |= OBJ_FINALIZABLE;
     heap.note_old_finalizable(o);  // 运行期置位后登记终结候选表
     heap.collect_full();
+    assert(fin_n == 0);  // GC 内核只入队，不执行回调
+    heap.drain_pending_finalizers();
     assert(fin_n == 1);
     heap.collect_full();
+    heap.drain_pending_finalizers();
     assert(fin_n == 1);  // FINALIZED 防重复
     std::printf("per-object finalizer ok\n");
   }
@@ -949,6 +959,8 @@ int main() {
     (void)make_box(heap, VAL_NONE);
     ast.fail = true;  // 老年代分配失败 -> resurrect_finalizer 保留在 young
     heap.collect_minor(false);
+    assert(fst.calls == 0);  // GC 内核只入队
+    heap.drain_pending_finalizers();
     assert(fst.calls == 2);
     assert(fst.saw_young);       // 确认走了 resurrect 的 young 回退分支
     assert(!fst.saw_forwarded);  // 续项不得拿到已转发旧地址
@@ -1078,9 +1090,11 @@ int main() {
       hooks.on_finalize = &audit16_on_finalize;
       heap.set_hooks(hooks);
       (void)make_box(heap, VAL_NONE);  // 年轻代不可达可终结对象
+      heap.collect_minor(false);
+      assert(heap.has_pending_finalizers());
       bool threw = false;
       try {
-        heap.collect_minor(false);
+        heap.drain_pending_finalizers();
       } catch (const PylThrown&) {
         threw = true;
       }
@@ -1101,10 +1115,11 @@ int main() {
       Box* b = static_cast<Box*>(heap.allocate_old(1, sizeof(Box)));
       b->child = VAL_NONE;  // 老年代不可达可终结对象
       heap.start_major(false);
+      while (heap.major_step(SIZE_MAX)) {
+      }
       bool threw = false;
       try {
-        while (heap.major_step(SIZE_MAX)) {
-        }
+        heap.drain_pending_finalizers();
       } catch (const PylThrown&) {
         threw = true;
       }
@@ -1246,10 +1261,12 @@ int main() {
     auto* dead = static_cast<Box*>(heap.allocate(2, sizeof(Box)));
     dead->child = VAL_NONE;
     heap.collect_full();
+    heap.drain_pending_finalizers();
     assert(v_is_ptr(ctx.keep));
     GCObject* big = v_ptr(ctx.keep);
     assert(big->tt == 1);
     heap.collect_full(); // 第二轮：start_major full-minor 必须晋升/保留该对象，不得误收
+    heap.drain_pending_finalizers();
     assert(v_is_ptr(ctx.keep) && v_ptr(ctx.keep) == big);
     for (int i = 0; i < 8; i++) {
       auto* junk = static_cast<Box*>(heap.allocate(1, kLargeObjectThreshold + 256));
@@ -1257,6 +1274,7 @@ int main() {
       (void)junk;
     }
     heap.collect_full();
+    heap.drain_pending_finalizers();
     assert(v_is_ptr(ctx.keep) && v_ptr(ctx.keep) == big);
     assert(static_cast<Box*>(v_ptr(ctx.keep))->child == VAL_TRUE);
     std::printf("young-large finalizer major ok\n");

@@ -259,6 +259,8 @@ class Heap {
     //   start_major：先跑 promote_all minor，再进入 MajorPropagate；
     //   major_step：按预算推进 标记→原子收尾→清扫，返回 true 表示周期仍活跃；
     //   collect_full：start_major + 一次跑完（显式 gc.collect/OOM 的 STW 语义）。
+    // 以上入口均只入队待终结对象（final_queue_，精确根），不执行 on_finalize 用户回调；
+    // 引擎须在 GC 状态机之外（phase == Idle 的安全点）调用 drain_pending_finalizers()。
     enum class Phase : uint8_t { Idle, MinorMark, MajorPropagate, MajorAtomic, MajorSweep };
 
     void safepoint();
@@ -355,8 +357,8 @@ class Heap {
     [[nodiscard]] size_t gray_count() const noexcept { return gray_.size(); }
     [[nodiscard]] bool has_pending_finalizers() const noexcept { return !final_queue_.empty(); }
     [[nodiscard]] bool can_drain_finalizers() const noexcept { return !final_queue_.empty() && finalizer_depth_ < 32; }
-    // 立即排空待执行的终结器（引擎在无回收可做的安全点调用，避免 pending 长期空转）。
-    // 回调是用户代码，可重入 GC；队列会先整体挂根。
+    // 立即排空待执行的终结器：由引擎在 GC 状态机之外（phase == Idle 的安全点）调用。
+    // 回调是用户代码，可分配/重入 GC；队列会先整体挂根；finalizer_depth_ 限制嵌套 C 栈深度。
     void drain_pending_finalizers() { drain_finalizers(); }
 
     // 不跑终结器地释放全部对象/载荷/空间（VM 销毁顺序：先于 strtab/uid 表拆除）。
