@@ -92,7 +92,9 @@ static int desc_int(const pyl_ApiV1 *api, pyl_vm *vm, pyl_value d, int idx, int 
     int err = 0;
     int ok = 0;
     int64_t x;
-    pyl_value v = api->getitem(vm, d, api->new_int(vm, k), &err);
+    pyl_value v = (api->type(vm, d) == PYL_T_LIST || api->type(vm, d) == PYL_T_TUPLE)
+                      ? api->seq_get(vm, d, k, &err)
+                      : api->getitem(vm, d, api->new_int(vm, k), &err);
     if (api->pending(vm))
         return -1;
     if (err || v == PYL_UNDEF) {
@@ -122,13 +124,14 @@ static int setattrs_fill_cb(pyl_vm *vm, void *ud) {
     SetAttrsCtx *x = (SetAttrsCtx *)ud;
     const pyl_ApiV1 *api = x->api;
     int i;
+    bool descs_seq = (api->type(vm, x->descs) == PYL_T_LIST || api->type(vm, x->descs) == PYL_T_TUPLE);
     for (i = 0; i < x->n; i++) {
         pyl_value d;
         int64_t len;
         int err = 0;
         if ((i & 255) == 0)
             api->gc_poll(vm); // x->descs 在实参区有根；当前项是句柄（本身即根）
-        d = api->getitem(vm, x->descs, api->new_int(vm, i), &err);
+        d = descs_seq ? api->seq_get(vm, x->descs, i, &err) : api->getitem(vm, x->descs, api->new_int(vm, i), &err);
         if (api->pending(vm))
             return -1;
         if (err || d == PYL_UNDEF) {
@@ -143,7 +146,9 @@ static int setattrs_fill_cb(pyl_vm *vm, void *ud) {
             return -1;
         }
         {
-            pyl_value nv = api->getitem(vm, d, api->new_int(vm, 0), &err);
+            pyl_value nv = (api->type(vm, d) == PYL_T_LIST || api->type(vm, d) == PYL_T_TUPLE)
+                               ? api->seq_get(vm, d, 0, &err)
+                               : api->getitem(vm, d, api->new_int(vm, 0), &err);
             if (api->pending(vm))
                 return -1;
             if (err || nv == PYL_UNDEF) {
@@ -238,7 +243,7 @@ static pyl_value res_get_row(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int 
     if (api->pending(vm))
         return PYL_UNDEF;
     nf = res_col_count(r);
-    out = api->new_list(vm);
+    out = api->new_list_n(vm, (size_t)nf);
     for (col = 0; col < nf; col++) {
         int len = g_pg.getlength(r->res.get(), row, col);
         if (len)
@@ -277,7 +282,7 @@ static pyl_value res_get_rows(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int
     if (want < 0 || want > (int64_t)nr - start)
         want = (int64_t)nr - start;
     nf = res_col_count(r);
-    out = api->new_list(vm);
+    out = api->new_list_n(vm, (size_t)(want < 4096 ? want : 4096));
     if (api->pending(vm))
         return PYL_UNDEF;
     uint32_t mk = api->temp_mark(vm); // 逐行释放临时句柄（out 在水位之前）
@@ -287,7 +292,7 @@ static pyl_value res_get_rows(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int
             pg_raise_db(api, vm, "ProgrammingError", PG_CLEARED_MSG);
             return PYL_UNDEF;
         }
-        rowv = api->new_list(vm);
+        rowv = api->new_list_n(vm, (size_t)nf);
         if (api->pending(vm))
             return PYL_UNDEF;
         for (col = 0; col < nf; col++) {

@@ -498,7 +498,7 @@ pylua::MallocPtr<unsigned char[]> pg_bytes_dup(const pyl_ApiV1 *api, pyl_vm *vm,
 static void oid_at(const pyl_ApiV1 *api, pyl_vm *vm, pyl_value seq, int64_t i, const char *what, lpq_oid *out) {
     int err = 0, ok = 0;
     int64_t x;
-    pyl_value v = api->getitem(vm, seq, api->new_int(vm, i), &err);
+    pyl_value v = api->seq_get(vm, seq, i, &err);
     *out = 0;
     if (err || v == PYL_UNDEF) {
         pg_raise_builtin(api, vm, "TypeError", "%s[%lld] is missing", what, (long long)i);
@@ -575,13 +575,14 @@ void pg_params_fill(const pyl_ApiV1 *api, pyl_vm *vm, pyl_value values_v, pyl_va
     {
         size_t cap = 0, used = 0;
         pylua::MallocPtr<char[]> arena; // 参数副本区：填完整体移交 p->arena，中途出错随作用域释放
+        bool is_seq = (api->type(vm, values_v) == PYL_T_LIST || api->type(vm, values_v) == PYL_T_TUPLE);
         for (i = 0; i < n; i++) {
             pyl_value v;
             const void *src;
             size_t ln = 0, need;
             if ((i & 1023) == 0)
                 api->gc_poll(vm); // values_v 在实参区有根
-            v = api->getitem(vm, values_v, api->new_int(vm, i), &err);
+            v = is_seq ? api->seq_get(vm, values_v, i, &err) : api->getitem(vm, values_v, api->new_int(vm, i), &err);
             if (err || v == PYL_UNDEF) {
                 pg_raise_builtin(api, vm, "TypeError", "param_values[%lld] is missing", (long long)i);
                 return;
