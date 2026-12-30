@@ -363,7 +363,7 @@ PIL=all ./build.sh release embed
 - [embed 全内置打包使用说明](embed全内置打包使用说明.md)：`embed` 内嵌表、`--plc-only`、名单登记与部署验证
 - [mimalloc 使用说明](子模块/mimalloc使用说明.md)：`MIMALLOC` 全进程分配器覆盖与宿主链接
 - [嵌入指南](嵌入指南.md)：`embed-kit`、宿主 `Engine` API 与部署
-- [插件开发](插件开发.md)：ABI v12、`.pil` 插件编译/加载
+- [插件开发](插件开发.md)：ABI v13、`.pil` 插件编译/加载
 - [setuptools](子模块/setuptools.md)：脚本化的 `.pil` 编译工具
 - [已知问题](已知问题.md)：平台/工具链边界与偏差
 - 脚本/工具：`build.sh`、`tools/embed_stdlib.py`、`tools/trav_check.py`、`tools/pin_check.py`、`tools/reentry_ptr_check.py`、`tools/safepoint_check.py`、`tools/check_ptr_hygiene.py`、`tools/r16_r17_controls.py`、`tools/r26_barrier_controls.py`

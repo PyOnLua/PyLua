@@ -241,7 +241,7 @@ gc_check(vm)
 
 ### 3.6 弱引用、终结器与异常路径
 
-- `OBJ_FINALIZABLE/FINALIZED`：按类 MRO 判定 `__del__`；终结队列在 safepoint 的原子/收尾阶段处理；`gc_drain_weak_callbacks` 用 `mm::RootScope` 批量钉住队列并限制 `weak_drain_depth`（防嵌套打穿 C 栈），回调执行期间不再冻结 GC。
+- `OBJ_FINALIZABLE/FINALIZED`：按类 MRO 判定 `__del__`；GC 内核（`collect_minor`/`major_step`/`collect_full`）仅将不可达可终结对象入队 `final_queue_`，**不在 GC 状态机内直接执行用户 `__del__` 回调**；引擎层在 safepoint 处通过 `gc_drain_finalizers_outside_gc`（`phase == Idle` 且在弱回调 drain 之前）统一排空执行；`gc_drain_weak_callbacks` 用 `mm::RootScope` 批量钉住队列并限制 `weak_drain_depth`（防嵌套打穿 C 栈），回调执行期间不再冻结 GC。
 - 弱引用：`T_WEAKREF` 标记 `kTypeWeak`；弱槽在原子阶段处理；`weak_pending` 在 `gc_check/gc_full` 入口先 drain（drain 前无回收窗口）。
 - 生成器/协程：挂起生成器被回收时走终结队列执行 close（注入 `GeneratorExit`，运行 `finally`，异常静默）。
 - 异常安全：`PylThrown` 是 C++ 异常，标准 RAII 析构自动释放局部根/缓冲/守卫；`pyl_land_recover` 按入口水位恢复 `roots_n`/`addr_roots`/`vm.co`/`ci`/栈顶并关闭被抛弃帧的 open upvalue；不存在 `longjmp` 跳过的析构。
@@ -315,7 +315,7 @@ gc_check(vm)
 | `NoSwitchGuard` | `src/pyl.h` | 维护当前 `Coroutine::no_switch_depth`；禁止 Fiber 切换/抢占；不隐含禁 GC | 原生回调边界/不可切换窗口 |
 | `ExecDepthGuard` / `NativeDepthGuard` | `src/vm/vm_internal.h` | 维护 `gc.exec_depth`/`vm.native_depth` | 解释器执行/原生调用嵌套计数（非根/非资源释放） |
 | `mm::Root<T>` / `mm::Handle<T>` / `mm::RootScope` / `mm::NoGCGuard` | `src/mm/gc.h` | 低层 `Heap::roots_` 根栈的 RAII；`mm::RootScope` 用于 GC/弱回调等低层 | **仅 GC/mm 内部**（如 `gc_drain_weak_callbacks`）；普通引擎/native 用 `pyl::Root`/`RootScope` |
-| 插件 `pylua::IterGuard` / `RawBufOwner` / `CxxGuard` / `MallocPtr` / `new_object_protected` | `src/host/pylua_ext.hpp` | 插件侧辅助：句柄迭代、malloc 属主、placement-new 析构、`new_object` 保护；不接宿主清理链 | `.pil` C++ 封装；插件值是句柄（临时/持久），不是 `pyl::Root` |
+| 插件 `pylua::IterGuard` / `TempScope` / `PermHandle` / `DictCursor` / `BufferView` / `SharedView` / `RawBufOwner` / `CxxGuard` / `MallocPtr` / `new_object_protected` / `blocking_call` / `ext_entry` | `src/host/pylua_ext.hpp` | 插件侧辅助：句柄迭代/持久所有权/水位、零拷贝缓冲与共享区视图、字典游标、阻塞卸载、`extern "C"` 异常兜底与 `new_object` 保护 | `.pil` C++ 封装；插件值是句柄（临时/持久），不是 `pyl::Root` |
 
 ### 5.2 `Root<T>` / `Handle<T>` 用法
 

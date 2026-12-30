@@ -15,7 +15,7 @@
 - **内存管理（`pyl::mm::Heap`）**：可移动 Immix 年轻代 + 非移动老年代（三色标记、增量 major 分步标记与增量清扫、精确根 + 显式 safepoint + 保守 C 栈扫描）。
 - **并发与异步**：每 OS 线程独立 `VM`（无全局 STW/GIL），支持 `Channel`、`thread_shared` 零拷贝共享区、stackful `Fiber` / `GreenThread` 调度器与 stackless `async`/`await`（`asyncio`）。
 - **性能层**：`src/simd`（SSE2 / AVX2 / AVX-512 / NEON / SVE / 标量回退）+ `src/jit`（x86-64 / ARM64 单循环模板 JIT）。
-- **扩展与嵌入**：宿主接口位于 `src/host/pylua_api.h`（`pylua::Engine`）；外置 `.pil` 插件走纯 C99 `pyl_ApiV1` **ABI v12**（`src/host/pylua_ext.h`）。
+- **扩展与嵌入**：宿主接口位于 `src/host/pylua_api.h`（`pylua::Engine`）；外置 `.pil` 插件走纯 C99 `pyl_ApiV1` **ABI v13**（`src/host/pylua_ext.h`，96 槽 + 24 个 `pyl_obj_hooks` 钩子）。
 
 ---
 
@@ -101,8 +101,8 @@ PYLUA_GC_STRESS=1 PYLUA_GC_POISON=1 ./build/tests
    - **对象头与对齐**：`GCObject` 头为 8 字节（16 字节对齐，负载从偏移 8 起仅保证 8 字节对齐）。访问 young 副本前须先判 `hb_is_forwarded`。
    - **`T_STR` 分配（R25）**：只能通过 `pyl_str_new` / `pyl_str_raw` / `pyl_str_alloc` + `pyl_str_finalize` 分配，不可在其他位置手写 `sizeof(Str) + n + 1`。
 
-5. **`.pil` 插件 C ABI v12 边界**
-   - `src/ext/` 内部可使用 C++20 与 RAII，但导出入口（`pyl_module_*`、`pyl_abi_version`）必须 `extern "C"` 且只使用 `pylua_ext.h` C 类型。
+5. **`.pil` 插件 C ABI v13 边界**
+   - `src/ext/` 内部可使用 C++20 与 RAII（如 `pylua_ext.hpp` 的 `TempScope` / `PermHandle` / `ext_entry`），但导出入口（`pyl_module_*`、`pyl_abi_version`）必须 `extern "C"` 且只使用 `pylua_ext.h` C 类型。
    - 所有插件入口函数必须用 `try { ... } catch (const ExtFail &) { ... } catch (const std::bad_alloc &) { ... } catch (...) { ... }` 兜底，严禁 C++ 异常穿透 C ABI 边界或进入无 EH 表的第三方 C 回调。
    - 调用 `api->truth()` / `api->pcall_native()` 等失败路径返回 `PYL_UNDEF` 前，必须确保 `api->pending(vm)` 已置位异常。
    - per-VM 状态中持有的持久句柄（`handle_retain` / `handle_retain_slot`）必须在 `vm_state_set` 析构回调中配对 `handle_release`。

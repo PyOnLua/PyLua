@@ -1,13 +1,12 @@
 # 插件 C++ 薄封装使用说明（`src/host/pylua_ext.hpp`）
 
-`pylua_ext.hpp` 是 `.pil` 插件的**可选** C++ 辅助头：只包含公共 C ABI（`pylua_ext.h`），不依赖 `pyl.h`、不链接宿主符号。它把宿主内部常用的几件"迭代/收资源"工具做成对应物，避免插件作者手写迭代样板与临时缓冲释放。
+`pylua_ext.hpp` 是 `.pil` 插件的**可选** C++ 辅助头：只包含公共 C ABI（`pylua_ext.h`），不依赖 `pyl.h`、不链接宿主符号。它把插件常用的迭代、句柄生命周期、缓冲区/共享区零拷贝视图、阻塞卸载与异常收口封装为标准 C++20 RAII 工具。
 
-其中**所有权工具**（`MallocPtr` / `new_object_protected` / `share_nothrow`，§3、§4）是落实《编码规范》§1"非必要不得使用裸指针"的配套件：库句柄、缓冲、插件对象的 `self` 一律由属主持有，所有权不再经裸指针流转；裸指针只保留给借用（可空观察、C ABI 回调出参、低层布局）。
+其中**所有权工具**（`MallocPtr` / `PermHandle` / `new_object_protected` / `share_nothrow`，§3、§4、§8）是落实《编码规范》§1"非必要不得使用裸指针"的配套件：库句柄、缓冲、持久脚本句柄、插件对象的 `self` 一律由属主持有，所有权不再经裸指针流转；裸指针只保留给借用（可空观察、C ABI 回调出参、低层布局）。
 
-- 纯头文件，C++11 起可用。**仓库内建插件**与宿主同源编译：`-std=c++20 -fexceptions -fno-rtti`，异常只允许在 `.pil` 内部展开、入口 `try/catch(...)` 收口；**外部插件**可继续 `-fno-exceptions -fno-rtti`（此时只能走非抛出的 pending/返回值路径）。
-- 全部实现只走公共 ABI：`getiter`/`iternext`/`raise_value`/`temp_mark`/`temp_release`/`pcall_native`/`new_object`。
-- **句柄本身即根**（`pyl_value` 是句柄）：帧内持有值不需要任何保活操作，本头件不提供根守卫；跨调用持久化用 `handle_retain_slot` / `handle_release`（§7）。
-- **不接入宿主的异常清理链**——异常路径的纪律见 §5。
+- 纯头文件，C++11/C++20 可用。**仓库内建插件**与宿主同源编译：`-std=c++20 -fexceptions -fno-rtti`，异常只允许在 `.pil` 内部展开、入口通过 `pylua::ext_entry`（`try/catch(...)`）收口；**外部插件**可继续 `-fno-exceptions -fno-rtti`（此时只能走非抛出的 pending/返回值路径）。
+- 全部实现只走公共 ABI：`getiter`/`iternext`/`raise_value`/`temp_mark`/`temp_release`/`handle_retain`/`handle_release`/`dict_next`/`buffer_info`/`shared_data`/`blocking_call`/`pcall_native`/`new_object`/`get_pending`/`clear_pending`。
+- **句柄本身即根**（`pyl_value` 是句柄）：帧内持有值不需要任何保活操作；跨调用持久化用 `PermHandle`（或 `handle_retain_slot` / `handle_release`，§7）。
 
 ---
 
@@ -147,9 +146,9 @@ if (!st) { /* MemoryError */ }
 
 1. **v9 起 `api->raise` / `raise_value` / `raise_exception` 不再抛**：只登记待抛异常并返回 `PYL_UNDEF`，异常由宿主边界在 C++ 侧重抛。因此 C 帧总是正常返回——调用点必须紧跟 `return`，编译器才能看见作用域出口（`free`/`~T()`/`handle_release` 照常执行）。
 2. 助手函数打 pending 后返回哨兵时，调用方用 `api->pending(vm)` 早退（见 `插件开发.md` §2.2）；需要把一段原生代码的 OOM/脚本异常限制在落点内时仍可用 `api->pcall_native`。
-3. 守卫不是宿主清理链的替代：它们只解决"正常作用域退出"的资源收口。
-4. 插件编译建议 `-fno-exceptions -fno-rtti`（与宿主边界一致）。`-fno-exceptions` 下标准库容器 OOM 的行为是 abort，不是 `MemoryError`；本头件不用容器。
-5. 插件对象 `self` 若要持脚本值，必须提供 `mark_slots`（或旧 `mark`）并在写入后 `api->barrier(v)`；守卫不替代 mark。
+3. 守卫仅负责作用域退出时的确定性资源释放；需要捕获 C++ 异常并转为 ABI pending 时，入口统一使用 `pylua::ext_entry(api, vm, [&]() { ... })`。
+4. 仓库内建插件统一按 `-std=c++20 -fexceptions -fno-rtti` 编译，所有 `extern "C"` 导出入口必须以 `try/catch(...)`（或 `pylua::ext_entry`）兜底，严禁 C++ 异常穿透 C ABI 边界或进入无 EH 表的第三方 C 回调。
+5. 自 v8 起插件侧全部 `pyl_value` 均是句柄，由句柄表统一保活，宿主不再调用 `mark` / `mark_slots`；跨调用保存脚本值必须用 `PermHandle`（`handle_retain`/`handle_release`）或 `handle_retain_slot`。
 6. **所有权不得用裸指针表达**（《编码规范》§1）：库句柄、缓冲、`self` 由属主持有（§3、§4），所有权移交只经 `reset/release/std::move` 等属主接口；非拥有形参优先用引用（`T&`）或 `const T*`（可空观察）。原来"手工关闭 + 置空指针"的两步必须并成一次 `reset()`，漏掉任何一处都会双重释放。
 
 ---
@@ -162,9 +161,20 @@ if (!st) { /* MemoryError */ }
 | `pylua::RawBufOwner` | `RawBufOwner` | 直接 `std::free`（无需 VM 分配器） |
 | `pylua::MallocPtr` / `realloc_owned` | — | malloc 家族唯一属主；只装平凡类型（删除器不跑元素析构） |
 | `pylua::new_object_protected` | 宿主建盒处的 `pcall_native` 落点 + `on_fail` 清理链 | 失败时属主保留 `self`，不需要清理回调 |
-| `pylua::CxxGuard<T>` | `CxxGuard<T>` | 只在作用域出口调析构；不注册宿主 longjmp 清理链 |
+| `pylua::CxxGuard<T>` | `CxxGuard<T>` | 只在作用域出口调析构 |
+| `pylua::TempScope` / `PermHandle` / `DictCursor` | `RootScope` / `Handle` | 帧内临时句柄水位、持久句柄 RAII、零分配字典步进遍历 |
+| `pylua::BufferView` / `SharedView` / `blocking_call` / `ext_entry` / `take_pending` | — | ABI v13 零拷贝视图、Worker 线程阻塞卸载、`extern "C"` 异常兜底与 pending 取出 |
 
-测试：`tests/suite/587_abi_v5_iter_cxx.pyl`、`tests/ext/testcxx.cpp`、`tests/ext/main.pyl` 的 `abi v5 iter gate`；`new_object_protected` 的注入失败路径在 `tests/test_all.cpp` 的 `new_object_protected_fail`。
+测试：`tests/suite/587_abi_v5_iter_cxx.pyl`、`tests/ext/testcxx.cpp`、`tests/ext/main.pyl` 的 `abi v5 iter gate`；`new_object_protected` 的注入失败路径在 `tests/test_all.cpp` 的 `new_object_protected_fail`；ABI v13 RAII 助手回归在 `tests/test_all.cpp` 的 `abi_v13_ext_hpp`。
+
+## 8. ABI v13 新增 RAII 助手
+
+- **`TempScope(api, vm)`**：帧内 `temp_mark` / `temp_release` 守卫，支持 `reset()` 逐轮释放与 `dismiss()` 取消释放。
+- **`PermHandle`**：仅移动持久句柄所有权（`PermHandle::retain` / `adopt` / `clone` / `release` / `reset`），析构自动 `handle_release`。
+- **`DictCursor(api, vm, dict)`**：封装 `dict_next`，每轮 `next(&k, &v)` 自动截回临时句柄水位，零迭代器分配。
+- **`BufferView(api, vm, obj)` / `SharedView(api, vm, obj)`**：分别封装 `buffer_info` 与 `shared_data`，提供 `ok()` / `writable()` / `bytes()` / `mutable_bytes()` / `len()`。
+- **`blocking_call(api, vm, fn, &err)`**：支持 C++ lambda 的 `api->blocking_call` 封装（`fn` 在 `FiberWorkerPool` 后台线程执行，严禁触碰 `vm`/`api`）。
+- **`ext_entry(api, vm, fn)` / `take_pending(api, vm)`**：`ext_entry` 在 `extern "C"` 入口捕获 `std::bad_alloc`/`std::exception`/`...` 并转为 pending；`take_pending` 原子取出并清除当前 pending 异常。
 
 ## 7. v8 句柄生命周期
 

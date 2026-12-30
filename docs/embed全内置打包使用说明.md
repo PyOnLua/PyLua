@@ -337,6 +337,6 @@ EMBED_GEN_FLAGS=--plc-only ./build.sh release embed
 - [标准库说明](标准库说明.md)：脚本标准库三层架构与模块清单
 - [setuptools 模块](子模块/setuptools.md)：把 C 源编译为 `.pil`
 - [loadlib 内建函数](子模块/loadlib.md)：`.pil` 显式加载与 `import` 集成
-- [插件开发指南](插件开发.md)：ABI v12、插件入口与句柄纪律
+- [插件开发指南](插件开发.md)：ABI v13、插件入口与句柄纪律
 - [已知问题](已知问题.md)：`__file__`、外置 `.pil` 与 embed 边界说明
 - 源码/工具：`tools/embed_stdlib.py`、`src/runtime/prelude.cpp`、`src/runtime/import.cpp`、`build.sh`、`CMakeLists.txt`
