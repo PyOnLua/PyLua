@@ -752,7 +752,9 @@ def analyze_pins():
         spans = [(f["line"], f["end"]) for f in funcs if f["path"] == p]
         # pyl.h 的 pin/守卫类自身定义（gc_pin、PinGuard/Rooted/IterGuard 的 ctor）不是 pin 点
         start = 0
-        if p.endswith("pyl.h"):  # 锚点是注释文字——须读原文（lines 已去注释）
+        if p.endswith("pyl_roots.h"):
+            start = 0
+        elif p.endswith("pyl.h"):  # 锚点是注释文字——须读原文（lines 已去注释）
             raw_h = (ROOT / p).read_text(encoding="utf-8", errors="replace").split("\n")
             start = next((i for i, t in enumerate(raw_h) if "// ---------------- GC pin" in t), 1 << 30)
         for i, t in enumerate(lines):
@@ -760,7 +762,7 @@ def analyze_pins():
                 continue
             if any(a <= i <= b for a, b in spans) or not t.strip():
                 continue
-            if p.endswith("pyl.h") and i >= start:
+            if (p.endswith("pyl.h") or p.endswith("pyl_roots.h")) and i >= start:
                 continue
             manual.append((_rel(p), i + 1, "?", "不在已解析函数内（人工判）", ""))
     return sites, manual
@@ -796,11 +798,11 @@ def check_raw_pin_allowlist():
     for p in sorted(ROOT.glob("src/**/*.cpp")) + sorted(ROOT.glob("src/**/*.h")):
         sp = str(p.resolve())
         raw = p.read_text(encoding="utf-8", errors="replace").split("\n")
-        anchor = next((i for i, t in enumerate(raw) if PIN_ANCHOR in t), 1 << 30)
+        anchor = 0 if p.name == "pyl_roots.h" else next((i for i, t in enumerate(raw) if PIN_ANCHOR in t), 1 << 30)
         for i, t in enumerate(raw):
             if not RAW_PIN_RE.search(t.split("//")[0]):
                 continue
-            if p.name == "pyl.h" and i >= anchor:
+            if p.name in ("pyl.h", "pyl_roots.h") and i >= anchor:
                 continue  # 定义本身与守卫类的成员函数
             inside = [s for s in spans.get(sp, []) if s[0] <= i <= s[1]]
             # 调度循环的指令体被切成嵌套的 VM_CASE 块——归属要落到它外层的真实函数

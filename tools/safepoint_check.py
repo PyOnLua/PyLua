@@ -15,8 +15,8 @@ import sys
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 SRC = ROOT / "src"
 
-GC_CHECK_ALLOW = {"core/gc.cpp", "pyl.h"}
-GC_SAFEPOINT_ALLOW = {"core/gc.cpp", "pyl.h", "vm/vm_internal.h"}
+GC_CHECK_ALLOW = {"core/gc.cpp", "pyl.h", "pyl_vm.h"}
+GC_SAFEPOINT_ALLOW = {"core/gc.cpp", "pyl.h", "pyl_vm.h", "vm/vm_internal.h"}
 GC_SAFEPOINT_BLOCKED_ALLOW = {"vm/vm_internal.h"}
 
 errors = []

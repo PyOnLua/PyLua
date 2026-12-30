@@ -610,9 +610,10 @@ fi
 # 消费端：#include "host/pylua_api.h"（-Iembed-kit/include）
 KIT=build/embed-kit
 rm -rf "$KIT"
-mkdir -p "$KIT/include/host" "$KIT/lib"
-cp src/pyl.h "$KIT/include/pyl.h"
+mkdir -p "$KIT/include/host/detail" "$KIT/lib"
+cp src/pyl*.h "$KIT/include/"
 cp src/host/pylua_api.h src/host/pylua_ext.h "$KIT/include/host/"
+cp src/host/detail/*.h "$KIT/include/host/detail/"
 cp build/libpylua.a "$KIT/lib/"
 cp "build/$DYLIB" "$KIT/lib/"
 [ "$MINGW" = 1 ] && cp build/libpylua.dll.a "$KIT/lib/"

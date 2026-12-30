@@ -833,7 +833,8 @@ def load_src_files():
         d = ROOT / "src" / sub
         for p in sorted(d.glob("*.cpp")) + sorted(d.glob("*.h")):
             src_files.append((str(p), p.read_text(encoding="utf-8")))
-    src_files.append((str(PYL_H), PYL_H.read_text(encoding="utf-8")))
+    for p in sorted((ROOT / "src").glob("pyl*.h")):
+        src_files.append((str(p), p.read_text(encoding="utf-8")))
     return src_files
 
 
@@ -941,7 +942,8 @@ def check_young_barrier_skip(files_text):
 
 
 def main():
-    h_text = strip_comments(PYL_H.read_text(encoding="utf-8"))
+    objs_h = ROOT / "src" / "pyl_objects.h"
+    h_text = strip_comments((objs_h if objs_h.exists() else PYL_H).read_text(encoding="utf-8"))
     gc_text = GC_CPP.read_text(encoding="utf-8")
 
     structs = parse_managed_structs(h_text)
