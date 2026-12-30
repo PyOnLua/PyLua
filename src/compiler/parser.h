@@ -2372,7 +2372,7 @@ struct Parser {
         }
         return parse_power();
     }
-    // await_primary: 'await' primary | primary（Python 语法优先级：高于算术/比较，低于幂与后缀）
+    // await_primary: 'await' primary | 'spawn' call_expr | primary（Python 语法优先级：高于算术/比较，低于幂与后缀）
     Node *parse_await_primary() {
         if (at_kw(KW_AWAIT)) {
             if (!nest_enter("expressions"))
@@ -2385,6 +2385,37 @@ struct Parser {
             if (!n->a)
                 return nullptr;
             return n;
+        }
+        // spawn 软关键字表达式：NAME("spawn") 紧跟 TK_NAME → spawn call_expr
+        // 参数在当前求值点即时求值，脱糖为 __pyl_spawn__(callee, *args, **kwargs)。
+        if (at_name_kw("spawn") && peek().kind == TK_NAME) {
+            if (!nest_enter("expressions"))
+                return nullptr;
+            NestGuard ng_sp{depth};
+            uint32_t sp_line = cur().line;
+            uint16_t sp_col = cur().col;
+            advance(); // consume 'spawn'
+            Node *call = parse_postfix_expr();
+            if (!call)
+                return nullptr;
+            if (call->kind != NK_Call) {
+                err = {sp_line, "spawn expression requires a function call (e.g. spawn fn(args))"};
+                return nullptr;
+            }
+            Node *helper = nd(NK_Name);
+            helper->line = sp_line;
+            helper->col = sp_col;
+            helper->str = pyl_str_c(vm, "__pyl_spawn__");
+            Node *des = nd(NK_Call);
+            des->line = sp_line;
+            des->col = sp_col;
+            des->a = helper;
+            des->kids.reserve(1 + call->kids.size());
+            des->kids.push_back(call->a);
+            for (Node *arg : call->kids)
+                des->kids.push_back(arg);
+            des->names = call->names;
+            return des;
         }
         return parse_postfix_expr();
     }
