@@ -151,7 +151,8 @@ Value gen_stopiter_to_runtime(VM& vm, Value err);
 void print_exc_safe(VM& vm, Value exc, const char* frames);
 int system_exit_status(VM& vm, Value exc);
 
-// ---- vm_call.cpp ----
+// ---- vm_call.cpp / vm_prim_ctor.cpp ----
+Value prim_type_call(VM& vm, Type* t, uint32_t args_base, int nargs, Handle<Dict> kw);
 void bind_args(VM& vm, uint32_t func_idx, Function* fn, uint32_t nargs, Handle<Dict> kw);
 int push_pyframe(VM& vm, uint32_t func_idx, Function* fn, uint32_t nargs, Handle<Dict> kw,
                  bool init_ret = false);
@@ -164,6 +165,47 @@ int pyl_call_status(VM& vm, Value f, Value* args, uint32_t nargs, Handle<Dict> k
 void pyl_land_recover(VM& vm, Coroutine* entry_co, Frame* entry_ci,
                       uint32_t entry_top, uint32_t entry_roots_n,
                       uint32_t pause_depth0, uint32_t addr_root_n0);
+
+// ---- vm_exec_slow.cpp ----
+PYL_MM_NOINLINE Value type_dunder_fill(VM& vm, Type* t, Value Type::*field, uint16_t bit, Rid rid);
+PYL_MM_NOINLINE Value vm_get_global_slow(VM& vm, Frame*& ci, Value*& base, Proto*& proto, uint32_t pcidx, uint32_t c9);
+PYL_MM_NOINLINE void vm_op_concat_slow(VM& vm, uint32_t a, uint32_t b, uint32_t c);
+void vm_op_setfield_inst_slow(VM& vm, Value obj, Str* name, Value val, ICSlot* ic);
+void vm_op_setfield_gen_slow(VM& vm, Value obj, Str* name, uint32_t val_reg);
+int vm_op_call_list(VM& vm, Instruction inst, Instruction* pc);
+void vm_op_concat_generic(VM& vm, uint32_t a, uint32_t b0, uint32_t c0);
+[[noreturn]] void vm_op_raise(VM& vm, Instruction inst);
+bool vm_local_handler_covers(Proto* p, uint32_t fault);
+bool vm_handle_exception_landing(VM& vm, Frame* entry_ci, Coroutine* entry_co, uint32_t roots_n0,
+                                 uint32_t addr_root_n0, uint32_t mon_cb0, uint32_t pause_depth0,
+                                 bool do_land_roots, Frame*& ci, Value*& base, Proto*& proto, Instruction*& pc);
+bool vm_try_land_same_frame(VM& vm, Coroutine* entry_co, uint32_t roots_n0, uint32_t addr_root_n0,
+                            uint32_t mon_cb0, Value exc, uint32_t fault, Frame*& ci, Value*& base,
+                            Proto*& proto, Instruction*& pc, bool already_prepared = false);
+bool vm_local_raise_msg(VM& vm, Coroutine* entry_co, uint32_t roots_n0, uint32_t addr_root_n0,
+                        uint32_t mon_cb0, ExcKind kind, const char* msg, uint32_t fault, Frame*& ci,
+                        Value*& base, Proto*& proto, Instruction*& pc);
+bool vm_local_raise_fmt(VM& vm, Coroutine* entry_co, uint32_t roots_n0, uint32_t addr_root_n0,
+                        uint32_t mon_cb0, ExcKind kind, uint32_t fault, Frame*& ci, Value*& base,
+                        Proto*& proto, Instruction*& pc, const char* fmt, ...);
+bool vm_raise_in_vm_exc(VM& vm, Value exc, Frame*& ci, Value*& base, Proto*& proto, Instruction*& pc,
+                        Frame* entry_ci, Coroutine* entry_co, uint32_t roots_n0, uint32_t addr_root_n0,
+                        uint32_t mon_cb0, uint32_t pause_depth0);
+bool vm_raise_in_vm_msg(VM& vm, ExcKind kind, const char* msg, Frame*& ci, Value*& base, Proto*& proto,
+                        Instruction*& pc, Frame* entry_ci, Coroutine* entry_co, uint32_t roots_n0,
+                        uint32_t addr_root_n0, uint32_t mon_cb0, uint32_t pause_depth0);
+bool vm_land_current_error(VM& vm, Frame* entry_ci, Coroutine* entry_co, uint32_t roots_n0,
+                           uint32_t addr_root_n0, uint32_t mon_cb0, uint32_t pause_depth0, Frame*& ci,
+                           Value*& base, Proto*& proto, Instruction*& pc);
+int vm_op_tailcall(VM& vm, Instruction inst, Instruction* pc);
+[[noreturn]] void vm_throw_init_ret_error(VM& vm, Value self, Value result);
+void vm_unpack_sequence(VM& vm, Value src, uint32_t n, uint32_t dst);
+void vm_unpack_ex(VM& vm, Value src, uint32_t before, uint32_t after, uint32_t dst);
+int vm_foriter_step_generic(VM& vm, Proto* proto, Instruction inst, Instruction*& pc, Value*& base,
+                            bool allow_quicken);
+int vm_forloop_step_generic(VM& vm, Proto* proto, Instruction inst, Instruction*& pc, Value*& base,
+                            bool allow_quicken);
+PYL_MM_NOINLINE int vm_call_kw_many(VM& vm, uint32_t fi, Function* fn, uint32_t npos, uint32_t C, uint32_t nkwp);
 
 // ---- vm_exec.cpp ----
 ExecOutcome pylV_execute(VM& vm, Instruction* pc0, Frame* entry_ci);
