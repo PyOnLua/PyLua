@@ -608,6 +608,9 @@ static bool mon_dispatch(VM &vm, MonEvent ev, Proto *p, Frame *ci, Value second,
         return false;
     if (m->in_cb_mask & 0x80000000u)
         return false; // 内部构造窗口
+    if (!prop && (vm.reentry_depth >= PYL_MAX_REENTRY_DEPTH || pyl_c_stack_over_budget(vm)))
+        return false; // 非传播路径（unwind/C_RETURN 等）超深时静默跳过，避免覆盖原异常
+    ReentryGuard reentry_guard(vm, "mon_dispatch");
     bool ran = false;
     Value codev = VAL_NONE;
     Root<Value> lp_code(RootLocalTag{}, vm, codev);

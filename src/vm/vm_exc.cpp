@@ -633,6 +633,23 @@ bool unwind_find(VM &vm, Frame *entry_ci, Frame **ci_io, Value **base_io, Proto 
 }
 
 // ---- 顶层运行 ----
+struct PrintExcLineArgs {
+    Value exc;
+};
+static void print_exc_line_guarded(VM &vm, void *ud) {
+    PrintExcLineArgs *a = (PrintExcLineArgs *)ud;
+    Root<Value> pe(vm, a->exc);
+    Str *msg = pyl_strvalue(vm, pe.get());
+    fprintf(vm.errout, "%s: %s\n", pyl_type_name(vm, pe.get()), msg ? msg->data : "");
+}
+static void print_exc_line_safe(VM &vm, Value exc) {
+    Root<Value> pe(vm, exc);
+    PrintExcLineArgs pa{exc};
+    Value inner_err = VAL_NONE;
+    if (pyl_pcall_native(vm, print_exc_line_guarded, &pa, &inner_err) != 0)
+        fprintf(vm.errout, "%s: <exception str() failed>\n", pyl_type_name(vm, pe.get()));
+}
+
 // raise-from：链式回溯——旧段（cause/context）先打、终段最后（CPython同序）
 static void print_exc_chain(VM &vm, Value exc, const char *final_frames, int depth) {
     Root<Value> pe(RootLocalTag{}, vm, exc); // 跨递归打印 cause/context 与 pyl_strvalue(__str__) 保活并更新 exc
@@ -694,8 +711,7 @@ static void print_exc_chain(VM &vm, Value exc, const char *final_frames, int dep
         }
     }
     const Value ev3 = pe.get();
-    Str *msg = pyl_strvalue(vm, ev3);
-    fprintf(vm.errout, "%s: %s\n", pyl_type_name(vm, pe.get()), msg ? msg->data : "");
+    print_exc_line_safe(vm, ev3);
 }
 
 struct PrintExcArgs {

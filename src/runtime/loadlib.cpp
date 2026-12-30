@@ -1190,7 +1190,7 @@ static int x_dict_set(pyl_vm *v, pyl_value d, pyl_value k, pyl_value val) {
         Root<Value> p1(vm, dv);
         Root<Value> p2(vm, kv);
         Root<Value> p3(vm, vv);
-        dict_set(vm, ::pyl::root_arg(vm, (Dict *)v_ptr(dv)), kv, vv);
+        dict_set(vm, ::pyl::root_arg(vm, (Dict *)v_ptr(dv)), p2.get(), p3.get());
     } catch (...) {
         guard.land();
         if (!vm.err_pending)
@@ -1726,13 +1726,15 @@ Value pyl_ext_plugin_call(VM &vm, PluginObj *po, uint32_t args_base, int nargs, 
 // ---- ABI v8 钩子桥 ----
 namespace {
 struct HookFrame {
+    ReentryGuard reentry_guard;
     VM &vm;
     PluginObj *save_self;
     uint32_t base;
     uint32_t save_floor;
     bool active;
     HookFrame(VM &v, PluginObj *po)
-        : vm(v), save_self(v.ext_self), base(abi_frame_mark(v)), save_floor(v.abi_temp_floor), active(true) {
+        : reentry_guard(v, "ext_hook"), vm(v), save_self(v.ext_self), base(abi_frame_mark(v)),
+          save_floor(v.abi_temp_floor), active(true) {
         v.ext_self = po;
         v.abi_temp_floor = base;
     }
