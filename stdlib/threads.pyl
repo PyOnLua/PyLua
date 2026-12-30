@@ -1,8 +1,9 @@
 
-# 延迟导入：serialize / asyncio / collections 只在对应 API 首次使用时加载，
+# 延迟导入：serialize / asyncio / collections / _threads_ext 只在对应 API 首次使用时加载，
 # 降低线程子 VM bootstrap（每次 spawn 都要先装载本模块）的固定开销。
 _serialize_mod = None
 _deque_cls = None
+_ext_mod = None
 
 def _get_serialize():
     global _serialize_mod
@@ -17,6 +18,13 @@ def _get_deque():
         import collections
         _deque_cls = collections.deque
     return _deque_cls()
+
+def _get_ext():
+    global _ext_mod
+    if _ext_mod is None:
+        import _threads_ext
+        _ext_mod = _threads_ext
+    return _ext_mod
 
 def _attach_asyncio():
     import asyncio
@@ -51,13 +59,18 @@ def _to_ms(timeout):
     ms = int(timeout * 1000)
     return 0 if ms < 0 else ms
 
+def _unwrap_ch(ch):
+    if hasattr(ch, '_raw'):
+        return ch._raw
+    return ch
+
 def send(ch, v, timeout=None):
-    if not __th_send_ser(ch, v, _to_ms(timeout)):
+    if not __th_send_ser(_unwrap_ch(ch), v, _to_ms(timeout)):
         raise ValueError('send on closed channel')
 
 def recv(ch, timeout=None):
     ms = _to_ms(timeout)
-    st, r = __th_recv_ser(ch, ms)
+    st, r = __th_recv_ser(_unwrap_ch(ch), ms)
     if st == 1:
         raise Closed('channel closed')
     if st == 2:
@@ -65,23 +78,38 @@ def recv(ch, timeout=None):
     return r
 
 def try_recv(ch):
-    st, r = __th_recv_ser(ch, 0)
+    st, r = __th_recv_ser(_unwrap_ch(ch), 0)
     if st != 0:
         return None
     return r
 
 def close(ch):
-    __th_close(ch)
+    __th_close(_unwrap_ch(ch))
 
 def spawn(ref, args=(), channels=(),
-          daemon=False):
-    i = ref.rfind('.')
-    if i <= 0 or i == len(ref) - 1:
-        raise ValueError("spawn expects 'module.func' reference")
-    if not isinstance(args, tuple):
-        args = tuple(args)
-    return __th_spawn(ref[:i], ref[i + 1:], _get_serialize().dumps(args),
-                      list(channels), daemon)
+          daemon=False, kwargs=None):
+    if isinstance(ref, str) and kwargs is None:
+        use_v2 = False
+        if isinstance(args, (tuple, list)):
+            for x in args:
+                if hasattr(x, '_raw'):
+                    use_v2 = True
+                    break
+        if not use_v2 and isinstance(channels, (tuple, list)):
+            for c in channels:
+                if hasattr(c, '_raw'):
+                    use_v2 = True
+                    break
+        if not use_v2:
+            i = ref.rfind('.')
+            if i <= 0 or i == len(ref) - 1:
+                raise ValueError("spawn expects 'module.func' reference")
+            if not isinstance(args, tuple):
+                args = tuple(args)
+            return __th_spawn(ref[:i], ref[i + 1:], _get_serialize().dumps(args),
+                              list(channels), daemon)
+    mod, qual, envelope, ch_list = _get_ext().prepare_v2(ref, args, channels, kwargs)
+    return __th_spawn(mod, qual, _get_serialize().dumps(envelope), ch_list, daemon)
 
 def join(t, timeout=None):
     ms = _to_ms(timeout)
@@ -93,6 +121,8 @@ def join(t, timeout=None):
     ok, payload = r
     if not ok:
         raise RuntimeError('thread failed: ' + payload)
+    if isinstance(payload, tuple) and len(payload) == 4 and payload[0] == '__pyl_th_err__':
+        return _get_ext().decode_result(payload)
     return payload
 
 def is_alive(t):
@@ -161,15 +191,23 @@ def _drain():
                         if not f.done():
                             f.set_exception(exc)
                 else:
-                    for f, k in ent:
-                        if not f.done():
-                            f.set_result(r[1])
+                    payload = r[1]
+                    if isinstance(payload, tuple) and len(payload) == 4 and payload[0] == '__pyl_th_err__':
+                        exc = _get_ext().ThreadRemoteError(payload[1], payload[2], payload[3])
+                        for f, k in ent:
+                            if not f.done():
+                                f.set_exception(exc)
+                    else:
+                        for f, k in ent:
+                            if not f.done():
+                                f.set_result(payload)
                 break
 
 def _waiting():
     return len(_WATCH) > 0
 
 def arecv(ch):
+    ch = _unwrap_ch(ch)
     asyncio = _attach_asyncio()
     # FIFO：已有等待者时不得走快路径抢消息，否则后来的 arecv 会截走先注册者的消息
     fut = asyncio.get_event_loop().create_future()
@@ -202,15 +240,29 @@ def ajoin(t):
     elif not r[0]:
         fut.set_exception(RuntimeError('thread failed: ' + r[1]))
     else:
-        fut.set_result(r[1])
+        payload = r[1]
+        if isinstance(payload, tuple) and len(payload) == 4 and payload[0] == '__pyl_th_err__':
+            fut.set_exception(_get_ext().ThreadRemoteError(payload[1], payload[2], payload[3]))
+        else:
+            fut.set_result(payload)
     return fut
 
 def __th_main(mod, qual, args_ser, cids):
     serialize = _get_serialize()
     m = __import__(mod)
+    loaded = serialize.loads(args_ser, _cls_table(m))
+    if isinstance(loaded, tuple) and len(loaded) == 4 and loaded[0] == '__pyl_th_v2__':
+        return serialize.dumps(_get_ext().run_v2(m, qual, loaded[1], loaded[2], loaded[3], cids))
     argv = __th_wrap_list(cids)
-    argv.extend(list(serialize.loads(args_ser, _cls_table(m))))
+    argv.extend(list(loaded))
     return serialize.dumps(__th_call(getattr(m, qual), argv))
+
+def __getattr__(name):
+    if name in ('Channel', 'ThreadRemoteError', 'frecv', 'fjoin'):
+        v = getattr(_get_ext(), name)
+        globals()[name] = v
+        return v
+    raise AttributeError("module 'threads' has no attribute '%s'" % name)
 
 # 若 asyncio 已在本 VM 加载，立刻接上事件循环收割钩子（threads 先于 asyncio 导入时
 # 由 arecv/ajoin 首次调用 _attach_asyncio 补挂）。

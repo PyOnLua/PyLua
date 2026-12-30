@@ -1,0 +1,303 @@
+# _threads_ext — threads 模块高阶扩展（懒加载，不增加子 VM bootstrap 固定开销）
+import threads
+
+
+class ThreadRemoteError(RuntimeError):
+    """子线程任务执行失败时抛出的结构化异常（保留远端类型与栈信息）。"""
+
+    def __init__(self, remote_type, remote_message, tb=''):
+        self.remote_type = str(remote_type)
+        self.remote_message = str(remote_message)
+        self.traceback = '' if tb is None else str(tb)
+        RuntimeError.__init__(
+            self,
+            'thread failed: ' + self.remote_type + ': ' + self.remote_message,
+        )
+
+
+class Channel:
+    """线程间通信通道对象包装：支持 with 自动关闭、for 迭代消费及 frecv 协作等待。"""
+
+    def __init__(self, cap=0, _raw=None):
+        if _raw is not None:
+            self._raw = _raw
+        else:
+            self._raw = threads.channel(cap)
+
+    def send(self, value, timeout=None):
+        threads.send(self._raw, value, timeout=timeout)
+
+    def recv(self, timeout=None):
+        return threads.recv(self._raw, timeout=timeout)
+
+    def try_recv(self):
+        return threads.try_recv(self._raw)
+
+    def close(self):
+        threads.close(self._raw)
+
+    def arecv(self):
+        return threads.arecv(self._raw)
+
+    def frecv(self):
+        return frecv(self._raw)
+
+    def __iter__(self):
+        return self
+
+    def __next__(self):
+        try:
+            return self.recv()
+        except threads.Closed:
+            raise StopIteration
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        self.close()
+        return False
+
+
+def _unwrap_ch(ch):
+    if isinstance(ch, Channel):
+        return ch._raw
+    return ch
+
+
+def _scan_encode(obj, extra_ch):
+    if isinstance(obj, Channel):
+        idx = len(extra_ch)
+        extra_ch.append(obj._raw)
+        return ('__pyl_th_ch__', idx)
+    if isinstance(obj, tuple):
+        return tuple(_scan_encode(x, extra_ch) for x in obj)
+    if isinstance(obj, list):
+        return [_scan_encode(x, extra_ch) for x in obj]
+    if isinstance(obj, dict):
+        return {k: _scan_encode(v, extra_ch) for k, v in obj.items()}
+    return obj
+
+
+def _scan_decode(obj, wrapped_extra):
+    if isinstance(obj, tuple):
+        if len(obj) == 2 and obj[0] == '__pyl_th_ch__':
+            return Channel(_raw=wrapped_extra[obj[1]])
+        return tuple(_scan_decode(x, wrapped_extra) for x in obj)
+    if isinstance(obj, list):
+        return [_scan_decode(x, wrapped_extra) for x in obj]
+    if isinstance(obj, dict):
+        return {k: _scan_decode(v, wrapped_extra) for k, v in obj.items()}
+    return obj
+
+
+def _has_channel_obj(obj):
+    if isinstance(obj, Channel):
+        return True
+    if isinstance(obj, (tuple, list)):
+        for x in obj:
+            if _has_channel_obj(x):
+                return True
+        return False
+    if isinstance(obj, dict):
+        for v in obj.values():
+            if _has_channel_obj(v):
+                return True
+        return False
+    return False
+
+
+def _resolve_target(ref):
+    if isinstance(ref, str):
+        i = ref.rfind('.')
+        if i <= 0 or i == len(ref) - 1:
+            raise ValueError("spawn expects 'module.func' reference")
+        return ref[:i], ref[i + 1:]
+    if callable(ref):
+        mod = getattr(ref, '__module__', None)
+        qual = getattr(ref, '__qualname__', None)
+        if not isinstance(mod, str) or not isinstance(qual, str) or not mod or not qual:
+            raise TypeError('threads.spawn callable must be a module-level function')
+        if '<locals>' in qual or '<lambda>' in qual or '<' in qual:
+            raise ValueError('threads.spawn callable cannot be a closure or lambda')
+        if getattr(ref, '__self__', None) is not None:
+            raise ValueError('threads.spawn callable cannot be a bound method')
+        return mod, qual
+    raise TypeError("threads.spawn expects 'module.func' string or module-level callable")
+
+
+def prepare_v2(ref, args, channels, kwargs):
+    mod, qual = _resolve_target(ref)
+    if not isinstance(args, tuple):
+        args = tuple(args)
+    kw = {} if kwargs is None else dict(kwargs)
+    ch_list = [_unwrap_ch(c) for c in channels]
+    base_idx = len(ch_list)
+    extra_ch = []
+    enc_args = _scan_encode(args, extra_ch)
+    enc_kw = _scan_encode(kw, extra_ch)
+    ch_list.extend(extra_ch)
+    envelope = ('__pyl_th_v2__', base_idx, enc_args, enc_kw)
+    return mod, qual, envelope, ch_list
+
+
+def run_v2(mod_obj, qual, base_idx, enc_args, enc_kw, cids):
+    try:
+        cur = mod_obj
+        for part in qual.split('.'):
+            cur = getattr(cur, part)
+        wrapped_all = threads.__th_wrap_list(cids)
+        prefix = wrapped_all[:base_idx]
+        wrapped_extra = wrapped_all[base_idx:]
+        args = _scan_decode(enc_args, wrapped_extra)
+        kw = _scan_decode(enc_kw, wrapped_extra)
+        if prefix:
+            full_args = tuple(prefix) + tuple(args)
+        else:
+            full_args = tuple(args)
+        return cur(*full_args, **kw)
+    except BaseException as e:
+        tb = ''
+        try:
+            import traceback
+            tb = traceback.format_exc()
+        except BaseException:
+            tb = ''
+        return ('__pyl_th_err__', type(e).__name__, str(e), tb)
+
+
+def decode_result(payload):
+    if isinstance(payload, tuple) and len(payload) == 4 and payload[0] == '__pyl_th_err__':
+        raise ThreadRemoteError(payload[1], payload[2], payload[3])
+    return payload
+
+
+# ---- GreenThread 协作等待桥接（frecv / fjoin）----
+_FIBER_WATCH = {}
+_FIBER_WATCHER = [None]
+
+
+def _fiber_watcher_loop():
+    import greenthread as gt
+    while _FIBER_WATCH:
+        for obj in list(_FIBER_WATCH.keys()):
+            q = _FIBER_WATCH.get(obj)
+            if not q:
+                _FIBER_WATCH.pop(obj, None)
+                continue
+            while q:
+                while q and q[0][0].done():
+                    q.pop(0)
+                if not q:
+                    _FIBER_WATCH.pop(obj, None)
+                    break
+                try:
+                    st, r = threads.__th_watch_ser(obj)
+                except BaseException as e:
+                    q = _FIBER_WATCH.pop(obj, None)
+                    if q:
+                        for f, k in q:
+                            if not f.done():
+                                f.set_exception(e)
+                    break
+                if st == 2:
+                    break
+                fut, kind = q[0]
+                if kind == 'c':
+                    if st == 1:
+                        exc = threads.Closed('channel closed')
+                        _FIBER_WATCH.pop(obj, None)
+                        for f, k in q:
+                            if not f.done():
+                                f.set_exception(exc)
+                        break
+                    else:
+                        q.pop(0)
+                        if not q:
+                            _FIBER_WATCH.pop(obj, None)
+                        if not fut.done():
+                            fut.set_result(r)
+                else:
+                    _FIBER_WATCH.pop(obj, None)
+                    if not r[0]:
+                        exc = RuntimeError('thread failed: ' + r[1])
+                        for f, k in q:
+                            if not f.done():
+                                f.set_exception(exc)
+                    else:
+                        payload = r[1]
+                        if isinstance(payload, tuple) and len(payload) == 4 and payload[0] == '__pyl_th_err__':
+                            exc = ThreadRemoteError(payload[1], payload[2], payload[3])
+                            for f, k in q:
+                                if not f.done():
+                                    f.set_exception(exc)
+                        else:
+                            for f, k in q:
+                                if not f.done():
+                                    fut_res = payload
+                                    f.set_result(fut_res)
+                    break
+        if _FIBER_WATCH:
+            gt.sleep(0.001)
+    _FIBER_WATCHER[0] = None
+
+
+def _ensure_fiber_watcher():
+    import greenthread as gt
+    w = _FIBER_WATCHER[0]
+    if w is None or w.done:
+        _FIBER_WATCHER[0] = gt.spawn(_fiber_watcher_loop)
+
+
+def frecv(ch):
+    """在 GreenThread 内协作接收一条通道消息，返回 greenthread.Future。"""
+    import greenthread as gt
+    raw = _unwrap_ch(ch)
+    fut = gt.Future()
+    st = 2
+    r = None
+    if raw not in _FIBER_WATCH:
+        try:
+            st, r = threads.__th_watch_ser(raw)
+        except BaseException as e:
+            fut.set_exception(e)
+            return fut
+    if st == 2:
+        q = _FIBER_WATCH.get(raw)
+        if q is None:
+            q = []
+            _FIBER_WATCH[raw] = q
+        q.append((fut, 'c'))
+        _ensure_fiber_watcher()
+    elif st == 1:
+        fut.set_exception(threads.Closed('channel closed'))
+    else:
+        fut.set_result(r)
+    return fut
+
+
+def fjoin(t):
+    """在 GreenThread 内协作等待线程结束，返回 greenthread.Future。"""
+    import greenthread as gt
+    fut = gt.Future()
+    try:
+        st, r = threads.__th_watch_ser(t)
+    except BaseException as e:
+        fut.set_exception(e)
+        return fut
+    if st == 2:
+        q = _FIBER_WATCH.get(t)
+        if q is None:
+            q = []
+            _FIBER_WATCH[t] = q
+        q.append((fut, 't'))
+        _ensure_fiber_watcher()
+    elif not r[0]:
+        fut.set_exception(RuntimeError('thread failed: ' + r[1]))
+    else:
+        payload = r[1]
+        if isinstance(payload, tuple) and len(payload) == 4 and payload[0] == '__pyl_th_err__':
+            fut.set_exception(ThreadRemoteError(payload[1], payload[2], payload[3]))
+        else:
+            fut.set_result(payload)
+    return fut

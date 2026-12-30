@@ -1,0 +1,7 @@
+ch-recv hello! 42
+ch-closed None
+ch-iter ['a', 'b', 'c']
+spawn-kw 17
+err-struct True ValueError v2-boom True
+fiber-coop ('fiber!', 42, 99) True
+975 ok

@@ -1,0 +1,62 @@
+# 975_threads_ergonomics — Phase 2: threads.Channel / callable+kwargs spawn / frecv & fjoin / ThreadRemoteError
+import threads
+import greenthread as gt
+import executor_worker_mod as jobs
+thmod = __import__('236_thmod')
+
+# 1. Channel 对象 + with 自动关闭 + 直接放进 args 传给 callable spawn
+with threads.Channel(cap=4) as ch:
+    t = threads.spawn(thmod.echo, args=(ch, 'hello'))
+    print('ch-recv', ch.recv(), threads.join(t))
+print('ch-closed', ch.try_recv())
+
+# 2. for x in ch 迭代消费直到 close
+ch_it = threads.Channel(cap=4)
+ch_it.send('a')
+ch_it.send('b')
+ch_it.send('c')
+ch_it.close()
+print('ch-iter', [x for x in ch_it])
+
+# 3. callable + kwargs 派发
+tkw = threads.spawn(jobs.add_kw, args=(10,), kwargs={'b': 7})
+print('spawn-kw', threads.join(tkw))
+
+# 4. ThreadRemoteError 结构化异常（保留类型与栈信息，兼容 RuntimeError）
+terr = threads.spawn(jobs.fail, args=('v2-boom',))
+try:
+    threads.join(terr)
+    print('err none')
+except threads.ThreadRemoteError as e:
+    print('err-struct', isinstance(e, RuntimeError), e.remote_type, e.remote_message, len(e.traceback) > 0)
+
+# 5. GreenThread 内 fjoin / frecv 协作等待，不阻塞同 VM 其他 Fiber
+def fiber_coop_main():
+    ch_f = threads.Channel(cap=2)
+    t_echo = threads.spawn(thmod.echo, args=(ch_f, 'fiber'))
+    t_slow = threads.spawn(jobs.sleep_add, args=(0.08, 99))
+
+    ticks = [0]
+    done = [False]
+
+    def ticker():
+        while not done[0]:
+            ticks[0] += 1
+            gt.sleep(0.01)
+
+    def waiter():
+        msg = ch_f.frecv().result(5.0)
+        res_echo = threads.fjoin(t_echo).result(5.0)
+        res_slow = threads.fjoin(t_slow).result(5.0)
+        done[0] = True
+        return msg, res_echo, res_slow
+
+    gt_tick = gt.spawn(ticker)
+    gt_wait = gt.spawn(waiter)
+    gt.join(gt_tick)
+    val = gt.join(gt_wait)
+    ch_f.close()
+    print('fiber-coop', val, ticks[0] >= 2)
+
+gt.run_until_complete(fiber_coop_main)
+print('975 ok')
