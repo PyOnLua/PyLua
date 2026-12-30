@@ -964,3 +964,45 @@ fiber._wq_set_active(pump_wq, False)
   - `856_greenthread_future.pyl`：通用 Future 多等待者/超时/异常/取消/回调/Timer。
   - `837_event_runtime_smoke.pyl`、`838_event_wait_token_smoke.pyl`、`840_resource_limits_smoke.pyl`：原生事件投递、mailbox、wait_token、事件容量限制。
   - 辅助模块 `executor_worker_mod.pyl`：可导入模块级任务函数示例。
+  - `974_executor_ergonomics.pyl`、`976_mt_spill_main_shared.pyl`、`977_executor_worker_decorator.pyl`：高阶并发 API、`TaskGroup`/`pool.task_group`、Auto-Spill、`__main__` 支持与 `@worker`/`@parallel`。
+
+---
+
+## 8. 高阶并发 API 与易用性特性
+
+除底层 `Executor.submit()` 外，`executor` 提供了一组降低多线程样板代码的易用接口：
+
+- **批量并行与流式消费**：
+  - `pool.map(fn, iterable, timeout=None, chunksize=1)` / `pool.starmap(fn, iterable, timeout=None)` / `pool.gather(*calls, timeout=None)`。
+  - 模块级默认常驻池快捷函数：`executor.run(fn, *args, **kwargs)`、`executor.pmap(fn, iterable, workers=None, ...)`、`executor.gather(*calls, workers=None, ...)`、`executor.get_default_executor(workers=None)`、`executor.shutdown_default(wait=True)`。
+  - `executor.as_completed(futures, timeout=None)`：按完成顺序逐个产出 `Future`（GreenThread 内走 `WaitSet` 协作等待，主线程内轮询收集）。
+- **结构化并发 `TaskGroup` / `pool.task_group`**：
+  ```python
+  import executor as ex
+
+  # 1) 模块级 TaskGroup（复用默认池或指定 workers=N）
+  with ex.TaskGroup(timeout=5.0) as g:
+      f1 = g.submit(heavy_a, 1)
+      f2 = g.submit(heavy_b, 2)
+
+  # 2) 绑定已有 Executor 实例
+  with ex.Executor(workers=4) as pool:
+      with pool.task_group(timeout=5.0) as g:
+          res = g.map(heavy_a, [1, 2, 3, 4])
+  ```
+- **自动背压（`backpressure=True`）**：默认在队列满时等待腾位（Fiber 内协作休眠、主线程短暂休眠），不再直接抛出 `ExecutorBusy`；需要非阻塞快速失败时可调用 `pool.submit_nowait(...)` 或构造 `Executor(..., backpressure=False)`。
+- **大对象自动零拷贝溢出（`auto_spill=True, spill_threshold=32768`）**：超过阈值的 `bytes`/`bytearray`/`memoryview` 参数以及 `thread_shared.SharedQueue`/`SharedBuffer`/`SharedCounter` 实例会自动经共享区传递与还原，无需手动拆箱 `region_id`。
+- **单文件 `__main__` 顶层函数支持**：入口脚本中的顶层函数可直接提交给 `Executor` / `TaskGroup` / `pmap` / `@worker`（worker VM 会以隔离模块名加载入口文件，确保 `if __name__ == '__main__':` 不重入）。
+- **`@executor.worker` / `@executor.parallel` 装饰器**：
+  ```python
+  import executor as ex
+
+  @ex.worker
+  def square(x):
+      return x * x
+
+  if __name__ == '__main__':
+      print(square(5))                  # 25（本地同步直调）
+      print(square.submit(6).result())  # 36（提交到默认池）
+      print(square.map([1, 2, 3, 4]))   # [1, 4, 9, 16]（多核并行映射）
+  ```

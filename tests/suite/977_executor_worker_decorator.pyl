@@ -1,0 +1,44 @@
+# 977_executor_worker_decorator — Phase 4: @executor.worker / @executor.parallel 装饰器
+import executor as ex
+
+
+@ex.worker
+def square(x):
+    return x * x
+
+
+@ex.parallel
+def add_pair(a, b=10):
+    return a + b
+
+
+def make_custom_pool():
+    return ex.Executor(workers=2)
+
+
+if __name__ == '__main__':
+    # 1. 本地直接调用
+    print('local', square(5), add_pair(3, b=4))
+
+    # 2. .submit() 提交默认池
+    f1 = square.submit(7)
+    f2 = add_pair.submit(10, b=20)
+    print('submit', f1.result(5.0), f2.result(5.0))
+
+    # 3. .map() 与 .starmap()
+    print('map', square.map([1, 2, 3, 4]))
+    print('starmap', add_pair.starmap([(1, 2), (3, 4), (5, 6)]))
+
+    # 4. 绑定显式 pool 与拒绝闭包/lambda
+    with make_custom_pool() as pool:
+        p_sq = ex.worker(pool=pool)(square.__wrapped__)
+        print('pool-submit', p_sq.submit(10).result(5.0))
+
+    try:
+        ex.worker(lambda x: x + 1)
+        print('closure none')
+    except ValueError:
+        print('closure ValueError')
+
+    ex.shutdown_default(True)
+    print('977 ok')

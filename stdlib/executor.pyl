@@ -148,6 +148,12 @@ def _spill_decode(obj):
     return obj
 
 
+def _unwrap_worker(fn):
+    if isinstance(fn, _WorkerFunc):
+        return fn.__wrapped__
+    return fn
+
+
 def _worker_loop(exec_id):
     while True:
         job = _ex.next_job(exec_id)
@@ -161,7 +167,7 @@ def _worker_loop(exec_id):
             qual = meta[1]
             args_ser = meta[2]
             m = _load_worker_module(modspec)
-            fn = _resolve_qual(m, qual)
+            fn = _unwrap_worker(_resolve_qual(m, qual))
             args, kwargs = serialize.loads(args_ser, _cls_table(m))
             args = _spill_decode(args)
             kwargs = _spill_decode(kwargs)
@@ -208,7 +214,7 @@ def _exec_local_entry(fut, fn, args, kwargs):
 
 def _run_chunk(modname, qual, items):
     m = _load_worker_module(modname)
-    fn = _resolve_qual(m, qual)
+    fn = _unwrap_worker(_resolve_qual(m, qual))
     out = []
     for item in items:
         out.append(fn(item))
@@ -419,6 +425,7 @@ class Executor:
                         pass
 
     def _check_remote_fn(self, fn):
+        fn = _unwrap_worker(fn)
         if not callable(fn):
             raise TypeError('executor task target must be callable')
         mod = getattr(fn, '__module__', None)
@@ -809,3 +816,70 @@ def as_completed(futures: Any, timeout: Any = None) -> Any:
             if deadline is not None and time.monotonic() >= deadline:
                 raise TimeoutError('as_completed() timed out')
             time.sleep(0.002)
+
+
+def _validate_worker_target(fn):
+    if not callable(fn):
+        raise TypeError('@worker target must be callable')
+    mod = getattr(fn, '__module__', None)
+    qual = getattr(fn, '__qualname__', None)
+    if not isinstance(mod, str) or not isinstance(qual, str) or not mod or not qual:
+        raise TypeError('@worker requires a module-level function')
+    if '<locals>' in qual or '<lambda>' in qual or '<' in qual:
+        raise ValueError('@worker cannot decorate a closure or lambda')
+    if getattr(fn, '__self__', None) is not None:
+        raise ValueError('@worker cannot decorate a bound method')
+
+
+class _WorkerFunc:
+    """@worker / @parallel 装饰后的可并行函数包装：支持直接同步调用与 submit/map/starmap。"""
+
+    def __init__(self, fn, workers=None, pool=None):
+        _validate_worker_target(fn)
+        self.__wrapped__ = fn
+        self.__name__ = getattr(fn, '__name__', 'worker')
+        self.__qualname__ = getattr(fn, '__qualname__', self.__name__)
+        self.__module__ = getattr(fn, '__module__', '__main__')
+        self.__doc__ = getattr(fn, '__doc__', None)
+        self._workers = workers
+        self._pool = pool
+
+    def _target_pool(self):
+        if self._pool is not None:
+            return self._pool
+        if self._workers is not None:
+            return get_default_executor(self._workers)
+        return get_default_executor()
+
+    def __call__(self, *args: Any, **kwargs: Any) -> Any:
+        return self.__wrapped__(*args, **kwargs)
+
+    def submit(self, *args: Any, **kwargs: Any) -> Any:
+        return self._target_pool().submit(self.__wrapped__, *args, **kwargs)
+
+    def map(self, iterable: Any, timeout: Any = None, chunksize: int = 1) -> list:
+        if self._pool is not None:
+            return self._pool.map(self.__wrapped__, iterable, timeout=timeout, chunksize=chunksize)
+        return pmap(self.__wrapped__, iterable, workers=self._workers, timeout=timeout, chunksize=chunksize)
+
+    def starmap(self, iterable: Any, timeout: Any = None) -> list:
+        if self._pool is not None:
+            return self._pool.starmap(self.__wrapped__, iterable, timeout=timeout)
+        if self._workers is not None:
+            with Executor(workers=int(self._workers)) as ex:
+                return ex.starmap(self.__wrapped__, iterable, timeout=timeout)
+        return get_default_executor().starmap(self.__wrapped__, iterable, timeout=timeout)
+
+
+def worker(fn: Any = None, *, workers: Any = None, pool: Any = None) -> Any:
+    """将顶层函数标记为可并行任务；支持 @worker 与 @worker(workers=N, pool=ex) 两种写法。"""
+    if fn is not None:
+        return _WorkerFunc(fn, workers=workers, pool=pool)
+
+    def _deco(target):
+        return _WorkerFunc(target, workers=workers, pool=pool)
+
+    return _deco
+
+
+parallel = worker

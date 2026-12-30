@@ -1,0 +1,7 @@
+local 25 7
+submit 49 30
+map [1, 4, 9, 16]
+starmap [3, 7, 11]
+pool-submit 100
+closure ValueError
+977 ok
