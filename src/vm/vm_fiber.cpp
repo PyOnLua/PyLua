@@ -112,6 +112,8 @@ bool fiber_runtime_yield(Value value, Value *resumed) {
     FiberCore *f = tls_current_fiber;
     if (!f || !f->caller || f->kind == FK_MAIN)
         return false;
+    if (f->no_switch_depth > 0 || f->held_lock_count > 0)
+        return false;
     FiberCore *caller = f->caller;
     FiberContext *fc = ensure_ctx(f);
     FiberContext *cc = ensure_ctx(caller);

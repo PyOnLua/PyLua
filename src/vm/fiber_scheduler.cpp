@@ -33,6 +33,8 @@ bool scheduler_yield(GreenScheduler &s) {
     FiberCore *cur = fiber_current();
     if (!cur || cur->kind != FK_GREEN || cur == s.main_fiber)
         return false;
+    if (cur->no_switch_depth > 0 || cur->held_lock_count > 0)
+        return false;
     Value resumed = VAL_NONE;
     if (!fiber_runtime_yield(VAL_NONE, &resumed))
         return false;
@@ -51,6 +53,8 @@ bool scheduler_tick(GreenScheduler &s, uint32_t ticks) {
     else
         cur->sched.quantum_left = 0;
     if (cur->sched.quantum_left > 0)
+        return false;
+    if (cur->no_switch_depth > 0 || cur->held_lock_count > 0)
         return false;
     Value resumed = VAL_NONE;
     if (!fiber_runtime_yield(VAL_NONE, &resumed))

@@ -580,8 +580,8 @@ bool pyl_green_preempt_take(VM &vm, Instruction *pc, Frame *ci) {
     Coroutine *co = vm.co;
     if (!co || !co->green_due)
         return false;
-    if (co->no_switch_depth > 0)
-        return false; // NoSwitchGuard 期间保留 due，退出后下一安全点处理
+    if (co->no_switch_depth > 0 || co->held_lock_count > 0 || vm.pause_n > 0 || vm.gc.move_freeze > 0)
+        return false; // 临界区/禁GC/持锁期间保留 due，退出后下一安全点处理
     // 嵌套脚本执行（stub/回调/property 经 pyl_call_status 重入）不能以 ExecOutcome.yielded
     // 直接冒泡给外层：保留 due，待回到外层 pylV_execute 的安全点再抢占。
     if (vm.resume_top && vm.native_depth > vm.resume_top->native_depth)
@@ -903,6 +903,8 @@ Value pyl_resume(VM &vm, Coroutine *co, Value arg, bool *errored) {
 
     Coroutine *caller = vm.co;
     const bool stackless = co->stackless != 0;
+    if (!stackless && caller && caller->no_switch_depth > 0)
+        pyl_error(vm, EXC_RUNTIME, "cannot switch during NoSwitchGuard");
     FiberContext *caller_ctx = nullptr;
     FiberContext *co_ctx = nullptr;
     if (!stackless) {

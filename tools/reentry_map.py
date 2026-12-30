@@ -49,6 +49,8 @@ NOSTR = "nostr:"   # R15 豁免注记：`// nostr: 理由`
 ROOT_PATTERNS = [
     re.compile(r"\bpyl_call\w*\s*\("), re.compile(r"\bpyl_pcall\s*\("),
     re.compile(r"\bpyl_resume\s*\("), re.compile(r"\bpylV_execute\s*\("),
+    re.compile(r"\bfiber_runtime_(?:yield|resume)\s*\("),
+    re.compile(r"\bscheduler_(?:yield|tick)\s*\("),
     re.compile(r"\bgc_(?:check|safepoint|safepoint_blocked|minor|full)\s*\("),
     re.compile(r"\bpyl_gc_poll\s*\("),
     re.compile(r"->\s*fn\s*\("), re.compile(r"\bext_trampoline\b"),
