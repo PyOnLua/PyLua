@@ -136,6 +136,8 @@ void Codegen::store_target(FnState *fs, Node *t, int val_reg) {
         if (star_i < 0) {
             // 常规：__unpack(val, n) → tuple，逐个存（寄存器不足/元素过多回退）
             int f = fs->reg();
+            if (!fs->reserve_span(f, 3, t->line))
+                return;
             fs->emit(mk_iABx(OP_GETGLOBAL, f, fs->kstr(fs->intern_c("__unpack"))));
             fs->emit(mk_iABC(OP_MOVE, f + 1, val_reg, 0));
             load_int(fs, f + 2, (int64_t)t->kids.size());
@@ -154,6 +156,8 @@ void Codegen::store_target(FnState *fs, Node *t, int val_reg) {
         int nbefore = star_i;
         int nafter = (int)t->kids.size() - star_i - 1;
         int f = fs->reg();
+        if (!fs->reserve_span(f, 4, t->line))
+            return;
         fs->emit(mk_iABx(OP_GETGLOBAL, f, fs->kstr(fs->intern_c("__unpack_ex"))));
         fs->emit(mk_iABC(OP_MOVE, f + 1, val_reg, 0));
         load_int(fs, f + 2, nbefore);
@@ -380,6 +384,8 @@ void Codegen::emit_finally_last(FnState *fs) {
 // gen_yf_seq(fs, dst, src, iter_helper)：yield from / await 共用委托序列。
 int Codegen::gen_yf_seq(FnState *fs, int dst, int src, const char *iter_helper) {
     int it = fs->reg();
+    if (!fs->check_span(it, 6, fs->cur_line))
+        return 0;
     fs->emit(mk_iABx(OP_GETGLOBAL, it, fs->kstr(fs->intern_c(iter_helper))));
     fs->emit(mk_iABC(OP_MOVE, it + 1, src, 0));
     fs->emit(mk_iABC(OP_CALL, it, 2, 0));
@@ -388,7 +394,8 @@ int Codegen::gen_yf_seq(FnState *fs, int dst, int src, const char *iter_helper) 
     int r = fs->reg();
     int a = fs->reg();
     int depth = a + 1; // 异常槽：[depth, maxstack) 全为本表达式死临时（it 低于 depth 存活）
-    fs->nregs = depth + 1;
+    if (!fs->reserve_span(depth, 1, fs->cur_line))
+        return 0;
     uint32_t head = fs->here();
     // 单步委托（A=it：连续寄存器 it/sendv/result/alive = it, it+1, it+2, it+3）：
     // 子产出 → r=值, a=TRUE；子耗尽 → r=return 值/NONE, a=FALSE。
@@ -879,6 +886,8 @@ void Codegen::stmt_core(FnState *fs, Node *n) {
             return;
         }
         int mod = fs->reg();
+        if (!fs->reserve_span(mod, 2, n->line))
+            return;
         fs->emit(mk_iABx(OP_GETGLOBAL, mod, fs->kstr(fs->intern_c("__import__"))));
         fs->emit(mk_iABx(OP_LOADK, mod + 1, fs->kstr(n->str)));
         fs->emit(mk_iABC(OP_CALL, mod, 2, 0));
@@ -886,6 +895,8 @@ void Codegen::stmt_core(FnState *fs, Node *n) {
             Str *nm = n->names[i];
             Str *asname = n->names[i + 1];
             int f = fs->reg();
+            if (!fs->reserve_span(f, 5, n->line))
+                return;
             // 取值走 __import_from__（CPython IMPORT_FROM 同型）：模块属性缺失且模块为包时回退导入子模块
             fs->nregs = f + 5; // 实参位 f+1..f+3：写之前抬高水位（maxstack 依据是峰值）
             fs->emit(mk_iABx(OP_GETGLOBAL, f, fs->kstr(fs->intern_c("__import_from__"))));
@@ -1175,6 +1186,8 @@ void Codegen::gen_pattern(FnState *fs, Node *pat, int vreg, std::vector<uint32_t
         }
         int nmax = star_i >= 0 ? -1 : nmin;
         int f = fs->reg();
+        if (!fs->reserve_span(f, 4, pat->line))
+            return;
         fs->emit(mk_iABx(OP_GETGLOBAL, f, fs->kstr(fs->intern_c("__match_seq"))));
         fs->emit(mk_iABC(OP_MOVE, f + 1, vreg, 0));
         load_int(fs, f + 2, nmin);
@@ -1502,6 +1515,8 @@ void Codegen::with_item(FnState *fs, Node *n, size_t idx, bool is_async) {
     fs->nregs = f + 1;
     // 异常槽水位 = max(nregs, locals)
     uint8_t depth = (uint8_t)(fs->nregs > (int)fs->locals.size() ? fs->nregs : fs->locals.size());
+    if (!fs->check_span(depth, 5, n->line))
+        return;
     if (fs->nregs < depth + 1)
         fs->nregs = depth + 1;
     // body（或嵌套的内层管理器）在本管理器 try 区内

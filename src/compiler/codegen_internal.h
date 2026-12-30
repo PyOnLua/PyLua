@@ -171,6 +171,28 @@ struct FnState {
         }
         return nregs++;
     }
+    bool reserve_span(int base, int span, uint32_t line) {
+        if (base < 0 || span < 0 || base + span > 250) {
+            if (err && err->msg.empty())
+                *err = {line, "too many registers"};
+            return false;
+        }
+        if (base + span > nregs)
+            nregs = base + span;
+        return true;
+    }
+    bool check_span(int base, int span, uint32_t line) {
+        if (base < 0 || span < 0 || base + span > 250) {
+            if (err && err->msg.empty())
+                *err = {line, "too many registers"};
+            return false;
+        }
+        if (base + span > nregs.peak)
+            nregs.peak = base + span;
+        if (base + span > nregs.session)
+            nregs.session = base + span;
+        return true;
+    }
     int kconst(Value v) {
         if (kmap_on) {
             auto it = kmap.find((uint64_t)v);

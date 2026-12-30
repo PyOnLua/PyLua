@@ -291,6 +291,7 @@ void inst_rw(Instruction inst, uint64_t use[4], uint64_t def[4], int maxreg) {
     case OP_FORITER_DICT_VALUES:
     case OP_FORITER_DICT_ITEMS:
     case OP_FORITER_RANGE:
+    case OP_FORITER_STR:
     case OP_FORITER_SPEC:
         U(a);
         D(a);
@@ -541,7 +542,7 @@ void compute_liveness(PeepCtx &pc, Live &lv) {
                 } else if (op == OP_FORITER || op == OP_FORITER_LIST || op == OP_FORITER_TUPLE ||
                            op == OP_FORITER_BYTES || op == OP_FORITER_BYTEARRAY || op == OP_FORITER_DICT ||
                            op == OP_FORITER_DICT_KEYS || op == OP_FORITER_DICT_VALUES || op == OP_FORITER_DICT_ITEMS ||
-                           op == OP_FORITER_RANGE || op == OP_FORITER_SPEC || op == OP_FORLOOP ||
+                           op == OP_FORITER_RANGE || op == OP_FORITER_STR || op == OP_FORITER_SPEC || op == OP_FORLOOP ||
                            op == OP_FORLOOP_II || op == OP_FORLOOP_LIST || op == OP_FORLOOP_TUPLE ||
                            op == OP_FCMPLT || op == OP_FCMPLE || op == OP_FCMPGT || op == OP_FCMPGE ||
                            op == OP_FCMPEQ || op == OP_FCMPNE) {
@@ -642,7 +643,7 @@ void peephole(FnState *fs) {
         } else if (op == OP_FORITER || op == OP_FORITER_LIST || op == OP_FORITER_TUPLE ||
                    op == OP_FORITER_BYTES || op == OP_FORITER_BYTEARRAY || op == OP_FORITER_DICT ||
                    op == OP_FORITER_DICT_KEYS || op == OP_FORITER_DICT_VALUES || op == OP_FORITER_DICT_ITEMS ||
-                   op == OP_FORITER_RANGE || op == OP_FORITER_SPEC || op == OP_FORLOOP || op == OP_FORLOOP_II ||
+                   op == OP_FORITER_RANGE || op == OP_FORITER_STR || op == OP_FORITER_SPEC || op == OP_FORLOOP || op == OP_FORLOOP_II ||
                    op == OP_FORLOOP_LIST || op == OP_FORLOOP_TUPLE || op == OP_FCMPLT || op == OP_FCMPLE ||
                    op == OP_FCMPGT || op == OP_FCMPGE || op == OP_FCMPEQ || op == OP_FCMPNE) {
             if (i + 1 < n0) {
@@ -904,6 +905,7 @@ void peephole(FnState *fs) {
     compute_liveness(pc, l1);
 
     // ---- Pass B：局部原位折叠 MOVE T,L; OP(T,...); MOVE L,T → OP(L,...) ----
+    bool pass_b_changed = false;
     for (int i = 0; i + 2 < n0; i++) {
         if (pc.deleted[i] || pc.deleted[i + 1] || pc.deleted[i + 2])
             continue;
@@ -1014,8 +1016,11 @@ void peephole(FnState *fs) {
         code[(size_t)i + 1] = rew;
         pc.deleted[i] = 1;
         pc.deleted[i + 2] = 1;
+        pass_b_changed = true;
         i += 2;
     }
+    if (pass_b_changed)
+        compute_liveness(pc, l1);
 
     // ---- Pass C：生产者目标重定向 OP dst=T; MOVE D,T → OP dst=D ----
     for (int i = 0; i + 1 < n0; i++) {

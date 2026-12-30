@@ -10,6 +10,7 @@
 #include <memory>
 #include <new>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <tuple>
 #include <type_traits>
@@ -22,6 +23,11 @@ namespace pylua {
 using namespace pyl;
 
 class Engine;
+
+class ScriptError : public std::runtime_error {
+  public:
+    using std::runtime_error::runtime_error;
+};
 
 // ---------------- 值转换模板 ----
 template <typename T> struct Conv;
@@ -958,20 +964,76 @@ class Engine {
     Engine &operator=(const Engine &) = delete;
 
     VM &raw() { return *vm_; }
+
+    struct HostLandGuard {
+        VM &vm;
+        Coroutine *volatile entry_co;
+        Frame *volatile entry_ci;
+        uint32_t volatile entry_top;
+        uint32_t volatile entry_roots_n;
+        uint32_t volatile pause_d0;
+        uint32_t volatile addr_root_n0;
+        uint32_t volatile mon_cb0;
+        explicit HostLandGuard(VM &v) noexcept
+            : vm(v), entry_co(v.co), entry_ci(v.co->ci), entry_top(v.co->vs.top), entry_roots_n(v.co->roots_n),
+              pause_d0(v.pause_n), addr_root_n0(pyl_addr_root_depth(v)),
+              mon_cb0(v.mon ? v.mon->in_cb_mask : 0) {}
+        void recover() noexcept {
+            if (vm.mon)
+                vm.mon->in_cb_mask = mon_cb0;
+            pyl_land_recover(vm, entry_co, entry_ci, entry_top, entry_roots_n, pause_d0, addr_root_n0);
+        }
+        void recover_foreign(Engine &eng, const char *msg) noexcept {
+            if (vm.mon)
+                vm.mon->in_cb_mask = mon_cb0;
+            eng.land_foreign(vm, entry_co, entry_ci, entry_top, entry_roots_n, pause_d0, addr_root_n0, msg);
+        }
+    };
+
+    template <typename Fn> auto host_guard_call(Fn &&fn) {
+        VM &vm = *vm_;
+        HostLandGuard lg(vm);
+        try {
+            if constexpr (std::is_void_v<decltype(fn())>) {
+                fn();
+                vm.err_pending = 0;
+            } else {
+                auto r = fn();
+                vm.err_pending = 0;
+                return r;
+            }
+        } catch (const PylThrown &) {
+            lg.recover();
+            Value errv = vm.err;
+            Root<Value> perr(RootLocalTag{}, vm, errv);
+            vm.err_pending = 0;
+            std::string msg = exc_text(vm, perr.get());
+            set_error_str(msg);
+            throw ScriptError(msg);
+        } catch (...) {
+            lg.recover();
+            vm.err_pending = 0;
+            throw;
+        }
+    }
+
     Dict *env() {
         if (!env_) {
-            // 构造期间若 vm_->modules 为 generic 字典，dict_set_str 可重入触发 GC，需挂根保护 d 与 m
-            Root<Dict> rd(*vm_, pyl_new_dict_old(*vm_)); // 非移动：Engine 长期缓存裸 Dict*
-            dict_set_str(*vm_, ::pyl::root_arg(*vm_, rd), pyl_str_c(*vm_, "__name__"),
-                         v_ptrv(pyl_str_c(*vm_, "__main__")));
-            Root<Module> rm(*vm_, (Module *)gc_alloc(*vm_, T_MODULE, sizeof(Module)));
-            rm->name = pyl_str_c(*vm_, "__main__");
-            gc_barrier(*vm_, (GCObject *)v_ptr(rm.value()), v_ptrv(rm->name));
-            rm->globals = (Dict *)v_ptr(rd.value());
-            gc_barrier(*vm_, (GCObject *)v_ptr(rm.value()), rd.value());
-            dict_set_str(*vm_, ::pyl::root_arg(*vm_, vm_->modules), rm->name, rm.value());
-            env_perm_ = abi_handle_perm(*vm_, rd.value()); // 持久根：不受脚本删 sys.modules["__main__"] 影响
-            env_ = (Dict *)v_ptr(rd.value()); // 全部可抛点之后才缓存：中途 OOM 长跳时缓存不指向未挂根的 dict
+            return host_guard_call([&]() -> Dict * {
+                // 构造期间若 vm_->modules 为 generic 字典，dict_set_str 可重入触发 GC，需挂根保护 d 与 m
+                Root<Dict> rd(*vm_, pyl_new_dict_old(*vm_)); // 非移动：Engine 长期缓存裸 Dict*
+                dict_set_str(*vm_, ::pyl::root_arg(*vm_, rd), pyl_str_c(*vm_, "__name__"),
+                             v_ptrv(pyl_str_c(*vm_, "__main__")));
+                Root<Module> rm(*vm_, (Module *)gc_alloc(*vm_, T_MODULE, sizeof(Module)));
+                rm->name = pyl_str_c(*vm_, "__main__");
+                gc_barrier(*vm_, (GCObject *)v_ptr(rm.value()), v_ptrv(rm->name));
+                rm->globals = (Dict *)v_ptr(rd.value());
+                gc_barrier(*vm_, (GCObject *)v_ptr(rm.value()), rd.value());
+                dict_set_str(*vm_, ::pyl::root_arg(*vm_, vm_->modules), rm->name, rm.value());
+                env_perm_ = abi_handle_perm(*vm_, rd.value()); // 持久根：不受脚本删 sys.modules["__main__"] 影响
+                env_ = (Dict *)v_ptr(rd.value()); // 全部可抛点之后才缓存：中途 OOM 长跳时缓存不指向未挂根的 dict
+                return env_;
+            });
         }
         return env_;
     }
@@ -1045,59 +1107,36 @@ class Engine {
     Value global_of(const char *module, const char *name) {
         if (!vm_ || !module || !name)
             return VAL_NONE; // 防御空指针（M23）
-        Dict *d = nullptr;
-        if (strcmp(module, "__main__") == 0)
-            d = env();
-        else {
-            if (!vm_->modules)
+        return host_guard_call([&]() -> Value {
+            Dict *d = nullptr;
+            if (strcmp(module, "__main__") == 0)
+                d = env();
+            else {
+                if (!vm_->modules)
+                    return VAL_NONE;
+                Value m;
+                // 普通 str 键表走无临时 Str 的字节视图探测（免每次调用驻留查找/分配）；
+                // generic 表含任意键 __eq__ 语义，回退原路径。
+                bool hit = vm_->modules->generic
+                               ? dict_get_str(*vm_, ::pyl::root_arg(*vm_, vm_->modules), pyl_str_c(*vm_, module), &m)
+                               : dict_get_str_view(*vm_, ::pyl::root_arg(*vm_, vm_->modules), module,
+                                                   (uint32_t)strlen(module), &m);
+                if (!hit)
+                    return VAL_NONE;
+                if (!(v_is_ptr(m) && v_ptr(m)->tt == T_MODULE))
+                    return VAL_NONE;
+                d = ((Module *)v_ptr(m))->globals;
+            }
+            if (!d)
                 return VAL_NONE;
-            Value m;
-            // 普通 str 键表走无临时 Str 的字节视图探测（免每次调用驻留查找/分配）；
-            // generic 表含任意键 __eq__ 语义，回退原路径。
-            bool hit = vm_->modules->generic
-                           ? dict_get_str(*vm_, ::pyl::root_arg(*vm_, vm_->modules), pyl_str_c(*vm_, module), &m)
-                           : dict_get_str_view(*vm_, ::pyl::root_arg(*vm_, vm_->modules), module,
-                                               (uint32_t)strlen(module), &m);
+            Value out;
+            bool hit = d->generic ? dict_get_str(*vm_, ::pyl::root_arg(*vm_, d), pyl_str_c(*vm_, name), &out)
+                                  : dict_get_str_view(*vm_, ::pyl::root_arg(*vm_, d), name, (uint32_t)strlen(name), &out);
             if (!hit)
                 return VAL_NONE;
-            if (!(v_is_ptr(m) && v_ptr(m)->tt == T_MODULE))
-                return VAL_NONE;
-            d = ((Module *)v_ptr(m))->globals;
-        }
-        if (!d)
-            return VAL_NONE;
-        Value out;
-        bool hit = d->generic ? dict_get_str(*vm_, ::pyl::root_arg(*vm_, d), pyl_str_c(*vm_, name), &out)
-                              : dict_get_str_view(*vm_, ::pyl::root_arg(*vm_, d), name, (uint32_t)strlen(name), &out);
-        if (!hit)
-            return VAL_NONE;
-        return out;
+            return out;
+        });
     }
-
-    struct HostLandGuard {
-        VM &vm;
-        Coroutine *volatile entry_co;
-        Frame *volatile entry_ci;
-        uint32_t volatile entry_top;
-        uint32_t volatile entry_roots_n;
-        uint32_t volatile pause_d0;
-        uint32_t volatile addr_root_n0;
-        uint32_t volatile mon_cb0;
-        explicit HostLandGuard(VM &v) noexcept
-            : vm(v), entry_co(v.co), entry_ci(v.co->ci), entry_top(v.co->vs.top), entry_roots_n(v.co->roots_n),
-              pause_d0(v.pause_n), addr_root_n0(pyl_addr_root_depth(v)),
-              mon_cb0(v.mon ? v.mon->in_cb_mask : 0) {}
-        void recover() noexcept {
-            if (vm.mon)
-                vm.mon->in_cb_mask = mon_cb0;
-            pyl_land_recover(vm, entry_co, entry_ci, entry_top, entry_roots_n, pause_d0, addr_root_n0);
-        }
-        void recover_foreign(Engine &eng, const char *msg) noexcept {
-            if (vm.mon)
-                vm.mon->in_cb_mask = mon_cb0;
-            eng.land_foreign(vm, entry_co, entry_ci, entry_top, entry_roots_n, pause_d0, addr_root_n0, msg);
-        }
-    };
 
     template <typename Ret, typename... Args> Ret call(const char *fn, const Args &...args) {
         return call_of<Ret>("__main__", fn, args...);
@@ -1105,9 +1144,7 @@ class Engine {
     template <typename Ret, typename... Args> Ret call_of(const char *module, const char *fn, const Args &...args) {
         // 与 try_call 同款受保护窗口：脚本 raise / 返回值转换失败后必须落点并清 pending，
         // 否则同一 Engine 的下一次调用会把旧 vm.err 当“生成器 throw 注入”重放。
-        VM &vm = *vm_;
-        HostLandGuard lg(vm);
-        try {
+        return host_guard_call([&]() -> Ret {
             if (!module || !fn)
                 pyl_error(*vm_, EXC_TYPE, "call: null module or function name");
             Value f = global_of(module, fn);
@@ -1118,14 +1155,8 @@ class Engine {
             Value r = pyl_call(*vm_, fpin.get(), pa.data(), (uint32_t)sizeof...(Args));
             // 转换期间钉住返回值：pyl_call 返回后不再自动保活
             Root<Value> rpin(*vm_, r);
-            Ret out = Conv<Ret>::from(*vm_, r);
-            vm.err_pending = 0;
-            return out;
-        } catch (...) {
-            lg.recover();
-            vm.err_pending = 0;
-            throw;
-        }
+            return Conv<Ret>::from(*vm_, r);
+        });
     }
 
     // 异常对象 → "类型: 消息"。
@@ -1209,11 +1240,10 @@ class Engine {
     template <typename Ret, typename... Args> Ret call_async_of(const char *module, const char *fn, const Args &...args) {
         // H-09：与同步 call_of 共用落点/恢复逻辑——脚本异常或返回值转换失败必须收口并清
         // err_pending，否则同一 Engine 的下一次调用会把旧 vm.err 当注入异常重放。
-        VM &vm = *vm_;
-        HostLandGuard lg(vm);
-        try {
+        return host_guard_call([&]() -> Ret {
+            VM &vm = *vm_;
             if (!module || !fn)
-                pyl_error(*vm_, EXC_TYPE, "call_async: null module or function name");
+                pyl_error(vm, EXC_TYPE, "call_async: null module or function name");
             Value runf = asyncio_run_fn();
             if (runf == VAL_NONE)
                 pyl_error(vm, EXC_IMPORT, "asyncio module unavailable (call_async)");
@@ -1228,14 +1258,8 @@ class Engine {
                 pyl_error(vm, EXC_TYPE, "'%s.%s' is not an async function", module, fn);
             Value r = pyl_call(vm, prun.get(), &coro, 1); // 传不钉：coro 入口压栈成根
             Root<Value> rpin(vm, r);                      // 转换期间钉住返回值（同 call_of）
-            Ret out = Conv<Ret>::from(vm, r);
-            vm.err_pending = 0;
-            return out;
-        } catch (...) {
-            lg.recover();
-            vm.err_pending = 0;
-            throw;
-        }
+            return Conv<Ret>::from(vm, r);
+        });
     }
     // 受保护版本：协程异常/非 async 函数/无 asyncio 返回 false（last_error 带回描述）
     template <typename Ret, typename... Args> bool try_call_async(Ret *out, const char *fn, const Args &...args) {
@@ -1318,32 +1342,39 @@ class Engine {
 
     // ---------------- 函数注册 ----
     template <typename Ret, typename... Args> Engine &def(const char *name, Ret (*fn)(Args...)) {
-        if (!name)
-            pyl_error(*vm_, EXC_TYPE, "def: null function name");
-        reg_builtin(name, Thunk<Ret(Args...)>::call, (void *)fn);
+        host_guard_call([&]() {
+            if (!name)
+                pyl_error(*vm_, EXC_TYPE, "def: null function name");
+            reg_builtin(name, Thunk<Ret(Args...)>::call, (void *)fn);
+        });
         return *this;
     }
     // lambda / std::function（可捕获；载荷由引擎保活）
     template <typename F> Engine &def_fn(const char *name, F fn) {
-        if (!name)
-            pyl_error(*vm_, EXC_TYPE, "def_fn: null function name");
+        if (!name) {
+            host_guard_call([&]() { pyl_error(*vm_, EXC_TYPE, "def_fn: null function name"); });
+        }
         using Sig = decltype(&F::operator());
         return def_fn_sig(name, std::function<deduce_t<Sig>>(std::move(fn)));
     }
     template <typename Ret, typename... Args> Engine &def_fn_sig(const char *name, std::function<Ret(Args...)> fn) {
-        if (!name)
-            pyl_error(*vm_, EXC_TYPE, "def_fn: null function name");
-        using FnT = std::function<Ret(Args...)>;
-        auto *box = new FnT(std::move(fn));
-        keep_.push_back(std::shared_ptr<void>(box, [](void *p) { delete (FnT *)p; }));
-        reg_builtin(name, Thunk<FnT>::call, (void *)box);
+        host_guard_call([&]() {
+            if (!name)
+                pyl_error(*vm_, EXC_TYPE, "def_fn: null function name");
+            using FnT = std::function<Ret(Args...)>;
+            auto *box = new FnT(std::move(fn));
+            keep_.push_back(std::shared_ptr<void>(box, [](void *p) { delete (FnT *)p; }));
+            reg_builtin(name, Thunk<FnT>::call, (void *)box);
+        });
         return *this;
     }
     // 裸 NativeFn 通道（逃生舱）
     Engine &def_native(const char *name, NativeFn fn, void *user = nullptr) {
-        if (!name)
-            pyl_error(*vm_, EXC_TYPE, "def_native: null function name");
-        reg_builtin(name, fn, user);
+        host_guard_call([&]() {
+            if (!name)
+                pyl_error(*vm_, EXC_TYPE, "def_native: null function name");
+            reg_builtin(name, fn, user);
+        });
         return *this;
     }
 
@@ -1351,23 +1382,25 @@ class Engine {
     template <typename T> class ClassBinder {
       public:
         ClassBinder(Engine &e, const char *name) : eng_(e) {
-            if (!name)
-                pyl_error(*e.vm_, EXC_TYPE, "def_class: null class name");
-            Value cc;
-            if (!dict_get_str(*e.vm_, ::pyl::root_arg(*e.vm_, e.vm_->builtins), pyl_str_c(*e.vm_, "__create_class__"),
-                              &cc))
-                pyl_error(*e.vm_, EXC_RUNTIME, "__create_class__ missing");
-            Value args[3] = {v_ptrv(pyl_str_c(*e.vm_, name)), v_ptrv(pyl_new_tuple(*e.vm_, nullptr, 0)),
-                             v_ptrv(pyl_new_dict(*e.vm_))};
-            // 实参到 pyl_call 入口复制入栈之间只有分配——不是 GC 点，无需挂根
-            Root<Value> rcls(*e.vm_, pyl_call(*e.vm_, cc, args, 3));
-            // 不缓存 Type::dict：类型字典是可搬 T_DICT，def_class() 与后续 .def()/.ctor() 之间
-            // 若发生 GC，缓存的裸 Dict* 即悬垂。统一经 type()->dict 现取（Type 本身不搬）。
-            // 注册进 builtins 并经 hold 持久根表保活；hold_id() 返回该根句柄，
-            // 宿主确认不再需要类根时可经 Engine::release(b.hold_id()) 释放。
-            dict_set_str(*e.vm_, ::pyl::root_arg(*e.vm_, e.vm_->builtins), pyl_str_c(*e.vm_, name), rcls.get());
-            hold_id_ = e.hold(rcls.get());
-            cls_ = rcls.get();
+            e.host_guard_call([&]() {
+                if (!name)
+                    pyl_error(*e.vm_, EXC_TYPE, "def_class: null class name");
+                Value cc;
+                if (!dict_get_str(*e.vm_, ::pyl::root_arg(*e.vm_, e.vm_->builtins), pyl_str_c(*e.vm_, "__create_class__"),
+                                  &cc))
+                    pyl_error(*e.vm_, EXC_RUNTIME, "__create_class__ missing");
+                Value args[3] = {v_ptrv(pyl_str_c(*e.vm_, name)), v_ptrv(pyl_new_tuple(*e.vm_, nullptr, 0)),
+                                 v_ptrv(pyl_new_dict(*e.vm_))};
+                // 实参到 pyl_call 入口复制入栈之间只有分配——不是 GC 点，无需挂根
+                Root<Value> rcls(*e.vm_, pyl_call(*e.vm_, cc, args, 3));
+                // 不缓存 Type::dict：类型字典是可搬 T_DICT，def_class() 与后续 .def()/.ctor() 之间
+                // 若发生 GC，缓存的裸 Dict* 即悬垂。统一经 type()->dict 现取（Type 本身不搬）。
+                // 注册进 builtins 并经 hold 持久根表保活；hold_id() 返回该根句柄，
+                // 宿主确认不再需要类根时可经 Engine::release(b.hold_id()) 释放。
+                dict_set_str(*e.vm_, ::pyl::root_arg(*e.vm_, e.vm_->builtins), pyl_str_c(*e.vm_, name), rcls.get());
+                hold_id_ = e.hold(rcls.get());
+                cls_ = rcls.get();
+            });
         }
         Type *type() const { return (Type *)v_ptr(cls_); }
         int64_t hold_id() const { return hold_id_; }
@@ -1419,66 +1452,74 @@ class Engine {
             };
             // CtorBox 由 __init__ Native 的 user_free 释放（随类/VM 生命周期回收），
             // 不再登记到 Engine::keep_raw_ 留到 Engine 析构才释放（M23）
-            CtorBox *box = (CtorBox *)malloc(sizeof(CtorBox));
-            if (!box)
-                pyl_error(*eng_.vm_, EXC_MEMORY, "out of memory");
-            box->eng = &eng_;
-            box->owner = type();
-            try {
-                eng_.reg_on(type()->dict, "__init__", thunk, box, free_ctor_box);
-            } catch (...) {
-                free(box);
-                box = nullptr;
-                throw;
-            }
+            eng_.host_guard_call([&]() {
+                CtorBox *box = (CtorBox *)malloc(sizeof(CtorBox));
+                if (!box)
+                    pyl_error(*eng_.vm_, EXC_MEMORY, "out of memory");
+                box->eng = &eng_;
+                box->owner = type();
+                try {
+                    eng_.reg_on(type()->dict, "__init__", thunk, box, free_ctor_box);
+                } catch (...) {
+                    free(box);
+                    box = nullptr;
+                    throw;
+                }
+            });
             return *this;
         }
 
         template <typename Ret, typename... Args> ClassBinder &def(const char *mname, Ret (T::*fn)(Args...)) {
-            if (!mname)
-                pyl_error(*eng_.vm_, EXC_TYPE, "def: null method name");
-            eng_.reserve_keep_raw(1);
-            void *box = member_box(fn, type());
-            eng_.keep_member_box(box); // 先登记属主：reg_on 内部有分配，OOM 长跳时晚登记即永久泄漏
-            eng_.reg_on(type()->dict, mname, MemberThunk<T, Ret, Args...>::call, box);
+            eng_.host_guard_call([&]() {
+                if (!mname)
+                    pyl_error(*eng_.vm_, EXC_TYPE, "def: null method name");
+                eng_.reserve_keep_raw(1);
+                void *box = member_box(fn, type());
+                eng_.keep_member_box(box); // 先登记属主：reg_on 内部有分配，OOM 长跳时晚登记即永久泄漏
+                eng_.reg_on(type()->dict, mname, MemberThunk<T, Ret, Args...>::call, box);
+            });
             return *this;
         }
         template <typename Ret, typename... Args> ClassBinder &def(const char *mname, Ret (T::*fn)(Args...) const) {
-            if (!mname)
-                pyl_error(*eng_.vm_, EXC_TYPE, "def: null method name");
-            eng_.reserve_keep_raw(1);
-            void *box = member_box(fn, type());
-            eng_.keep_member_box(box);
-            eng_.reg_on(type()->dict, mname, MemberThunkC<T, Ret, Args...>::call, box);
+            eng_.host_guard_call([&]() {
+                if (!mname)
+                    pyl_error(*eng_.vm_, EXC_TYPE, "def: null method name");
+                eng_.reserve_keep_raw(1);
+                void *box = member_box(fn, type());
+                eng_.keep_member_box(box);
+                eng_.reg_on(type()->dict, mname, MemberThunkC<T, Ret, Args...>::call, box);
+            });
             return *this;
         }
 
         template <typename F> ClassBinder &def_readonly(const char *fname, F T::*field) {
-            if (!fname)
-                pyl_error(*eng_.vm_, EXC_TYPE, "def_readonly: null field name");
-            // property 语义：fget native（调用约定：pyl_call(fget, [obj])，thunk 内 self_ptr 读 stack[ab]）
-            eng_.reserve_keep_raw(1);
-            auto *box = member_box(field, type());
-            eng_.keep_member_box(box);
-            // 常见非 generic 类字典路径只有分配（驻留/dict_set_str）——不是 GC 点；gc_alloc 已清零，
-            // VAL_NONE (!= 0) 槽仍须显式初始化。
-            Native *n = (Native *)gc_alloc(*eng_.vm_, T_NATIVE, sizeof(Native));
-            n->owner = VAL_NONE; // gc_trav_native 会读取该槽
-            n->fn = FieldThunk<T, F>::call;
-            n->user = box;
-            Root<Native> rn(*eng_.vm_, n);
-            rn->name = pyl_str_c(*eng_.vm_, fname);
-            gc_barrier(*eng_.vm_, (GCObject *)v_ptr(rn.value()), v_ptrv(rn->name));
-            Wrapper *w = (Wrapper *)gc_alloc(*eng_.vm_, T_WRAPPER, sizeof(Wrapper));
-            w->kind = W_PROPERTY;
-            w->a = rn.value(); // fget
-            w->b = VAL_NONE;   // 无 setter
-            w->c = VAL_NONE;   // 无 fdel（VAL_NONE != 0，四槽逐一写全）
-            w->d = VAL_NONE;   // 无 doc
-            gc_barrier(*eng_.vm_, (GCObject *)w, rn.value());
-            Root<Wrapper> rw(*eng_.vm_, w);
-            dict_set_str(*eng_.vm_, ::pyl::root_arg(*eng_.vm_, type()->dict), pyl_str_c(*eng_.vm_, fname), rw.value());
-            eng_.vm_->type_dict_epoch++; // 类字典变更：使旧属性/描述符 IC 失效（M14）
+            eng_.host_guard_call([&]() {
+                if (!fname)
+                    pyl_error(*eng_.vm_, EXC_TYPE, "def_readonly: null field name");
+                // property 语义：fget native（调用约定：pyl_call(fget, [obj])，thunk 内 self_ptr 读 stack[ab]）
+                eng_.reserve_keep_raw(1);
+                auto *box = member_box(field, type());
+                eng_.keep_member_box(box);
+                // 常见非 generic 类字典路径只有分配（驻留/dict_set_str）——不是 GC 点；gc_alloc 已清零，
+                // VAL_NONE (!= 0) 槽仍须显式初始化。
+                Native *n = (Native *)gc_alloc(*eng_.vm_, T_NATIVE, sizeof(Native));
+                n->owner = VAL_NONE; // gc_trav_native 会读取该槽
+                n->fn = FieldThunk<T, F>::call;
+                n->user = box;
+                Root<Native> rn(*eng_.vm_, n);
+                rn->name = pyl_str_c(*eng_.vm_, fname);
+                gc_barrier(*eng_.vm_, (GCObject *)v_ptr(rn.value()), v_ptrv(rn->name));
+                Wrapper *w = (Wrapper *)gc_alloc(*eng_.vm_, T_WRAPPER, sizeof(Wrapper));
+                w->kind = W_PROPERTY;
+                w->a = rn.value(); // fget
+                w->b = VAL_NONE;   // 无 setter
+                w->c = VAL_NONE;   // 无 fdel（VAL_NONE != 0，四槽逐一写全）
+                w->d = VAL_NONE;   // 无 doc
+                gc_barrier(*eng_.vm_, (GCObject *)w, rn.value());
+                Root<Wrapper> rw(*eng_.vm_, w);
+                dict_set_str(*eng_.vm_, ::pyl::root_arg(*eng_.vm_, type()->dict), pyl_str_c(*eng_.vm_, fname), rw.value());
+                eng_.vm_->type_dict_epoch++; // 类字典变更：使旧属性/描述符 IC 失效（M14）
+            });
             return *this;
         }
 
@@ -1501,17 +1542,23 @@ class Engine {
         return roots_;
     }
     int64_t hold(Value v) {
-        // roots 懒建与整数键的 dict_set 都只有分配——入表前无需临时根
-        int64_t h = roots_next_++;
-        dict_set(*vm_, ::pyl::root_arg(*vm_, roots()), pyl_int(*vm_, h), v);
-        return h;
+        return host_guard_call([&]() -> int64_t {
+            // roots 懒建与整数键的 dict_set 都只有分配——入表前无需临时根
+            int64_t h = roots_next_++;
+            dict_set(*vm_, ::pyl::root_arg(*vm_, roots()), pyl_int(*vm_, h), v);
+            return h;
+        });
     }
-    bool release(int64_t h) { return dict_del(*vm_, ::pyl::root_arg(*vm_, roots()), pyl_int(*vm_, h)); }
+    bool release(int64_t h) {
+        return host_guard_call([&]() -> bool { return dict_del(*vm_, ::pyl::root_arg(*vm_, roots()), pyl_int(*vm_, h)); });
+    }
     Value held(int64_t h) {
-        Value out;
-        if (!dict_get(*vm_, ::pyl::root_arg(*vm_, roots()), pyl_int(*vm_, h), &out))
-            return VAL_NONE;
-        return out;
+        return host_guard_call([&]() -> Value {
+            Value out;
+            if (!dict_get(*vm_, ::pyl::root_arg(*vm_, roots()), pyl_int(*vm_, h), &out))
+                return VAL_NONE;
+            return out;
+        });
     }
 
     // 内部：对象保活

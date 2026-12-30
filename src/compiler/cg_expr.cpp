@@ -514,6 +514,8 @@ int Codegen::exp(FnState *fs, Node *e) {
                 int callee = exp(fs, callee_ast);
                 if (err.msg.size())
                     return 0;
+                if (!fs->reserve_span(callee, 2, e->line))
+                    return 0;
                 fs->emit(mk_iABC(OP_MOVE, callee + 1, piped, 0));
                 fs->emit(mk_iABC(OP_CALL, callee, 2, 0));
                 fs->nregs = callee + 1;
@@ -897,6 +899,8 @@ int Codegen::exp(FnState *fs, Node *e) {
                 }
             }
             int f = fs->reg();
+            if (!fs->reserve_span(f, 2, e->line))
+                return 0;
             fs->emit(mk_iABx(OP_GETGLOBAL, f, fs->kstr(fs->intern_c("set"))));
             fs->emit(mk_iABC(OP_MOVE, f + 1, dst, 0));
             fs->emit(mk_iABC(OP_CALL, f, 2, 0));
@@ -1400,16 +1404,18 @@ int Codegen::emit_seq(FnState *fs, Node *e, int dst, bool is_tuple) {
     for (Node *k : e->kids) {
         if (k->unpack) {
             int f = fs->reg();
+            if (!fs->reserve_span(f, 3, k->line))
+                return 0;
             fs->emit(mk_iABx(OP_GETGLOBAL, f, fs->kstr(fs->intern_c("__extend"))));
             fs->emit(mk_iABC(OP_MOVE, f + 1, dst, 0));
-            fs->nregs = f + 3; // exp_to 前抬高：子表达式临时位不得压过实参位 f+1/f+2
             exp_to(fs, k, f + 2);
             if (err.msg.size())
                 return 0;
             fs->emit(mk_iABC(OP_CALL, f, 3, 0));
             fs->nregs = f;
         } else {
-            fs->nregs = dst + 2;
+            if (!fs->reserve_span(dst, 2, k->line))
+                return 0;
             exp_to(fs, k, dst + 1);
             if (err.msg.size())
                 return 0;
@@ -1419,6 +1425,8 @@ int Codegen::emit_seq(FnState *fs, Node *e, int dst, bool is_tuple) {
     }
     if (is_tuple) {
         int f = fs->reg();
+        if (!fs->reserve_span(f, 2, e->line))
+            return 0;
         fs->emit(mk_iABx(OP_GETGLOBAL, f, fs->kstr(fs->intern_c("tuple"))));
         fs->emit(mk_iABC(OP_MOVE, f + 1, dst, 0));
         fs->emit(mk_iABC(OP_CALL, f, 2, 0));
@@ -1460,6 +1468,8 @@ int Codegen::gen_slice_sub(FnState *fs, Node *e) {
 // 目标语境的 slice 构造（l[1:3] = x / del l[1:3]）：返回 slice 对象寄存器
 int Codegen::gen_slice_value(FnState *fs, Node *s) {
     int f = fs->reg();
+    if (!fs->reserve_span(f, 4, s->line))
+        return 0;
     fs->emit(mk_iABx(OP_GETGLOBAL, f, fs->kstr(fs->intern_c("slice"))));
     int base = f + 1;
     for (int i = 0; i < 3; i++) {
@@ -1490,7 +1500,8 @@ int Codegen::gen_args_slow(FnState *fs, Node *args, int lreg) {
             if (err.msg.size())
                 return 0;
             int f = fs->reg();
-            fs->nregs = f + 3; // 写 f+1 / f+2 之前抬高水位（maxstack 依据是峰值）——同下方关键字分支
+            if (!fs->reserve_span(f, 3, a->line))
+                return 0;
             fs->emit(mk_iABx(OP_GETGLOBAL, f, fs->kstr(fs->intern_c("__extend"))));
             fs->emit(mk_iABC(OP_MOVE, f + 1, lreg, 0));
             fs->emit(mk_iABC(OP_MOVE, f + 2, r, 0));
@@ -1506,7 +1517,8 @@ int Codegen::gen_args_slow(FnState *fs, Node *args, int lreg) {
             if (err.msg.size())
                 return 0;
             int f = fs->reg();
-            fs->nregs = f + 3;
+            if (!fs->reserve_span(f, 3, a->line))
+                return 0;
             fs->emit(mk_iABx(OP_GETGLOBAL, f, fs->kstr(fs->intern_c("__merge"))));
             fs->emit(mk_iABC(OP_MOVE, f + 1, kreg, 0));
             fs->emit(mk_iABC(OP_MOVE, f + 2, r, 0));
@@ -1519,6 +1531,8 @@ int Codegen::gen_args_slow(FnState *fs, Node *args, int lreg) {
                 kw_made = true;
             }
             // 键先就位并预留寄存器，再求值（防值覆盖键槽）
+            if (!fs->reserve_span(kreg, 3, a->line))
+                return 0;
             fs->emit(mk_iABx(OP_LOADK, kreg + 1, fs->kstr(args->names[ki])));
             fs->nregs = kreg + 2;
             int r = exp(fs, a);

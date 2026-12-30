@@ -5379,7 +5379,7 @@ static void test_host_abi_fixes() {
     CHECK(eng.run_source("assert add10(5) == 15\n") == 0);
   }
   {
-    // ABI-L2：null module/fn/out 守卫（不崩；try_* 返回 false，call* 抛 PylThrown）
+    // ABI-L2：null module/fn/out 守卫（不崩；try_* 返回 false，call* 抛 ScriptError）
     pylua::Engine eng;
     int out = 0;
     CHECK(!eng.try_call<int>(nullptr, "x"));
@@ -5390,28 +5390,28 @@ static void test_host_abi_fixes() {
     bool threw = false;
     try {
       (void)eng.call<int>((const char*)nullptr);
-    } catch (const PylThrown&) {
+    } catch (const pylua::ScriptError&) {
       threw = true;
     }
     CHECK(threw);
     bool threw2 = false;
     try {
       (void)eng.call_async<int>((const char*)nullptr);
-    } catch (const PylThrown&) {
+    } catch (const pylua::ScriptError&) {
       threw2 = true;
     }
     CHECK(threw2);
     bool threw3 = false;
     try {
       (void)eng.def((const char*)nullptr, &host_abi_echo_first);
-    } catch (const PylThrown&) {
+    } catch (const pylua::ScriptError&) {
       threw3 = true;
     }
     CHECK(threw3);
     bool threw4 = false;
     try {
       (void)eng.def_class<HostAbiProbe>((const char*)nullptr);
-    } catch (const PylThrown&) {
+    } catch (const pylua::ScriptError&) {
       threw4 = true;
     }
     CHECK(threw4);
