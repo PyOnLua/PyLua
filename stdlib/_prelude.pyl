@@ -993,14 +993,3 @@ class _GcPaused:
         return False
 gc.paused = _GcPaused
 del _GcPaused
-
-# ---- 纤程语法糖 `spawn call_expr` 运行时入口（惰性缓存 greenthread._spawn_internal）----
-_PYL_SPAWN_FN = [None]
-
-def __pyl_spawn__(__fn, /, *args, **kwargs):
-    sf = _PYL_SPAWN_FN[0]
-    if sf is None:
-        import greenthread as _gt
-        sf = _gt._spawn_internal
-        _PYL_SPAWN_FN[0] = sf
-    return sf(__fn, args, kwargs if kwargs else None)
