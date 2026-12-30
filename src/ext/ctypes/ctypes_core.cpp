@@ -112,7 +112,7 @@ static pyl_value ct_buf_box_result(const pyl_ApiV1 *api, pyl_vm *vm, std::unique
     pyl_value box = PYL_NONE;
     if (pylua::new_object_protected(api, vm, &g_buf_hooks, b, &box))
         return PYL_UNDEF;
-    pyl_value out = api->new_list(vm);
+    pyl_value out = api->new_list_n(vm, 2);
     if (api->pending(vm))
         return PYL_UNDEF;
     api->list_push(vm, out, box);
@@ -627,7 +627,7 @@ static int make_struct_build(pyl_vm *vm, void *ud) {
     t->ft.elements = t->elements.get();
     int err = 0;
     for (int64_t i = 0; i < c->n; i++) {
-        pyl_value kv = api->getitem(vm, c->kinds, api->new_int(vm, i), &err);
+        pyl_value kv = api->seq_get(vm, c->kinds, i, &err);
         if (err) {
             api->raise(vm, "make_struct: kinds read failed");
             return -1;
@@ -658,11 +658,11 @@ static int make_struct_build(pyl_vm *vm, void *ud) {
         return -1;
     }
 
-    pyl_value ol = api->new_list(vm); // 句柄本身是根
+    pyl_value ol = api->new_list_n(vm, (size_t)c->n); // 句柄本身是根
     for (int64_t i = 0; i < c->n; i++) {
         if ((i & 1023) == 0)
             api->gc_poll(vm);
-        pyl_value ov = api->getitem(vm, c->offsets, api->new_int(vm, i), &err);
+        pyl_value ov = api->seq_get(vm, c->offsets, i, &err);
         if (err) {
             api->raise(vm, "make_struct: offsets read failed");
             return -1;
@@ -681,7 +681,7 @@ static int make_struct_build(pyl_vm *vm, void *ud) {
     if (pylua::new_object_protected(api, vm, &g_type_hooks, t, &box))
         return -1;
     // box → new_list → list_push 之间只有分配、无 GC 安全点：建出即入结果列表
-    pyl_value out = api->new_list(vm);
+    pyl_value out = api->new_list_n(vm, 5);
     if (api->pending(vm))
         return -1;
     api->list_push(vm, out, box);
@@ -912,7 +912,7 @@ static pyl_value f_setfields_many(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab,
     for (int64_t i = 0; i < n; i++) {
         if ((i & 1023) == 0)
             api->gc_poll(vm);
-        pyl_value v = api->getitem(vm, vals, api->new_int(vm, i), &err);
+        pyl_value v = api->seq_get(vm, vals, i, &err);
         if (err) {
             api->raise(vm, "setfields_many: values read failed at %lld", (long long)i);
             return PYL_UNDEF;
@@ -975,7 +975,7 @@ static pyl_value f_getfields_many(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab,
         return PYL_UNDEF;
     }
     unsigned char *base = (unsigned char *)(uintptr_t)addr;
-    pyl_value out = api->new_list(vm);
+    pyl_value out = api->new_list_n(vm, (size_t)n);
     if (api->pending(vm))
         return PYL_UNDEF;
     for (int64_t i = 0; i < n; i++) {
@@ -1233,7 +1233,7 @@ static pyl_value f_call_function(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, 
     // 先一次性快照 argtypes / args 并解析 ffi_type
     for (uint32_t i = 0; i < n; i++) {
         int err = 0;
-        pyl_value tv = api->getitem(vm, at_list, api->new_int(vm, (int64_t)i), &err);
+        pyl_value tv = api->seq_get(vm, at_list, (int64_t)i, &err);
         if (err)
             CT_CALL_FAIL("call_function: argtypes read failed");
         int ok = 0;
@@ -1246,7 +1246,7 @@ static pyl_value f_call_function(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, 
         ks[i] = k;
         at[i] = ft;
         av[i] = NULL;
-        argvs[i] = api->getitem(vm, args_list, api->new_int(vm, (int64_t)i), &err);
+        argvs[i] = api->seq_get(vm, args_list, (int64_t)i, &err);
         if (err)
             CT_CALL_FAIL("call_function: args read failed");
     }
@@ -1706,11 +1706,11 @@ static int ct_clo_run_protected(pyl_vm *vm, void *ud) {
     pyl_value callable = PYL_NONE, wrapper = PYL_NONE;
     int e = 0;
     if (x->c->root_slot >= 0 && x->c->st && x->c->st->clo_roots != PYL_NONE) {
-        pyl_value pair = api->getitem(vm, x->c->st->clo_roots, api->new_int(vm, x->c->root_slot), &e);
+        pyl_value pair = api->seq_get(vm, x->c->st->clo_roots, x->c->root_slot, &e);
         if (!e)
-            callable = api->getitem(vm, pair, api->new_int(vm, 0), &e);
+            callable = api->seq_get(vm, pair, 0, &e);
         if (!e)
-            wrapper = api->getitem(vm, pair, api->new_int(vm, 1), &e);
+            wrapper = api->seq_get(vm, pair, 1, &e);
     } else {
         e = 1;
     }
@@ -1760,7 +1760,7 @@ static void ct_clo_bind(ffi_cif *cif, void *ret, void **args, void *ud) {
 static void ct_clo_run(CtClo *c, pyl_value callable, pyl_value wrapper, void *ret, void **args) {
     const pyl_ApiV1 *api = c->api;
     pyl_vm *vm = c->vm;
-    pyl_value raw = api->new_list(vm);
+    pyl_value raw = api->new_list_n(vm, (size_t)c->nfixed_specs);
     if (api->pending(vm) || raw == PYL_UNDEF)
         return; // OOM：不把 PYL_UNDEF 当实参传入 pcall
     for (int32_t i = 0; i < c->nfixed_specs; i++) {
@@ -1791,7 +1791,7 @@ static void ct_clo_run(CtClo *c, pyl_value callable, pyl_value wrapper, void *re
                     v = PYL_UNDEF;
                 } else {
                     // box → pair → raw 之间只有分配、无 GC 安全点
-                    pyl_value pair = api->new_list(vm);
+                    pyl_value pair = api->new_list_n(vm, 2);
                     if (api->pending(vm) || pair == PYL_UNDEF)
                         return;
                     if (api->list_push(vm, pair, box) != 0 || api->pending(vm))
@@ -1882,7 +1882,7 @@ static void ct_clo_run(CtClo *c, pyl_value callable, pyl_value wrapper, void *re
         CtType *t = (CtType *)(uintptr_t)c->rspec;
         if (api->type(vm, out) == PYL_T_LIST) { // [box, addr]
             int e2 = 0;
-            pyl_value av2 = api->getitem(vm, out, api->new_int(vm, 1), &e2);
+            pyl_value av2 = api->seq_get(vm, out, 1, &e2);
             if (!e2) {
                 int ok2 = 0;
                 uint64_t src = api->as_int_u64(vm, av2, &ok2);
@@ -2031,7 +2031,7 @@ static int clo_root_cb(pyl_vm *vm, void *ud) {
         }
         st->clo_free_dirty = st->clo_free_n;
     }
-    pyl_value pair = api->new_list(vm);
+    pyl_value pair = api->new_list_n(vm, 2);
     if (api->pending(vm) || pair == PYL_UNDEF)
         return fail();
     if (api->list_push(vm, pair, r->callable) != 0 || api->pending(vm))
@@ -2092,7 +2092,7 @@ static pyl_value f_make_closure(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, i
     int64_t aspecs[64];
     for (uint32_t i = 0; i < n; i++) {
         int err = 0;
-        pyl_value tv = api->getitem(vm, at_list, api->new_int(vm, (int64_t)i), &err);
+        pyl_value tv = api->seq_get(vm, at_list, (int64_t)i, &err);
         if (err) {
             api->raise(vm, "make_closure: argtypes read failed");
             return PYL_UNDEF;
@@ -2174,7 +2174,7 @@ static pyl_value f_make_closure(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, i
     if (pylua::new_object_protected(api, vm, &g_clo_hooks, c, &box))
         return PYL_UNDEF; // 失败：c 随属主释放（闭包内存 + 根槽归还）
     // box → new_list → list_push 之间只有分配、无 GC 安全点
-    pyl_value out = api->new_list(vm);
+    pyl_value out = api->new_list_n(vm, 2);
     api->list_push(vm, out, box);
     api->list_push(vm, out, api->new_int_u64(vm, (uint64_t)(uintptr_t)code));
     return out;
