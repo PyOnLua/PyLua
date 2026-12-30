@@ -40,6 +40,7 @@ public:
     size_t completed() const;
     size_t rejected() const;
     size_t peak_queue() const;
+    void on_task_done();
 
 private:
     struct Task {

@@ -240,6 +240,12 @@ static Value ex_create(VM &vm, uint32_t ab, int nargs, Handle<Dict>) {
         core->id = exec_id;
         reg.cores[exec_id] = core;
     }
+    FiberExecRuntime *rt = (FiberExecRuntime *)vm.fiber_exec_rt;
+    if (!rt) {
+        rt = new FiberExecRuntime();
+        rt->vm = &vm;
+        vm.fiber_exec_rt = rt;
+    }
     bool failed = false;
     try {
         for (int64_t i = 0; i < workers; ++i) {
@@ -260,12 +266,6 @@ static Value ex_create(VM &vm, uint32_t ab, int nargs, Handle<Dict>) {
         }
         core.reset(); // ~ExecutorCore：join 幂等；随后释放 AioWake 引用与任务队列
         pyl_throw_oom(vm, 1024);
-    }
-    FiberExecRuntime *rt = (FiberExecRuntime *)vm.fiber_exec_rt;
-    if (!rt) {
-        rt = new FiberExecRuntime();
-        rt->vm = &vm;
-        vm.fiber_exec_rt = rt;
     }
     rt->cores[exec_id] = std::move(core);
     return pyl_int(vm, (int64_t)exec_id);

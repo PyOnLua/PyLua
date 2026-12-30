@@ -812,7 +812,10 @@ static Value m_file_tell(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
     file_check_open(vm, f);
     // 软件缓冲里的未消费量不属于逻辑位置（二进制：字节精确）——扣减
     int64_t pending = (f->rbuf_on && f->rbuf_len > f->rbuf_pos) ? (int64_t)(f->rbuf_len - f->rbuf_pos) : 0;
-    return pyl_int(vm, file_tell64(file_stream(vm, f)) - pending);
+    int64_t pos = file_tell64(file_stream(vm, f));
+    if (pos < 0)
+        pyl_os_error(vm, errno);
+    return pyl_int(vm, pos - pending);
 }
 static Value m_file_enter(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
     (void)nargs;

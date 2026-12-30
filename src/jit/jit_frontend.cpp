@@ -1308,6 +1308,50 @@ struct IRBuilder {
         return true;
     }
 
+    void propagate_reg_types(Proto *p, uint32_t from_pc, uint32_t to_pc, IRType *reg_type) {
+        for (int pass = 0; pass < 4; pass++) {
+            for (uint32_t pc = from_pc; pc < to_pc; pc++) {
+                Instruction inst = p->code[pc];
+                Op op = (Op)i_op(inst);
+                int A = i_a(inst), Bv = i_b(inst), C = i_c(inst);
+                if (op == OP_MOVE) {
+                    if (reg_type[Bv] == IRT_VAL)
+                        reg_type[A] = IRT_VAL;
+                    else if (reg_type[Bv] == IRT_DBL && reg_type[A] != IRT_VAL)
+                        reg_type[A] = IRT_DBL;
+                } else if (op == OP_ADD || op == OP_SUB || op == OP_MUL) {
+                    if ((reg_type[Bv] == IRT_DBL || reg_type[C] == IRT_DBL) && reg_type[A] != IRT_VAL)
+                        reg_type[A] = IRT_DBL;
+                } else if (op == OP_ADDK || op == OP_SUBK || op == OP_MULK) {
+                    if (reg_type[Bv] == IRT_DBL && reg_type[A] != IRT_VAL)
+                        reg_type[A] = IRT_DBL;
+                } else if (op == OP_NEG) {
+                    if (reg_type[Bv] == IRT_DBL && reg_type[A] != IRT_VAL)
+                        reg_type[A] = IRT_DBL;
+                    else if (reg_type[A] == IRT_DBL)
+                        reg_type[A] = IRT_VAL;
+                } else if (op == OP_LOADI || op == OP_ADDI || op == OP_SUBI || op == OP_MULI ||
+                           op == OP_IADDI || op == OP_ISUBI || op == OP_IMULI || op == OP_BNOT ||
+                           op == OP_IDIV || op == OP_IDIVK || op == OP_MOD || op == OP_MODK ||
+                           op == OP_BAND || op == OP_BANDK || op == OP_BOR || op == OP_BORK ||
+                           op == OP_BXOR || op == OP_BXORK || op == OP_SHL || op == OP_SHLK ||
+                           op == OP_SHR || op == OP_SHRK || op == OP_LEN) {
+                    if (reg_type[A] == IRT_DBL)
+                        reg_type[A] = IRT_VAL;
+                } else if (op == OP_LOADK) {
+                    int64_t kv_tmp = 0;
+                    if (k_int(p, i_bx(inst), &kv_tmp) && reg_type[A] == IRT_DBL)
+                        reg_type[A] = IRT_VAL;
+                } else if (op == OP_FORLOOP_II) {
+                    if (reg_type[A] == IRT_DBL)
+                        reg_type[A] = IRT_VAL;
+                    if (Bv < 256 && reg_type[Bv] == IRT_DBL)
+                        reg_type[Bv] = IRT_VAL;
+                }
+            }
+        }
+    }
+
     bool build() {
         if (!p || H >= B || B >= p->ncode)
             return false;
@@ -1398,47 +1442,7 @@ struct IRBuilder {
             if (reg_type[r] == IRT_NONE)
                 reg_type[r] = IRT_INT;
         }
-        for (int pass = 0; pass < 4; pass++) {
-            for (uint32_t pc = body_start; pc < B; pc++) {
-                Instruction inst = p->code[pc];
-                Op op = (Op)i_op(inst);
-                int A = i_a(inst), Bv = i_b(inst), C = i_c(inst);
-                if (op == OP_MOVE) {
-                    if (reg_type[Bv] == IRT_VAL)
-                        reg_type[A] = IRT_VAL;
-                    else if (reg_type[Bv] == IRT_DBL && reg_type[A] != IRT_VAL)
-                        reg_type[A] = IRT_DBL;
-                } else if (op == OP_ADD || op == OP_SUB || op == OP_MUL) {
-                    if ((reg_type[Bv] == IRT_DBL || reg_type[C] == IRT_DBL) && reg_type[A] != IRT_VAL)
-                        reg_type[A] = IRT_DBL;
-                } else if (op == OP_ADDK || op == OP_SUBK || op == OP_MULK) {
-                    if (reg_type[Bv] == IRT_DBL && reg_type[A] != IRT_VAL)
-                        reg_type[A] = IRT_DBL;
-                } else if (op == OP_NEG) {
-                    if (reg_type[Bv] == IRT_DBL && reg_type[A] != IRT_VAL)
-                        reg_type[A] = IRT_DBL;
-                    else if (reg_type[A] == IRT_DBL)
-                        reg_type[A] = IRT_VAL;
-                } else if (op == OP_LOADI || op == OP_ADDI || op == OP_SUBI || op == OP_MULI ||
-                           op == OP_IADDI || op == OP_ISUBI || op == OP_IMULI || op == OP_BNOT ||
-                           op == OP_IDIV || op == OP_IDIVK || op == OP_MOD || op == OP_MODK ||
-                           op == OP_BAND || op == OP_BANDK || op == OP_BOR || op == OP_BORK ||
-                           op == OP_BXOR || op == OP_BXORK || op == OP_SHL || op == OP_SHLK ||
-                           op == OP_SHR || op == OP_SHRK || op == OP_LEN) {
-                    if (reg_type[A] == IRT_DBL)
-                        reg_type[A] = IRT_VAL;
-                } else if (op == OP_LOADK) {
-                    int64_t kv_tmp = 0;
-                    if (k_int(p, i_bx(inst), &kv_tmp) && reg_type[A] == IRT_DBL)
-                        reg_type[A] = IRT_VAL;
-                } else if (op == OP_FORLOOP_II) {
-                    if (reg_type[A] == IRT_DBL)
-                        reg_type[A] = IRT_VAL;
-                    if (Bv < 256 && reg_type[Bv] == IRT_DBL)
-                        reg_type[Bv] = IRT_VAL;
-                }
-            }
-        }
+        propagate_reg_types(p, body_start, B, reg_type);
 
         fn->proto = p;
         fn->entry_pc = H;
@@ -1568,6 +1572,7 @@ struct IRBuilder {
             if (reg_type[r] == IRT_NONE)
                 reg_type[r] = IRT_INT;
         }
+        propagate_reg_types(p, start_pc, B, reg_type);
         for (int r = 0; r < 256; r++) {
             if (!reg_live[r])
                 continue;

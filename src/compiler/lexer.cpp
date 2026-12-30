@@ -617,6 +617,14 @@ bool Lexer::lex_number(Token &t) {
         t.dval = dv;
         return true;
     }
+    if (s.size() > 1 && s[0] == '0') {
+        for (char ch : s) {
+            if (ch != '0') {
+                err = {line, "leading zeros in decimal integer literals are not permitted"};
+                return false;
+            }
+        }
+    }
     int64_t v = 0;
     if (!str_to_int64(s.data(), (uint32_t)s.size(), &v) || v < 0) {
         // 超 i64 界：大整数字面量

@@ -335,7 +335,7 @@ Value dec_construct(VM &vm, Value arg, DecCtx *use_ctx) {
         Value res = dec_wrap(vm, m); // 先交由 GC 托管，再做信号检查防异常 泄漏 m
         Root<Value> pr(vm, res);
         dec_signal_check(vm, use_ctx, status);
-        return res;
+        return pr.get();
     }
     if (v_is_int_kind(vm, arg) || v_is_bigint(arg))
         return dec_from_int_exact(vm, arg);

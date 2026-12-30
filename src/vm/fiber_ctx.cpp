@@ -436,7 +436,10 @@ bool FiberContext::create(Entry fn, void *arg, size_t stack_reserve, size_t stac
         impl->stack_high = (uintptr_t)heap + map_size;
     } else {
         // 最低一页 PROT_NONE 作为 guard page；实际栈从 page 起始。
-        mprotect(mem, page, PROT_NONE);
+        if (mprotect(mem, page, PROT_NONE) != 0) {
+            munmap(mem, map_size);
+            return false;
+        }
         impl->stack_mem = mem;
         impl->stack_map_size = map_size;
         impl->stack_mmap = true;

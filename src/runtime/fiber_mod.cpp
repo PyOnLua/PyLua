@@ -2609,8 +2609,8 @@ static Value nf_set_limit(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
     if (!v_is_int(vv))
         pyl_error(vm, EXC_TYPE, "_set_limit(name, value): value must be int");
     int64_t val = v_int(vv);
-    if (val < 0)
-        pyl_error(vm, EXC_VALUE, "_set_limit: value must be >= 0");
+    if (val < 0 || val > (int64_t)UINT32_MAX)
+        pyl_error(vm, EXC_VALUE, "_set_limit: value must be in [0, 4294967295]");
     uint32_t *f = fiber_limit_field(vm, name);
     if (!f)
         pyl_error(vm, EXC_VALUE, "unknown fiber limit: %s", name);

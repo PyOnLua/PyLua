@@ -648,7 +648,8 @@ struct Arm64Emitter {
             case IR_IMOD: {
                 load_gpr(X9, ins.op1);
                 load_gpr(X10, ins.op2);
-                a.cbz(X10, add_bail(ins.snap_id), false);
+                if (ins.snap_id != 0xFFFFFFFFu)
+                    a.cbz(X10, add_bail(ins.snap_id), false);
                 a.sdiv_rrr(X11, X9, X10); // q
                 a.mul_rrr(X12, X11, X10);
                 a.sub_rrr(X12, X9, X12);  // r = a - q*b

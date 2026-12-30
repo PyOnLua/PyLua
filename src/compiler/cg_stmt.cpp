@@ -1404,7 +1404,6 @@ void Codegen::gen_try(FnState *fs, Node *n) {
         fs->finallies.back().try_group = (int)outer_gid; // 子句内跳转要切外层保护区
     }
     // 依次匹配 handler（临时寄存器从 depth+1 起，异常值常驻 R[depth]）
-    fs->exc_regs.push_back(depth);
     fs->nregs = depth + 1;
     std::vector<uint32_t> clause_exits;
     for (Node *h = n->a; h; h = h->d) {
@@ -1448,7 +1447,6 @@ void Codegen::gen_try(FnState *fs, Node *n) {
     }
     // 无匹配：重抛；finally 由外层处理器统一执行
     fs->emit(mk_misc(MISC_RERAISE, depth));
-    fs->exc_regs.pop_back();
     try_group_set_hend(fs, body_gid, fs->here()); // handler 区间终点（RERAISE 后合并点；else/正常路径在区间外）
     // 正常路径
     fs->code[j_after] = mk_iJ(OP_JMP, (int32_t)(fs->here() - j_after - 1));

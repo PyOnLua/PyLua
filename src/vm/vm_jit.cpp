@@ -4278,6 +4278,7 @@ uint32_t pyl_jit_exec(VM &vm, Frame *ci, Proto *p, ProtoJit *pj) {
         if (next_pc == 0xFFFFFFFEu) {
             if (ci && p && p->code)
                 ci->saved_pc = p->code + pj->entry_pc + 1;
+            vm.gc.oom_pending = 1;
             pyl_throw_oom(vm, sizeof(Tuple));
         }
         if (ctx.exit_id < 0 || (uint32_t)ctx.exit_id >= pj->num_exits || !pj->exits)
@@ -4317,6 +4318,7 @@ uint32_t pyl_jit_exec(VM &vm, Frame *ci, Proto *p, ProtoJit *pj) {
         if (bnext == 0xFFFFFFFEu) {
             if (ci && p && p->code)
                 ci->saved_pc = p->code + pj->entry_pc + 1;
+            vm.gc.oom_pending = 1;
             pyl_throw_oom(vm, sizeof(Tuple));
         }
         if (bnext != pj->entry_pc || vm.gc.eval_breaker || pyl_jit_backedge_due(&vm))
@@ -4393,7 +4395,7 @@ bool pyl_jit_try_run(VM &vm, Frame *ci, Proto *p, uint32_t entry_pc, uint32_t ba
                 else if (pj->exits[ei].code)
                     free_exec(pj->exits[ei].code, pj->exits[ei].code_size);
             }
-            vm.alloc_fn(vm.alloc_ud, pj->exits, 0, 0);
+            vm.alloc_fn(vm.alloc_ud, pj->exits, sizeof(GuardExit) * pj->num_exits, 0);
             pj->exits = nullptr;
             pj->num_exits = 0;
         }
@@ -4404,7 +4406,7 @@ bool pyl_jit_try_run(VM &vm, Frame *ci, Proto *p, uint32_t entry_pc, uint32_t ba
             free_exec(pj->code, pj->code_size);
         }
         pj->code = nullptr;
-        vm.alloc_fn(vm.alloc_ud, pj, 0, 0);
+        vm.alloc_fn(vm.alloc_ud, pj, sizeof(ProtoJit), 0);
         pj = nullptr;
         slot->jit = nullptr;
         slot->bail_streak = 0;
@@ -4459,7 +4461,7 @@ bool pyl_jit_try_run(VM &vm, Frame *ci, Proto *p, uint32_t entry_pc, uint32_t ba
                     else if (pj->exits[ei].code)
                         free_exec(pj->exits[ei].code, pj->exits[ei].code_size);
                 }
-                vm.alloc_fn(vm.alloc_ud, pj->exits, 0, 0);
+                vm.alloc_fn(vm.alloc_ud, pj->exits, sizeof(GuardExit) * pj->num_exits, 0);
                 pj->exits = nullptr;
                 pj->num_exits = 0;
             }
@@ -4470,7 +4472,7 @@ bool pyl_jit_try_run(VM &vm, Frame *ci, Proto *p, uint32_t entry_pc, uint32_t ba
                 free_exec(pj->code, pj->code_size);
             }
             pj->code = nullptr;
-            vm.alloc_fn(vm.alloc_ud, pj, 0, 0);
+            vm.alloc_fn(vm.alloc_ud, pj, sizeof(ProtoJit), 0);
             pj = nullptr;
             slot->jit = nullptr;
             slot->hot |= 0x80000000u;
@@ -4503,7 +4505,7 @@ void pyl_jit_free_proto(VM &vm, Proto *p) {
                 else if (pj->exits[ei].code)
                     free_exec(pj->exits[ei].code, pj->exits[ei].code_size);
             }
-            vm.alloc_fn(vm.alloc_ud, pj->exits, 0, 0);
+            vm.alloc_fn(vm.alloc_ud, pj->exits, sizeof(GuardExit) * pj->num_exits, 0);
             pj->exits = nullptr;
             pj->num_exits = 0;
         }
@@ -4514,11 +4516,11 @@ void pyl_jit_free_proto(VM &vm, Proto *p) {
             free_exec(pj->code, pj->code_size);
         }
         pj->code = nullptr;
-        vm.alloc_fn(vm.alloc_ud, pj, 0, 0);
+        vm.alloc_fn(vm.alloc_ud, pj, sizeof(ProtoJit), 0);
         pj = nullptr;
         tbl->slots[i].jit = nullptr;
     }
-    vm.alloc_fn(vm.alloc_ud, tbl, 0, 0);
+    vm.alloc_fn(vm.alloc_ud, tbl, sizeof(ProtoJitTable), 0);
     tbl = nullptr;
     p->jit_data = nullptr;
 }

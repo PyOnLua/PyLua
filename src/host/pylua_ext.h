@@ -1,7 +1,8 @@
 // pylua_ext.h — PyOnLua 二进制扩展库（.pil 插件）公共 C ABI
 // 这是插件作者唯一需要包含的头：纯 C99 自含（仅 <stdint.h>/<stddef.h>），不依赖 pyl.h / 不链接宿主符号
 // ============================================================================
-#pragma once
+#ifndef PYLUA_EXT_H
+#define PYLUA_EXT_H
 #include <stddef.h>
 #include <stdint.h>
 
@@ -472,3 +473,4 @@ struct pyl_ApiV1 {
 #ifdef __cplusplus
 } // extern "C"
 #endif
+#endif /* PYLUA_EXT_H */

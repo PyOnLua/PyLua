@@ -42,6 +42,8 @@ class IterGuard {
   public:
     IterGuard(const pyl_ApiV1 *api, pyl_vm *vm, Value src)
         : api_(api), vm_(vm), it_(PYL_NONE), ok_(false), tmark0_(0), tmark_(0) {
+        if (!api || !vm)
+            return;
         tmark0_ = api->temp_mark(vm); // 迭代器句柄本身也落在本帧临时区，析构一并回收
         int err = 0;
         it_ = api->getiter(vm, src, &err);
@@ -50,7 +52,10 @@ class IterGuard {
         tmark_ = api->temp_mark(vm); // it_ 位于水位之下：逐轮释放产物不影响迭代器
         ok_ = true;
     }
-    ~IterGuard() { api_->temp_release(vm_, tmark0_); } // 含 getiter 失败时产生的临时句柄
+    ~IterGuard() {
+        if (api_ && vm_)
+            api_->temp_release(vm_, tmark0_);
+    } // 含 getiter 失败时产生的临时句柄
 
     IterGuard(const IterGuard &) = delete;
     IterGuard &operator=(const IterGuard &) = delete;
@@ -483,6 +488,7 @@ inline int blocking_call(const pyl_ApiV1 *api, pyl_vm *vm, Fn &&fn, int *err = n
             *err = 1;
         return -1;
     }
+#if defined(__cpp_exceptions) || defined(__EXCEPTIONS)
     using F = std::remove_reference_t<Fn>;
     struct State {
         F *fn;
@@ -504,6 +510,15 @@ inline int blocking_call(const pyl_ApiV1 *api, pyl_vm *vm, Fn &&fn, int *err = n
     if (err)
         *err = local_err;
     return rc;
+#else
+    using F = std::remove_reference_t<Fn>;
+    auto trampoline = +[](void *ud) -> int { return (*static_cast<F *>(ud))(); };
+    int local_err = 0;
+    int rc = api->blocking_call(vm, trampoline, &fn, &local_err);
+    if (err)
+        *err = local_err;
+    return rc;
+#endif
 }
 
 // ============================================================================

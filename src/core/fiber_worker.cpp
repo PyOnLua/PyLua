@@ -60,6 +60,22 @@ bool FiberWorkerPool::submit(uint64_t task_id, void (*fn)(void *, void **, int *
     return true;
 }
 
+namespace {
+struct WorkerActiveGuard {
+    FiberWorkerPool *self = nullptr;
+    ~WorkerActiveGuard() {
+        if (self)
+            self->on_task_done();
+    }
+};
+} // namespace
+
+void FiberWorkerPool::on_task_done() {
+    std::lock_guard<std::mutex> lk(mu_);
+    active_--;
+    completed_++;
+}
+
 void FiberWorkerPool::worker_loop() {
     for (;;) {
         Task t;
@@ -72,16 +88,12 @@ void FiberWorkerPool::worker_loop() {
             queue_.pop_front();
             active_++;
         }
+        WorkerActiveGuard ag{this};
         void *result = nullptr;
         int err = 0;
         t.fn(t.arg, &result, &err);
         if (t.done)
             t.done(t.id, err == 0, result, err, t.ud);
-        {
-            std::lock_guard<std::mutex> lk(mu_);
-            active_--;
-            completed_++;
-        }
     }
 }
 

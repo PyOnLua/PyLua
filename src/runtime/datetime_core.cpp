@@ -71,6 +71,8 @@ static Value n_add_wall(VM &vm, uint32_t ab, int nargs, Handle<Dict>) {
         !arg_i64(vm, ab, 3, &h) || !arg_i64(vm, ab, 4, &mi) || !arg_i64(vm, ab, 5, &s) ||
         !arg_i64(vm, ab, 6, &us) || !arg_i64(vm, ab, 7, &delta))
         return VAL_NONE;
+    if (y < 1 || y > 9999 || mo < 1 || mo > 12 || d < 1 || d > 31)
+        return VAL_NONE;
     int64_t days = days_from_civil(y, mo, d);
     // wall_us 与 delta 相加可能超 int64：用 __int128 判断并计算
     __int128 total = ((__int128)days * 86400 + h * 3600 + mi * 60 + s) * 1000000 + us + delta;
@@ -97,6 +99,8 @@ static Value n_total_us(VM &vm, uint32_t ab, int nargs, Handle<Dict>) {
         !arg_i64(vm, ab, 3, &h) || !arg_i64(vm, ab, 4, &mi) || !arg_i64(vm, ab, 5, &s) ||
         !arg_i64(vm, ab, 6, &us))
         return VAL_NONE;
+    if (y < 1 || y > 9999 || mo < 1 || mo > 12 || d < 1 || d > 31)
+        return VAL_NONE;
     int64_t days = days_from_civil(y, mo, d);
     __int128 total = ((__int128)days * 86400 + h * 3600 + mi * 60 + s) * 1000000 + us;
     if (total < -((__int128)1 << 62) || total > ((__int128)1 << 62))
@@ -114,6 +118,9 @@ static Value n_diff_us(VM &vm, uint32_t ab, int nargs, Handle<Dict>) {
         !arg_i64(vm, ab, 6, &us1) || !arg_i64(vm, ab, 7, &y2) || !arg_i64(vm, ab, 8, &mo2) ||
         !arg_i64(vm, ab, 9, &d2) || !arg_i64(vm, ab, 10, &h2) || !arg_i64(vm, ab, 11, &mi2) ||
         !arg_i64(vm, ab, 12, &s2) || !arg_i64(vm, ab, 13, &us2))
+        return VAL_NONE;
+    if (y1 < 1 || y1 > 9999 || mo1 < 1 || mo1 > 12 || d1 < 1 || d1 > 31 ||
+        y2 < 1 || y2 > 9999 || mo2 < 1 || mo2 > 12 || d2 < 1 || d2 > 31)
         return VAL_NONE;
     int64_t d1d = days_from_civil(y1, mo1, d1);
     int64_t d2d = days_from_civil(y2, mo2, d2);
@@ -176,6 +183,8 @@ static Value n_fmt_iso(VM &vm, uint32_t ab, int nargs, Handle<Dict>) {
     if (!arg_i64(vm, ab, 0, &y) || !arg_i64(vm, ab, 1, &mo) || !arg_i64(vm, ab, 2, &d) ||
         !arg_i64(vm, ab, 3, &h) || !arg_i64(vm, ab, 4, &mi) || !arg_i64(vm, ab, 5, &s) ||
         !arg_i64(vm, ab, 6, &us))
+        return VAL_NONE;
+    if (y < 1 || y > 9999 || mo < 1 || mo > 12 || d < 1 || d > 31)
         return VAL_NONE;
     Value sepv = PARG(7);
     if (!(v_is_ptr(sepv) && v_ptr(sepv)->tt == T_STR))

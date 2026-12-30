@@ -134,7 +134,6 @@ struct FnState {
     bool kmap_on = false;
     int try_depth = 0;
     Str *annot = nullptr;
-    std::vector<int> exc_regs; // 当前异常值寄存器栈（bare raise 用）
     CGError *err = nullptr;
     Str *doc = nullptr;      // 函数文档串（Node.doc → Proto.doc）
     uint32_t first_line = 0; // def/class 语句所在行（→ Proto.first_line；指令行号表首项是体首语句行，不能用）

@@ -1769,8 +1769,6 @@ PyResumeKind pyl_resume_native_kind(NativeFn fn);
 Value pyl_genexit_new(VM &vm);
 bool pyl_exc_is_genexit(VM &vm, Value exc);
 
-;
-
 // 禁 GC 守卫：RAII 自身保存进入时的计数并在析构恢复（嵌套按栈序），VM 只保留活动深度计数。
 
 enum Rid : uint8_t {
@@ -3596,8 +3594,8 @@ template <class T> class Root {
   private:
     template <class U> friend class Handle;
     VM *vm_;
-    Coroutine *co_;
-    uint32_t idx_;
+    mutable Coroutine *co_;
+    mutable uint32_t idx_;
 };
 
 struct RootLocalTag {};
@@ -3756,7 +3754,13 @@ template <class T> class Handle {
 #endif
 };
 
-template <class T> Handle<T> Root<T>::handle() const { return Handle<T>(*this); }
+template <class T> Handle<T> Root<T>::handle() const {
+    if (idx_ == 0xFFFFFFFFu && vm_) {
+        co_ = vm_->co;
+        idx_ = gc_pin(*vm_, VAL_NONE);
+    }
+    return Handle<T>(*this);
+}
 // 显式根桥：把裸可移动指针/已有 Handle 接入 Handle<T> 参数（裸指针返回临时 Root<T>，
 // 生命周期覆盖整条调用表达式；Handle 原样透传不额外占槽）。直接传裸指针到 Handle 仍编译报错。
 template <class T> inline Root<T> root_arg(VM &vm, T *p) { return Root<T>(vm, p); }

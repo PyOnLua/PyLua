@@ -733,6 +733,7 @@ Value pyl_stringio_new(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
     if (nargs > 2)
         pyl_error(vm, EXC_TYPE, "StringIO() takes at most 2 arguments");
     Value iv = nargs >= 1 ? vm.co->vs.slots[args_base] : VAL_NONE;
+    Root<Value> lp_iv(RootLocalTag{}, vm, iv);
     bool have_iv = nargs >= 1;
     Value nv;
     if (kw_get_io(vm, kw, "initial_value", &nv)) {

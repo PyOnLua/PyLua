@@ -1159,6 +1159,18 @@ Proto *pyl_deserialize_buf(VM &vm, const uint8_t *data, size_t sz, const char *o
     }
 }
 
+    struct DeserBufGuard {
+        VM &vm;
+        uint8_t *p = nullptr;
+        size_t sz = 0;
+        ~DeserBufGuard() {
+            if (p) {
+                gc_block_free(vm, p, sz);
+                p = nullptr;
+            }
+        }
+    };
+
 Proto *pyl_deserialize(VM &vm, const char *path) {
     FILE *f = fs_fopen(path, "rb");
     if (!f)
@@ -1175,12 +1187,11 @@ Proto *pyl_deserialize(VM &vm, const char *path) {
         fclose(f);
         return nullptr;
     }
+    DeserBufGuard buf_guard{vm, buf, (size_t)sz};
     size_t rd = fread(buf, 1, (size_t)sz, f);
     fclose(f);
-    if (rd != (size_t)sz) {
-        gc_block_free(vm, buf, (size_t)sz);
+    if (rd != (size_t)sz)
         return nullptr;
-    }
     Coroutine *volatile entry_co = vm.co;
     Frame *volatile entry_ci = vm.co->ci;
     uint32_t volatile entry_top = vm.co->vs.top;
@@ -1188,19 +1199,12 @@ Proto *pyl_deserialize(VM &vm, const char *path) {
     uint32_t volatile pause_d0 = vm.pause_n;
     uint32_t volatile addr_root_n0 = pyl_addr_root_depth(vm);
     try {
-        Proto *p = pyl_deserialize_buf(vm, buf, (size_t)sz, path);
-        gc_block_free(vm, buf, (size_t)sz);
-        buf = nullptr; // R12：规范 §8 释放后置空
-        return p;
+        return pyl_deserialize_buf(vm, buf, (size_t)sz, path);
     } catch (const PylThrown &) {
         pyl_land_recover(vm, entry_co, entry_ci, entry_top, entry_roots_n, pause_d0, addr_root_n0);
-        gc_block_free(vm, buf, (size_t)sz);
-        buf = nullptr;
         throw;
     } catch (...) {
         pyl_land_recover(vm, entry_co, entry_ci, entry_top, entry_roots_n, pause_d0, addr_root_n0);
-        gc_block_free(vm, buf, (size_t)sz);
-        buf = nullptr;
         throw;
     }
 }
