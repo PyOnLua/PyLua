@@ -2903,6 +2903,7 @@ Native *pyl_reg_blocking_native(VM &vm, Handle<Dict> target, const char *name, B
                                 uint32_t flags = 0x08u);
 Value pyl_native_invoke(VM &vm, Native *n, uint32_t args_base, int nargs, Handle<Dict> kw);
 int pyl_blocking_poll(VM &vm, uint64_t task_id, uint64_t *out, int *err);
+int pyl_blocking_run_sync(VM &vm, int (*fn)(void *), void *ud, int *err);
 void pyl_blocking_destroy(VM &vm);
 void pyl_fiber_executor_destroy(VM &vm); // Fiber 执行器：停止/join workers，释放队列与唤醒引用
 void rt_register_fiber_executor(VM &vm);

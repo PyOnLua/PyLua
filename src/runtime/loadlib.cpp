@@ -2670,6 +2670,66 @@ static pyl_value x_raise_from(pyl_vm *v, pyl_value exc, pyl_value cause) {
     }
 }
 
+static int x_blocking_call(pyl_vm *v, pyl_blocking_fn fn, void *ud, int *err) {
+    VM &vm = as_vm(v);
+    if (err)
+        *err = 0;
+    if (!fn) {
+        if (err)
+            *err = 1;
+        return -1;
+    }
+    try {
+        return pyl_blocking_run_sync(vm, fn, ud, err);
+    } catch (...) {
+        if (!vm.err_pending)
+            abi_oom_pending(vm);
+        if (err)
+            *err = 1;
+        return -1;
+    }
+}
+
+static int x_green_yield(pyl_vm *v) {
+    VM &vm = as_vm(v);
+    if (vm.co && vm.co->green_mode) {
+        pyl_green_safepoint_tick(vm);
+        vm.co->green_due = 1;
+        return 1;
+    }
+    return 0;
+}
+
+static int x_green_cancelled(pyl_vm *v) {
+    VM &vm = as_vm(v);
+    return (vm.co && vm.co->green_cancelled) ? 1 : 0;
+}
+
+static int x_shared_data(pyl_vm *v, pyl_value val, void **out_data, size_t *out_len, int *out_writable) {
+    if (out_data)
+        *out_data = nullptr;
+    if (out_len)
+        *out_len = 0;
+    if (out_writable)
+        *out_writable = 0;
+    VM &vm = as_vm(v);
+    Value x = hval(vm, val);
+    if (vm.err_pending || !v_is_ptr(x) || v_ptr(x)->tt != T_SHARED)
+        return 0;
+    SharedObj *s = (SharedObj *)v_ptr(x);
+    if (s->kind == SHARED_KIND_QUEUE || s->kind == SHARED_KIND_MAP || pyl_shared_kind_is_sync(s->kind))
+        return 0;
+    size_t isz = (s->kind == SHARED_KIND_ARRAY) ? mv_itemsize_of(s->tc) : 1;
+    size_t total = (size_t)s->len * isz;
+    if (out_data)
+        *out_data = total ? (void *)s->data : nullptr;
+    if (out_len)
+        *out_len = total;
+    if (out_writable)
+        *out_writable = 1;
+    return 1;
+}
+
 // API 表实例（v5；object.cpp T_PLUGIN 分发共用——pyl.h extern 声明）
 const pyl_ApiV1 pyl_ext_api_v1 = {
     PYL_ABI_VERSION,
@@ -2774,6 +2834,10 @@ const pyl_ApiV1 pyl_ext_api_v1 = {
     x_get_pending,
     x_clear_pending,
     x_raise_from,
+    x_blocking_call,
+    x_green_yield,
+    x_green_cancelled,
+    x_shared_data,
 };
 
 // ---- loadlib(path, symbol) 内建 ----

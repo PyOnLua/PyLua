@@ -1581,6 +1581,67 @@ static pyl_value f_v13_obj(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
   return box;
 }
 
+// ---------------- v13 Fiber 阻塞协作与 thread_shared 共享区测试 ----------------
+typedef struct V13BlockSum {
+  int64_t n;
+  int64_t sum;
+} V13BlockSum;
+
+static int v13_block_sum_worker(void* ud) {
+  V13BlockSum* r = (V13BlockSum*)ud;
+  int64_t s = 0;
+  for (int64_t i = 1; i <= r->n; i++) s += i;
+  r->sum = s;
+  return 0;
+}
+
+static pyl_value f_v13_blocking_sum(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
+                                    int nargs, pyl_kw* kw, void* user) {
+  (void)ab; (void)kw; (void)user;
+  int ok = 0;
+  int64_t n = nargs >= 1 ? api->as_int(vm, api->arg(vm, 0), &ok) : 0;
+  if (nargs != 1 || !ok) {
+    api->raise(vm, "v13_blocking_sum expects int");
+    return PYL_UNDEF;
+  }
+  V13BlockSum req;
+  req.n = n;
+  req.sum = 0;
+  int err = 0;
+  int rc = api->blocking_call(vm, v13_block_sum_worker, &req, &err);
+  if (err || rc != 0) {
+    api->raise(vm, "v13_blocking_sum failed");
+    return PYL_UNDEF;
+  }
+  return api->new_int(vm, req.sum);
+}
+
+static pyl_value f_v13_green_probe(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
+                                   int nargs, pyl_kw* kw, void* user) {
+  (void)ab; (void)nargs; (void)kw; (void)user;
+  int y = api->green_yield(vm);
+  int c = api->green_cancelled(vm);
+  pyl_value items[2] = {api->new_int(vm, y), api->new_int(vm, c)};
+  return api->new_tuple(vm, items, 2);
+}
+
+static pyl_value f_v13_shared_xor(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
+                                  int nargs, pyl_kw* kw, void* user) {
+  (void)ab; (void)kw; (void)user;
+  if (nargs != 1) {
+    api->raise(vm, "v13_shared_xor expects 1 arg");
+    return PYL_UNDEF;
+  }
+  void* p = NULL;
+  size_t len = 0;
+  int writable = 0;
+  if (!api->shared_data(vm, api->arg(vm, 0), &p, &len, &writable))
+    return PYL_NONE;
+  if (writable && p && len > 0) ((unsigned char*)p)[0] ^= 0x33;
+  pyl_value items[2] = {api->new_int(vm, (int64_t)len), api->new_int(vm, writable)};
+  return api->new_tuple(vm, items, 2);
+}
+
 // ---------------- 模块入口 ----------------
 pyl_value pyl_module_testext(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
                              int nargs, pyl_kw* kw, void* user) {
@@ -1649,5 +1710,8 @@ pyl_value pyl_module_testext(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
   api->module_set(vm, m, "v13_protocols", api->new_function(vm, f_v13_protocols, NULL));
   api->module_set(vm, m, "v13_raise_from", api->new_function(vm, f_v13_raise_from, NULL));
   api->module_set(vm, m, "v13_obj", api->new_function(vm, f_v13_obj, NULL));
+  api->module_set(vm, m, "v13_blocking_sum", api->new_function(vm, f_v13_blocking_sum, NULL));
+  api->module_set(vm, m, "v13_green_probe", api->new_function(vm, f_v13_green_probe, NULL));
+  api->module_set(vm, m, "v13_shared_xor", api->new_function(vm, f_v13_shared_xor, NULL));
   return m;
 }

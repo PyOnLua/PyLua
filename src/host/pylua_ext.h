@@ -206,10 +206,14 @@ typedef struct pyl_obj_hooks {
 // 可用 raise_value 重新抛出，或在 C 回调边界吞掉（ctypes 语义）。
 typedef int (*pyl_pcall_native_fn)(pyl_vm *, void *ud);
 
-// ---- API 表（函数槽 92 个）----
+// 阻塞型原生工作函数（v13）：在后台 Worker 线程运行，严禁触碰 pyl_vm / pyl_ApiV1。
+// 返回 0 表示成功，非 0 为插件自定义错误码。
+typedef int (*pyl_blocking_fn)(void *ud);
+
+// ---- API 表（函数槽 96 个）----
 // v1 28 + v2 3 + v3 1 + v4 2 + v5 7 + v6 17（事件桥 8 + 通用 8 + 就绪回调 1）
 // + v7 gc_poll 1 + v8 10（句柄 7 + byte_len 1 + temp_mark/temp_release 2）+ v9 pending 1
-// + v13 22（buffer 3 + 容器/删除 9 + 核心协议 7 + 异常链 3）。
+// + v13 26（buffer 3 + 容器/删除 9 + 核心协议 7 + 异常链 3 + Fiber/共享区 4）。
 // 当前版本号 13（不保留 v12 及更早兼容，旧 .pil 须按本头重编）。
 // 布局变更后旧 .pil 必须重编；后续版本只能尾加。
 struct pyl_ApiV1 {
@@ -429,6 +433,17 @@ struct pyl_ApiV1 {
     pyl_value (*get_pending)(pyl_vm *);
     void (*clear_pending)(pyl_vm *);
     pyl_value (*raise_from)(pyl_vm *, pyl_value exc, pyl_value cause);
+
+    // ---- v13 表尾追加（4 槽）：Fiber/GreenThread 阻塞协作 + thread_shared 共享区 ----
+    // 将纯 C 阻塞任务卸载到 VM 的 FiberWorkerPool 执行；fn 内严禁触碰 VM/api。
+    // 返回 fn 的返回值；调度失败时 *err=1 并返回 -1。
+    int (*blocking_call)(pyl_vm *, pyl_blocking_fn fn, void *ud, int *err);
+    // GreenThread 协作让出提示：在 green_mode 下标记安全点让出并返回 1；非 green_mode 返回 0。
+    int (*green_yield)(pyl_vm *);
+    // 查询当前 Fiber/GreenThread 是否收到取消请求：1 = 已请求取消，0 = 否。
+    int (*green_cancelled)(pyl_vm *);
+    // thread_shared 零拷贝共享区数据视图（仅 Buffer/Array 类型）：1 = 成功，0 = 非共享数据区。
+    int (*shared_data)(pyl_vm *, pyl_value v, void **out_data, size_t *out_len, int *out_writable);
 };
 
 #ifdef __cplusplus

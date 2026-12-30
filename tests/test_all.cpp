@@ -8328,6 +8328,32 @@ static void test_abi_v13_hooks() {
   mark("[abi13-hooks] done\n");
 }
 
+// ABI v13：Fiber 阻塞卸载 / GreenThread 协作查询 / thread_shared 零拷贝视图
+static void test_abi_v13_fiber_shared() {
+  mark("[abi13-fiber] enter\n");
+  if (!ck_file_exists("build/testext.pil")) {
+    printf("SKIP abi_v13_fiber_shared: build/testext.pil missing\n");
+    return;
+  }
+  static const char* kSrc =
+      "m = loadlib('build/testext.pil', 'pyl_module_testext')()\n"
+      "assert m.v13_blocking_sum(100) == 5050\n"
+      "assert m.v13_green_probe() == (0, 0)\n"
+      "import thread_shared as ts\n"
+      "b = ts.buffer(16)\n"
+      "b[0] = 0x10\n"
+      "assert m.v13_shared_xor(b) == (16, 1)\n"
+      "assert b[0] == (0x10 ^ 0x33)\n"
+      "assert m.v13_shared_xor(123) is None\n";
+  VM* v = vm_create();
+  CHECK(v != nullptr);
+  if (v) {
+    CHECK(run_src_in(*v, kSrc) == 0);
+    vm_destroy(v);
+  }
+  mark("[abi13-fiber] done\n");
+}
+
 // new_object 失败窗口（2026-12-09 审核 P1）：宿主在“self/hooks 已挂、句柄尚未交付”
 // 的窗口 OOM 后必须清空 hooks/self，GC 不得再跑插件 free——否则与插件 on_fail 二次释放。
 // 真实 OOM 的 type 懒建/句柄表增长窗不可控，用宿主测试接缝精确注入一次失败。
@@ -10504,6 +10530,7 @@ int main(int argc, char** argv) {
     {"plugin_type_vm_cycle", test_plugin_type_vm_cycle},
     {"abi_v13_core", test_abi_v13_core},
     {"abi_v13_hooks", test_abi_v13_hooks},
+    {"abi_v13_fiber_shared", test_abi_v13_fiber_shared},
     {"new_object_fail_cleanup", test_new_object_fail_cleanup},
     {"new_object_protected_fail", test_new_object_protected_fail},
     {"sys_exit", test_sys_exit},

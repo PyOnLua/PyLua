@@ -5,6 +5,7 @@
 #include "../core/fiber_event.h"
 
 #include <chrono>
+#include <condition_variable>
 #include <deque>
 #include <memory>
 #include <thread>
@@ -214,6 +215,66 @@ int pyl_blocking_poll(VM &vm, uint64_t task_id, uint64_t *out, int *err) {
         st->ready.swap(compacted);
     }
     return state;
+}
+
+namespace {
+struct SyncBlockReq {
+    int (*fn)(void *) = nullptr;
+    void *ud = nullptr;
+    std::mutex mu;
+    std::condition_variable cv;
+    bool done = false;
+    int rc = 0;
+};
+static void sync_job_run(void *arg, void **result, int *errp) {
+    SyncBlockReq *req = (SyncBlockReq *)arg;
+    req->rc = req->fn ? req->fn(req->ud) : -1;
+    *result = nullptr;
+    *errp = 0;
+}
+static void sync_job_done(uint64_t, bool, void *, int, void *ud) {
+    SyncBlockReq *req = (SyncBlockReq *)ud;
+    std::lock_guard<std::mutex> lk(req->mu);
+    req->done = true;
+    req->cv.notify_one();
+}
+} // namespace
+
+int pyl_blocking_run_sync(VM &vm, int (*fn)(void *), void *ud, int *err) {
+    if (err)
+        *err = 0;
+    if (!fn) {
+        if (err)
+            *err = 1;
+        return -1;
+    }
+    BlockingState *st = blocking_state(vm);
+    if (vm.fiber_limits.max_native_queue)
+        st->pool.set_max_queue(vm.fiber_limits.max_native_queue);
+    if (!st->started) {
+        if (!st->pool.start()) {
+            if (err)
+                *err = 1;
+            return -1;
+        }
+        st->started = true;
+    }
+    uint64_t task_id = 0;
+    {
+        std::lock_guard<std::mutex> lk(st->mu);
+        task_id = st->next_id++;
+    }
+    SyncBlockReq req;
+    req.fn = fn;
+    req.ud = ud;
+    if (!st->pool.submit(task_id, sync_job_run, &req, sync_job_done, &req)) {
+        if (err)
+            *err = 1;
+        return -1;
+    }
+    std::unique_lock<std::mutex> lk(req.mu);
+    req.cv.wait(lk, [&] { return req.done; });
+    return req.rc;
 }
 
 void pyl_blocking_set_queue_limit(VM &vm, uint64_t limit) {
