@@ -72,7 +72,7 @@ template <> struct Conv<std::string> {
 template <> struct Conv<const char *> {
     static Value to(VM &vm, const char *v) {
         if (!v)
-            return PYL_NONE; // 空指针 → None（此前 strlen(NULL) 直接崩，审计-11 L7）
+            return VAL_NONE; // 空指针 → None（此前 strlen(NULL) 直接崩，审计-11 L7）
         const size_t n = strlen(v);
         if (n > 0xFFFFFFFFull)
             pyl_error(vm, EXC_OVERFLOW, "string too large"); // L3
@@ -805,7 +805,7 @@ static T *construct_at(VM &vm, uint32_t ab, std::index_sequence<I...>) {
     return std::apply([&](auto &...o) { return new T(std::move(*o.val)...); }, ha.tup);
 }
 
-// ---------------- 闈欐€佹ˉ ----
+// ---------------- 静态桥 ----
 template <typename Sig> struct Thunk;
 
 template <typename Ret, typename... Args> struct Thunk<Ret(Args...)> {
@@ -880,7 +880,7 @@ inline void free_ctor_box(void *p) { free(p); }
 template <typename T, typename Ret, typename... Args> struct MemberThunk {
     static Value call(VM &vm, uint32_t ab, int nargs, Handle<Dict> kw) {
         Native *self = (Native *)v_ptr(vm.co->vs.slots[ab - 1]);
-        check_host_args(vm, self, nargs, sizeof...(Args) + 1, kw); // 鍚?self
+        check_host_args(vm, self, nargs, sizeof...(Args) + 1, kw); // 含 self
         auto *mb = (MemberBox<Ret (T::*)(Args...)> *)self->user;
         return host_try_call(vm, [&]() {
             return invoke_member<T, Ret, Args...>(vm, ab, mb->owner, mb->m, std::index_sequence_for<Args...>{});
@@ -922,7 +922,7 @@ template <typename T, typename... Args> struct MemberThunkC<T, void, Args...> {
 template <typename T, typename F> struct FieldThunk {
     static Value call(VM &vm, uint32_t ab, int nargs, Handle<Dict> kw) {
         Native *self = (Native *)v_ptr(vm.co->vs.slots[ab - 1]);
-        check_host_args(vm, self, nargs, 1, kw); // 浠?self
+        check_host_args(vm, self, nargs, 1, kw); // 仅 self
         auto *mb = (MemberBox<F T::*> *)self->user;
         F T::*field = mb->m;
         T *ptr = self_ptr<T>(vm, ab, mb->owner);
@@ -960,20 +960,18 @@ class Engine {
     VM &raw() { return *vm_; }
     Dict *env() {
         if (!env_) {
-            // 构造到入 env_ 之间只有分配——不是 GC 点，无需挂根
-            Dict *d = pyl_new_dict_old(*vm_); // 非移动：Engine 长期缓存裸 Dict*
-            dict_set_str(*vm_, ::pyl::root_arg(*vm_, d), pyl_str_c(*vm_, "__name__"),
+            // 构造期间若 vm_->modules 为 generic 字典，dict_set_str 可重入触发 GC，需挂根保护 d 与 m
+            Root<Dict> rd(*vm_, pyl_new_dict_old(*vm_)); // 非移动：Engine 长期缓存裸 Dict*
+            dict_set_str(*vm_, ::pyl::root_arg(*vm_, rd), pyl_str_c(*vm_, "__name__"),
                          v_ptrv(pyl_str_c(*vm_, "__main__")));
-            Module *m = (Module *)gc_alloc(*vm_, T_MODULE, sizeof(Module));
-            m->name = nullptr; // 字段先清（gc_alloc 不清零）
-            m->globals = nullptr;
-            m->name = pyl_str_c(*vm_, "__main__");
-            gc_barrier(*vm_, (GCObject *)m, v_ptrv(m->name));
-            m->globals = d;
-            gc_barrier(*vm_, (GCObject *)m, v_ptrv(m->globals));
-            dict_set_str(*vm_, ::pyl::root_arg(*vm_, vm_->modules), m->name, v_ptrv(m));
-            env_perm_ = abi_handle_perm(*vm_, v_ptrv(d)); // 持久根：不受脚本删 sys.modules["__main__"] 影响
-            env_ = d; // 全部可抛点之后才缓存：中途 OOM 长跳时缓存不指向未挂根的 dict
+            Root<Module> rm(*vm_, (Module *)gc_alloc(*vm_, T_MODULE, sizeof(Module)));
+            rm->name = pyl_str_c(*vm_, "__main__");
+            gc_barrier(*vm_, (GCObject *)v_ptr(rm.value()), v_ptrv(rm->name));
+            rm->globals = (Dict *)v_ptr(rd.value());
+            gc_barrier(*vm_, (GCObject *)v_ptr(rm.value()), rd.value());
+            dict_set_str(*vm_, ::pyl::root_arg(*vm_, vm_->modules), rm->name, rm.value());
+            env_perm_ = abi_handle_perm(*vm_, rd.value()); // 持久根：不受脚本删 sys.modules["__main__"] 影响
+            env_ = (Dict *)v_ptr(rd.value()); // 全部可抛点之后才缓存：中途 OOM 长跳时缓存不指向未挂根的 dict
         }
         return env_;
     }
@@ -989,9 +987,14 @@ class Engine {
     bool set_gc_young(size_t bytes) { return pyl_gc_set_young(*vm_, bytes); }
     size_t get_gc_young() const { return pyl_gc_get_young(*vm_); }
     void set_gc_young_fill(uint32_t pct) { pyl_gc_set_young_fill(*vm_, pct); }
+    void set_gc_minor_pct(uint32_t pct) { pyl_gc_set_minor_pct(*vm_, pct); }
+    void set_gc_stepmul_pct(uint32_t pct) { pyl_gc_set_stepmul_pct(*vm_, pct); }
     void set_gc_old_limit(size_t bytes) { pyl_gc_set_old_limit(*vm_, bytes); }
     void set_gc_major_policy(uint32_t growth_pct, uint32_t min_minors, size_t min_bytes) {
         pyl_gc_set_major_policy(*vm_, growth_pct, min_minors, min_bytes);
+    }
+    void get_gc_major_policy(uint32_t *growth_pct, uint32_t *min_minors, size_t *min_bytes) const {
+        pyl_gc_get_major_policy(*vm_, growth_pct, min_minors, min_bytes);
     }
     void set_gc_young_auto(bool on) { pyl_gc_set_young_auto(*vm_, on); }
     // 宿主注入库路径：追加 sys.path 尾（字面查重；可多次调用）。
@@ -1016,8 +1019,11 @@ class Engine {
         char *ap = pyl_abs_path(path);
         MallocGuard ag{ap};
         const char *mfile = ap ? ap : path;
+        Dict *env_d = guarded_env();
+        if (!env_d)
+            return 1;
         // __file__ = 脚本文件绝对路径（run_source 则不定义——与 CLI / CPython 同）
-        return pyl_run_source_env(*vm_, buf, sz, path, ::pyl::root_arg<Dict>(*vm_, env()), mfile);
+        return pyl_run_source_env(*vm_, buf, sz, path, ::pyl::root_arg<Dict>(*vm_, env_d), mfile);
     }
     int run_source(const char *src) {
         if (!src) { // L3：空指针与 uint32 长度溢出守卫
@@ -1029,7 +1035,10 @@ class Engine {
             set_error("run_source: source too large");
             return 2;
         }
-        return pyl_run_source_env(*vm_, src, (uint32_t)n, "<embed>", ::pyl::root_arg<Dict>(*vm_, env()));
+        Dict *env_d = guarded_env();
+        if (!env_d)
+            return 1;
+        return pyl_run_source_env(*vm_, src, (uint32_t)n, "<embed>", ::pyl::root_arg<Dict>(*vm_, env_d));
     }
 
     Value global(const char *name) { return global_of("__main__", name); }
@@ -1073,13 +1082,19 @@ class Engine {
         uint32_t volatile entry_roots_n;
         uint32_t volatile pause_d0;
         uint32_t volatile addr_root_n0;
+        uint32_t volatile mon_cb0;
         explicit HostLandGuard(VM &v) noexcept
             : vm(v), entry_co(v.co), entry_ci(v.co->ci), entry_top(v.co->vs.top), entry_roots_n(v.co->roots_n),
-              pause_d0(v.pause_n), addr_root_n0(pyl_addr_root_depth(v)) {}
+              pause_d0(v.pause_n), addr_root_n0(pyl_addr_root_depth(v)),
+              mon_cb0(v.mon ? v.mon->in_cb_mask : 0) {}
         void recover() noexcept {
+            if (vm.mon)
+                vm.mon->in_cb_mask = mon_cb0;
             pyl_land_recover(vm, entry_co, entry_ci, entry_top, entry_roots_n, pause_d0, addr_root_n0);
         }
         void recover_foreign(Engine &eng, const char *msg) noexcept {
+            if (vm.mon)
+                vm.mon->in_cb_mask = mon_cb0;
             eng.land_foreign(vm, entry_co, entry_ci, entry_top, entry_roots_n, pause_d0, addr_root_n0, msg);
         }
     };
@@ -1188,10 +1203,10 @@ class Engine {
 
     // ---------------- 异步调用 ----
     // 调用脚本 async 函数并阻塞驱动至完成 = asyncio.run(fn(args...))。
-    template <typename Ret, typename... Args> Ret call_async(const char *fn, Args... args) {
+    template <typename Ret, typename... Args> Ret call_async(const char *fn, const Args &...args) {
         return call_async_of<Ret>("__main__", fn, args...);
     }
-    template <typename Ret, typename... Args> Ret call_async_of(const char *module, const char *fn, Args... args) {
+    template <typename Ret, typename... Args> Ret call_async_of(const char *module, const char *fn, const Args &...args) {
         // H-09：与同步 call_of 共用落点/恢复逻辑——脚本异常或返回值转换失败必须收口并清
         // err_pending，否则同一 Engine 的下一次调用会把旧 vm.err 当注入异常重放。
         VM &vm = *vm_;
@@ -1223,11 +1238,11 @@ class Engine {
         }
     }
     // 受保护版本：协程异常/非 async 函数/无 asyncio 返回 false（last_error 带回描述）
-    template <typename Ret, typename... Args> bool try_call_async(Ret *out, const char *fn, Args... args) {
+    template <typename Ret, typename... Args> bool try_call_async(Ret *out, const char *fn, const Args &...args) {
         return try_call_async_of<Ret>("__main__", fn, out, args...);
     }
     template <typename Ret, typename... Args>
-    bool try_call_async_of(const char *module, const char *fn, Ret *out, Args... args) {
+    bool try_call_async_of(const char *module, const char *fn, Ret *out, const Args &...args) {
         last_error_.clear();
         if (!out) {
             set_error("try_call_async: null out pointer");
@@ -1332,7 +1347,7 @@ class Engine {
         return *this;
     }
 
-    // ---------------- 绫绘敞鍐?----
+    // ---------------- 类注册 ----
     template <typename T> class ClassBinder {
       public:
         ClassBinder(Engine &e, const char *name) : eng_(e) {
@@ -1345,13 +1360,14 @@ class Engine {
             Value args[3] = {v_ptrv(pyl_str_c(*e.vm_, name)), v_ptrv(pyl_new_tuple(*e.vm_, nullptr, 0)),
                              v_ptrv(pyl_new_dict(*e.vm_))};
             // 实参到 pyl_call 入口复制入栈之间只有分配——不是 GC 点，无需挂根
-            cls_ = pyl_call(*e.vm_, cc, args, 3);
+            Root<Value> rcls(*e.vm_, pyl_call(*e.vm_, cc, args, 3));
             // 不缓存 Type::dict：类型字典是可搬 T_DICT，def_class() 与后续 .def()/.ctor() 之间
             // 若发生 GC，缓存的裸 Dict* 即悬垂。统一经 type()->dict 现取（Type 本身不搬）。
             // 注册进 builtins 并经 hold 持久根表保活；hold_id() 返回该根句柄，
             // 宿主确认不再需要类根时可经 Engine::release(b.hold_id()) 释放。
-            dict_set_str(*e.vm_, ::pyl::root_arg(*e.vm_, e.vm_->builtins), pyl_str_c(*e.vm_, name), cls_);
-            hold_id_ = e.hold(cls_);
+            dict_set_str(*e.vm_, ::pyl::root_arg(*e.vm_, e.vm_->builtins), pyl_str_c(*e.vm_, name), rcls.get());
+            hold_id_ = e.hold(rcls.get());
+            cls_ = rcls.get();
         }
         Type *type() const { return (Type *)v_ptr(cls_); }
         int64_t hold_id() const { return hold_id_; }
@@ -1370,8 +1386,8 @@ class Engine {
                 return host_try_call(vm, [&]() -> Value {
                     std::unique_ptr<T> up(construct_at<T, Args...>(vm, ab, std::index_sequence_for<Args...>{}));
                     Instance *in2 = (Instance *)v_ptr(pin_self.get());
-                    // 首建边屏障（同 pyl_setattr B2）。attrs/shape 共槽：shape 模式实例先物化，
-                    // 否则写 attrs 会把 Shape* 当 Dict* 用。
+                    // 首建边屏障（同 pyl_setattr B2）。attrs 与 shape 为独立字段，shape 模式实例须先物化，
+                    // 再使用 attrs 字典。
                     if (!in2->attrs) {
                         if (in2->shape) {
                             pyl_inst_materialize(vm, pin_self.get());
@@ -1444,13 +1460,10 @@ class Engine {
             eng_.reserve_keep_raw(1);
             auto *box = member_box(field, type());
             eng_.keep_member_box(box);
-            // 常见非 generic 类字典路径只有分配（驻留/dict_set_str）——不是 GC 点；字段先清（gc_alloc 不清零）
+            // 常见非 generic 类字典路径只有分配（驻留/dict_set_str）——不是 GC 点；gc_alloc 已清零，
+            // VAL_NONE (!= 0) 槽仍须显式初始化。
             Native *n = (Native *)gc_alloc(*eng_.vm_, T_NATIVE, sizeof(Native));
-            n->name = nullptr;
-            n->fn = nullptr;
-            n->user = nullptr;
-            n->user_free = nullptr; // box 由 Engine 的 keep_raw_ 统一释放，不归 Native
-            n->owner = VAL_NONE;    // gc_alloc 不清零：gc_trav_native 会读取该槽
+            n->owner = VAL_NONE; // gc_trav_native 会读取该槽
             n->fn = FieldThunk<T, F>::call;
             n->user = box;
             Root<Native> rn(*eng_.vm_, n);
@@ -1460,7 +1473,7 @@ class Engine {
             w->kind = W_PROPERTY;
             w->a = rn.value(); // fget
             w->b = VAL_NONE;   // 无 setter
-            w->c = VAL_NONE;   // 无 fdel（gc_alloc 不清零：四槽逐一写全）
+            w->c = VAL_NONE;   // 无 fdel（VAL_NONE != 0，四槽逐一写全）
             w->d = VAL_NONE;   // 无 doc
             gc_barrier(*eng_.vm_, (GCObject *)w, rn.value());
             Root<Wrapper> rw(*eng_.vm_, w);
@@ -1488,7 +1501,7 @@ class Engine {
         return roots_;
     }
     int64_t hold(Value v) {
-        // roots 鎳掑缓涓庢暣鏁伴敭鐨?dict_set 閮藉彧鏈夊垎閰嶁€斺€斿叆琛ㄥ墠鏃犻渶涓存椂鏍?
+        // roots 懒建与整数键的 dict_set 都只有分配——入表前无需临时根
         int64_t h = roots_next_++;
         dict_set(*vm_, ::pyl::root_arg(*vm_, roots()), pyl_int(*vm_, h), v);
         return h;
@@ -1510,13 +1523,9 @@ class Engine {
             pyl_error(*vm_, EXC_TYPE, "native registration: null name");
         if (!d)
             pyl_error(*vm_, EXC_RUNTIME, "native registration: null target dict");
-        // 到入 d 之间只有分配——不是 GC 点，无需挂根；字段先清（gc_alloc 不清零）
+        // 到入 d 之间只有分配——不是 GC 点，无需挂根；gc_alloc 已清零，VAL_NONE (!= 0) 槽显式初始化
         Native *n = (Native *)gc_alloc(*vm_, T_NATIVE, sizeof(Native));
-        n->name = nullptr;
-        n->fn = nullptr;
-        n->user = nullptr;
-        n->user_free = nullptr;
-        n->owner = VAL_NONE;      // gc_alloc 不清零：gc_trav_native 会读取该槽
+        n->owner = VAL_NONE; // gc_trav_native 会读取该槽
         n->fn = fn;
         Root<Native> rn(*vm_, n);
         rn->name = pyl_str_c(*vm_, name);
@@ -1542,6 +1551,32 @@ class Engine {
     std::vector<std::shared_ptr<void>> objects_;
     std::vector<std::shared_ptr<void>> keep_;
     std::vector<void *> keep_raw_;
+
+    // 受保护入口获取 env()：OOM 时按 HostLandGuard 收口并记入 last_error_，避免穿过 run_file/run_source 抛给宿主
+    Dict *guarded_env() {
+        HostLandGuard lg(*vm_);
+        try {
+            Dict *d = env();
+            vm_->err_pending = 0;
+            return d;
+        } catch (const PylThrown &) {
+            lg.recover();
+            vm_->err_pending = 0;
+            set_error_from_exc(*vm_, vm_->err);
+            return nullptr;
+        } catch (const std::bad_alloc &) {
+            lg.recover_foreign(*this, "MemoryError: out of memory");
+            return nullptr;
+        } catch (const std::exception &e) {
+            char eb[288];
+            std::snprintf(eb, sizeof(eb), "C++ exception in env(): %s", e.what());
+            lg.recover_foreign(*this, eb);
+            return nullptr;
+        } catch (...) {
+            lg.recover_foreign(*this, "unknown C++ exception in env()");
+            return nullptr;
+        }
+    }
 
     // 受保护 API 的错误文本：格式化/拼接本身可能抛（std::bad_alloc），绝不能漏给宿主
     void set_error(const char *msg) {

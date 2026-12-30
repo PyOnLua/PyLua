@@ -35,7 +35,7 @@
 //   mm::OldSpace 的原始块页），VM 内部布局变化；凡内联 pyl.h 读 VM 字段的插件必须重编，
 //   旧 v11 插件加载期拒绝。GC 对象布局与函数槽表不变。
 #define PYL_ABI_VERSION 12
-// 兼容下限：v10 是 Fiber 迁移后的全新 ABI 基线，v1–v9 的 .pil 必须按本头重编，不得加载。
+// 兼容下限：v12 为当前 ABI 基线，v1–v11 的 .pil 必须按本头重编，不得加载。
 // loadlib/import 的版本探测统一按 [MIN, VERSION] 闭区间放行。
 #define PYL_ABI_MIN_VERSION 12
 
@@ -48,17 +48,11 @@
     2u // 保持登记（电平触发）。仅对无回调的 aio_watch 有意义：
        // 无回调登记默认 one-shot——事件交给脚本队列、插件无消费者时避免空转
 
-#if defined(__GNUC__) || defined(__clang__)
-#define PYL_API_NORETURN __attribute__((noreturn))
-#else
-#define PYL_API_NORETURN
-#endif
-
 #ifdef __cplusplus
 extern "C" {
 #endif
 
-// ABI v10 不透明值（64 位）：立即数（None/True/False/int48/double）或 GC 句柄。
+// ABI v12 不透明值（64 位）：立即数（None/True/False/int48/double）或 GC 句柄。
 // 单例常量为固定位模式，可直接 == 比较；对象值不要自行解址，只经 API 使用。
 // 句柄在所属调用帧内稳定（GC 搬迁会更新表项），跨调用保存先 handle_retain_slot。
 // 句柄载荷不许插件自行解析：[47] perm | [46:30] 17-bit 代际 | [29:0] 30-bit 槽号。
@@ -99,13 +93,12 @@ typedef pyl_value (*pyl_cfun_t)(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t args_
                                 void *user);
 
 // ---- 插件对象钩子表（进程级静态常量；宿主经 new_object 挂到 T_PLUGIN 对象上） ----
-// v1–v4 契约（原样保留）：self 禁持 pyl_value（无 mark 钩子时 GC 看不见其中脚本值引用）。
-// v5 起：置 mark 钩子后 self 可持脚本值（宿主遍历期回调 cb 枚举），但只允许枚举值，
-// 禁止分配 / 调用 VM API。写入既有脚本值后调用 api->barrier(v)（增量 major 写屏障）；
-// 分代 minor 由宿主对带 mark 的 OLD 插件强制重扫兜底。
+// v8+ 契约：插件 C 侧持有的全部 pyl_value 均是 ABI 句柄，由 VM 句柄表统一作为 GC 根。
+// 宿主 gc_trav_plugin 不再调用 mark / mark_slots（两槽仅作 ABI 布局历史保留）。
+// 跨调用或存入 C 侧结构体长期持有脚本值时，**必须**调用 handle_retain / handle_retain_slot
+// 升级为持久句柄（并在 free 钩子中配对 handle_release），或存入 VM 托管容器（如模块/字典/列表）；
+// 不得依赖 mark / mark_slots 保活。
 typedef void (*pyl_mark_fn)(void *ud, pyl_value v);
-// 可写槽枚举：cb 收到字段地址，GC 搬迁时就地改写。新插件应优先实现 mark_slots；
-// 只有旧 mark（按值枚举）的插件会使该 VM 退回非移动 GC（无法改写 C 侧裸值）。
 typedef void (*pyl_mark_slots_fn)(void *ud, pyl_value *slot);
 
 typedef struct pyl_obj_hooks {
@@ -118,12 +111,12 @@ typedef struct pyl_obj_hooks {
     // 属性写入分发（脚本 obj.x = v）：NULL = 只读类型（写即 AttributeError）
     // v5：返回 0 = 已处理；-1 = 回落脚本属性字典（仅 PYL_OBJ_ALLOW_ATTRS）；其它 = AttributeError
     int (*setattr)(const pyl_ApiV1 *api, pyl_vm *vm, void *self, const char *name, pyl_value v);
-    void (*free)(void *self); // GC 回收钩子（可 NULL = 无需清理）；只释放 C 资源，禁触 VM/api
+    void (*free)(void *self); // GC 回收钩子（可 NULL = 无需清理）；只释放 C 资源与 handle_release，禁触其余 VM/api
 
     // ---- v5 表尾追加：按 struct_size 逐字段探测（缺失视为 NULL / 0） ----
     uint32_t flags;    // PYL_OBJ_ALLOW_ATTRS
     uint32_t reserved; // 恒 0
-    // GC 遍历期调用（STW）：只准枚举 self 中的 pyl_value 并 cb(ud, v)；禁分配/VM api
+    // 历史保留槽（v8+ 宿主不再调用；跨调用保活请用 handle_retain / handle_retain_slot）
     void (*mark)(pyl_vm *vm, void *self, pyl_mark_fn cb, void *ud);
     // iter(self)：1 → *out 为迭代器值（PYL_UNDEF 视同"自身即迭代器"）；0 → 自身即迭代器
     int (*iter)(const pyl_ApiV1 *api, pyl_vm *vm, void *self, pyl_value *out);
@@ -140,8 +133,7 @@ typedef struct pyl_obj_hooks {
     pyl_value (*call)(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t args_base, int nargs, pyl_kw *kw, void *self);
     // repr(self)：返回 str；*err=1 或返回非 str → 回落通用 <plugin object ...>
     pyl_value (*repr)(const pyl_ApiV1 *api, pyl_vm *vm, void *self, int *err);
-    // ---- v7 表尾追加：可写槽枚举（搬迁 GC 必需；struct_size 探测，无需升 ABI 版本） ----
-    // self 中每个脚本值字段的地址交给 cb；cb 只在 STW 遍历期调用，禁分配/禁 VM api。
+    // ---- v7 表尾追加：历史保留槽（v8+ 宿主不再调用；跨调用保活请用 handle_retain / handle_retain_slot） ----
     void (*mark_slots)(pyl_vm *vm, void *self, pyl_mark_slots_fn cb, void *ud);
 } pyl_obj_hooks;
 
@@ -161,7 +153,7 @@ typedef int (*pyl_pcall_native_fn)(pyl_vm *, void *ud);
 // ---- API 表（函数槽 70 个）----
 // v1 28 + v2 3 + v3 1 + v4 2 + v5 7 + v6 17（事件桥 8 + 通用 8 + 就绪回调 1）
 // + v7 gc_poll 1 + v8 10（句柄 7 + byte_len 1 + temp_mark/temp_release 2）+ v9 pending 1。
-// 当前版本号 10（v10：Fiber 全量迁移基线，不新增函数槽；不保留 v9 兼容，v9 及更早 .pil 须按本头重编）。
+// 当前版本号 12（v10–v12 不新增函数槽；不保留 v11 及更早兼容，旧 .pil 须按本头重编）。
 // 布局变更后旧 .pil 必须重编；后续版本只能尾加。
 struct pyl_ApiV1 {
     int abi_version; // 恒 = PYL_ABI_VERSION
@@ -212,7 +204,7 @@ struct pyl_ApiV1 {
     // v8 起 API 的脚本值是句柄：句柄表是 GC 根，句柄本身即根，跨重入调用持有无需额外操作；
     // 长循环用 temp_mark/temp_release（表尾）逐轮释放本轮产物。
     // 跨 native 返回的长期值用 handle_retain / handle_retain_slot 升级为持久句柄（须配对
-    // handle_release），或放进 GC 可见容器（插件对象 mark 钩子 / 模块容器）。
+    // handle_release），或放进 GC 可见容器（如模块/字典/列表）。
 
     // ---- v2 表尾追加 ----
     pyl_value (*raise_value)(pyl_vm *, pyl_value exc);    // v9：登记已有异常实例后返回（非抛出）
@@ -239,8 +231,8 @@ struct pyl_ApiV1 {
     // 按 模块.类名 构造异常并登记 pending，返回 PYL_UNDEF（v9：非抛出）；查找失败回落
     // RuntimeError(msg)。调用方必须立即 return。
     pyl_value (*raise_exception)(pyl_vm *, const char *module, const char *cls, const char *msg);
-    // 写屏障：增量 major 期间插件把脚本值写入 self 后调用（内部 gc_barrier_value）。
-    // 分代 minor 由带 mark 钩子的 OLD 插件强制重扫兜底；无 mark 的 self 仍禁持 pyl_value。
+    // 写屏障：增量 major 期间向插件外部透出或写入容器后调用（内部 gc_barrier_value）。
+    // v8+ 插件 C 侧只持句柄，由句柄表统一保活；跨调用持有须用 handle_retain / handle_retain_slot。
     void (*barrier)(pyl_vm *, pyl_value v);
 
     // ---- v5 表尾追加（迭代协议，保护式；ABI 版本保持 5） ----
@@ -278,7 +270,7 @@ struct pyl_ApiV1 {
 
     // ---- v6 表尾追加：通用 8 槽 ----
     // 当前正在分发的插件对象（钩子/插件函数调用期）；其余时刻 PYL_NONE。
-    // 分发期间对象必活；需要跨调用长期持有请在对象 mark 钩子中挂根（或存进模块容器）。
+    // 分发期间对象必活；需要跨调用长期持有请用 handle_retain / handle_retain_slot（或存进模块容器）。
     pyl_value (*self_value)(pyl_vm *);
     // 按 模块.名字 取任意对象（类/常量/函数）。module 为 NULL/""/"builtins" → 内建，否则 sys.modules[module]。
     // 缺失 → *err=1 + PYL_NONE。不触发 import。
@@ -331,16 +323,14 @@ struct pyl_ApiV1 {
     size_t (*str_copy)(pyl_vm *, pyl_value, char *dst, size_t cap);
     size_t (*bytes_copy)(pyl_vm *, pyl_value, void *dst, size_t cap);
 
-    // ---- v8 同版本表尾追加：文本 UTF-8 字节数（版本号保持 8，与 v5 迭代协议同例） ----
+    // ---- v8 同版本表尾追加：文本 UTF-8 字节数 ----
     // str = 字节数（O(1)）；非文本 *err=1 且返回 -1（同 len 口径）。
-    // ⚠ 旧 host 的表没有该槽：使用它的插件须与本 host 同源构建（版本号无法区分此追加）。
     int64_t (*byte_len)(pyl_vm *, pyl_value, int *err);
 
     // ---- v8 同版本表尾追加（2 槽）：临时句柄的帧内水位 ----
     // 批量取行/长循环里 new_* 的返回值都是本帧临时句柄（整帧存活、逐轮累积成根）。
     // temp_mark 记当前水位；temp_release(mark) 释放该水位之后的全部临时句柄——其
     // pyl_value 立即失效（不得再用）。要跨轮/跨调用保留的值先 handle_retain(_slot)。
-    // ⚠ 旧 host 的表没有这两个槽：使用它的插件须与本 host 同源构建。
     uint32_t (*temp_mark)(pyl_vm *);
     void (*temp_release)(pyl_vm *, uint32_t mark);
 
