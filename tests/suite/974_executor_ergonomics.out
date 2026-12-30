@@ -1,0 +1,16 @@
+map [10, 20, 30, 40]
+map-chunk [1, 2, 3, 4, 5]
+starmap [3, 7, 11]
+gather [11, 25]
+pool-tg 123 17 None
+mod-tg 15 19
+tg-err ValueError tg-boom
+run 42
+pmap [5, 6, 7]
+mod-gather [3, 7]
+backpressure [0, 1, 2, 3, 4]
+nowait ExecutorBusy
+nowait-hold 1
+ac-main ['fast', 'slow']
+ac-fiber ['f-fast', 'f-slow']
+974 ok

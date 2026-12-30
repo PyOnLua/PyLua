@@ -1,0 +1,72 @@
+# 974_executor_ergonomics — Phase 1: TaskGroup / pool.task_group / map / starmap / gather / as_completed / 默认池 / 自动背压
+import executor as ex
+import executor_worker_mod as jobs
+import greenthread as gt
+
+# 1. Executor.map / starmap / gather / chunksize
+with ex.Executor(workers=2, max_pending=8) as pool:
+    print('map', pool.map(jobs.identity, [10, 20, 30, 40]))
+    print('map-chunk', pool.map(jobs.identity, [1, 2, 3, 4, 5], chunksize=2))
+    print('starmap', pool.starmap(jobs.add, [(1, 2), (3, 4), (5, 6)]))
+    print('gather', pool.gather(
+        (jobs.add, 10, 1),
+        (jobs.add_kw, (20,), {'b': 5}),
+    ))
+
+# 2. pool.task_group()
+with ex.Executor(workers=2) as pool:
+    with pool.task_group(timeout=5.0) as g:
+        f1 = g.submit(jobs.add, 100, 23)
+        f2 = g.spawn(jobs.add_kw, 10, b=7)
+    print('pool-tg', f1.result(), f2.result(), g.first_error)
+
+# 3. executor.TaskGroup() 使用默认池 + 错误传播
+with ex.TaskGroup(timeout=5.0) as g:
+    fa = g.submit(jobs.add, 7, 8)
+    fb = g.submit(jobs.add, 9, 10)
+print('mod-tg', fa.result(), fb.result())
+
+try:
+    with ex.TaskGroup(workers=1) as g:
+        g.submit(jobs.add, 1, 2)
+        g.submit(jobs.fail, 'tg-boom')
+    print('tg-err none')
+except ex.RemoteTaskError as e:
+    print('tg-err', e.remote_type, e.remote_message)
+
+# 4. 模块级快捷函数 run / pmap / gather
+print('run', ex.run(jobs.add, 30, 12))
+print('pmap', ex.pmap(jobs.identity, [5, 6, 7]))
+print('mod-gather', ex.gather((jobs.add, 1, 2), (jobs.add, 3, 4)))
+
+# 5. 自动背压与 submit_nowait
+with ex.Executor(workers=1, max_pending=2, backpressure=True) as bp_pool:
+    fs = [bp_pool.submit(jobs.sleep_add, 0.02, i) for i in range(5)]
+    print('backpressure', [f.result(5.0) for f in fs])
+
+with ex.Executor(workers=1, max_pending=1, backpressure=False) as nb_pool:
+    hold = nb_pool.submit(jobs.sleep_add, 0.05, 1)
+    try:
+        nb_pool.submit_nowait(jobs.sleep_add, 0.05, 2)
+        print('nowait none')
+    except ex.ExecutorBusy:
+        print('nowait ExecutorBusy')
+    print('nowait-hold', hold.result(5.0))
+
+# 6. as_completed（主线程与 GreenThread 内）
+with ex.Executor(workers=2) as ac_pool:
+    f_slow = ac_pool.submit(jobs.sleep_add, 0.06, 'slow')
+    f_fast = ac_pool.submit(jobs.sleep_add, 0.005, 'fast')
+    order_main = [f.result() for f in ex.as_completed([f_slow, f_fast], timeout=5.0)]
+    print('ac-main', order_main)
+
+def fiber_ac():
+    with ex.Executor(workers=2) as fp:
+        f1 = fp.submit(jobs.sleep_add, 0.06, 'f-slow')
+        f2 = fp.submit(jobs.sleep_add, 0.005, 'f-fast')
+        return [f.result() for f in ex.as_completed([f1, f2], timeout=5.0)]
+
+print('ac-fiber', gt.run_until_complete(fiber_ac))
+
+ex.shutdown_default(True)
+print('974 ok')

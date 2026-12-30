@@ -27,12 +27,12 @@ class RemoteTaskError(RuntimeError):
         RuntimeError.__init__(self, msg)
 
 
-def _cur_fiber():
-    try:
-        import fiber
-        return fiber.current()
-    except BaseException:
-        return None
+def _in_greenthread():
+    import sys
+    gt = sys.modules.get('greenthread')
+    if gt is None:
+        return False
+    return gt.current() is not None
 
 
 def _cls_table(m):
@@ -126,13 +126,35 @@ def _exec_local_entry(fut, fn, args, kwargs):
                 pass
 
 
+def _run_chunk(modname, qual, items):
+    m = __import__(modname)
+    fn = _resolve_qual(m, qual)
+    out = []
+    for item in items:
+        out.append(fn(item))
+    return out
+
+
+def _remaining_timeout(deadline):
+    if deadline is None:
+        return None
+    import time
+    rem = deadline - time.monotonic()
+    if rem <= 0:
+        return 0.0
+    return rem
+
+
 class Executor:
     """任务执行器：workers=0 时本地执行，workers>0 时使用常驻 worker 线程池。"""
 
-    def __init__(self, workers=0, max_pending=256, slot_size=65536):
+    def __init__(self, workers=0, max_pending=256, slot_size=65536,
+                 backpressure=True, enqueue_timeout=None):
         self.workers = int(workers)
         self.max_pending = int(max_pending)
         self.slot_size = int(slot_size)
+        self._backpressure = bool(backpressure)
+        self._enqueue_timeout = enqueue_timeout
         if self.workers < 0:
             raise ValueError('workers must be >= 0')
         if self.workers > 0:
@@ -328,24 +350,14 @@ class Executor:
         if not callable(fn):
             raise TypeError('executor task target must be callable')
         fut = self._make_future(0)
-        if _cur_fiber() is not None:
+        if _in_greenthread():
             import greenthread
             greenthread.spawn(_exec_local_entry, fut, fn, args, kwargs)
         else:
             _exec_local_entry(fut, fn, args, kwargs)
         return fut
 
-    def submit(self, fn: Any, *args: Any, **kwargs: Any) -> Any:
-        """提交任务 fn(*args, **kwargs)，返回可等待结果的 Future。"""
-        if self._stopping:
-            raise RuntimeError('executor is shut down')
-        if self._exec_id == 0:
-            return self._submit_local(fn, args, kwargs)
-        mod, qual = self._check_remote_fn(fn)
-        args_ser = serialize.dumps((args, kwargs))
-        payload = serialize.dumps((mod, qual, args_ser))
-        if len(payload) > self.slot_size:
-            raise ValueError('executor task payload exceeds slot_size; pass thread_shared region ids for large data')
+    def _submit_remote_payload(self, payload):
         self._set_pump_active(True)
         try:
             tid = _ex.submit(self._exec_id, payload)
@@ -356,7 +368,7 @@ class Executor:
         if tid == 0:
             if self._pending <= 0:
                 self._set_pump_active(False)
-            raise ExecutorBusy('executor task queue is full')
+            return None
         self._pending += 1
         fut = self._make_future(tid)
         early = self._early.pop(tid, None)
@@ -368,6 +380,112 @@ class Executor:
         else:
             self._futures[tid] = fut
         return fut
+
+    def _prepare_remote_payload(self, fn, args, kwargs):
+        mod, qual = self._check_remote_fn(fn)
+        args_ser = serialize.dumps((args, kwargs))
+        payload = serialize.dumps((mod, qual, args_ser))
+        if len(payload) > self.slot_size:
+            raise ValueError('executor task payload exceeds slot_size; pass thread_shared region ids for large data')
+        return payload
+
+    def submit_nowait(self, fn: Any, *args: Any, **kwargs: Any) -> Any:
+        """非阻塞提交任务 fn(*args, **kwargs)；队列满时立即抛出 ExecutorBusy。"""
+        if self._stopping:
+            raise RuntimeError('executor is shut down')
+        if self._exec_id == 0:
+            return self._submit_local(fn, args, kwargs)
+        payload = self._prepare_remote_payload(fn, args, kwargs)
+        fut = self._submit_remote_payload(payload)
+        if fut is None:
+            raise ExecutorBusy('executor task queue is full')
+        return fut
+
+    def submit(self, fn: Any, *args: Any, **kwargs: Any) -> Any:
+        """提交任务 fn(*args, **kwargs)，返回可等待结果的 Future。"""
+        if self._stopping:
+            raise RuntimeError('executor is shut down')
+        if self._exec_id == 0:
+            return self._submit_local(fn, args, kwargs)
+        payload = self._prepare_remote_payload(fn, args, kwargs)
+        fut = self._submit_remote_payload(payload)
+        if fut is not None:
+            return fut
+        if not self._backpressure:
+            raise ExecutorBusy('executor task queue is full')
+        import time
+        deadline = None
+        if self._enqueue_timeout is not None:
+            deadline = time.monotonic() + float(self._enqueue_timeout)
+        while True:
+            if self._stopping:
+                raise RuntimeError('executor is shut down')
+            self._collect_completed()
+            fut = self._submit_remote_payload(payload)
+            if fut is not None:
+                return fut
+            if deadline is not None and time.monotonic() >= deadline:
+                raise ExecutorBusy('executor task queue is full')
+            if _in_greenthread():
+                import greenthread
+                greenthread.sleep(0.001)
+            else:
+                time.sleep(0.001)
+
+    def map(self, fn: Any, iterable: Any, timeout: Any = None, chunksize: int = 1) -> list:
+        """批量并行映射 fn 到 iterable，按输入顺序返回结果列表。"""
+        items = list(iterable)
+        if not items:
+            return []
+        cs = int(chunksize)
+        if cs < 1:
+            raise ValueError('chunksize must be >= 1')
+        import time
+        deadline = None if timeout is None else time.monotonic() + float(timeout)
+        if cs > 1 and self._exec_id != 0:
+            mod, qual = self._check_remote_fn(fn)
+            futs = []
+            for i in range(0, len(items), cs):
+                futs.append(self.submit(_run_chunk, mod, qual, items[i:i + cs]))
+            out = []
+            for f in futs:
+                out.extend(f.result(_remaining_timeout(deadline)))
+            return out
+        futs = [self.submit(fn, item) for item in items]
+        return [f.result(_remaining_timeout(deadline)) for f in futs]
+
+    def starmap(self, fn: Any, iterable: Any, timeout: Any = None) -> list:
+        """批量并行映射 fn(*args) 到 iterable，按输入顺序返回结果列表。"""
+        items = list(iterable)
+        if not items:
+            return []
+        import time
+        deadline = None if timeout is None else time.monotonic() + float(timeout)
+        futs = [self.submit(fn, *tuple(args)) for args in items]
+        return [f.result(_remaining_timeout(deadline)) for f in futs]
+
+    def gather(self, *calls: Any, timeout: Any = None) -> list:
+        """并发提交多个异构调用，按传入顺序返回结果列表。"""
+        if not calls:
+            return []
+        import time
+        deadline = None if timeout is None else time.monotonic() + float(timeout)
+        futs = []
+        for c in calls:
+            if callable(c):
+                futs.append(self.submit(c))
+            elif isinstance(c, (tuple, list)) and len(c) >= 1 and callable(c[0]):
+                if len(c) == 3 and isinstance(c[1], tuple) and isinstance(c[2], dict):
+                    futs.append(self.submit(c[0], *c[1], **c[2]))
+                else:
+                    futs.append(self.submit(c[0], *c[1:]))
+            else:
+                raise TypeError('gather() items must be callable or (fn, *args) / (fn, args_tuple, kwargs_dict)')
+        return [f.result(_remaining_timeout(deadline)) for f in futs]
+
+    def task_group(self, timeout: Any = None) -> Any:
+        """创建绑定当前执行器的 TaskGroup 上下文管理器。"""
+        return TaskGroup(self, timeout=timeout)
 
     def shutdown(self, wait: bool = True) -> None:
         """关闭执行器；wait 为真时等待已提交任务完成并释放资源。"""
@@ -407,7 +525,9 @@ class Executor:
                 pass
         if wait and self._pump_fiber is not None:
             try:
-                self._pump_fiber.join()
+                if _in_greenthread():
+                    import greenthread
+                    greenthread.join(self._pump_fiber)
             except BaseException:
                 pass
             if not self._released:
@@ -424,3 +544,171 @@ class Executor:
     def __exit__(self, exc_type, exc, tb):
         self.shutdown(True)
         return False
+
+
+class TaskGroup:
+    """结构化并发任务组：作用域退出时自动等待组内所有任务并传播首个异常。"""
+
+    def __init__(self, executor=None, workers=None, timeout=None):
+        if executor is not None:
+            self._pool = executor
+            self._owns_pool = False
+        elif workers is not None:
+            self._pool = Executor(workers=int(workers))
+            self._owns_pool = True
+        else:
+            self._pool = get_default_executor()
+            self._owns_pool = False
+        self._timeout = timeout
+        self._futures = []
+        self._deadline = None
+        self.first_error = None
+
+    def submit(self, fn: Any, *args: Any, **kwargs: Any) -> Any:
+        fut = self._pool.submit(fn, *args, **kwargs)
+        self._futures.append(fut)
+        return fut
+
+    spawn = submit
+
+    def map(self, fn: Any, iterable: Any, timeout: Any = None, chunksize: int = 1) -> list:
+        t = self._timeout if timeout is None else timeout
+        return self._pool.map(fn, iterable, timeout=t, chunksize=chunksize)
+
+    def starmap(self, fn: Any, iterable: Any, timeout: Any = None) -> list:
+        t = self._timeout if timeout is None else timeout
+        return self._pool.starmap(fn, iterable, timeout=t)
+
+    def join(self, timeout: Any = None) -> Any:
+        import time
+        t = self._timeout if timeout is None else timeout
+        deadline = self._deadline if timeout is None else (time.monotonic() + float(t))
+        if deadline is None and t is not None:
+            deadline = time.monotonic() + float(t)
+        self.first_error = None
+        for f in self._futures:
+            try:
+                f.result(_remaining_timeout(deadline))
+            except BaseException as e:
+                if self.first_error is None:
+                    self.first_error = e
+        return self.first_error
+
+    def results(self) -> list:
+        return [f.result(_remaining_timeout(self._deadline)) for f in self._futures]
+
+    def __enter__(self):
+        if self._timeout is not None:
+            import time
+            self._deadline = time.monotonic() + float(self._timeout)
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        try:
+            err = self.join()
+        finally:
+            if self._owns_pool:
+                self._pool.shutdown(True)
+        if err is not None and exc is None:
+            raise err
+        return False
+
+
+_DEFAULT_EXECUTOR = [None]
+
+
+def get_default_executor(workers: Any = None) -> Executor:
+    """获取（或按需创建）模块级默认常驻执行器。"""
+    ex = _DEFAULT_EXECUTOR[0]
+    if ex is None or ex._stopping:
+        if workers is None:
+            import os
+            cnt = os.cpu_count() if hasattr(os, 'cpu_count') else 4
+            if not cnt:
+                cnt = 4
+            workers = min(max(int(cnt), 2), 8)
+        ex = Executor(workers=int(workers))
+        _DEFAULT_EXECUTOR[0] = ex
+    return ex
+
+
+def shutdown_default(wait: bool = True) -> None:
+    """关闭模块级默认执行器。"""
+    ex = _DEFAULT_EXECUTOR[0]
+    _DEFAULT_EXECUTOR[0] = None
+    if ex is not None and not ex._stopping:
+        ex.shutdown(wait)
+
+
+def run(fn: Any, *args: Any, **kwargs: Any) -> Any:
+    """在默认执行器中提交单个任务并等待返回结果。"""
+    return get_default_executor().submit(fn, *args, **kwargs).result()
+
+
+def pmap(fn: Any, iterable: Any, workers: Any = None, timeout: Any = None, chunksize: int = 1) -> list:
+    """使用默认执行器（或指定 workers 的临时执行器）并行映射。"""
+    if workers is not None:
+        with Executor(workers=int(workers)) as ex:
+            return ex.map(fn, iterable, timeout=timeout, chunksize=chunksize)
+    return get_default_executor().map(fn, iterable, timeout=timeout, chunksize=chunksize)
+
+
+def gather(*calls: Any, workers: Any = None, timeout: Any = None) -> list:
+    """使用默认执行器（或指定 workers 的临时执行器）并发执行多个异构调用。"""
+    if workers is not None:
+        with Executor(workers=int(workers)) as ex:
+            return ex.gather(*calls, timeout=timeout)
+    return get_default_executor().gather(*calls, timeout=timeout)
+
+
+def as_completed(futures: Any, timeout: Any = None) -> Any:
+    """按完成顺序逐个产出 Future；超时抛出 TimeoutError。"""
+    pending = list(futures)
+    if not pending:
+        return
+    import time
+    deadline = None if timeout is None else time.monotonic() + float(timeout)
+    if _in_greenthread():
+        import greenthread
+        ws = greenthread.WaitSet()
+        try:
+            for idx in range(len(pending)):
+                ws.add(pending[idx], idx)
+            yielded = set()
+            while len(yielded) < len(pending):
+                rem = _remaining_timeout(deadline)
+                done_list = ws.wait(rem)
+                if not done_list:
+                    raise TimeoutError('as_completed() timed out')
+                for idx, fut in done_list:
+                    if idx not in yielded:
+                        yielded.add(idx)
+                        ws.discard(fut)
+                        yield fut
+        finally:
+            ws.clear()
+        return
+
+    # 主线程轮询：推进各远程执行器完成队列，避免只等单一 task_id
+    pending_map = list(pending)
+    while pending_map:
+        executors_seen = []
+        next_pending = []
+        progressed = False
+        for f in pending_map:
+            ex = getattr(f, '_executor', None)
+            if ex is not None and ex._exec_id != 0 and ex not in executors_seen:
+                executors_seen.append(ex)
+                ex._collect_completed()
+            if f.done():
+                progressed = True
+                yield f
+            else:
+                next_pending.append(f)
+        pending_map = next_pending
+        if not pending_map:
+            break
+        if not progressed:
+            if deadline is not None and time.monotonic() >= deadline:
+                raise TimeoutError('as_completed() timed out')
+            time.sleep(0.002)
