@@ -88,6 +88,7 @@
 |---|---|---|
 | [asyncio使用说明与示例](asyncio使用说明与示例.md) | `asyncio` | 无栈事件循环、Task/Future、超时/取消、流、同步原语与并发示例 |
 | [executor使用说明与示例](executor使用说明与示例.md) | `executor`（原生内核 `_fiber_executor`） | `Executor` 本线程/跨线程模式、原生内核接口与分层设计、`greenthread.Future`、`FiberEvent` 与完整使用示例 |
+| [greenthread模块设计及使用说明](greenthread模块设计及使用说明.md) | `greenthread`（别名 `green`，原生内核 `fiber`） | 单线程协作式 GreenThread 调度器、Future/WaitSet、定时器、同步原语、Channel、TaskGroup/Supervisor 与诊断观测 |
 | [logging日志模块设计及使用说明](logging日志模块设计及使用说明.md) | `logging` | 层级 Logger、Handler/Formatter/Filter、格式化与限制 |
 | [mimalloc使用说明](mimalloc使用说明.md) | 分配器覆盖库 | mimalloc 3.7.2 全进程覆盖、构建开关、同源覆盖/回落边界与验证 |
 | [serialize序列化协议设计](serialize序列化协议设计.md) | `serialize` | v4 二进制线格式、tag/encoding、容器/memo、校验与性能口径（与 §1.1 `serialize` 接口说明互补） |
