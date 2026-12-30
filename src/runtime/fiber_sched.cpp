@@ -1,339 +1,9 @@
-// fiber_mod.cpp — 用户级 fiber 模块（阶段3/4 基础）
-// 复用栈式 Coroutine/FiberContext：Fiber(fn,*args,**kw) 创建、resume/yield_/current/alive。
-
-#include "stdlib_internal.h"
-#include "../core/fiber_event.h"
-
-#include <algorithm>
-#include <chrono>
-#include <deque>
-#include <thread>
-#include <unordered_map>
-#include <functional>
-#include <utility>
-#include <vector>
-#include <string>
+// fiber_sched.cpp — GreenThread 调度器、WaitQueue 与定时器
+#include "fiber_internal.h"
 
 namespace pyl {
 
-struct VMEventDispatcher {
-    struct Entry {
-        uint32_t generation = 0;
-        Coroutine *co = nullptr;
-    };
-    std::shared_ptr<ExternalEventQueue> queue = std::make_shared<ExternalEventQueue>();
-    std::unordered_map<uint64_t, Entry> registry;
-    uint64_t next_fiber_id = 1;
-    uint32_t next_generation = 1;
-    uint64_t sequence = 0;
-    uint64_t config_version = 0;
-    bool dispatching = false;
-};
-
-static void ensure_event_registered(VM &vm, Coroutine *co) {
-    if (co && co->fiber_id == 0)
-        pyl_event_register(vm, co);
-}
-
-static Value nf_fiber(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
-    if (nargs < 1)
-        pyl_error(vm, EXC_TYPE, "Fiber() missing target callable");
-    Value fv = vm.co->vs.slots[args_base];
-    if (!(v_is_ptr(fv) && v_ptr(fv)->tt == T_FUNCTION))
-        pyl_error(vm, EXC_TYPE, "Fiber target must be a Python function");
-    // Function 可搬：目标标志位在取指针的同一 GC 自由窗口内读完，此后不再保存裸 Function*。
-    bool is_asyncgen = (((Function *)v_ptr(fv))->p->flags & PF_ASYNCGEN) != 0;
-    RootScope scope(vm);
-    RootScope::Slot fslot = scope.slot(fv);
-    Root<List> rla(vm, pyl_new_list_tmp(vm));
-    for (int i = 1; i < nargs; ++i)
-        list_push(vm, rla, vm.co->vs.slots[args_base + i]);
-    Coroutine *g = pyl_new_coroutine_tmp(vm, scope.get(fslot), rla.handle());
-    ensure_event_registered(vm, g); // 用户 fiber/GreenThread 需稳定 fiber_id（事件/诊断/等待登记）
-    g->asyncgen = is_asyncgen ? 1 : 0;
-    if (kw) {
-        NoGCGuard ng(vm); // 扩栈/写槽不产生 GC 点：窗口内从根槽重取参数列表现地址
-        List *la = rla.raw(ng);
-        uint32_t n = la->size;
-        stack_ensure(vm, g, n + 3);
-        g->vs.slots[1 + n] = kw.value();
-        stack_raise_top(g, 2 + n, 2 + n);
-    }
-    return v_ptrv(g);
-}
-
-// 切出前置守卫（与 vm_exec.cpp 的 OP_YIELD 同口径）：原生函数经 pyl_call_status 回调脚本期间
-// （native_depth 高于本恢复边界）不得切出当前 Fiber。挂起的原生帧仍持有地址锚根与按地址键控的
-// 全局状态，而 pyl_resume 返回时会按水位摘除地址锚根——恢复者一侧一旦发生搬迁即悬垂。
-// 必须在登记等待（rt->waits / WaitQueue / aio watch）之前调用：守卫抛错不得留下半登记状态。
-static void fiber_check_not_nested(VM &vm) {
-    if (vm.resume_top && vm.native_depth > vm.resume_top->native_depth)
-        pyl_error(vm, EXC_RUNTIME, "cannot yield across a native call boundary");
-}
-
-static Value nf_resume(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
-    if (nargs < 1 || !(v_is_ptr(vm.co->vs.slots[args_base]) &&
-                       v_ptr(vm.co->vs.slots[args_base])->tt == T_COROUTINE))
-        pyl_error(vm, EXC_TYPE, "resume() expected Fiber");
-    Coroutine *co = (Coroutine *)v_ptr(vm.co->vs.slots[args_base]);
-    Value arg = nargs >= 2 ? vm.co->vs.slots[args_base + 1] : VAL_NONE;
-    bool err = false;
-    Value r = pyl_resume(vm, co, arg, &err);
-    if (err)
-        pyl_throw(vm, r);
-    return r;
-}
-
-static inline Coroutine *enclosing_stackful_caller(Coroutine *caller) {
-    while (caller && caller->stackless)
-        caller = caller->prev;
-    return caller;
-}
-
-static Value nf_yield(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
-    Coroutine *co = vm.co;
-    Coroutine *caller = co ? co->prev : nullptr;
-    Coroutine *caller_stackful = enclosing_stackful_caller(caller);
-    if (co == &vm.main_co || !caller || !co->fiber_ctx || !caller_stackful || !caller_stackful->fiber_ctx)
-        pyl_error(vm, EXC_RUNTIME, "yield_ outside fiber");
-    if (co->no_switch_depth > 0)
-        pyl_error(vm, EXC_RUNTIME, "cannot switch during NoSwitchGuard");
-    fiber_check_not_nested(vm);
-    Value val = nargs >= 1 ? vm.co->vs.slots[args_base] : VAL_NONE;
-    co->yield_value = val;
-    gc_barrier(vm, (GCObject *)co, val);
-    if (vm.gc.heap)
-        vm.gc.heap->note_old_finalizable((GCObject *)co);
-    co->err_flag = 0;
-    co->status = CO_SUSPENDED;
-    caller->status = CO_RUNNING;
-    vm.co = caller;
-    co->fiber_ctx->switch_to(*caller_stackful->fiber_ctx, true);
-    vm.co = co;
-    co->status = CO_RUNNING;
-    if (vm.err_pending)
-        throw PylThrown{};
-    return co->resume_arg;
-}
-
-static Value nf_stackless(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
-    if (nargs < 1 || !(v_is_ptr(vm.co->vs.slots[args_base]) &&
-                       v_ptr(vm.co->vs.slots[args_base])->tt == T_COROUTINE))
-        pyl_error(vm, EXC_TYPE, "_stackless() expected Coroutine");
-    Coroutine *co = (Coroutine *)v_ptr(vm.co->vs.slots[args_base]);
-    return co->stackless ? VAL_TRUE : VAL_FALSE;
-}
-
-static Value nf_current(VM &vm, uint32_t, int, Handle<Dict>) {
-    if (!vm.co || vm.co == &vm.main_co)
-        return VAL_NONE;
-    return v_ptrv(vm.co);
-}
-
-static Value nf_alive(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
-    if (nargs < 1 || !(v_is_ptr(vm.co->vs.slots[args_base]) &&
-                       v_ptr(vm.co->vs.slots[args_base])->tt == T_COROUTINE))
-        pyl_error(vm, EXC_TYPE, "alive() expected Fiber");
-    Coroutine *co = (Coroutine *)v_ptr(vm.co->vs.slots[args_base]);
-    return co->status != CO_DEAD ? VAL_TRUE : VAL_FALSE;
-}
-
-static Value nf_enable_preempt(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
-    if (nargs < 1 || !(v_is_ptr(vm.co->vs.slots[args_base]) &&
-                       v_ptr(vm.co->vs.slots[args_base])->tt == T_COROUTINE))
-        pyl_error(vm, EXC_TYPE, "_enable_preempt() expected Fiber");
-    Coroutine *co = (Coroutine *)v_ptr(vm.co->vs.slots[args_base]);
-    uint32_t ticks = 1000;
-    if (nargs >= 2) {
-        int64_t v = 0;
-        Value tv = vm.co->vs.slots[args_base + 1];
-        if (v_is_int(tv))
-            v = v_int(tv);
-        if (v > 0)
-            ticks = (uint32_t)v;
-    }
-    co->green_mode = 1;
-    co->green_due = 0;
-    co->green_quantum = ticks;
-    co->green_ticks = ticks;
-    return VAL_NONE;
-}
-
-static Value nf_defer(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
-    if (nargs < 1)
-        pyl_error(vm, EXC_TYPE, "fiber.defer(callback) requires callback");
-    Coroutine *co = vm.co;
-    if (!co)
-        pyl_error(vm, EXC_RUNTIME, "fiber.defer: no current fiber");
-    Root<Value> rcb(vm, vm.co->vs.slots[args_base]);
-    if (!co->fiber_cleanup) {
-        List *l = pyl_new_list(vm);
-        co->fiber_cleanup = l;
-        gc_barrier(vm, (GCObject *)co, v_ptrv(l));
-    }
-    Root<List> rl(vm, co->fiber_cleanup);
-    {
-        NoGCGuard ng(vm);
-        list_push(vm, rl.raw(ng), rcb.get());
-    }
-    return VAL_NONE;
-}
-
-static Value nf_vm_state(VM &vm, uint32_t, int, Handle<Dict>) {
-    static const char *names[] = {"Running", "Stopping", "Cancelling", "Draining", "Destroying", "Stopped"};
-    uint8_t st = vm.shutdown_state;
-    const char *n = st <= VMS_STOPPED ? names[st] : "?";
-    return v_ptrv(pyl_str_c(vm, n));
-}
-
-static Dict *ensure_fiber_locals(VM &vm) {
-    Coroutine *co = vm.co;
-    if (!co)
-        return nullptr;
-    if (!co->fiber_locals) {
-        Dict *d = pyl_new_dict(vm);
-        co->fiber_locals = d;
-        gc_barrier(vm, (GCObject *)co, v_ptrv(d));
-    }
-    return co->fiber_locals;
-}
-
-static Value nf_local_set(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
-    if (nargs < 2)
-        pyl_error(vm, EXC_TYPE, "fiber.local_set(key, value) requires 2 arguments");
-    Dict *d = ensure_fiber_locals(vm);
-    if (!d)
-        pyl_error(vm, EXC_RUNTIME, "fiber.local_set: no current fiber");
-    Value kv = vm.co->vs.slots[args_base];
-    Value vv = vm.co->vs.slots[args_base + 1];
-    Root<Value> rk(vm, kv);
-    Root<Value> rv(vm, vv);
-    Root<Dict> rd(vm, d);
-    dict_set(vm, rd.handle(), rk.get(), rv.get());
-    return VAL_NONE;
-}
-
-static Value nf_local_get(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
-    if (nargs < 1)
-        pyl_error(vm, EXC_TYPE, "fiber.local_get(key[, default]) requires key");
-    Coroutine *co = vm.co;
-    Dict *d = co ? co->fiber_locals : nullptr;
-    if (!d)
-        return nargs >= 2 ? vm.co->vs.slots[args_base + 1] : VAL_NONE;
-    Value kv = vm.co->vs.slots[args_base];
-    Root<Value> rk(vm, kv);
-    Root<Dict> rd(vm, d);
-    Value out = VAL_NONE;
-    if (dict_get(vm, rd.handle(), rk.get(), &out))
-        return out;
-    return nargs >= 2 ? vm.co->vs.slots[args_base + 1] : VAL_NONE;
-}
-
-static Value nf_local_delete(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
-    if (nargs < 1)
-        pyl_error(vm, EXC_TYPE, "fiber.local_delete(key) requires key");
-    Coroutine *co = vm.co;
-    Dict *d = co ? co->fiber_locals : nullptr;
-    if (!d)
-        return VAL_FALSE;
-    Value kv = vm.co->vs.slots[args_base];
-    Root<Value> rk(vm, kv);
-    Root<Dict> rd(vm, d);
-    bool removed = dict_del(vm, rd.handle(), rk.get());
-    return removed ? VAL_TRUE : VAL_FALSE;
-}
-
-static Value nf_local_clear(VM &vm, uint32_t, int, Handle<Dict>) {
-    if (vm.co)
-        vm.co->fiber_locals = nullptr;
-    return VAL_NONE;
-}
-
-// ===========================================================================
-// 原生 GreenThread 调度器 + 原生 WaitState（FIFO / 定时 / join-wait_any-wait_all）
-// ===========================================================================
-namespace {
-
-enum GreenTraceEv : uint8_t {
-    GT_RUN = 1,
-    GT_PREEMPT = 2,
-    GT_YIELD = 3,
-    GT_WAIT = 4,
-    GT_DONE = 5,
-    GT_FAIL = 6,
-    GT_TIMEOUT = 7,
-    GT_SPAWN = 8,
-    GT_CANCEL = 9,
-    GT_DEADLOCK = 10
-};
-
-struct GreenWait {
-    Coroutine *waiter = nullptr;
-    uint8_t mode = 0; // 0=join, 1=wait_any, 2=wait_all, 3=sleep, 4=select
-    std::vector<Coroutine *> targets;
-    uint64_t token = 0;
-    uint64_t deadline_ns = 0;
-    uint64_t timer_id = 0;
-    uint64_t queue_id = 0; // mode=5：原生 WaitQueue id
-    uint64_t io_token = 0; // mode=7：aio 就绪登记 token
-    intptr_t io_fd = 0;
-    uint32_t io_mask = 0;
-    WaitNode node;       // 等待注册节点（token/单次完成协议）
-    FiberWaitState state; // WaitState 可观测协议（type/token/pending/completed/result）
-};
-
-struct GreenTimer {
-    uint64_t id = 0;       // TimerService entry id
-    uint32_t root_idx = 0; // vm fiber module _timer_roots 列表索引（[cb, args_list]）
-};
-
-struct GreenWaitQueue {
-    std::deque<Coroutine *> waiters;
-    bool external = false; // 可被跨线程 FiberEvent 唤醒的等待队列（调度器空闲时不得判死锁）
-    bool active = false;   // 外部等待是否代表在途工作（false=休眠，不阻止 run() 返回）
-};
-
-struct GreenTraceEntry {
-    uint64_t seq = 0;
-    uint64_t fiber_id = 0;
-    uint8_t event = 0;
-    uint32_t arg = 0;
-};
-
-struct GreenRt {
-    std::deque<Coroutine *> ready;
-    std::vector<GreenWait> waits;
-    std::vector<GreenTimer> timers_callbacks;
-    std::vector<uint32_t> free_timer_roots;
-    std::unordered_map<uint64_t, GreenWaitQueue> wait_queues;
-    uint64_t next_queue_id = 1;
-    uint32_t wq_since_sweep = 0; // 自上次空闲清扫以来新建的 WaitQueue 数（每 512 个清扫一次）
-    uint64_t next_io_token = 0x4000000000000000ull; // Fiber IO 专属高命名空间
-    TimerService timers;
-    bool running = false;
-    uint64_t next_token = 1;
-    uint64_t ready_peak = 0;
-    uint64_t completed = 0;
-    uint64_t failed = 0;
-    // P1 最小可观测性
-    uint64_t yield_count = 0;
-    uint64_t preempt_count = 0;
-    uint64_t wait_count = 0;
-    uint64_t timeout_count = 0;
-    uint64_t context_switches = 0;
-    uint64_t deadlock_count = 0;
-    std::string deadlock_info;
-    // P1 最小 Priority / Deterministic / Trace 支撑（不做完整 Replay/Span）
-    uint64_t rng_state = 1;
-    uint64_t aging_epoch = 0;
-    uint32_t aging_interval = 8; // 每 8 次调度降低 1 级有效优先级（0=关闭 Aging）
-    uint8_t deterministic = 0;
-    uint8_t trace_enabled = 0;
-    uint64_t trace_seq = 0;
-    std::vector<GreenTraceEntry> trace;
-};
-
-static bool green_has_active_external_wait(GreenRt *rt) {
+bool green_has_active_external_wait(GreenRt *rt) {
     for (auto &w : rt->waits) {
         if (w.mode == 9)
             return true; // 跨线程外部事件等待（blocking_call GreenThread 协作）
@@ -346,7 +16,7 @@ static bool green_has_active_external_wait(GreenRt *rt) {
     return false;
 }
 
-static bool green_has_non_external_wait(GreenRt *rt) {
+bool green_has_non_external_wait(GreenRt *rt) {
     for (auto &w : rt->waits) {
         if (w.mode == 9)
             continue; // 外部事件等待（mode=9）由 active external 判定，不阻止调度器等待
@@ -359,7 +29,7 @@ static bool green_has_non_external_wait(GreenRt *rt) {
     return false;
 }
 
-static bool green_has_io_wait(GreenRt *rt) {
+bool green_has_io_wait(GreenRt *rt) {
     for (auto &w : rt->waits)
         if (w.mode == 7 || w.mode == 8)
             return true;
@@ -375,7 +45,7 @@ struct IoPollCtx {
     std::vector<IoPollEvent> events;
 };
 
-static int green_io_event_cb(void *ud, int64_t token, int status, const char *data, uint32_t len) {
+int green_io_event_cb(void *ud, int64_t token, int status, const char *data, uint32_t len) {
     (void)data;
     (void)len;
     IoPollCtx *ctx = (IoPollCtx *)ud;
@@ -389,18 +59,18 @@ static int green_io_event_cb(void *ud, int64_t token, int status, const char *da
     return 1;
 }
 
-static uint64_t green_now_ns() {
+uint64_t green_now_ns() {
     using namespace std::chrono;
     return (uint64_t)duration_cast<nanoseconds>(steady_clock::now().time_since_epoch()).count();
 }
 
-static GreenRt *green_rt(VM &vm) {
+GreenRt *green_rt(VM &vm) {
     if (!vm.green_rt)
         vm.green_rt = new GreenRt();
     return (GreenRt *)vm.green_rt;
 }
 
-static void green_trace(VM &vm, GreenRt *rt, Coroutine *co, uint8_t ev, uint32_t arg = 0) {
+void green_trace(VM &vm, GreenRt *rt, Coroutine *co, uint8_t ev, uint32_t arg) {
     if (!rt || !rt->trace_enabled)
         return;
     if (rt->trace.size() >= 4096)
@@ -414,7 +84,7 @@ static void green_trace(VM &vm, GreenRt *rt, Coroutine *co, uint8_t ev, uint32_t
     (void)vm;
 }
 
-static Module *green_context_module(VM &vm) {
+Module *green_context_module(VM &vm) {
     Value mv;
     if (!dict_get_str(vm, ::pyl::root_arg<Dict>(vm, vm.modules), pyl_str_c(vm, "contextvars"), &mv))
         return nullptr;
@@ -423,7 +93,7 @@ static Module *green_context_module(VM &vm) {
     return (Module *)v_ptr(mv);
 }
 
-static Value green_context_capture(VM &vm) {
+Value green_context_capture(VM &vm) {
     Module *m = green_context_module(vm);
     if (!m)
         return VAL_NONE;
@@ -433,14 +103,14 @@ static Value green_context_capture(VM &vm) {
     return cur;
 }
 
-static void green_context_set_current(VM &vm, Value ctx) {
+void green_context_set_current(VM &vm, Value ctx) {
     Module *m = green_context_module(vm);
     if (!m || !v_is_ptr(ctx))
         return;
     dict_set_str(vm, ::pyl::root_arg<Dict>(vm, m->globals), pyl_str_c(vm, "_current"), ctx);
 }
 
-static Module *green_fiber_module(VM &vm) {
+Module *green_fiber_module(VM &vm) {
     Value mv;
     if (!dict_get_str(vm, ::pyl::root_arg<Dict>(vm, vm.modules), pyl_str_c(vm, "fiber"), &mv))
         return nullptr;
@@ -451,7 +121,7 @@ static Module *green_fiber_module(VM &vm) {
 
 // _timer_roots 列表的根槽真相（VAL_NONE = 无 fiber 模块 / 未建且不创建）。List 可搬：不外泄裸指针，
 // 调用方拿到后立即入根，再用 raw(NoGCGuard) 取现地址。
-static Value green_timer_roots(VM &vm, bool create) {
+Value green_timer_roots(VM &vm, bool create) {
     Module *m = green_fiber_module(vm);
     if (!m)
         return VAL_NONE;
@@ -468,7 +138,7 @@ static Value green_timer_roots(VM &vm, bool create) {
     return rv;
 }
 
-static void green_timer_clear_root(VM &vm, uint32_t idx) {
+void green_timer_clear_root(VM &vm, uint32_t idx) {
     Value rv = green_timer_roots(vm, false);
     if (!(v_is_ptr(rv) && v_ptr(rv)->tt == T_LIST))
         return;
@@ -479,7 +149,7 @@ static void green_timer_clear_root(VM &vm, uint32_t idx) {
         rl->items[idx] = VAL_NONE;
 }
 
-static bool green_timer_invoke(VM &vm, uint32_t root_idx, Value *err_out) {
+bool green_timer_invoke(VM &vm, uint32_t root_idx, Value *err_out) {
     Value rv = green_timer_roots(vm, false);
     if (!(v_is_ptr(rv) && v_ptr(rv)->tt == T_LIST))
         return true;
@@ -531,7 +201,7 @@ static bool green_timer_invoke(VM &vm, uint32_t root_idx, Value *err_out) {
     return true;
 }
 
-static Value green_new_value_tuple(VM &vm, const Value *vals, uint32_t n) {
+Value green_new_value_tuple(VM &vm, const Value *vals, uint32_t n) {
     if (n == 0)
         return v_ptrv(pyl_new_tuple(vm, vals, 0));
     RootScope scope(vm);
@@ -557,7 +227,7 @@ static Value green_new_value_tuple(VM &vm, const Value *vals, uint32_t n) {
     return v_ptrv(tp);
 }
 
-static void green_timer_erase(VM &vm, GreenRt *rt, uint64_t id) {
+void green_timer_erase(VM &vm, GreenRt *rt, uint64_t id) {
     for (size_t i = 0; i < rt->timers_callbacks.size(); ++i) {
         if (rt->timers_callbacks[i].id == id) {
             uint32_t ridx = rt->timers_callbacks[i].root_idx;
@@ -571,17 +241,16 @@ static void green_timer_erase(VM &vm, GreenRt *rt, uint64_t id) {
     }
 }
 
-static Coroutine *as_coro_arg(VM &vm, uint32_t slot, const char *who) {
+Coroutine *as_coro_arg(VM &vm, uint32_t slot, const char *who) {
     Value v = vm.co->vs.slots[slot];
     if (!(v_is_ptr(v) && v_ptr(v)->tt == T_COROUTINE))
         pyl_error(vm, EXC_TYPE, "%s: expected GreenThread/Fiber", who);
     return (Coroutine *)v_ptr(v);
 }
 
-static bool green_done(Coroutine *co) { return co && (co->green_state == 1 || co->green_state == 2); }
+bool green_done(Coroutine *co) { return co && (co->green_state == 1 || co->green_state == 2); }
 
-static std::string green_wait_graph_text(GreenRt *rt, std::string *cycle_out = nullptr,
-                                         bool *has_cycle = nullptr) {
+std::string green_wait_graph_text(GreenRt *rt, std::string *cycle_out, bool *has_cycle) {
     if (has_cycle)
         *has_cycle = false;
     if (cycle_out)
@@ -699,8 +368,7 @@ static std::string green_wait_graph_text(GreenRt *rt, std::string *cycle_out = n
     return out;
 }
 
-static void green_wake_waiter(VM &vm, GreenWait &w, Value value, uint8_t kind,
-                              WaitCompleteKind wk = WaitCompleteKind::NONE) {
+void green_wake_waiter(VM &vm, GreenWait &w, Value value, uint8_t kind, WaitCompleteKind wk) {
     Coroutine *co = w.waiter;
     if (!co)
         return;
@@ -728,7 +396,7 @@ static void green_wake_waiter(VM &vm, GreenWait &w, Value value, uint8_t kind,
         rt->ready_peak = rt->ready.size();
 }
 
-static void green_drop_wait(VM &vm, GreenRt *rt, size_t i) {
+void green_drop_wait(VM &vm, GreenRt *rt, size_t i) {
     if (!rt || i >= rt->waits.size())
         return;
     GreenWait &w = rt->waits[i];
@@ -759,7 +427,7 @@ static void green_drop_wait(VM &vm, GreenRt *rt, size_t i) {
 }
 
 // 异常/失败清理：按 (waiter, token) 摘除尚未完成的等待（含 aio watch / timer 清理）。
-static bool green_drop_wait_by_token(VM &vm, GreenRt *rt, Coroutine *co, uint64_t token) {
+bool green_drop_wait_by_token(VM &vm, GreenRt *rt, Coroutine *co, uint64_t token) {
     if (!rt || !co || !token)
         return false;
     for (size_t i = 0; i < rt->waits.size(); ++i) {
@@ -772,7 +440,7 @@ static bool green_drop_wait_by_token(VM &vm, GreenRt *rt, Coroutine *co, uint64_
     return false;
 }
 
-static inline uint64_t green_secs_to_ns(double secs) {
+inline uint64_t green_secs_to_ns(double secs) {
     if (!(secs > 0.0))
         return 0;
     if (secs > 1e9)
@@ -781,7 +449,7 @@ static inline uint64_t green_secs_to_ns(double secs) {
     return ns ? ns : 1;
 }
 
-static void fiber_check_can_suspend(VM &vm, Coroutine *cur) {
+void fiber_check_can_suspend(VM &vm, Coroutine *cur) {
     Coroutine *caller = cur ? cur->prev : nullptr;
     Coroutine *caller_stackful = enclosing_stackful_caller(caller);
     if (!cur || cur == &vm.main_co || !caller || !cur->fiber_ctx || !caller_stackful || !caller_stackful->fiber_ctx)
@@ -792,7 +460,7 @@ static void fiber_check_can_suspend(VM &vm, Coroutine *cur) {
 }
 
 // 在当前 GreenThread 内挂起到调度器（caller），恢复后读取 resume_arg。
-static Value green_suspend_current(VM &vm, Coroutine *cur) {
+Value green_suspend_current(VM &vm, Coroutine *cur) {
     fiber_check_can_suspend(vm, cur); // 双保险：各等待原语登记前已检查；此处不得再留下半登记状态
     Coroutine *caller = cur->prev;
     Coroutine *caller_stackful = enclosing_stackful_caller(caller);
@@ -811,7 +479,7 @@ static Value green_suspend_current(VM &vm, Coroutine *cur) {
     return cur->resume_arg;
 }
 
-static Value nf_sched_add(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
+Value nf_sched_add(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
     if (nargs < 1)
         pyl_error(vm, EXC_TYPE, "_sched_add(fiber[, ticks[, context[, priority]]])");
     Coroutine *co = as_coro_arg(vm, args_base, "_sched_add");
@@ -878,7 +546,7 @@ static Value nf_sched_add(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
     return VAL_NONE;
 }
 
-static Value nf_sched_run(VM &vm, uint32_t, int, Handle<Dict>) {
+Value nf_sched_run(VM &vm, uint32_t, int, Handle<Dict>) {
     pyl_event_dispatch(vm);
     GreenRt *rt = green_rt(vm);
     if (rt->running)
@@ -1239,7 +907,7 @@ static Value nf_sched_run(VM &vm, uint32_t, int, Handle<Dict>) {
     return VAL_NONE;
 }
 
-static Value nf_sched_wait(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
+Value nf_sched_wait(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
     if (nargs < 2)
         pyl_error(vm, EXC_TYPE, "_sched_wait(mode, target[, timeout])");
     Coroutine *cur = vm.co;
@@ -1376,7 +1044,7 @@ static Value nf_sched_wait(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) 
     return r;
 }
 
-static Value nf_sched_sleep(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
+Value nf_sched_sleep(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
     if (nargs < 1)
         pyl_error(vm, EXC_TYPE, "_sched_sleep(seconds)");
     Coroutine *cur = vm.co;
@@ -1419,7 +1087,7 @@ static Value nf_sched_sleep(VM &vm, uint32_t args_base, int nargs, Handle<Dict>)
 
 // Fiber I/O 就绪等待：注册 aio ReadyWatch（Fiber 专属 token 命名空间），挂起当前 Fiber；
 // 调度器空闲时 poll aio 并通过 GreenWait mode=7 唤醒；超时走 TimerService。
-static Value nf_io_wait(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
+Value nf_io_wait(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
     if (nargs < 1)
         pyl_error(vm, EXC_TYPE, "_io_wait(fd[, mask[, timeout]])");
     Coroutine *cur = vm.co;
@@ -1491,7 +1159,7 @@ static Value nf_io_wait(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
 }
 
 // 插件侧 Fiber 协作等待公共前置检查：返回 0 可挂起；否则写入 *err 错误码并返回 -1。
-static int green_plugin_wait_precheck(VM &vm, Coroutine *cur, int *err) {
+int green_plugin_wait_precheck(VM &vm, Coroutine *cur, int *err) {
     if (vm.err_pending) {
         if (err)
             *err = PYL_FIBER_WAIT_ERR_ABORTED;
@@ -1519,7 +1187,7 @@ static int green_plugin_wait_precheck(VM &vm, Coroutine *cur, int *err) {
 
 // 插件 ABI：在 GreenThread 内等待 fd 可读/可写（等价 fiber._io_wait 的 C 入口，mode=8）。
 // 返回 >0=就绪位（1 读 / 2 写），0=超时，-1=失败（*err=PYL_FIBER_WAIT_ERR_*）。
-static int fiber_event_wait_impl(VM &vm, intptr_t fd, uint32_t mask, double timeout_s, int *err) {
+int fiber_event_wait_impl(VM &vm, intptr_t fd, uint32_t mask, double timeout_s, int *err) {
     if (err)
         *err = 0;
     if (fd < 0 || mask == 0 || (mask & ~((uint32_t)(PYL_AIO_READ | PYL_AIO_WRITE))) != 0 || timeout_s != timeout_s) {
@@ -1609,7 +1277,7 @@ static int fiber_event_wait_impl(VM &vm, intptr_t fd, uint32_t mask, double time
 
 // 内部：等待一次外部事件（mode=9；blocking_call GreenThread 协作使用；WAKE 等事件唤醒当前 Fiber）。
 // 返回 1=事件唤醒，0=超时，-1=失败（*err=PYL_FIBER_WAIT_ERR_*；ABORTED 时保留 pending 异常）。
-static int fiber_external_wait_impl(VM &vm, double timeout_s, int *err) {
+int fiber_external_wait_impl(VM &vm, double timeout_s, int *err) {
     if (err)
         *err = 0;
     if (timeout_s != timeout_s) {
@@ -1687,7 +1355,7 @@ static int fiber_external_wait_impl(VM &vm, double timeout_s, int *err) {
 // WaitQueue 没有独立于等待者的状态（唤醒不累积：无等待者时的 wake 即丢失），因此无等待者的
 // 非 external 队列可以安全擦除；_wq_wait 遇到已回收的 id 会按需重建。external 队列带有
 // active 语义（在途工作，供调度器判死锁），生命周期长且数量少，不参与回收。
-static void green_wq_sweep_idle(GreenRt *rt) {
+void green_wq_sweep_idle(GreenRt *rt) {
     for (auto it = rt->wait_queues.begin(); it != rt->wait_queues.end();) {
         if (!it->second.external && it->second.waiters.empty())
             it = rt->wait_queues.erase(it);
@@ -1696,7 +1364,7 @@ static void green_wq_sweep_idle(GreenRt *rt) {
     }
 }
 
-static Value nf_wq_new(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
+Value nf_wq_new(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
     GreenRt *rt = green_rt(vm);
     if (++rt->wq_since_sweep >= 512) {
         rt->wq_since_sweep = 0;
@@ -1717,7 +1385,7 @@ static Value nf_wq_new(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
     return pyl_int(vm, (int64_t)id);
 }
 
-static int green_wq_wake_impl(VM &vm, GreenRt *rt, uint64_t qid, uint32_t count, Value value) {
+int green_wq_wake_impl(VM &vm, GreenRt *rt, uint64_t qid, uint32_t count, Value value) {
     auto qit = rt->wait_queues.find(qid);
     if (qit == rt->wait_queues.end())
         return 0;
@@ -1743,7 +1411,7 @@ static int green_wq_wake_impl(VM &vm, GreenRt *rt, uint64_t qid, uint32_t count,
     return woken;
 }
 
-static Value nf_wq_wait(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
+Value nf_wq_wait(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
     if (nargs < 1)
         pyl_error(vm, EXC_TYPE, "_wq_wait(queue[, timeout])");
     Coroutine *cur = vm.co;
@@ -1801,7 +1469,7 @@ static Value nf_wq_wait(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
 
 // 跨线程事件驱动的等待：external WaitQueue 上挂起；若事件先到（落自身 mailbox）则清掉并立即返回，
 // 调用方随后重新排空完成表。避免事件先于等待注册时丢失唤醒。
-static Value nf_wq_wait_event(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
+Value nf_wq_wait_event(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
     if (nargs < 1)
         pyl_error(vm, EXC_TYPE, "_wq_wait_event(queue)");
     Coroutine *cur = vm.co;
@@ -1844,7 +1512,7 @@ static Value nf_wq_wait_event(VM &vm, uint32_t args_base, int nargs, Handle<Dict
     return r;
 }
 
-static Value nf_wq_set_active(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
+Value nf_wq_set_active(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
     if (nargs < 2)
         pyl_error(vm, EXC_TYPE, "_wq_set_active(queue, active)");
     int64_t qidv = v_is_int(vm.co->vs.slots[args_base]) ? v_int(vm.co->vs.slots[args_base]) : 0;
@@ -1864,7 +1532,7 @@ static Value nf_wq_set_active(VM &vm, uint32_t args_base, int nargs, Handle<Dict
     return VAL_TRUE;
 }
 
-static Value nf_wq_wake(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
+Value nf_wq_wake(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
     if (nargs < 1)
         pyl_error(vm, EXC_TYPE, "_wq_wake(queue[, count[, value]])");
     int64_t qidv = v_is_int(vm.co->vs.slots[args_base]) ? v_int(vm.co->vs.slots[args_base]) : 0;
@@ -1882,7 +1550,7 @@ static Value nf_wq_wake(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
     return pyl_int(vm, (int64_t)n);
 }
 
-static Value nf_wq_wake_all(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
+Value nf_wq_wake_all(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
     if (nargs < 1)
         pyl_error(vm, EXC_TYPE, "_wq_wake_all(queue[, value])");
     int64_t qidv = v_is_int(vm.co->vs.slots[args_base]) ? v_int(vm.co->vs.slots[args_base]) : 0;
@@ -1897,7 +1565,7 @@ static Value nf_wq_wake_all(VM &vm, uint32_t args_base, int nargs, Handle<Dict>)
     return pyl_int(vm, (int64_t)n);
 }
 
-static Value nf_wq_waiting(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
+Value nf_wq_waiting(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
     if (nargs < 1)
         pyl_error(vm, EXC_TYPE, "_wq_waiting(queue)");
     int64_t qidv = v_is_int(vm.co->vs.slots[args_base]) ? v_int(vm.co->vs.slots[args_base]) : 0;
@@ -1906,12 +1574,12 @@ static Value nf_wq_waiting(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) 
     return pyl_int(vm, qit == rt->wait_queues.end() ? 0 : (int64_t)qit->second.waiters.size());
 }
 
-static Value nf_wq_count(VM &vm, uint32_t, int, Handle<Dict>) {
+Value nf_wq_count(VM &vm, uint32_t, int, Handle<Dict>) {
     GreenRt *rt = green_rt(vm);
     return pyl_int(vm, (int64_t)rt->wait_queues.size());
 }
 
-static Value nf_sched_timer_add(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
+Value nf_sched_timer_add(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
     if (nargs < 2)
         pyl_error(vm, EXC_TYPE, "_sched_timer_add(callback, delay[, interval[, args]])");
     Value cb = vm.co->vs.slots[args_base];
@@ -2000,7 +1668,7 @@ static Value nf_sched_timer_add(VM &vm, uint32_t args_base, int nargs, Handle<Di
     return pyl_int(vm, (int64_t)id);
 }
 
-static Value nf_sched_timer_cancel(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
+Value nf_sched_timer_cancel(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
     if (nargs < 1)
         pyl_error(vm, EXC_TYPE, "_sched_timer_cancel(id)");
     int64_t id = v_is_int(vm.co->vs.slots[args_base]) ? v_int(vm.co->vs.slots[args_base]) : 0;
@@ -2021,7 +1689,7 @@ static Value nf_sched_timer_cancel(VM &vm, uint32_t args_base, int nargs, Handle
     return VAL_TRUE;
 }
 
-static Value nf_sched_wait_info(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
+Value nf_sched_wait_info(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
     if (nargs < 1)
         pyl_error(vm, EXC_TYPE, "_sched_wait_info(fiber)");
     Coroutine *co = as_coro_arg(vm, args_base, "_sched_wait_info");
@@ -2043,7 +1711,7 @@ static Value nf_sched_wait_info(VM &vm, uint32_t args_base, int nargs, Handle<Di
     return v_ptrv(pyl_new_tuple(vm, vals, 7));
 }
 
-static Value nf_sched_state(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
+Value nf_sched_state(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
     if (nargs < 1)
         pyl_error(vm, EXC_TYPE, "_sched_state(fiber)");
     Coroutine *co = as_coro_arg(vm, args_base, "_sched_state");
@@ -2054,14 +1722,14 @@ static Value nf_sched_state(VM &vm, uint32_t args_base, int nargs, Handle<Dict>)
     return green_new_value_tuple(vm, vals, 2);
 }
 
-static Value nf_sched_stats(VM &vm, uint32_t, int, Handle<Dict>) {
+Value nf_sched_stats(VM &vm, uint32_t, int, Handle<Dict>) {
     GreenRt *rt = green_rt(vm);
     Value vals[4] = {pyl_int(vm, (int64_t)rt->ready.size()), pyl_int(vm, (int64_t)rt->waits.size()),
                      pyl_int(vm, (int64_t)rt->completed), pyl_int(vm, (int64_t)rt->failed)};
     return v_ptrv(pyl_new_tuple(vm, vals, 4));
 }
 
-static Value nf_sched_metrics(VM &vm, uint32_t, int, Handle<Dict>) {
+Value nf_sched_metrics(VM &vm, uint32_t, int, Handle<Dict>) {
     GreenRt *rt = green_rt(vm);
     Value vals[12] = {
         pyl_int(vm, (int64_t)rt->ready.size()),          pyl_int(vm, (int64_t)rt->waits.size()),
@@ -2073,7 +1741,7 @@ static Value nf_sched_metrics(VM &vm, uint32_t, int, Handle<Dict>) {
     return v_ptrv(pyl_new_tuple(vm, vals, 12));
 }
 
-static Value nf_sched_set_aging(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
+Value nf_sched_set_aging(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
     GreenRt *rt = green_rt(vm);
     int64_t iv = nargs >= 1 && v_is_int(vm.co->vs.slots[args_base]) ? v_int(vm.co->vs.slots[args_base]) : 8;
     if (iv < 0)
@@ -2084,7 +1752,7 @@ static Value nf_sched_set_aging(VM &vm, uint32_t args_base, int nargs, Handle<Di
     return pyl_int(vm, iv);
 }
 
-static Value nf_sched_set_priority(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
+Value nf_sched_set_priority(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
     if (nargs < 2)
         pyl_error(vm, EXC_TYPE, "_sched_set_priority(fiber, priority)");
     Coroutine *co = as_coro_arg(vm, args_base, "_sched_set_priority");
@@ -2097,7 +1765,7 @@ static Value nf_sched_set_priority(VM &vm, uint32_t args_base, int nargs, Handle
     return pyl_int(vm, p);
 }
 
-static Value nf_sched_set_deadline(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
+Value nf_sched_set_deadline(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
     if (nargs < 2)
         pyl_error(vm, EXC_TYPE, "_sched_set_deadline(fiber, seconds)");
     Coroutine *co = as_coro_arg(vm, args_base, "_sched_set_deadline");
@@ -2114,7 +1782,7 @@ static Value nf_sched_set_deadline(VM &vm, uint32_t args_base, int nargs, Handle
     return VAL_NONE;
 }
 
-static Value nf_sched_set_budget(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
+Value nf_sched_set_budget(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
     if (nargs < 2)
         pyl_error(vm, EXC_TYPE, "_sched_set_budget(fiber, ticks)");
     Coroutine *co = as_coro_arg(vm, args_base, "_sched_set_budget");
@@ -2130,7 +1798,7 @@ static Value nf_sched_set_budget(VM &vm, uint32_t args_base, int nargs, Handle<D
     return VAL_NONE;
 }
 
-static Value nf_sched_cancel(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
+Value nf_sched_cancel(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
     if (nargs < 1)
         pyl_error(vm, EXC_TYPE, "_sched_cancel(fiber[, reason])");
     Coroutine *co = as_coro_arg(vm, args_base, "_sched_cancel");
@@ -2144,7 +1812,7 @@ static Value nf_sched_cancel(VM &vm, uint32_t args_base, int nargs, Handle<Dict>
     return VAL_TRUE;
 }
 
-static Value nf_sched_config(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
+Value nf_sched_config(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
     GreenRt *rt = green_rt(vm);
     int64_t seed = nargs >= 1 && v_is_int(vm.co->vs.slots[args_base]) ? v_int(vm.co->vs.slots[args_base]) : 0;
     int64_t deterministic =
@@ -2158,7 +1826,7 @@ static Value nf_sched_config(VM &vm, uint32_t args_base, int nargs, Handle<Dict>
     return VAL_NONE;
 }
 
-static Value nf_sched_trace(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
+Value nf_sched_trace(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
     GreenRt *rt = green_rt(vm);
     int64_t limit = nargs >= 1 && v_is_int(vm.co->vs.slots[args_base]) ? v_int(vm.co->vs.slots[args_base]) : 0;
     size_t start = 0;
@@ -2178,14 +1846,14 @@ static Value nf_sched_trace(VM &vm, uint32_t args_base, int nargs, Handle<Dict>)
     return rla.value();
 }
 
-static Value nf_sched_trace_clear(VM &vm, uint32_t, int, Handle<Dict>) {
+Value nf_sched_trace_clear(VM &vm, uint32_t, int, Handle<Dict>) {
     GreenRt *rt = green_rt(vm);
     rt->trace.clear();
     rt->trace_seq = 0;
     return VAL_NONE;
 }
 
-static Value nf_sched_wait_graph(VM &vm, uint32_t, int, Handle<Dict>) {
+Value nf_sched_wait_graph(VM &vm, uint32_t, int, Handle<Dict>) {
     GreenRt *rt = green_rt(vm);
     std::string cycle;
     bool has_cycle = false;
@@ -2196,7 +1864,7 @@ static Value nf_sched_wait_graph(VM &vm, uint32_t, int, Handle<Dict>) {
     return green_new_value_tuple(vm, vals, 3);
 }
 
-static Value nf_fiber_frames(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
+Value nf_fiber_frames(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
     if (nargs < 1)
         pyl_error(vm, EXC_TYPE, "_fiber_frames(fiber)");
     Coroutine *co = as_coro_arg(vm, args_base, "_fiber_frames");
@@ -2221,7 +1889,7 @@ static Value nf_fiber_frames(VM &vm, uint32_t args_base, int nargs, Handle<Dict>
     return rla.value();
 }
 
-static Value nf_sched_fiber_info(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
+Value nf_sched_fiber_info(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
     if (nargs < 1)
         pyl_error(vm, EXC_TYPE, "_sched_fiber_info(fiber)");
     Coroutine *co = as_coro_arg(vm, args_base, "_sched_fiber_info");
@@ -2237,14 +1905,13 @@ static Value nf_sched_fiber_info(VM &vm, uint32_t args_base, int nargs, Handle<D
     return v_ptrv(pyl_new_tuple(vm, vals, 8));
 }
 
-static Value nf_sched_deadlock_info(VM &vm, uint32_t, int, Handle<Dict>) {
+Value nf_sched_deadlock_info(VM &vm, uint32_t, int, Handle<Dict>) {
     GreenRt *rt = green_rt(vm);
     Value vals[2] = {pyl_int(vm, (int64_t)rt->deadlock_count),
                      rt->deadlock_info.empty() ? VAL_NONE : v_ptrv(pyl_str_c(vm, rt->deadlock_info.c_str()))};
     return green_new_value_tuple(vm, vals, 2);
 }
 
-} // namespace
 
 int pyl_fiber_event_wait(VM &vm, intptr_t fd, uint32_t mask, double timeout_s, int *err) {
     return fiber_event_wait_impl(vm, fd, mask, timeout_s, err);
@@ -2287,367 +1954,6 @@ void pyl_green_cancel_fiber(VM &vm, Coroutine *co, const char *reason) {
 }
 
 // ===========================================================================
-// 事件运行时：VMEventDispatcher / ExternalEventQueue / FiberMailbox / WaitNode
-// ===========================================================================
-static int event_priority(FiberEventType t) {
-    switch (t) {
-    case FiberEventType::CANCEL:
-    case FiberEventType::THROW:
-    case FiberEventType::INTERRUPT:
-        return 0;
-    case FiberEventType::WAKE:
-    case FiberEventType::TASK_COMPLETED:
-    case FiberEventType::TASK_FAILED:
-    case FiberEventType::TIMEOUT:
-        return 1;
-    case FiberEventType::CONFIG_CHANGED:
-        return 2;
-    case FiberEventType::USER_MESSAGE:
-        return 3;
-    }
-    return 4;
-}
-
-static bool event_wake_waiting(VM &vm, Coroutine *co, FiberEvent &ev) {
-    GreenRt *rt = green_rt(vm);
-    for (size_t i = 0; i < rt->waits.size(); ++i) {
-        GreenWait &w = rt->waits[i];
-        if (w.waiter != co)
-            continue;
-        if (ev.wait_token != 0 && w.token != ev.wait_token)
-            return false;
-        uint8_t kind = 0;
-        Value wake = VAL_NONE;
-        switch (ev.type) {
-        case FiberEventType::TASK_COMPLETED:
-            wake = pyl_int(vm, (int64_t)ev.payload.a);
-            break;
-        case FiberEventType::TASK_FAILED:
-            wake = pyl_make_exc(vm, EXC_RUNTIME, "fiber task failed");
-            kind = 1;
-            break;
-        case FiberEventType::CANCEL:
-            wake = pyl_make_exc(vm, EXC_RUNTIME, "fiber cancelled");
-            kind = 1;
-            break;
-        case FiberEventType::THROW:
-            wake = pyl_make_exc(vm, EXC_RUNTIME, "fiber event throw");
-            kind = 1;
-            break;
-        case FiberEventType::TIMEOUT:
-        case FiberEventType::WAKE:
-            wake = (ev.type == FiberEventType::WAKE && w.mode == 9) ? pyl_int(vm, 1) : VAL_NONE;
-            break;
-        default:
-            wake = pyl_int(vm, (int64_t)ev.payload.a);
-            break;
-        }
-        w.node.status = WaitStatus::COMPLETED;
-        w.node.result_kind = kind ? WaitCompleteKind::FAILED : WaitCompleteKind::COMPLETED;
-        w.node.result_a = ev.payload.a;
-        w.node.result_b = ev.payload.b;
-        WaitCompleteKind wk = WaitCompleteKind::COMPLETED;
-        if (ev.type == FiberEventType::TIMEOUT)
-            wk = WaitCompleteKind::TIMEOUT;
-        else if (ev.type == FiberEventType::CANCEL)
-            wk = WaitCompleteKind::CANCELLED;
-        else if (kind)
-            wk = WaitCompleteKind::FAILED;
-        green_wake_waiter(vm, w, wake, kind, wk);
-        green_drop_wait(vm, rt, i);
-        return true;
-    }
-    return false;
-}
-
-static void event_deliver_one(VM &vm, VMEventDispatcher &d, FiberEvent &ev) {
-    auto it = d.registry.find(ev.target.id);
-    if (it == d.registry.end() || it->second.generation != ev.target.generation ||
-        !it->second.co || it->second.co->status == CO_DEAD) {
-        ev.payload.clear();
-        return;
-    }
-    Coroutine *co = it->second.co;
-    RootScope scope(vm);
-    co = scope.keep_nonmoving(co);
-    if (ev.type == FiberEventType::CONFIG_CHANGED)
-        d.config_version = ev.payload.a;
-    if (co->green_state == 3) {
-        if (ev.wait_token != 0 && ev.wait_token != co->green_wait_token) {
-            ev.payload.clear(); // 迟到事件：token 不匹配，忽略
-            return;
-        }
-        bool wakes_wait = (ev.wait_token != 0) ||
-                          (ev.type != FiberEventType::USER_MESSAGE && ev.type != FiberEventType::CONFIG_CHANGED);
-        if (wakes_wait && event_wake_waiting(vm, co, ev)) {
-            ev.payload.clear();
-            return;
-        }
-    }
-    if ((uint8_t)ev.type < 32)
-        co->pending_event_flags |= (1u << (uint8_t)ev.type);
-    if (!co->event_mailbox)
-        co->event_mailbox = new FiberMailbox();
-    co->event_mailbox->capacity = vm.fiber_limits.max_mailbox ? vm.fiber_limits.max_mailbox : 256;
-    if (co->event_mailbox->capacity == 0)
-        co->event_mailbox->capacity = 1;
-    if (ev.type == FiberEventType::TASK_COMPLETED || ev.type == FiberEventType::USER_MESSAGE)
-        ev.vm_value = pyl_int(vm, (int64_t)ev.payload.a);
-    else if (ev.type == FiberEventType::TASK_FAILED)
-        ev.vm_value = pyl_make_exc(vm, EXC_RUNTIME, "fiber task failed");
-    if (v_is_ptr(ev.vm_value))
-        gc_barrier(vm, (GCObject *)co, ev.vm_value);
-    // 所有权随移动移交 mailbox（容量满时由 push 的形参析构释放）；此后不得再触碰 ev。
-    (void)co->event_mailbox->push(std::move(ev));
-}
-
-void pyl_event_register(VM &vm, Coroutine *co) {
-    if (!co)
-        return;
-    if (!vm.event_disp) {
-        vm.event_disp = new VMEventDispatcher();
-        if (vm.fiber_limits.max_pending_events)
-            vm.event_disp->queue->set_capacity(vm.fiber_limits.max_pending_events);
-    }
-    VMEventDispatcher &d = *vm.event_disp;
-    if (co->fiber_id == 0) {
-        co->fiber_id = d.next_fiber_id++;
-        co->fiber_generation = d.next_generation++;
-    }
-    d.registry[co->fiber_id] = VMEventDispatcher::Entry{co->fiber_generation, co};
-}
-
-void pyl_event_unregister(VM &vm, Coroutine *co) {
-    if (!co)
-        return;
-    if (vm.event_disp) {
-        VMEventDispatcher &d = *vm.event_disp;
-        auto it = d.registry.find(co->fiber_id);
-        if (it != d.registry.end() && it->second.co == co)
-            d.registry.erase(it);
-    }
-    if (co->event_mailbox) {
-        // 接管所有权并先置空字段：~FiberMailbox 随容器析构清空事件（各 payload 由属主释放）。
-        std::unique_ptr<FiberMailbox> mb(co->event_mailbox);
-        co->event_mailbox = nullptr;
-    }
-    co->fiber_id = 0;
-    co->fiber_generation = 0;
-    co->green_wait_token = 0;
-    co->pending_event_flags = 0;
-}
-
-void pyl_event_destroy(VM &vm) {
-    if (vm.event_disp) {
-        if (vm.event_disp->queue)
-            vm.event_disp->queue->close();
-        delete vm.event_disp;
-        vm.event_disp = nullptr;
-    }
-}
-
-bool pyl_event_has_pending(VM &vm) {
-    return vm.event_disp && vm.event_disp->queue->size() != 0;
-}
-
-int pyl_event_dispatch(VM &vm) {
-    if (!vm.event_disp)
-        return 0;
-    VMEventDispatcher &d = *vm.event_disp;
-    if (d.dispatching)
-        return 0;
-    FiberEvent tmp;
-    std::vector<FiberEvent> batch;
-    while (d.queue->pop(tmp)) {
-        tmp.sequence = ++d.sequence;
-        batch.push_back(std::move(tmp)); // 所有权移交 batch
-    }
-    if (batch.empty())
-        return 0;
-    d.dispatching = true;
-    std::stable_sort(batch.begin(), batch.end(), [](const FiberEvent &a, const FiberEvent &b) {
-        return event_priority(a.type) < event_priority(b.type);
-    });
-    int n = 0;
-    try {
-        for (auto &ev : batch) {
-            event_deliver_one(vm, d, ev);
-            n++;
-        }
-    } catch (...) {
-        // 未投递事件的 payload 随 batch 析构释放；已入 mailbox 的在移交时已清空属主字段。
-        d.dispatching = false;
-        throw;
-    }
-    d.dispatching = false;
-    return n;
-}
-
-bool pyl_event_post_raw(VM &vm, uint64_t target_id, uint32_t target_gen, uint8_t type, uint64_t a,
-                        uint64_t b, uint64_t wait_token) {
-    if (!vm.event_disp)
-        return false;
-    FiberEvent ev;
-    ev.type = (FiberEventType)type;
-    ev.target.id = target_id;
-    ev.target.generation = target_gen;
-    ev.payload.a = a;
-    ev.payload.b = b;
-    ev.wait_token = wait_token;
-    return vm.event_disp->queue->push(std::move(ev));
-}
-
-std::shared_ptr<ExternalEventQueue> pyl_event_queue_shared(VM &vm) {
-    if (!vm.event_disp) {
-        vm.event_disp = new VMEventDispatcher();
-        if (vm.fiber_limits.max_pending_events)
-            vm.event_disp->queue->set_capacity(vm.fiber_limits.max_pending_events);
-    }
-    return vm.event_disp->queue;
-}
-
-ExternalEventQueue *pyl_event_queue_handle(VM &vm) {
-    return pyl_event_queue_shared(vm).get();
-}
-
-bool pyl_event_queue_post(ExternalEventQueue &queue, uint64_t target_id, uint32_t target_gen, uint8_t type,
-                          uint64_t a, uint64_t b, uint64_t wait_token) {
-    FiberEvent ev;
-    ev.type = (FiberEventType)type;
-    ev.target.id = target_id;
-    ev.target.generation = target_gen;
-    ev.payload.a = a;
-    ev.payload.b = b;
-    ev.wait_token = wait_token;
-    return queue.push(std::move(ev));
-}
-
-static uint64_t arg_u64(VM &vm, uint32_t args_base, int nargs, int idx, uint64_t def = 0) {
-    if (idx >= nargs)
-        return def;
-    Value v = vm.co->vs.slots[args_base + idx];
-    if (v_is_int(v))
-        return (uint64_t)v_int(v);
-    if (v_is_double(v))
-        return (uint64_t)v_dbl(v);
-    return def;
-}
-
-static Value nf_event_handle(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
-    if (nargs < 1)
-        pyl_error(vm, EXC_TYPE, "_event_handle(fiber)");
-    Coroutine *co = as_coro_arg(vm, args_base, "_event_handle");
-    ensure_event_registered(vm, co);
-    Value vals[2] = {pyl_int(vm, (int64_t)co->fiber_id), pyl_int(vm, (int64_t)co->fiber_generation)};
-    return v_ptrv(pyl_new_tuple(vm, vals, 2));
-}
-
-static Value nf_event_wait_token(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
-    if (nargs < 1)
-        pyl_error(vm, EXC_TYPE, "_event_wait_token(fiber)");
-    Coroutine *co = as_coro_arg(vm, args_base, "_event_wait_token");
-    return pyl_int(vm, (int64_t)co->green_wait_token);
-}
-
-static Value nf_event_post(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
-    if (nargs < 3)
-        pyl_error(vm, EXC_TYPE, "_event_post(id, generation, type[, a[, b[, wait_token]]])");
-    if (!vm.event_disp)
-        vm.event_disp = new VMEventDispatcher();
-    FiberEvent ev;
-    ev.target.id = arg_u64(vm, args_base, nargs, 0);
-    ev.target.generation = (uint32_t)arg_u64(vm, args_base, nargs, 1);
-    uint64_t raw_type = arg_u64(vm, args_base, nargs, 2);
-    if (raw_type > (uint64_t)FiberEventType::INTERRUPT)
-        pyl_error(vm, EXC_VALUE, "_event_post: invalid event type");
-    ev.type = (FiberEventType)raw_type;
-    ev.payload.a = arg_u64(vm, args_base, nargs, 3);
-    ev.payload.b = arg_u64(vm, args_base, nargs, 4);
-    ev.wait_token = arg_u64(vm, args_base, nargs, 5);
-    bool ok = vm.event_disp->queue->push(std::move(ev));
-    return ok ? VAL_TRUE : VAL_FALSE;
-}
-
-static Value nf_event_dispatch(VM &vm, uint32_t, int, Handle<Dict>) {
-    return pyl_int(vm, (int64_t)pyl_event_dispatch(vm));
-}
-
-static Value nf_event_pending(VM &vm, uint32_t, int, Handle<Dict>) {
-    return pyl_event_has_pending(vm) ? VAL_TRUE : VAL_FALSE;
-}
-
-static Value nf_pending_flags(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
-    if (nargs < 1)
-        pyl_error(vm, EXC_TYPE, "_pending_flags(fiber)");
-    Coroutine *co = as_coro_arg(vm, args_base, "_pending_flags");
-    return pyl_int(vm, (int64_t)co->pending_event_flags);
-}
-
-static uint32_t *fiber_limit_field(VM &vm, const char *name) {
-    FiberLimits &l = vm.fiber_limits;
-    if (!strcmp(name, "max_fibers")) return &l.max_fibers;
-    if (!strcmp(name, "max_ready")) return &l.max_ready;
-    if (!strcmp(name, "max_mailbox")) return &l.max_mailbox;
-    if (!strcmp(name, "max_pending_events")) return &l.max_pending_events;
-    if (!strcmp(name, "max_value_stack")) return &l.max_value_stack;
-    if (!strcmp(name, "max_frame_stack")) return &l.max_frame_stack;
-    if (!strcmp(name, "max_c_stack")) return &l.max_c_stack;
-    if (!strcmp(name, "max_group_concurrency")) return &l.max_group_concurrency;
-    if (!strcmp(name, "max_native_queue")) return &l.max_native_queue;
-    return nullptr;
-}
-
-static Value nf_set_limit(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
-    if (nargs < 2)
-        pyl_error(vm, EXC_TYPE, "_set_limit(name, value)");
-    Value kv = vm.co->vs.slots[args_base];
-    if (!(v_is_ptr(kv) && v_ptr(kv)->tt == T_STR))
-        pyl_error(vm, EXC_TYPE, "_set_limit(name, value): name must be str");
-    // Str 可搬：在取指针的同一 GC 自由窗口内取出名字；此后只有整型比较与限值写入（不产生 GC 点）。
-    const char *name = ((Str *)v_ptr(kv))->data;
-    Value vv = vm.co->vs.slots[args_base + 1];
-    if (!v_is_int(vv))
-        pyl_error(vm, EXC_TYPE, "_set_limit(name, value): value must be int");
-    int64_t val = v_int(vv);
-    if (val < 0 || val > (int64_t)UINT32_MAX)
-        pyl_error(vm, EXC_VALUE, "_set_limit: value must be in [0, 4294967295]");
-    uint32_t *f = fiber_limit_field(vm, name);
-    if (!f)
-        pyl_error(vm, EXC_VALUE, "unknown fiber limit: %s", name);
-    *f = (uint32_t)val;
-    if (!strcmp(name, "max_pending_events") && vm.event_disp)
-        vm.event_disp->queue->set_capacity((size_t)val);
-    if (!strcmp(name, "max_native_queue"))
-        pyl_blocking_set_queue_limit(vm, (uint64_t)val);
-    return VAL_NONE;
-}
-
-static Value nf_limits_all(VM &vm, uint32_t, int, Handle<Dict>) {
-    FiberLimits &l = vm.fiber_limits;
-    Value vals[9] = {pyl_int(vm, l.max_fibers), pyl_int(vm, l.max_ready), pyl_int(vm, l.max_mailbox),
-                     pyl_int(vm, l.max_pending_events), pyl_int(vm, l.max_value_stack),
-                     pyl_int(vm, l.max_frame_stack), pyl_int(vm, l.max_c_stack),
-                     pyl_int(vm, l.max_group_concurrency), pyl_int(vm, l.max_native_queue)};
-    return v_ptrv(pyl_new_tuple(vm, vals, 9));
-}
-
-static Value nf_mailbox_pop(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
-    if (nargs < 1)
-        pyl_error(vm, EXC_TYPE, "_mailbox_pop(fiber)");
-    Coroutine *co = as_coro_arg(vm, args_base, "_mailbox_pop");
-    if (!co->event_mailbox || co->event_mailbox->empty())
-        return VAL_NONE;
-    FiberEvent ev;
-    if (!co->event_mailbox->pop(ev))
-        return VAL_NONE;
-    Value vmval = ev.vm_value;
-    Root<Value> rv(vm, vmval);
-    Value vals[6] = {pyl_int(vm, (int64_t)(uint8_t)ev.type), pyl_int(vm, (int64_t)ev.sequence),
-                     pyl_int(vm, (int64_t)ev.wait_token), pyl_int(vm, (int64_t)ev.payload.a),
-                     pyl_int(vm, (int64_t)ev.payload.b), rv.get()};
-    ev.payload.clear();
-    return green_new_value_tuple(vm, vals, 6);
-}
 
 void rt_fiber_green_destroy(VM &vm) {
     if (vm.green_rt) {
@@ -2680,93 +1986,5 @@ void rt_fiber_green_mark_roots(VM &vm) {
             mark(co);
 }
 
-static Value nf_external_wait(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
-    double timeout_s = -1.0;
-    if (nargs >= 1) {
-        Value tv = vm.co->vs.slots[args_base];
-        if (tv != VAL_NONE) {
-            if (v_is_double(tv))
-                timeout_s = v_dbl(tv);
-            else if (v_is_int(tv))
-                timeout_s = (double)v_int(tv);
-            else
-                pyl_error(vm, EXC_TYPE, "_external_wait(timeout): number or None expected");
-            if (timeout_s < 0.0 || timeout_s != timeout_s)
-                pyl_error(vm, EXC_VALUE, "_external_wait(timeout): timeout must be >= 0");
-        }
-    }
-    int err = 0;
-    int rc = fiber_external_wait_impl(vm, timeout_s, &err);
-    if (rc < 0) {
-        if (vm.err_pending)
-            throw PylThrown{};
-        if (err == PYL_FIBER_WAIT_ERR_NOT_GREEN || err == PYL_FIBER_WAIT_ERR_CANNOT_SUSPEND)
-            pyl_error(vm, EXC_RUNTIME, "_external_wait outside GreenThread");
-        pyl_error(vm, EXC_RUNTIME, "_external_wait failed");
-    }
-    return pyl_int(vm, rc);
-}
-
-void rt_register_fiber(VM &vm) {
-    Module *m = stdlib_new_module(vm, "fiber");
-    stdlib_mod_fn(vm, m, "Fiber", nf_fiber);
-    stdlib_mod_fn(vm, m, "create", nf_fiber);
-    stdlib_mod_fn(vm, m, "resume", nf_resume);
-    stdlib_mod_fn(vm, m, "yield_", nf_yield);
-    stdlib_mod_fn(vm, m, "suspend", nf_yield);
-    stdlib_mod_fn(vm, m, "current", nf_current);
-    stdlib_mod_fn(vm, m, "alive", nf_alive);
-    stdlib_mod_fn(vm, m, "_stackless", nf_stackless);
-    stdlib_mod_fn(vm, m, "_enable_preempt", nf_enable_preempt);
-    stdlib_mod_fn(vm, m, "local_set", nf_local_set);
-    stdlib_mod_fn(vm, m, "local_get", nf_local_get);
-    stdlib_mod_fn(vm, m, "local_delete", nf_local_delete);
-    stdlib_mod_fn(vm, m, "local_clear", nf_local_clear);
-    stdlib_mod_fn(vm, m, "defer", nf_defer);
-    stdlib_mod_fn(vm, m, "vm_state", nf_vm_state);
-    stdlib_mod_fn(vm, m, "_sched_add", nf_sched_add);
-    stdlib_mod_fn(vm, m, "_sched_run", nf_sched_run);
-    stdlib_mod_fn(vm, m, "_sched_wait", nf_sched_wait);
-    stdlib_mod_fn(vm, m, "_sched_sleep", nf_sched_sleep);
-    stdlib_mod_fn(vm, m, "_sched_state", nf_sched_state);
-    stdlib_mod_fn(vm, m, "_sched_wait_info", nf_sched_wait_info);
-    stdlib_mod_fn(vm, m, "_sched_stats", nf_sched_stats);
-    stdlib_mod_fn(vm, m, "_sched_metrics", nf_sched_metrics);
-    stdlib_mod_fn(vm, m, "_wq_new", nf_wq_new);
-    stdlib_mod_fn(vm, m, "_wq_wait", nf_wq_wait);
-    stdlib_mod_fn(vm, m, "_wq_wait_event", nf_wq_wait_event);
-    stdlib_mod_fn(vm, m, "_wq_set_active", nf_wq_set_active);
-    stdlib_mod_fn(vm, m, "_wq_wake", nf_wq_wake);
-    stdlib_mod_fn(vm, m, "_wq_wake_all", nf_wq_wake_all);
-    stdlib_mod_fn(vm, m, "_wq_waiting", nf_wq_waiting);
-    stdlib_mod_fn(vm, m, "_wq_count", nf_wq_count);
-    stdlib_mod_fn(vm, m, "_io_wait", nf_io_wait);
-    stdlib_mod_fn(vm, m, "_external_wait", nf_external_wait);
-    stdlib_mod_fn(vm, m, "_sched_timer_add", nf_sched_timer_add);
-    stdlib_mod_fn(vm, m, "_sched_timer_cancel", nf_sched_timer_cancel);
-    stdlib_mod_fn(vm, m, "_sched_set_aging", nf_sched_set_aging);
-    stdlib_mod_fn(vm, m, "_sched_set_priority", nf_sched_set_priority);
-    stdlib_mod_fn(vm, m, "_sched_set_deadline", nf_sched_set_deadline);
-    stdlib_mod_fn(vm, m, "_sched_set_budget", nf_sched_set_budget);
-    stdlib_mod_fn(vm, m, "_sched_cancel", nf_sched_cancel);
-    stdlib_mod_fn(vm, m, "_sched_config", nf_sched_config);
-    stdlib_mod_fn(vm, m, "_sched_trace", nf_sched_trace);
-    stdlib_mod_fn(vm, m, "_sched_trace_clear", nf_sched_trace_clear);
-    stdlib_mod_fn(vm, m, "_sched_deadlock_info", nf_sched_deadlock_info);
-    stdlib_mod_fn(vm, m, "_sched_wait_graph", nf_sched_wait_graph);
-    stdlib_mod_fn(vm, m, "_fiber_frames", nf_fiber_frames);
-    stdlib_mod_fn(vm, m, "_sched_fiber_info", nf_sched_fiber_info);
-    stdlib_mod_fn(vm, m, "_event_handle", nf_event_handle);
-    stdlib_mod_fn(vm, m, "_event_wait_token", nf_event_wait_token);
-    stdlib_mod_fn(vm, m, "_event_post", nf_event_post);
-    stdlib_mod_fn(vm, m, "_event_dispatch", nf_event_dispatch);
-    stdlib_mod_fn(vm, m, "_event_pending", nf_event_pending);
-    stdlib_mod_fn(vm, m, "_pending_flags", nf_pending_flags);
-    stdlib_mod_fn(vm, m, "_mailbox_pop", nf_mailbox_pop);
-    stdlib_mod_fn(vm, m, "_set_limit", nf_set_limit);
-    stdlib_mod_fn(vm, m, "_limits_all", nf_limits_all);
-    // getattr(fiber, 'yield') 形式（Python 语法不能直接写 fiber.yield）
-    pyl_reg_native(vm, ::pyl::root_arg<Dict>(vm, m->globals), "yield", nf_yield);
-}
 
 } // namespace pyl
