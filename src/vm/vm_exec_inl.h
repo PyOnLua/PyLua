@@ -43,8 +43,13 @@ static PYL_MM_NOINLINE bool gc_backedge_due_slow(VM &vm) {
 }
 
 static inline bool gc_backedge_due(VM &vm) {
-    if (__builtin_expect(vm.co && vm.co->green_mode, 0))
-        return gc_backedge_due_slow(vm);
+    Coroutine *co = vm.co;
+    if (__builtin_expect(co && co->green_mode, 0)) {
+        if (__builtin_expect(co->green_due || co->green_budget_on || co->green_ticks <= 1, 0))
+            return gc_backedge_due_slow(vm);
+        co->green_ticks--;
+        co->green_ticks_used++;
+    }
     GC &g = vm.gc;
     if (__builtin_expect(g.heap ? g.heap->peek_interrupt() : mm::InterruptSource::peek(), 0))
         return true;

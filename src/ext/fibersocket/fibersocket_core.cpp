@@ -362,6 +362,7 @@ static void read_addr_args(const pyl_ApiV1 *api, pyl_vm *vm, int host_i, int por
 // ---------------------------------------------------------------- Socket 状态
 
 static const size_t kMaxBufSize = 64u * 1024u * 1024u;
+static const size_t kTmpReuseMax = 262144u;
 
 struct SocketState {
     sock_t fd = SOCK_INVALID;
@@ -376,8 +377,21 @@ struct SocketState {
     size_t cap = 0;
     size_t start = 0;
     size_t end = 0;
+    pylua::MallocPtr<char[]> tmp_buf; // 可复用临时接收缓冲（避免 recv(65536) 每次 malloc/free）
+    size_t tmp_cap = 0;
 
     ~SocketState() { close_raw(fd); }
+
+    char *ensure_tmp(size_t need) {
+        if (tmp_cap < need) {
+            pylua::MallocPtr<char[]> nb(static_cast<char *>(malloc(need)));
+            if (!nb)
+                throw std::bad_alloc();
+            tmp_buf = std::move(nb);
+            tmp_cap = need;
+        }
+        return tmp_buf.get();
+    }
 
     void close_now() noexcept {
         close_raw(fd);
@@ -501,6 +515,19 @@ struct AddrInfoFree {
 using AddrInfoPtr = std::unique_ptr<struct addrinfo, AddrInfoFree>;
 
 static bool format_addr(const struct sockaddr *sa, socklen_t sl, char *host, size_t hcap, int &port) {
+    if (sa && sa->sa_family == AF_INET && sl >= (socklen_t)sizeof(struct sockaddr_in)) {
+        const struct sockaddr_in *sin = reinterpret_cast<const struct sockaddr_in *>(sa);
+        if (inet_ntop(AF_INET, &sin->sin_addr, host, (socklen_t)hcap)) {
+            port = (int)ntohs(sin->sin_port);
+            return true;
+        }
+    } else if (sa && sa->sa_family == AF_INET6 && sl >= (socklen_t)sizeof(struct sockaddr_in6)) {
+        const struct sockaddr_in6 *sin6 = reinterpret_cast<const struct sockaddr_in6 *>(sa);
+        if (sin6->sin6_scope_id == 0 && inet_ntop(AF_INET6, &sin6->sin6_addr, host, (socklen_t)hcap)) {
+            port = (int)ntohs(sin6->sin6_port);
+            return true;
+        }
+    }
     char serv[32];
     int rc = getnameinfo(sa, sl, host, (PYL_GNI_LEN_T)hcap, serv, (PYL_GNI_LEN_T)sizeof serv,
                          NI_NUMERICHOST | NI_NUMERICSERV);
@@ -547,15 +574,24 @@ static int gai_coop(const pyl_ApiV1 *api, pyl_vm *vm, const char *host, const ch
     return getaddrinfo(host, port, hints, out_res);
 }
 
+static bool parse_numeric_port(const char *port, uint16_t &out_port) {
+    if (!port || !*port)
+        return false;
+    uint32_t v = 0;
+    for (const char *p = port; *p; ++p) {
+        if (*p < '0' || *p > '9')
+            return false;
+        v = v * 10u + (uint32_t)(*p - '0');
+        if (v > 65535u)
+            return false;
+    }
+    out_port = (uint16_t)v;
+    return true;
+}
+
 static void resolve_target(const pyl_ApiV1 *api, pyl_vm *vm, SocketState *st, const char *host, const char *port,
                            bool passive, struct sockaddr_storage &out, socklen_t &outlen, const char *fn) {
-    struct addrinfo hints;
-    memset(&hints, 0, sizeof hints);
     int fam = st ? st->family : AF_UNSPEC;
-    hints.ai_family = (fam == AF_INET6) ? AF_INET6 : ((fam == AF_INET) ? AF_INET : AF_UNSPEC);
-    hints.ai_socktype = (st && st->type) ? st->type : SOCK_STREAM;
-    hints.ai_protocol = st ? st->proto : 0;
-    hints.ai_flags = passive ? AI_PASSIVE : 0;
     if (!host || !*host) {
         if (!passive)
             fail_builtin(api, vm, "ValueError", std::string(fn) + ": empty host");
@@ -566,6 +602,37 @@ static void resolve_target(const pyl_ApiV1 *api, pyl_vm *vm, SocketState *st, co
             fail_builtin(api, vm, "ValueError", std::string(fn) + ": empty port");
         port = NULL;
     }
+    uint16_t num_port = 0;
+    if (host && port && parse_numeric_port(port, num_port)) {
+        if (fam == AF_INET || fam == AF_UNSPEC) {
+            struct sockaddr_in sin;
+            memset(&sin, 0, sizeof sin);
+            if (inet_pton(AF_INET, host, &sin.sin_addr) == 1) {
+                sin.sin_family = AF_INET;
+                sin.sin_port = htons(num_port);
+                memcpy(&out, &sin, sizeof sin);
+                outlen = (socklen_t)sizeof sin;
+                return;
+            }
+        }
+        if (fam == AF_INET6 || fam == AF_UNSPEC) {
+            struct sockaddr_in6 sin6;
+            memset(&sin6, 0, sizeof sin6);
+            if (inet_pton(AF_INET6, host, &sin6.sin6_addr) == 1) {
+                sin6.sin6_family = AF_INET6;
+                sin6.sin6_port = htons(num_port);
+                memcpy(&out, &sin6, sizeof sin6);
+                outlen = (socklen_t)sizeof sin6;
+                return;
+            }
+        }
+    }
+    struct addrinfo hints;
+    memset(&hints, 0, sizeof hints);
+    hints.ai_family = (fam == AF_INET6) ? AF_INET6 : ((fam == AF_INET) ? AF_INET : AF_UNSPEC);
+    hints.ai_socktype = (st && st->type) ? st->type : SOCK_STREAM;
+    hints.ai_protocol = st ? st->proto : 0;
+    hints.ai_flags = passive ? AI_PASSIVE : 0;
     struct addrinfo *raw = NULL;
     int rc = gai_coop(api, vm, host, port, &hints, &raw);
     AddrInfoPtr res(raw);
@@ -1092,10 +1159,14 @@ static pyl_value m_recv(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int nargs
     pylua::MallocPtr<char[]> heap;
     char *buf = stackbuf;
     if (want > (int64_t)sizeof stackbuf) {
-        heap.reset(static_cast<char *>(malloc((size_t)want)));
-        if (!heap)
-            throw std::bad_alloc();
-        buf = heap.get();
+        if ((size_t)want <= kTmpReuseMax) {
+            buf = st->ensure_tmp((size_t)want);
+        } else {
+            heap.reset(static_cast<char *>(malloc((size_t)want)));
+            if (!heap)
+                throw std::bad_alloc();
+            buf = heap.get();
+        }
     }
 #ifdef _WIN32
     int got = recv(st->fd, buf, (int)want, flags);
@@ -1149,10 +1220,14 @@ static pyl_value m_recvfrom(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int n
     pylua::MallocPtr<char[]> heap;
     char *buf = stackbuf;
     if (want > (int64_t)sizeof stackbuf) {
-        heap.reset(static_cast<char *>(malloc((size_t)want)));
-        if (!heap)
-            throw std::bad_alloc();
-        buf = heap.get();
+        if ((size_t)want <= kTmpReuseMax) {
+            buf = st->ensure_tmp((size_t)want);
+        } else {
+            heap.reset(static_cast<char *>(malloc((size_t)want)));
+            if (!heap)
+                throw std::bad_alloc();
+            buf = heap.get();
+        }
     }
     struct sockaddr_storage ss;
     socklen_t sl = (socklen_t)sizeof ss;
@@ -1225,7 +1300,9 @@ static pyl_value m_recv_into_self(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab,
     if (nbytes < 0)
         fail_builtin(api, vm, "ValueError", "recv_into_self: bad size");
     ensure_rx(st);
-    if (st->start > 0)
+    size_t tail = st->cap - st->end;
+    if (st->start > 0 &&
+        (tail == 0 || (nbytes > 0 && (size_t)nbytes > tail) || (nbytes == 0 && tail < st->cap / 2)))
         st->rx_compact();
     size_t free_space = st->cap - st->end;
     if (free_space == 0)
@@ -1427,61 +1504,106 @@ static pyl_value h_getattr(const pyl_ApiV1 *api, pyl_vm *vm, void *self, const c
             *err = 1;
             return PYL_NONE;
         }
-        if (!strcmp(name, "fd"))
-            return api->new_int(vm, (!st->closed && st->fd != SOCK_INVALID) ? (int64_t)(intptr_t)st->fd : -1);
-        if (!strcmp(name, "family"))
-            return api->new_int(vm, st->family);
-        if (!strcmp(name, "type"))
-            return api->new_int(vm, st->type);
-        if (!strcmp(name, "proto"))
-            return api->new_int(vm, st->proto);
-        if (!strcmp(name, "closed"))
-            return st->closed ? PYL_TRUE : PYL_FALSE;
-        if (!strcmp(name, "timeout"))
-            return st->timeout < 0.0 ? PYL_NONE : api->new_float(st->timeout);
-        if (!strcmp(name, "blocking"))
-            return st->timeout < 0.0 ? PYL_TRUE : PYL_FALSE;
-        if (!strcmp(name, "rx_len") || !strcmp(name, "buffered"))
-            return api->new_int(vm, (int64_t)st->rx_avail());
-        if (!strcmp(name, "bufsize"))
-            return api->new_int(vm, (int64_t)st->cap);
-        struct M {
-            const char *n;
-            pyl_cfun_t f;
-        };
-        static const M methods[] = {
-            {"fileno", guarded_method<m_fileno>},
-            {"close", guarded_method<m_close>},
-            {"detach", guarded_method<m_detach>},
-            {"shutdown", guarded_method<m_shutdown>},
-            {"bind", guarded_method<m_bind>},
-            {"listen", guarded_method<m_listen>},
-            {"accept", guarded_method<m_accept>},
-            {"connect", guarded_method<m_connect>},
-            {"connect_result", guarded_method<m_connect_result>},
-            {"send", guarded_method<m_send>},
-            {"sendto", guarded_method<m_sendto>},
-            {"recv", guarded_method<m_recv>},
-            {"recv_into", guarded_method<m_recv_into>},
-            {"recvfrom", guarded_method<m_recvfrom>},
-            {"recvfrom_into", guarded_method<m_recvfrom_into>},
-            {"recv_into_self", guarded_method<m_recv_into_self>},
-            {"rx_take", guarded_method<m_rx_take>},
-            {"rx_clear", guarded_method<m_rx_clear>},
-            {"setsockopt", guarded_method<m_setsockopt>},
-            {"getsockopt", guarded_method<m_getsockopt>},
-            {"getsockname", guarded_method<m_getsockname>},
-            {"getpeername", guarded_method<m_getpeername>},
-            {"apply", guarded_method<m_apply>},
-            {"stats", guarded_method<m_stats>},
-        };
-        for (size_t i = 0; i < sizeof(methods) / sizeof(methods[0]); i++) {
-            if (!strcmp(name, methods[i].n)) {
-                pyl_value fn = api->new_function(vm, methods[i].f, self);
-                if (api->pending(vm))
-                    return PYL_UNDEF;
-                return fn;
-            }
+        pyl_cfun_t mfn = nullptr;
+        switch (name[0]) {
+        case 'a':
+            if (!strcmp(name, "accept"))
+                mfn = guarded_method<m_accept>;
+            else if (!strcmp(name, "apply"))
+                mfn = guarded_method<m_apply>;
+            break;
+        case 'b':
+            if (!strcmp(name, "blocking"))
+                return st->timeout < 0.0 ? PYL_TRUE : PYL_FALSE;
+            if (!strcmp(name, "bufsize"))
+                return api->new_int(vm, (int64_t)st->cap);
+            if (!strcmp(name, "buffered"))
+                return api->new_int(vm, (int64_t)st->rx_avail());
+            if (!strcmp(name, "bind"))
+                mfn = guarded_method<m_bind>;
+            break;
+        case 'c':
+            if (!strcmp(name, "closed"))
+                return st->closed ? PYL_TRUE : PYL_FALSE;
+            if (!strcmp(name, "close"))
+                mfn = guarded_method<m_close>;
+            else if (!strcmp(name, "connect"))
+                mfn = guarded_method<m_connect>;
+            else if (!strcmp(name, "connect_result"))
+                mfn = guarded_method<m_connect_result>;
+            break;
+        case 'd':
+            if (!strcmp(name, "detach"))
+                mfn = guarded_method<m_detach>;
+            break;
+        case 'f':
+            if (!strcmp(name, "fd"))
+                return api->new_int(vm, (!st->closed && st->fd != SOCK_INVALID) ? (int64_t)(intptr_t)st->fd : -1);
+            if (!strcmp(name, "family"))
+                return api->new_int(vm, st->family);
+            if (!strcmp(name, "fileno"))
+                mfn = guarded_method<m_fileno>;
+            break;
+        case 'g':
+            if (!strcmp(name, "getsockopt"))
+                mfn = guarded_method<m_getsockopt>;
+            else if (!strcmp(name, "getsockname"))
+                mfn = guarded_method<m_getsockname>;
+            else if (!strcmp(name, "getpeername"))
+                mfn = guarded_method<m_getpeername>;
+            break;
+        case 'l':
+            if (!strcmp(name, "listen"))
+                mfn = guarded_method<m_listen>;
+            break;
+        case 'p':
+            if (!strcmp(name, "proto"))
+                return api->new_int(vm, st->proto);
+            break;
+        case 'r':
+            if (!strcmp(name, "recv"))
+                mfn = guarded_method<m_recv>;
+            else if (!strcmp(name, "recv_into"))
+                mfn = guarded_method<m_recv_into>;
+            else if (!strcmp(name, "recv_into_self"))
+                mfn = guarded_method<m_recv_into_self>;
+            else if (!strcmp(name, "rx_len"))
+                return api->new_int(vm, (int64_t)st->rx_avail());
+            else if (!strcmp(name, "rx_take"))
+                mfn = guarded_method<m_rx_take>;
+            else if (!strcmp(name, "rx_clear"))
+                mfn = guarded_method<m_rx_clear>;
+            else if (!strcmp(name, "recvfrom"))
+                mfn = guarded_method<m_recvfrom>;
+            else if (!strcmp(name, "recvfrom_into"))
+                mfn = guarded_method<m_recvfrom_into>;
+            break;
+        case 's':
+            if (!strcmp(name, "send"))
+                mfn = guarded_method<m_send>;
+            else if (!strcmp(name, "sendto"))
+                mfn = guarded_method<m_sendto>;
+            else if (!strcmp(name, "shutdown"))
+                mfn = guarded_method<m_shutdown>;
+            else if (!strcmp(name, "setsockopt"))
+                mfn = guarded_method<m_setsockopt>;
+            else if (!strcmp(name, "stats"))
+                mfn = guarded_method<m_stats>;
+            break;
+        case 't':
+            if (!strcmp(name, "type"))
+                return api->new_int(vm, st->type);
+            if (!strcmp(name, "timeout"))
+                return st->timeout < 0.0 ? PYL_NONE : api->new_float(st->timeout);
+            break;
+        default:
+            break;
+        }
+        if (mfn) {
+            pyl_value fn = api->new_function(vm, mfn, self);
+            if (api->pending(vm))
+                return PYL_UNDEF;
+            return fn;
         }
         *err = 1;
         return PYL_NONE;

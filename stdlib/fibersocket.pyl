@@ -93,12 +93,16 @@ def _addr(address):
     return host, int(port)
 
 
+_UNSET = object()
+
+
 class socket:
     """协作式套接字：非阻塞原生 _fibersocket.Socket + Fiber 协作等待封装。"""
 
     def __init__(self, family=AF_INET, type=SOCK_STREAM, proto=0, fileno=None,
                  bufsize=65536, options=None):
         self._rbuf = bytearray()
+        self._rpos = 0
         if fileno is not None:
             self._sock = _fibersocket.wrap(int(fileno), int(family), int(type),
                                            int(proto), int(bufsize))
@@ -107,12 +111,19 @@ class socket:
         else:
             self._sock = _fibersocket.create(int(family), int(type), int(proto),
                                              int(bufsize), options)
+        self._raw_recv = self._sock.recv
+        self._raw_send = self._sock.send
+        self._raw_recv_into = self._sock.recv_into
 
     @classmethod
     def _from_native(cls, ns):
         obj = object.__new__(cls)
         obj._sock = ns
         obj._rbuf = bytearray()
+        obj._rpos = 0
+        obj._raw_recv = ns.recv
+        obj._raw_send = ns.send
+        obj._raw_recv_into = ns.recv_into
         return obj
 
     # ---- 属性 / 句柄 ----
@@ -169,12 +180,14 @@ class socket:
     def close(self):
         """关闭套接字（幂等）。"""
         self._rbuf = bytearray()
+        self._rpos = 0
         self._sock.close()
 
     def detach(self):
         """分离并返回底层描述符，对象不再管理该 fd。"""
         fd = self._sock.detach()
         self._rbuf = bytearray()
+        self._rpos = 0
         return fd
 
     def shutdown(self, how):
@@ -285,8 +298,7 @@ class socket:
 
     def accept(self):
         """接受连接，返回 (新 socket, 对端地址)。"""
-        self._chk()
-        deadline = self._deadline()
+        deadline = _UNSET
         while True:
             try:
                 r = self._sock.accept()
@@ -295,84 +307,96 @@ class socket:
             except BlockingIOError:
                 if self._sock.timeout == 0:
                     raise
+                if deadline is _UNSET:
+                    deadline = self._deadline()
                 self._wait(1, deadline)
 
     # ---- 收发 ----
     def recv(self, bufsize, flags=0):
         """接收最多 bufsize 字节；EOF 返回 b''。"""
-        self._chk()
         n = int(bufsize)
         if n < 0:
             raise ValueError('negative buffersize in recv')
-        deadline = self._deadline()
+        fl = int(flags)
+        deadline = _UNSET
         while True:
             try:
-                return self._sock.recv(n, int(flags))
+                return self._raw_recv(n, fl)
             except BlockingIOError:
                 if self._sock.timeout == 0:
                     raise
+                if deadline is _UNSET:
+                    deadline = self._deadline()
                 self._wait(1, deadline)
 
     def recv_into(self, buffer, nbytes=0, flags=0):
         """接收数据直写可写缓冲区（零拷贝），返回接收字节数。"""
-        self._chk()
         n = int(nbytes)
         if n < 0:
             raise ValueError('negative buffersize in recv_into')
-        deadline = self._deadline()
+        fl = int(flags)
+        deadline = _UNSET
         while True:
             try:
-                return self._sock.recv_into(buffer, n, int(flags))
+                return self._raw_recv_into(buffer, n, fl)
             except BlockingIOError:
                 if self._sock.timeout == 0:
                     raise
+                if deadline is _UNSET:
+                    deadline = self._deadline()
                 self._wait(1, deadline)
 
     def recvfrom(self, bufsize, flags=0):
         """接收数据报，返回 (bytes, 对端地址)。"""
-        self._chk()
         n = int(bufsize)
         if n < 0:
             raise ValueError('negative buffersize in recvfrom')
-        deadline = self._deadline()
+        fl = int(flags)
+        deadline = _UNSET
         while True:
             try:
-                r = self._sock.recvfrom(n, int(flags))
+                r = self._sock.recvfrom(n, fl)
                 return (r[0], _sockaddr(self.family, r[1], r[2]))
             except BlockingIOError:
                 if self._sock.timeout == 0:
                     raise
+                if deadline is _UNSET:
+                    deadline = self._deadline()
                 self._wait(1, deadline)
 
     def recvfrom_into(self, buffer, nbytes=0, flags=0):
         """接收数据报直写可写缓冲区，返回 (nbytes, 对端地址)。"""
-        self._chk()
         n = int(nbytes)
         if n < 0:
             raise ValueError('negative buffersize in recvfrom_into')
-        deadline = self._deadline()
+        fl = int(flags)
+        deadline = _UNSET
         while True:
             try:
-                r = self._sock.recvfrom_into(buffer, n, int(flags))
+                r = self._sock.recvfrom_into(buffer, n, fl)
                 return (r[0], _sockaddr(self.family, r[1], r[2]))
             except BlockingIOError:
                 if self._sock.timeout == 0:
                     raise
+                if deadline is _UNSET:
+                    deadline = self._deadline()
                 self._wait(1, deadline)
 
     def recv_into_self(self, nbytes=0, flags=0):
         """接收追加进原生内部缓冲（len(sock)/memoryview(sock)/next(sock) 使用）。"""
-        self._chk()
         n = int(nbytes)
         if n < 0:
             raise ValueError('negative buffersize in recv_into_self')
-        deadline = self._deadline()
+        fl = int(flags)
+        deadline = _UNSET
         while True:
             try:
-                return self._sock.recv_into_self(n, int(flags))
+                return self._sock.recv_into_self(n, fl)
             except BlockingIOError:
                 if self._sock.timeout == 0:
                     raise
+                if deadline is _UNSET:
+                    deadline = self._deadline()
                 self._wait(1, deadline)
 
     def rx_take(self, nbytes=0):
@@ -389,33 +413,64 @@ class socket:
 
     def send(self, data, flags=0):
         """发送数据（接受任意支持缓冲区协议的对象），返回实际发送字节数。"""
-        self._chk()
-        mv = memoryview(data)
-        deadline = self._deadline()
+        fl = int(flags)
+        deadline = _UNSET
         while True:
             try:
-                return self._sock.send(mv, int(flags))
+                return self._raw_send(data, fl)
             except BlockingIOError:
                 if self._sock.timeout == 0:
                     raise
+                if deadline is _UNSET:
+                    deadline = self._deadline()
                 self._wait(2, deadline)
 
     def sendall(self, data, flags=0):
-        """发送全部数据（零拷贝 memoryview 切片迭代，阻塞/超时/非阻塞协作）。"""
-        self._chk()
+        """发送全部数据（零拷贝直发，部分发送时以 memoryview 切片迭代）。"""
+        fl = int(flags)
+        if isinstance(data, (bytes, bytearray)):
+            total = len(data)
+            if total == 0:
+                self._chk()
+                return None
+            deadline = _UNSET
+            off = 0
+            mv = None
+            while off < total:
+                try:
+                    if off == 0:
+                        k = self._raw_send(data, fl)
+                    else:
+                        if mv is None:
+                            mv = memoryview(data)
+                        k = self._raw_send(mv[off:], fl)
+                except BlockingIOError:
+                    if self._sock.timeout == 0:
+                        raise
+                    if deadline is _UNSET:
+                        deadline = self._deadline()
+                    self._wait(2, deadline)
+                    continue
+                if k <= 0:
+                    raise BrokenPipeError(32, 'Broken pipe')
+                off += k
+            return None
         mv = memoryview(data)
         total = len(mv)
         if total == 0:
+            self._chk()
             return None
-        deadline = self._deadline()
+        deadline = _UNSET
         off = 0
         while off < total:
             try:
                 chunk = mv if off == 0 else mv[off:]
-                k = self._sock.send(chunk, int(flags))
+                k = self._raw_send(chunk, fl)
             except BlockingIOError:
                 if self._sock.timeout == 0:
                     raise
+                if deadline is _UNSET:
+                    deadline = self._deadline()
                 self._wait(2, deadline)
                 continue
             if k <= 0:
@@ -425,16 +480,17 @@ class socket:
 
     def sendto(self, data, address, flags=0):
         """发送数据报到指定地址，返回发送字节数。"""
-        self._chk()
-        mv = memoryview(data)
         host, port = _addr(address)
-        deadline = self._deadline()
+        fl = int(flags)
+        deadline = _UNSET
         while True:
             try:
-                return self._sock.sendto(mv, host, port, int(flags))
+                return self._sock.sendto(data, host, port, fl)
             except BlockingIOError:
                 if self._sock.timeout == 0:
                     raise
+                if deadline is _UNSET:
+                    deadline = self._deadline()
                 self._wait(2, deadline)
 
     # ---- 流式读取（协作式缓冲） ----
@@ -455,6 +511,15 @@ class socket:
             got += k
         return bytes(out)
 
+    def _rbuf_compact(self):
+        rpos = self._rpos
+        if rpos >= len(self._rbuf):
+            del self._rbuf[:]
+            self._rpos = 0
+        elif rpos >= 32768:
+            del self._rbuf[:rpos]
+            self._rpos = 0
+
     def read(self, n=-1):
         """流式读取：n < 0 读到 EOF；否则最多读 n 字节（不足仅 EOF 缩短）。"""
         self._chk()
@@ -463,47 +528,57 @@ class socket:
             return b''
         if n < 0:
             chunks = []
-            if self._rbuf:
-                chunks.append(bytes(self._rbuf))
-                self._rbuf = bytearray()
+            if self._rpos < len(self._rbuf):
+                chunks.append(bytes(self._rbuf[self._rpos:]))
+                del self._rbuf[:]
+                self._rpos = 0
             while True:
                 d = self.recv(65536)
                 if not d:
                     break
                 chunks.append(d)
             return b''.join(chunks)
-        while len(self._rbuf) < n:
+        while len(self._rbuf) - self._rpos < n:
             d = self.recv(65536)
             if not d:
                 break
             self._rbuf += d
-        out = bytes(self._rbuf[:n])
-        del self._rbuf[:n]
+        end = self._rpos + n
+        out = bytes(self._rbuf[self._rpos:end])
+        self._rpos = end if end < len(self._rbuf) else len(self._rbuf)
+        self._rbuf_compact()
         return out
 
     def readline(self, limit=-1):
         """按行读取（含行尾 \\n；EOF 时返回残余；limit > 0 限长）。"""
         self._chk()
         limit = int(limit)
+        scan = self._rpos
         while True:
-            i = self._rbuf.find(b'\n')
+            i = self._rbuf.find(b'\n', scan)
             if i >= 0:
                 end = i + 1
-                if limit > 0 and end > limit:
-                    end = limit
-                line = bytes(self._rbuf[:end])
-                del self._rbuf[:end]
+                if limit > 0 and end - self._rpos > limit:
+                    end = self._rpos + limit
+                line = bytes(self._rbuf[self._rpos:end])
+                self._rpos = end
+                self._rbuf_compact()
                 return line
-            if limit > 0 and len(self._rbuf) >= limit:
-                line = bytes(self._rbuf[:limit])
-                del self._rbuf[:limit]
+            avail = len(self._rbuf) - self._rpos
+            if limit > 0 and avail >= limit:
+                end = self._rpos + limit
+                line = bytes(self._rbuf[self._rpos:end])
+                self._rpos = end
+                self._rbuf_compact()
                 return line
+            scan = len(self._rbuf)
             d = self.recv(65536)
             if not d:
-                if not self._rbuf:
+                if self._rpos >= len(self._rbuf):
                     return b''
-                line = bytes(self._rbuf)
-                self._rbuf = bytearray()
+                line = bytes(self._rbuf[self._rpos:])
+                del self._rbuf[:]
+                self._rpos = 0
                 return line
             self._rbuf += d
 
@@ -515,19 +590,26 @@ class socket:
         sep = bytes(sep)
         if not sep:
             raise ValueError('separator must not be empty')
+        seplen = len(sep)
+        scan = self._rpos
         while True:
-            i = self._rbuf.find(sep)
+            i = self._rbuf.find(sep, scan)
             if i >= 0:
-                end = i + len(sep)
-                out = bytes(self._rbuf[:end])
-                del self._rbuf[:end]
+                end = i + seplen
+                out = bytes(self._rbuf[self._rpos:end])
+                self._rpos = end
+                self._rbuf_compact()
                 return out
+            nxt = len(self._rbuf) - seplen + 1
+            if nxt > scan:
+                scan = nxt
             d = self.recv(65536)
             if not d:
-                if not self._rbuf:
+                if self._rpos >= len(self._rbuf):
                     return b''
-                out = bytes(self._rbuf)
-                self._rbuf = bytearray()
+                out = bytes(self._rbuf[self._rpos:])
+                del self._rbuf[:]
+                self._rpos = 0
                 return out
             self._rbuf += d
 
@@ -537,13 +619,15 @@ class socket:
         n = int(n)
         if n < 0:
             raise ValueError('negative size in read_exact')
-        while len(self._rbuf) < n:
-            d = self.recv(min(65536, n - len(self._rbuf)))
+        while len(self._rbuf) - self._rpos < n:
+            d = self.recv(min(65536, n - (len(self._rbuf) - self._rpos)))
             if not d:
                 raise EOFError('connection closed')
             self._rbuf += d
-        out = bytes(self._rbuf[:n])
-        del self._rbuf[:n]
+        end = self._rpos + n
+        out = bytes(self._rbuf[self._rpos:end])
+        self._rpos = end
+        self._rbuf_compact()
         return out
 
     # ---- 选项 / 地址 ----

@@ -18,6 +18,7 @@ bool ExternalEventQueue::push(FiberEvent ev) {
         return false;
     }
     q_.push_back(std::move(ev));
+    approx_size_.store(q_.size(), std::memory_order_release);
     cv_.notify_one();
     return true;
 }
@@ -44,7 +45,21 @@ bool ExternalEventQueue::pop(FiberEvent &out) {
         return false;
     out = std::move(q_.front());
     q_.pop_front();
+    approx_size_.store(q_.size(), std::memory_order_release);
     return true;
+}
+
+size_t ExternalEventQueue::pop_all(std::vector<FiberEvent> &out) {
+    std::lock_guard<std::mutex> lk(mu_);
+    size_t n = q_.size();
+    if (n == 0)
+        return 0;
+    out.reserve(out.size() + n);
+    for (auto &ev : q_)
+        out.push_back(std::move(ev));
+    q_.clear();
+    approx_size_.store(0, std::memory_order_release);
+    return n;
 }
 
 size_t ExternalEventQueue::size() const {
@@ -62,11 +77,13 @@ uint64_t ExternalEventQueue::dropped() const {
 void ExternalEventQueue::clear() {
     std::lock_guard<std::mutex> lk(mu_);
     q_.clear(); // 元素析构释放各自 payload
+    approx_size_.store(0, std::memory_order_release);
 }
 void ExternalEventQueue::close() {
     std::lock_guard<std::mutex> lk(mu_);
     closed_ = true;
     q_.clear();
+    approx_size_.store(0, std::memory_order_release);
     cv_.notify_all();
 }
 

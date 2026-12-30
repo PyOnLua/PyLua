@@ -85,8 +85,15 @@ void green_trace(VM &vm, GreenRt *rt, Coroutine *co, uint8_t ev, uint32_t arg) {
 }
 
 Module *green_context_module(VM &vm) {
-    Value mv;
-    if (!dict_get_str(vm, ::pyl::root_arg<Dict>(vm, vm.modules), pyl_str_c(vm, "contextvars"), &mv))
+    if (!vm.modules)
+        return nullptr;
+    Value mv = VAL_NONE;
+    bool hit = false;
+    if (!vm.modules->generic)
+        hit = dict_get_str_view(vm, ::pyl::root_arg<Dict>(vm, vm.modules), "contextvars", 11, &mv);
+    else
+        hit = dict_get_str(vm, ::pyl::root_arg<Dict>(vm, vm.modules), pyl_str_c(vm, "contextvars"), &mv);
+    if (!hit)
         return nullptr;
     if (!(v_is_ptr(mv) && v_ptr(mv)->tt == T_MODULE))
         return nullptr;
@@ -95,17 +102,24 @@ Module *green_context_module(VM &vm) {
 
 Value green_context_capture(VM &vm) {
     Module *m = green_context_module(vm);
-    if (!m)
+    if (!m || !m->globals)
         return VAL_NONE;
     Value cur = VAL_NONE;
-    if (!dict_get_str(vm, ::pyl::root_arg<Dict>(vm, m->globals), pyl_str_c(vm, "_current"), &cur))
+    bool hit = false;
+    if (!m->globals->generic)
+        hit = dict_get_str_view(vm, ::pyl::root_arg<Dict>(vm, m->globals), "_current", 8, &cur);
+    else
+        hit = dict_get_str(vm, ::pyl::root_arg<Dict>(vm, m->globals), pyl_str_c(vm, "_current"), &cur);
+    if (!hit)
         return VAL_NONE;
     return cur;
 }
 
 void green_context_set_current(VM &vm, Value ctx) {
+    if (!v_is_ptr(ctx))
+        return;
     Module *m = green_context_module(vm);
-    if (!m || !v_is_ptr(ctx))
+    if (!m)
         return;
     dict_set_str(vm, ::pyl::root_arg<Dict>(vm, m->globals), pyl_str_c(vm, "_current"), ctx);
 }
@@ -205,12 +219,15 @@ Value green_new_value_tuple(VM &vm, const Value *vals, uint32_t n) {
     if (n == 0)
         return v_ptrv(pyl_new_tuple(vm, vals, 0));
     RootScope scope(vm);
-    std::vector<uint32_t> slots;
-    slots.reserve(n);
-    for (uint32_t i = 0; i < n; ++i) {
-        Value v = vals[i];
-        slots.push_back(scope.slot(v).idx);
+    uint32_t stack_slots[16];
+    std::vector<uint32_t> heap_slots;
+    uint32_t *slots = stack_slots;
+    if (n > 16) {
+        heap_slots.resize(n);
+        slots = heap_slots.data();
     }
+    for (uint32_t i = 0; i < n; ++i)
+        slots[i] = scope.slot(vals[i]).idx;
     Tuple *t = pyl_new_tuple_n(vm, n);
     Root<Tuple> rt(vm, t);
     NoGCGuard ng(vm);
@@ -555,13 +572,15 @@ Value nf_sched_run(VM &vm, uint32_t, int, Handle<Dict>) {
         pyl_error(vm, EXC_RUNTIME, "greenthread.run() must be called from main execution");
     rt->running = true;
     vm.main_co.green_context = green_context_capture(vm);
+    std::vector<TimerService::TimerEntry> expired;
     try {
         while (true) {
             pyl_event_dispatch(vm);
-            uint64_t now = green_now_ns();
-            // TimerService 到期处理（sleep / 带超时的 WaitState；不创建每 Timer 线程）
-            std::vector<TimerService::TimerEntry> expired;
-            rt->timers.poll(now, expired);
+            expired.clear();
+            if (rt->timers.size() > 0) {
+                uint64_t now = green_now_ns();
+                rt->timers.poll(now, expired);
+            }
             for (auto &te : expired) {
                 bool wait_handled = false;
                 for (size_t i = 0; i < rt->waits.size(); ++i) {
@@ -782,52 +801,76 @@ Value nf_sched_run(VM &vm, uint32_t, int, Handle<Dict>) {
             }
             // Priority + Aging：数值越小优先级越高；等待期间按调度 epoch 老化，
             // 老化到同级后以 ready_since 更早者优先，避免持续高优先级 yield 饿死低优先级。
-            uint64_t epoch = rt->aging_epoch++;
-            unsigned min_eff = 0xFFFFFFFFu;
-            uint64_t oldest = UINT64_MAX;
-            auto eff_priority = [&](Coroutine *c) -> unsigned {
-                unsigned p = c->green_priority;
-                if (!rt->aging_interval)
-                    return p;
-                uint64_t waited = epoch >= c->green_ready_since ? epoch - c->green_ready_since : 0;
-                unsigned age = (unsigned)(waited / rt->aging_interval);
-                return age >= p ? 0u : p - age;
-            };
-            for (Coroutine *c : rt->ready) {
-                unsigned ep = eff_priority(c);
-                if (ep < min_eff || (ep == min_eff && c->green_ready_since < oldest)) {
-                    min_eff = ep;
-                    oldest = c->green_ready_since;
+            rt->aging_epoch++;
+            Coroutine *co = nullptr;
+            if (rt->ready.size() == 1) {
+                co = rt->ready.front();
+                rt->ready.pop_front();
+            } else {
+                uint64_t epoch = rt->aging_epoch - 1;
+                unsigned min_eff = 0xFFFFFFFFu;
+                uint64_t oldest = UINT64_MAX;
+                auto eff_priority = [&](Coroutine *c) -> unsigned {
+                    unsigned p = c->green_priority;
+                    if (!rt->aging_interval)
+                        return p;
+                    uint64_t waited = epoch >= c->green_ready_since ? epoch - c->green_ready_since : 0;
+                    unsigned age = (unsigned)(waited / rt->aging_interval);
+                    return age >= p ? 0u : p - age;
+                };
+                size_t pick = 0;
+                if (!rt->deterministic) {
+                    for (size_t i = 0; i < rt->ready.size(); ++i) {
+                        Coroutine *c = rt->ready[i];
+                        unsigned ep = eff_priority(c);
+                        if (ep < min_eff || (ep == min_eff && c->green_ready_since < oldest)) {
+                            min_eff = ep;
+                            oldest = c->green_ready_since;
+                            pick = i;
+                        }
+                    }
+                } else {
+                    size_t cnt = 0;
+                    for (Coroutine *c : rt->ready) {
+                        unsigned ep = eff_priority(c);
+                        if (ep < min_eff || (ep == min_eff && c->green_ready_since < oldest)) {
+                            min_eff = ep;
+                            oldest = c->green_ready_since;
+                            cnt = 1;
+                        } else if (ep == min_eff && c->green_ready_since == oldest) {
+                            cnt++;
+                        }
+                    }
+                    size_t want = 0;
+                    if (cnt > 1) {
+                        uint64_t x = rt->rng_state ? rt->rng_state : 1;
+                        x ^= x >> 12;
+                        x ^= x << 25;
+                        x ^= x >> 27;
+                        rt->rng_state = x;
+                        uint64_t r = x * 2685821657736338717ULL;
+                        want = (size_t)(r % cnt);
+                    }
+                    size_t seen = 0;
+                    for (size_t i = 0; i < rt->ready.size(); ++i) {
+                        Coroutine *c = rt->ready[i];
+                        if (eff_priority(c) != min_eff || c->green_ready_since != oldest)
+                            continue;
+                        if (seen == want) {
+                            pick = i;
+                            break;
+                        }
+                        seen++;
+                    }
                 }
+                co = rt->ready[pick];
+                if (pick == 0)
+                    rt->ready.pop_front();
+                else if (pick + 1 == rt->ready.size())
+                    rt->ready.pop_back();
+                else
+                    rt->ready.erase(rt->ready.begin() + (long)pick);
             }
-            size_t cnt = 0;
-            for (Coroutine *c : rt->ready)
-                if (eff_priority(c) == min_eff && c->green_ready_since == oldest)
-                    cnt++;
-            size_t want = 0;
-            if (rt->deterministic && cnt > 1) {
-                uint64_t x = rt->rng_state ? rt->rng_state : 1;
-                x ^= x >> 12;
-                x ^= x << 25;
-                x ^= x >> 27;
-                rt->rng_state = x;
-                uint64_t r = x * 2685821657736338717ULL;
-                want = (size_t)(r % cnt);
-            }
-            size_t pick = 0;
-            size_t seen = 0;
-            for (size_t i = 0; i < rt->ready.size(); ++i) {
-                Coroutine *c = rt->ready[i];
-                if (eff_priority(c) != min_eff || c->green_ready_since != oldest)
-                    continue;
-                if (seen == want) {
-                    pick = i;
-                    break;
-                }
-                seen++;
-            }
-            Coroutine *co = rt->ready[pick];
-            rt->ready.erase(rt->ready.begin() + (long)pick);
             if (!co || co->green_state == 3 || co->green_state == 1 || co->green_state == 2)
                 continue;
             // co 已离开 ready 表（H-01 挂根钩子不再覆盖）：本次迭代内显式挂根，覆盖 resume 前后
@@ -1032,8 +1075,9 @@ Value nf_sched_wait(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
     w.state.result_kind = WaitCompleteKind::NONE;
     if (timeout_s > 0.0) {
         uint64_t ns = green_secs_to_ns(timeout_s);
-        w.deadline_ns = green_now_ns() + ns;
-        w.timer_id = rt->timers.add(ns);
+        uint64_t now = green_now_ns();
+        w.deadline_ns = now + ns;
+        w.timer_id = rt->timers.add(ns, 0, now);
     }
     cur->green_wait_token = w.token;
     rt->wait_count++;
@@ -1065,8 +1109,9 @@ Value nf_sched_sleep(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
     uint64_t ns = green_secs_to_ns(secs);
     if (ns == 0)
         ns = 1;
-    w.deadline_ns = green_now_ns() + ns;
-    w.timer_id = rt->timers.add(ns);
+    uint64_t now = green_now_ns();
+    w.deadline_ns = now + ns;
+    w.timer_id = rt->timers.add(ns, 0, now);
     ensure_event_registered(vm, cur);
     w.node.fiber = FiberHandle{cur->fiber_id, cur->fiber_generation};
     w.node.token = w.token;
@@ -1140,8 +1185,9 @@ Value nf_io_wait(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
         w.state.result_kind = WaitCompleteKind::NONE;
         if (has_timeout) {
             uint64_t ns = timeout_s <= 0.0 ? 1ull : green_secs_to_ns(timeout_s);
-            w.deadline_ns = green_now_ns() + ns;
-            w.timer_id = rt->timers.add(ns);
+            uint64_t now = green_now_ns();
+            w.deadline_ns = now + ns;
+            w.timer_id = rt->timers.add(ns, 0, now);
         }
         cur->green_wait_token = w.token;
         rt->wait_count++;
@@ -1235,8 +1281,9 @@ int fiber_event_wait_impl(VM &vm, intptr_t fd, uint32_t mask, double timeout_s, 
         uint64_t ns = green_secs_to_ns(timeout_s);
         if (ns == 0)
             ns = 1;
-        w.deadline_ns = green_now_ns() + ns;
-        w.timer_id = rt->timers.add(ns);
+        uint64_t now = green_now_ns();
+        w.deadline_ns = now + ns;
+        w.timer_id = rt->timers.add(ns, 0, now);
     }
     const uint64_t timer_id = w.timer_id;
     try {
@@ -1316,8 +1363,9 @@ int fiber_external_wait_impl(VM &vm, double timeout_s, int *err) {
         uint64_t ns = green_secs_to_ns(timeout_s);
         if (ns == 0)
             ns = 1;
-        w.deadline_ns = green_now_ns() + ns;
-        w.timer_id = rt->timers.add(ns);
+        uint64_t now = green_now_ns();
+        w.deadline_ns = now + ns;
+        w.timer_id = rt->timers.add(ns, 0, now);
     }
     const uint64_t timer_id = w.timer_id;
     try {
@@ -1454,8 +1502,9 @@ Value nf_wq_wait(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
     w.state.result_kind = WaitCompleteKind::NONE;
     if (timeout_s > 0.0) {
         uint64_t ns = green_secs_to_ns(timeout_s);
-        w.deadline_ns = green_now_ns() + ns;
-        w.timer_id = rt->timers.add(ns);
+        uint64_t now = green_now_ns();
+        w.deadline_ns = now + ns;
+        w.timer_id = rt->timers.add(ns, 0, now);
     }
     cur->green_wait_token = w.token;
     rt->wait_count++;

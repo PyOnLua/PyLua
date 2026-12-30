@@ -168,20 +168,19 @@ int pyl_event_dispatch(VM &vm) {
     if (!vm.event_disp)
         return 0;
     VMEventDispatcher &d = *vm.event_disp;
-    if (d.dispatching)
+    if (d.dispatching || d.queue->empty_fast())
         return 0;
-    FiberEvent tmp;
     std::vector<FiberEvent> batch;
-    while (d.queue->pop(tmp)) {
-        tmp.sequence = ++d.sequence;
-        batch.push_back(std::move(tmp)); // 所有权移交 batch
-    }
-    if (batch.empty())
+    if (d.queue->pop_all(batch) == 0)
         return 0;
+    for (auto &ev : batch)
+        ev.sequence = ++d.sequence;
     d.dispatching = true;
-    std::stable_sort(batch.begin(), batch.end(), [](const FiberEvent &a, const FiberEvent &b) {
-        return event_priority(a.type) < event_priority(b.type);
-    });
+    if (batch.size() > 1) {
+        std::stable_sort(batch.begin(), batch.end(), [](const FiberEvent &a, const FiberEvent &b) {
+            return event_priority(a.type) < event_priority(b.type);
+        });
+    }
     int n = 0;
     try {
         for (auto &ev : batch) {

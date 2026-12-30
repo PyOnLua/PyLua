@@ -2,6 +2,7 @@
 // fiber_event.h — FiberEvent / Mailbox / WaitState / ExternalEventQueue / TimerService 基础
 // 事件只由 VM 主线程修改 Fiber/FiberMailbox/WaitState；外部线程只向 ExternalEventQueue 提交。
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <condition_variable>
@@ -180,6 +181,9 @@ public:
     bool push(FiberEvent ev);
     // VM 主线程调用：取出一条（FIFO）。空返回 false。
     bool pop(FiberEvent &out);
+    // VM 主线程调用：一次性取出全部待处理事件，减少锁与条件判断开销。
+    size_t pop_all(std::vector<FiberEvent> &out);
+    bool empty_fast() const noexcept { return approx_size_.load(std::memory_order_acquire) == 0; }
     size_t size() const;
     uint64_t dropped() const;
     void clear();
@@ -194,6 +198,7 @@ private:
     mutable std::mutex mu_;
     std::condition_variable cv_;
     std::deque<FiberEvent> q_;
+    std::atomic<size_t> approx_size_{0};
     size_t capacity_ = 0;
     uint64_t dropped_ = 0;
     bool closed_ = false;

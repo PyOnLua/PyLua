@@ -50,8 +50,18 @@ inline bool mon_c_events_active_fast(VM& vm) {
 // 热路径内联：sync native 直调 n->fn（省去跨 TU 的 pyl_native_invoke 包装调用）；
 // blocking 模式或 GreenThread 模式（需先 tick 安全点）仍走原 pyl_native_invoke。
 inline Value pyl_native_fast_invoke(VM& vm, Native* n, uint32_t args_base, int nargs, Handle<Dict> kw) {
-    if (__builtin_expect(n->mode != NATIVE_BLOCKING && !(vm.co && vm.co->green_mode), 1))
+    if (__builtin_expect(n->mode != NATIVE_BLOCKING, 1)) {
+        Coroutine* co = vm.co;
+        if (__builtin_expect(!co || !co->green_mode, 1))
+            return n->fn(vm, args_base, nargs, kw);
+        if (__builtin_expect(!co->green_due && !co->green_budget_on && !co->green_deadline_set && co->green_ticks > 1, 1)) {
+            co->green_ticks--;
+            co->green_ticks_used++;
+            return n->fn(vm, args_base, nargs, kw);
+        }
+        pyl_green_safepoint_tick(vm);
         return n->fn(vm, args_base, nargs, kw);
+    }
     return pyl_native_invoke(vm, n, args_base, nargs, kw);
 }
 
