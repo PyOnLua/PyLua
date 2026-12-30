@@ -774,9 +774,7 @@ def check_pins():
 # 调度循环 pylV_execute 的 NEWDICT（OP 体禁 RAII）。pyl.h 里"GC pin"段起的定义与守卫类成员不受限。
 # fail-closed：清单里的函数若已不含裸 pin 同样报——清单须与代码同步，防它腐烂成摆设。
 RAW_PIN_RE = re.compile(r"\bgc_(?:un)?pin(?:_frame)?\s*\(")
-RAW_PIN_ALLOW = {
-    ("methods_seq.cpp", "m_list_sort"): "使用 gc_pin_frame / gc_unpin_frame 手工水位管理排序临时缓冲",
-}
+RAW_PIN_ALLOW = {}
 PIN_ANCHOR = "// ---------------- GC pin"
 
 

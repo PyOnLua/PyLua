@@ -357,19 +357,15 @@ static bool m_list_sort_fast_plain(VM &vm, List *l, bool reverse) {
 static Value m_list_sort(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
     if (nargs > 1)
         pyl_error(vm, EXC_TYPE, "sort() takes no positional arguments");
-    List *l = methods_as_list(vm, MSELF, "sort");
+    Root<List> r_self(vm, methods_as_list(vm, MSELF, "sort"));
     bool reverse = false;
-    Value keyf = VAL_NONE;
+    Root<Value> r_keyf(vm, VAL_NONE);
     if (kw) {
-        // kw 与 self 都在解析期间可能被搬走（reverse 的真值判定可跑 __bool__）：裸指针/裸 Value
-        // 不能跨该点使用，一律经根槽重取。
-        uint32_t roots0 = vm.co->roots_n;
-        uint32_t pself = gc_pin(vm, MSELF);
         Value v;
         if (dict_get_str(vm, ::pyl::root_arg(vm, kw), pyl_str_c(vm, "reverse"), &v))
             reverse = pyl_truthy(vm, v);
         if (dict_get_str(vm, ::pyl::root_arg(vm, kw), pyl_str_c(vm, "key"), &v))
-            keyf = v;
+            r_keyf.set(v);
         for (uint32_t i = 0; i < kw->esize; i++) {
             Value kk;
             {
@@ -385,201 +381,257 @@ static Value m_list_sort(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw)
             if (!(str_eq(kn, pyl_str_c(vm, "key")) || str_eq(kn, pyl_str_c(vm, "reverse"))))
                 pyl_error(vm, EXC_TYPE, "sort() got an unexpected keyword argument '%s'", kn->data);
         }
-        l = (List *)v_ptr(vm.co->roots[pself]);
-        vm.co->roots_n = roots0; // 解开临时根；keyf 到下一处 gc_pin 之间无重入
     }
-    uint32_t sz = l->size;
+    uint32_t sz = r_self->size;
     if (sz < 2)
         return VAL_NONE;
-    if (keyf == VAL_NONE && m_list_sort_fast_plain(vm, l, reverse))
-        return VAL_NONE;
-    uint32_t pf = gc_pin_frame(vm);
-    gc_pin(vm, keyf); // 跨 key / __lt__ 回调保活 key 函数
-    List *snap = pyl_new_list(vm);
-    gc_pin(vm, v_ptrv(snap));
-    List *keys_l = pyl_new_list(vm);
-    gc_pin(vm, v_ptrv(keys_l));
-    List *ti = pyl_new_list(vm);
-    gc_pin(vm, v_ptrv(ti));
-    List *tk = pyl_new_list(vm);
-    gc_pin(vm, v_ptrv(tk));
-    for (uint32_t i = 0; i < sz; i++) { // 占位即根：槽位全程 GC 可见，写值零屏障（List 恒 NEW）
-        list_push(vm, snap, VAL_NONE);
-        list_push(vm, keys_l, VAL_NONE);
-        list_push(vm, ti, VAL_NONE);
-        list_push(vm, tk, VAL_NONE);
+    if (r_keyf.get() == VAL_NONE) {
+        NoGCGuard ng(vm);
+        if (m_list_sort_fast_plain(vm, r_self.raw(ng), reverse))
+            return VAL_NONE;
     }
-    Value *items = snap->items;
-    Value *keys = keys_l->items;
-    Value *titem = ti->items;
-    Value *tkey = tk->items;
-    memcpy(items, l->items, sz * sizeof(Value)); // 快照（此处无用户代码窗口）
-    // 建表期间的分配可触发 minor 把 snap 晋升为老年代：快照写入须补写屏障
-    for (uint32_t i = 0; i < sz; i++)
-        gc_barrier(vm, (GCObject *)snap, items[i]);
-    // key 函数/比较器可能抛异常（异常）：缓冲为 GC 托管
-    // List（无需手清），水位在重抛前退回（防过度保活）——抛错两路出口统一走下方 unpin_frame 搬迁：本算法全程持裸
-    // List*/缓冲指针；调用期只收集不搬迁（回调里的 gc.collect 仍回收， 元素/缓冲全部经 GC 托管 List
-    // 可达），两路出口在下方统一撤销。
-    vm.gc.move_freeze++;
-    Coroutine *volatile entry_co = vm.co;
-    Frame *volatile entry_ci = vm.co->ci;
-    uint32_t volatile entry_top = vm.co->vs.top;
-    uint32_t volatile entry_roots_n = vm.co->roots_n;
-    Value pending_exc = VAL_NONE;
-    uint32_t volatile pause_d0 = vm.pause_n;
-    uint32_t volatile addr_root_n0 = pyl_addr_root_depth(vm);
-    try {
-        // key 直接写进缓冲 List：keys_l 可能在回调触发的 minor 中晋升为老年代，写入后补写屏障。
+
+    Root<List> r_snap(vm, pyl_new_list_n(vm, sz));
+    Root<List> r_keys(vm, pyl_new_list_n(vm, sz));
+    Root<List> r_ti(vm, pyl_new_list_n(vm, sz));
+    Root<List> r_tk(vm, pyl_new_list_n(vm, sz));
+    {
+        NoGCGuard ng(vm);
+        List *sp = r_self.raw(ng);
+        List *snap_p = r_snap.raw(ng);
+        List *keys_p = r_keys.raw(ng);
+        List *ti_p = r_ti.raw(ng);
+        List *tk_p = r_tk.raw(ng);
+        memcpy(snap_p->items, sp->items, (size_t)sz * sizeof(Value));
+        snap_p->size = sz;
+        list_set_strat(snap_p, LIST_STRAT_GENERIC);
+        gc_barrier_holder(vm, (GCObject *)snap_p);
         for (uint32_t i = 0; i < sz; i++) {
-            keys[i] = keyf == VAL_NONE ? items[i] : pyl_call(vm, keyf, &items[i], 1);
-            // keys_l 可能在 key 回调触发的 minor 中被晋升：写入年轻 key 须补屏障
-            gc_barrier(vm, (GCObject *)keys_l, keys[i]); // nonmoving: MoveFreeze 窗内 keys_l 缓冲不搬
-            if (l->size != sz) // nonmoving: 本段 MoveFreeze 窗内 l 不搬
-                pyl_error(vm, EXC_VALUE, "list modified during sort");
+            keys_p->items[i] = VAL_NONE;
+            ti_p->items[i] = VAL_NONE;
+            tk_p->items[i] = VAL_NONE;
         }
-        bool fast_done = false;
-        {
-            int kk = sort_homog_kind(keys, sz);
-            if (kk) {
-                bool asc = true, desc_strict = true;
-                for (uint32_t i = 1; i < sz; i++) {
-                    int c = sort_val_cmp(keys[i - 1], keys[i], kk);
-                    if (reverse)
-                        c = -c;
-                    if (c > 0)
-                        asc = false;
-                    if (c <= 0)
-                        desc_strict = false;
-                    if (!asc && !desc_strict)
-                        break;
-                }
-                if (asc) {
-                    fast_done = true;
-                } else if (desc_strict) {
-                    for (uint32_t a = 0, b = sz - 1; a < b; a++, b--)
-                        std::swap(items[a], items[b]);
-                    fast_done = true;
-                } else {
-                    std::vector<SortEnt> fvec(sz);
-                    for (uint32_t i = 0; i < sz; i++)
-                        sort_fill_ent(fvec[i], items[i], keys[i], kk);
-                    std::stable_sort(fvec.begin(), fvec.end(), [&](const SortEnt &a, const SortEnt &b) {
-                        int c = sort_ent_cmp(a, b, kk);
-                        return reverse ? c > 0 : c < 0;
-                    });
-                    for (uint32_t i = 0; i < sz; i++)
-                        items[i] = fvec[i].v;
-                    fast_done = true;
-                }
+        keys_p->size = sz;
+        ti_p->size = sz;
+        tk_p->size = sz;
+        list_set_strat(keys_p, LIST_STRAT_GENERIC);
+        list_set_strat(ti_p, LIST_STRAT_GENERIC);
+        list_set_strat(tk_p, LIST_STRAT_GENERIC);
+        // 借出缓冲：排序期间将原列表置空（CPython 语义），防止重入回调并发篡改缓冲
+        sp->size = 0;
+        list_set_strat(sp, LIST_STRAT_EMPTY);
+    }
+
+    struct SortRestoreGuard {
+        VM *vm = nullptr;
+        Root<List> *r_self = nullptr;
+        Root<List> *r_snap = nullptr;
+        uint32_t sz = 0;
+        bool committed = false;
+        ~SortRestoreGuard() {
+            if (committed || !vm || !r_self || !r_snap)
+                return;
+            NoGCGuard ng(*vm);
+            List *sp = r_self->raw(ng);
+            List *snap_p = r_snap->raw(ng);
+            if (sp && snap_p && sp->size == 0 && sp->cap >= sz && snap_p->size == sz) {
+                memcpy(sp->items, snap_p->items, (size_t)sz * sizeof(Value));
+                sp->size = sz;
+                list_set_strat(sp, LIST_STRAT_GENERIC);
+                gc_barrier_holder(*vm, (GCObject *)sp);
             }
         }
-        if (!fast_done) {
+    } restore_guard{&vm, &r_self, &r_snap, sz};
+
+    for (uint32_t i = 0; i < sz; i++) {
+        Value item = r_snap->items[i];
+        Value kv = (r_keyf.get() == VAL_NONE) ? item : pyl_call(vm, r_keyf.get(), &item, 1);
+        if (r_self->size != 0)
+            pyl_error(vm, EXC_VALUE, "list modified during sort");
+        {
+            NoGCGuard ng(vm);
+            List *kp = r_keys.raw(ng);
+            kp->items[i] = kv;
+            gc_barrier_chunk(vm, (GCObject *)kp, i >> 6, kv);
+        }
+    }
+
+    bool fast_done = false;
+    {
+        NoGCGuard ng(vm);
+        List *snap_p = r_snap.raw(ng);
+        List *keys_p = r_keys.raw(ng);
+        Value *items = snap_p->items;
+        Value *keys = keys_p->items;
+        int kk = sort_homog_kind(keys, sz);
+        if (kk) {
+            bool asc = true, desc_strict = true;
+            for (uint32_t i = 1; i < sz; i++) {
+                int c = sort_val_cmp(keys[i - 1], keys[i], kk);
+                if (reverse)
+                    c = -c;
+                if (c > 0)
+                    asc = false;
+                if (c <= 0)
+                    desc_strict = false;
+                if (!asc && !desc_strict)
+                    break;
+            }
+            if (asc) {
+                fast_done = true;
+            } else if (desc_strict) {
+                for (uint32_t a = 0, b = sz - 1; a < b; a++, b--)
+                    std::swap(items[a], items[b]);
+                gc_barrier_holder(vm, (GCObject *)snap_p);
+                fast_done = true;
+            } else {
+                std::vector<SortEnt> fvec(sz);
+                for (uint32_t i = 0; i < sz; i++)
+                    sort_fill_ent(fvec[i], items[i], keys[i], kk);
+                std::stable_sort(fvec.begin(), fvec.end(), [&](const SortEnt &a, const SortEnt &b) {
+                    int c = sort_ent_cmp(a, b, kk);
+                    return reverse ? c > 0 : c < 0;
+                });
+                for (uint32_t i = 0; i < sz; i++)
+                    items[i] = fvec[i].v;
+                gc_barrier_holder(vm, (GCObject *)snap_p);
+                fast_done = true;
+            }
+        }
+    }
+
+    if (!fast_done) {
         // ---- Timsort 主干：run 检测 + minrun + 二分插入扩展 + run 栈自然归并 ----
-        // 。稳定/key 缓存/改动检测协议全保留：dcmp 每次比较后照查尺寸哨兵；等值恒取左（含 NaN c==2 按 0 处理）
         auto dcmp = [&](Value a, Value b) -> int {
             int c = pyl_cmp(vm, a, b);
-            if (l->size != sz) // nonmoving: MoveFreeze 窗内 l 不搬
+            if (r_self->size != 0)
                 pyl_error(vm, EXC_VALUE, "list modified during sort");
             return (c == 2) ? 0 : (reverse ? -c : c); // d<0 = a 应在 b 前；NaN 无序按相等
         };
-        // 二分插入：[lo,mid) 已序，扩展到 hi（等值插在其后——首个 d(keys[m],vk)>0 位）
         auto binsort_range = [&](uint32_t lo, uint32_t mid, uint32_t hi) {
-            for (uint32_t i3 = mid; i3 < hi; i3++) { // nogc: 本地落点 禁 RAII；比较只产出布尔
-                Value vi = items[i3], vk = keys[i3]; // nonmoving: MoveFreeze 窗内快照缓冲不搬
+            for (uint32_t i3 = mid; i3 < hi; i3++) {
+                Value vi = r_snap->items[i3];
+                Value vk = r_keys->items[i3];
+                Root<Value> r_vi(vm, vi), r_vk(vm, vk);
                 uint32_t a = lo, b = i3;
-                while (a < b) { // nogc: 同上
+                while (a < b) {
                     uint32_t m = a + (b - a) / 2;
-                    if (dcmp(keys[m], vk) > 0)
+                    Value km = r_keys->items[m];
+                    if (dcmp(km, r_vk.get()) > 0)
                         b = m;
                     else
                         a = m + 1;
                 }
                 if (a != i3) {
-                    memmove(items + a + 1, items + a, (i3 - a) * sizeof(Value));
-                    memmove(keys + a + 1, keys + a, (i3 - a) * sizeof(Value));
-                    items[a] = vi;
-                    keys[a] = vk;
+                    NoGCGuard ng(vm);
+                    List *snap_p = r_snap.raw(ng);
+                    List *keys_p = r_keys.raw(ng);
+                    memmove(snap_p->items + a + 1, snap_p->items + a, (i3 - a) * sizeof(Value));
+                    memmove(keys_p->items + a + 1, keys_p->items + a, (i3 - a) * sizeof(Value));
+                    snap_p->items[a] = r_vi.get();
+                    keys_p->items[a] = r_vk.get();
+                    gc_barrier_holder(vm, (GCObject *)snap_p);
+                    gc_barrier_holder(vm, (GCObject *)keys_p);
                 }
             }
         };
-        // run 栈：merge_collapse 不变式保证深度 ≤ ~log_φ(n)+1（n<2^49 时 85 上限，CPython 同值）
         uint32_t run_start[85];
         uint32_t run_len[85];
         int nruns = 0;
-        // 相邻 run 归并：小侧入 titem/tkey 暂存，大侧原位（等值取左/尾并等值取 B——稳定）
         auto merge_runs = [&](int n) {
             uint32_t lo = run_start[n];
             uint32_t lenA = run_len[n], lenB = run_len[n + 1];
             uint32_t mi = lo + lenA, hi = mi + lenB;
             if (lenA <= lenB) {
-                memcpy(titem, items + lo, lenA * sizeof(Value)); // nonmoving: MoveFreeze 窗内缓冲不搬
-                memcpy(tkey, keys + lo, lenA * sizeof(Value));   // nonmoving: MoveFreeze 窗内缓冲不搬
-                for (uint32_t m3 = 0; m3 < lenA; m3++) {
-                    gc_barrier(vm, (GCObject *)ti, titem[m3]);
-                    gc_barrier(vm, (GCObject *)tk, tkey[m3]);
+                {
+                    NoGCGuard ng(vm);
+                    List *snap_p = r_snap.raw(ng);
+                    List *keys_p = r_keys.raw(ng);
+                    List *ti_p = r_ti.raw(ng);
+                    List *tk_p = r_tk.raw(ng);
+                    memcpy(ti_p->items, snap_p->items + lo, lenA * sizeof(Value));
+                    memcpy(tk_p->items, keys_p->items + lo, lenA * sizeof(Value));
+                    gc_barrier_holder(vm, (GCObject *)ti_p);
+                    gc_barrier_holder(vm, (GCObject *)tk_p);
                 }
                 uint32_t a = 0, b = mi, k = lo;
-                while (a < lenA && b < hi) { // nogc: 本地落点 禁 RAII；比较只产出布尔
-                    if (dcmp(tkey[a], keys[b]) <= 0) {
-                        items[k] = titem[a];
-                        keys[k] = tkey[a];
+                while (a < lenA && b < hi) {
+                    Value tka = r_tk->items[a];
+                    Value kb = r_keys->items[b];
+                    if (dcmp(tka, kb) <= 0) {
+                        Value tia = r_ti->items[a];
+                        Value tka2 = r_tk->items[a];
+                        NoGCGuard ng(vm);
+                        r_snap.raw(ng)->items[k] = tia;
+                        r_keys.raw(ng)->items[k] = tka2;
                         a++;
                     } else {
-                        items[k] = items[b];
-                        keys[k] = keys[b];
+                        Value ib = r_snap->items[b];
+                        Value kb2 = r_keys->items[b];
+                        NoGCGuard ng(vm);
+                        r_snap.raw(ng)->items[k] = ib;
+                        r_keys.raw(ng)->items[k] = kb2;
                         b++;
                     }
                     k++;
                 }
-                while (a < lenA) {
-                    items[k] = titem[a];
-                    keys[k] = tkey[a];
-                    a++;
-                    k++;
+                if (a < lenA) {
+                    NoGCGuard ng(vm);
+                    uint32_t rem = lenA - a;
+                    memcpy(r_snap.raw(ng)->items + k, r_ti.raw(ng)->items + a, rem * sizeof(Value));
+                    memcpy(r_keys.raw(ng)->items + k, r_tk.raw(ng)->items + a, rem * sizeof(Value));
                 }
-                // B 剩余段原位（k..hi 与 b..hi 对齐），无需搬
             } else {
-                memcpy(titem, items + mi, lenB * sizeof(Value));
-                memcpy(tkey, keys + mi, lenB * sizeof(Value));
-                for (uint32_t m3 = 0; m3 < lenB; m3++) {
-                    gc_barrier(vm, (GCObject *)ti, titem[m3]);
-                    gc_barrier(vm, (GCObject *)tk, tkey[m3]);
+                {
+                    NoGCGuard ng(vm);
+                    List *snap_p = r_snap.raw(ng);
+                    List *keys_p = r_keys.raw(ng);
+                    List *ti_p = r_ti.raw(ng);
+                    List *tk_p = r_tk.raw(ng);
+                    memcpy(ti_p->items, snap_p->items + mi, lenB * sizeof(Value));
+                    memcpy(tk_p->items, keys_p->items + mi, lenB * sizeof(Value));
+                    gc_barrier_holder(vm, (GCObject *)ti_p);
+                    gc_barrier_holder(vm, (GCObject *)tk_p);
                 }
                 uint32_t a = mi, b = lenB, k = hi;
-                while (a > lo && b > 0) { // nogc: 同上
-                    if (dcmp(keys[a - 1], tkey[b - 1]) > 0) {
+                while (a > lo && b > 0) {
+                    Value ka = r_keys->items[a - 1];
+                    Value tkb = r_tk->items[b - 1];
+                    if (dcmp(ka, tkb) > 0) {
                         k--;
                         a--;
-                        items[k] = items[a];
-                        keys[k] = keys[a];
+                        Value ia = r_snap->items[a];
+                        Value ka2 = r_keys->items[a];
+                        NoGCGuard ng(vm);
+                        r_snap.raw(ng)->items[k] = ia;
+                        r_keys.raw(ng)->items[k] = ka2;
                     } else {
                         k--;
                         b--;
-                        items[k] = titem[b];
-                        keys[k] = tkey[b];
-                    } // 等值取 B：A 留前
+                        Value tib = r_ti->items[b];
+                        Value tkb2 = r_tk->items[b];
+                        NoGCGuard ng(vm);
+                        r_snap.raw(ng)->items[k] = tib;
+                        r_keys.raw(ng)->items[k] = tkb2;
+                    }
                 }
-                while (b > 0) {
-                    k--;
-                    b--;
-                    items[k] = titem[b];
-                    keys[k] = tkey[b];
+                if (b > 0) {
+                    NoGCGuard ng(vm);
+                    memcpy(r_snap.raw(ng)->items + lo, r_ti.raw(ng)->items, b * sizeof(Value));
+                    memcpy(r_keys.raw(ng)->items + lo, r_tk.raw(ng)->items, b * sizeof(Value));
                 }
-                // A 剩余头部原位
             }
-            // 归并跨表搬移：年轻值可能从已登记的源表进入未登记的目标表——整段补写屏障
-            for (uint32_t m3 = lo; m3 < hi; m3++) {
-                gc_barrier(vm, (GCObject *)snap, items[m3]);
-                gc_barrier(vm, (GCObject *)keys_l, keys[m3]);
+            {
+                NoGCGuard ng(vm);
+                gc_barrier_holder(vm, (GCObject *)r_snap.raw(ng));
+                gc_barrier_holder(vm, (GCObject *)r_keys.raw(ng));
             }
             run_len[n] = lenA + lenB;
-            for (int m2 = n + 1; m2 + 1 < nruns; m2++) { // 栈压缩
+            for (int m2 = n + 1; m2 + 1 < nruns; m2++) {
                 run_start[m2] = run_start[m2 + 1];
                 run_len[m2] = run_len[m2 + 1];
             }
         };
-        // minrun（CPython 同式）：n<64 整段一次 binsort；否则取高 6 位 + 低位非零进位 → [32,64]
         uint32_t minrun = sz;
         if (sz >= 64) {
             uint32_t n2 = sz, r = 0;
@@ -590,29 +642,45 @@ static Value m_list_sort(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw)
             minrun = n2 + r;
         }
         uint32_t pos = 0;
-        while (pos < sz) { // nogc: 本地落点 禁 RAII；比较只产出布尔
+        while (pos < sz) {
             if (pos + 1 == sz) {
                 run_start[nruns] = pos;
                 run_len[nruns] = 1;
                 nruns++;
                 pos++;
             } else {
-                int d0 = dcmp(keys[pos], keys[pos + 1]);
+                Value k0 = r_keys->items[pos];
+                Value k1 = r_keys->items[pos + 1];
+                int d0 = dcmp(k0, k1);
                 uint32_t endp = pos + 1;
-                if (d0 <= 0) { // 非严格升（相等续跑——稳定）
-                    while (endp + 1 < sz && dcmp(keys[endp], keys[endp + 1]) <= 0)
-                        endp++; // nogc: 同上
+                if (d0 <= 0) {
+                    while (endp + 1 < sz) {
+                        Value ka = r_keys->items[endp];
+                        Value kb = r_keys->items[endp + 1];
+                        if (dcmp(ka, kb) > 0)
+                            break;
+                        endp++;
+                    }
                     endp++;
-                } else { // 严格降 → 原地反转（相等不得入反转段——否则破坏稳定）
-                    while (endp + 1 < sz && dcmp(keys[endp], keys[endp + 1]) > 0)
-                        endp++; // nogc: 同上
+                } else {
+                    while (endp + 1 < sz) {
+                        Value ka = r_keys->items[endp];
+                        Value kb = r_keys->items[endp + 1];
+                        if (dcmp(ka, kb) <= 0)
+                            break;
+                        endp++;
+                    }
                     endp++;
-                    for (uint32_t x = pos, y = endp - 1; x < y; x++, y--) {
-                        Value wi = items[x], wk = keys[x];
-                        items[x] = items[y];
-                        keys[x] = keys[y];
-                        items[y] = wi;
-                        keys[y] = wk;
+                    {
+                        NoGCGuard ng(vm);
+                        List *snap_p = r_snap.raw(ng);
+                        List *keys_p = r_keys.raw(ng);
+                        for (uint32_t x = pos, y = endp - 1; x < y; x++, y--) {
+                            std::swap(snap_p->items[x], snap_p->items[y]);
+                            std::swap(keys_p->items[x], keys_p->items[y]);
+                        }
+                        gc_barrier_holder(vm, (GCObject *)snap_p);
+                        gc_barrier_holder(vm, (GCObject *)keys_p);
                     }
                 }
                 uint32_t want = (sz - pos < minrun) ? sz - pos : minrun;
@@ -626,7 +694,6 @@ static Value m_list_sort(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw)
                 nruns++;
                 pos += rlen;
             }
-            // merge_collapse（CPython 同式不变式：维持栈顶三/四个 run 的长度平衡）
             while (nruns > 1) {
                 int n = nruns - 2;
                 if ((n > 0 && run_len[n - 1] <= run_len[n] + run_len[n + 1]) ||
@@ -641,7 +708,6 @@ static Value m_list_sort(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw)
                 nruns--;
             }
         }
-        // 收尾强制归并（merge_force_collapse）
         while (nruns > 1) {
             int n = nruns - 2;
             if (n > 0 && run_len[n - 1] < run_len[n + 1])
@@ -649,26 +715,22 @@ static Value m_list_sort(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw)
             merge_runs(n);
             nruns--;
         }
-        } // !fast_done
-        if (l->size != sz)
-            pyl_error(vm, EXC_VALUE, "list modified during sort");
-        memcpy(l->items, items, sz * sizeof(Value)); // 写回（l->items 现取：全程未跨用户代码缓存）
-        gc_barrier_holder(vm, (GCObject *)l);        // 排序重排：全块标脏并记入记忆集
-    } catch (const PylThrown &) {
-        pyl_land_recover(vm, entry_co, entry_ci, entry_top, entry_roots_n, pause_d0, addr_root_n0);
-        pending_exc = vm.err;
-    } catch (...) {
-        // 非 PylThrown（OOM 的 bad_alloc 等）：收口后原样上抛；禁搬计数与根水位仍要撤销，
-        // 否则 move_freeze 永久>0（此后所有 minor 都退化为禁搬轮，与 H1 叠加成永久空转）
-        pyl_land_recover(vm, entry_co, entry_ci, entry_top, entry_roots_n, pause_d0, addr_root_n0);
-        vm.gc.move_freeze--;
-        gc_unpin_frame(vm, pf);
-        throw;
+    } // !fast_done
+
+    if (r_self->size != 0)
+        pyl_error(vm, EXC_VALUE, "list modified during sort");
+    if (r_self->cap < sz)
+        list_reserve(vm, r_self, sz);
+    {
+        NoGCGuard ng(vm);
+        List *sp = r_self.raw(ng);
+        List *snap_p = r_snap.raw(ng);
+        memcpy(sp->items, snap_p->items, (size_t)sz * sizeof(Value));
+        sp->size = sz;
+        list_set_strat(sp, LIST_STRAT_GENERIC);
+        gc_barrier_holder(vm, (GCObject *)sp);
     }
-    vm.gc.move_freeze--;    // 正常/异常两路统一撤销（见入口）
-    gc_unpin_frame(vm, pf); // 正常/异常两路统一退水位（List 本体交 GC）
-    if (pending_exc != VAL_NONE)
-        pyl_throw(vm, pending_exc);
+    restore_guard.committed = true;
     return VAL_NONE;
 }
 static Value m_list_clear(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {

@@ -62,14 +62,17 @@ static Value m_dict_update(VM &vm, uint32_t args_base, int nargs, Handle<Dict> k
         if (v_is_ptr(src_v) && v_ptr(src_v)->tt == T_DICT) {
             Root<Value> lps(RootLocalTag{}, vm, src_v); // 源字典跨键 __hash__ 重入：每轮重取
             if (!dict_merge_plain(vm, pd.get(), src_v)) {
+                uint32_t src_gen0 = ((Dict *)v_ptr(src_v))->gen;
                 for (uint32_t i = 0; i < ((Dict *)v_ptr(src_v))->esize; i++) {
                     Dict *src = (Dict *)v_ptr(src_v);
+                    if (src->gen != src_gen0)
+                        pyl_error(vm, EXC_RUNTIME, "dict mutated during update");
                     if (src->entries[i].k == VAL_UNDEF)
                         continue;
                     Value k = src->entries[i].k, v = src->entries[i].v;
                     Root<Value> pk(vm, k); // 只作 dict_set 调用窗的存活根：同行实参，调用后不再读
                     Root<Value> pv(vm, v);
-                    dict_set(vm, ::pyl::root_arg(vm, D()), k, v);
+                    dict_set(vm, ::pyl::root_arg(vm, D()), pk.get(), pv.get());
                 }
             }
         } else {
@@ -177,8 +180,11 @@ static Value m_dict_copy(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
     Root<Dict> out(vm, pyl_new_dict(vm));    // L3：构造窗挂根（实例键 __hash__/__eq__ 重入）
     if (dict_clone_plain(vm, out.value(), sv))
         return out.value();
+    uint32_t gen0 = ((Dict *)v_ptr(sv))->gen;
     for (uint32_t i = 0; i < ((Dict *)v_ptr(sv))->esize; i++) {
         Dict *d = (Dict *)v_ptr(sv);
+        if (d->gen != gen0)
+            pyl_error(vm, EXC_RUNTIME, "dictionary changed size during copy");
         if (d->entries[i].k == VAL_UNDEF)
             continue;
         // 键、值先按位拷出并钉住：dict_set 跑键的 __hash__ / __eq__ 期间，源字典里的这个条目可能被用户代码删掉（同
@@ -186,7 +192,7 @@ static Value m_dict_copy(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
         Value k = d->entries[i].k, v = d->entries[i].v;
         Root<Value> pk(vm, k);
         Root<Value> pv(vm, v);
-        dict_set(vm, ::pyl::root_arg(vm, out), k, v);
+        dict_set(vm, ::pyl::root_arg(vm, out), pk.get(), pv.get());
     }
     return out.value();
 }
@@ -330,8 +336,11 @@ static void set_drop_update(VM &vm, Value sv, Value arg, bool drop_if_in_o) {
     Root<Value> lpo(RootLocalTag{}, vm, ov);
     Root<List> drop(vm, pyl_new_list(vm));
     Value vo;
+    uint32_t s_gen0 = ((Set *)v_ptr(sv))->items->gen;
     for (uint32_t i = 0; i < ((Set *)v_ptr(sv))->items->esize; i++) {
         Set *s = (Set *)v_ptr(sv); // 每轮重取：dict_get 可跑键 __hash__ 重入
+        if (s->items->gen != s_gen0)
+            pyl_error(vm, EXC_RUNTIME, "set changed size during iteration");
         Value k = s->items->entries[i].k;
         if (k == VAL_UNDEF)
             continue;
@@ -374,8 +383,11 @@ static Value m_set_symdiff_update(VM &vm, uint32_t args_base, int nargs, Handle<
     Root<List> drop(vm, pyl_new_list(vm)); // s 中与 o 共享 → 删
     Root<List> add(vm, pyl_new_list(vm));  // o 中不在 s → 加
     Value vo;
+    uint32_t s_gen0 = ((Set *)v_ptr(sv))->items->gen;
     for (uint32_t i = 0; i < ((Set *)v_ptr(sv))->items->esize; i++) {
         Set *s = (Set *)v_ptr(sv); // 源集合可能被上一轮 __hash__ 搬迁：每轮重取
+        if (s->items->gen != s_gen0)
+            pyl_error(vm, EXC_RUNTIME, "set changed size during iteration");
         Value k = s->items->entries[i].k;
         if (k == VAL_UNDEF)
             continue;
@@ -383,8 +395,11 @@ static Value m_set_symdiff_update(VM &vm, uint32_t args_base, int nargs, Handle<
         if (dict_get(vm, ::pyl::root_arg(vm, ((Set *)v_ptr(ov))->items), k, &vo))
             list_push(vm, drop, pk.get());
     }
+    uint32_t o_gen0 = ((Set *)v_ptr(ov))->items->gen;
     for (uint32_t i = 0; i < ((Set *)v_ptr(ov))->items->esize; i++) {
         Set *o = (Set *)v_ptr(ov);
+        if (o->items->gen != o_gen0)
+            pyl_error(vm, EXC_RUNTIME, "set changed size during iteration");
         Value k = o->items->entries[i].k;
         if (k == VAL_UNDEF)
             continue;
@@ -403,13 +418,16 @@ static Set *set_copy_of(VM &vm, Value sv) {
     MoveFreeze mf(vm);
     Root<Value> lps(RootLocalTag{}, vm, sv);
     Root<Set> out(vm, pyl_new_set(vm, ((Set *)v_ptr(sv))->frozen != 0)); // L3：构造窗挂根
+    uint32_t gen0 = ((Set *)v_ptr(sv))->items->gen;
     for (uint32_t i = 0; i < ((Set *)v_ptr(sv))->items->esize; i++) {
         Set *s = (Set *)v_ptr(sv); // 源集合跨键 __hash__ 重入：每轮重取
+        if (s->items->gen != gen0)
+            pyl_error(vm, EXC_RUNTIME, "set changed size during copy");
         Value k = s->items->entries[i].k;
         if (k == VAL_UNDEF)
             continue;
         Root<Value> pk(vm, k);
-        dict_set(vm, ::pyl::root_arg(vm, out->items), k, VAL_NONE);
+        dict_set(vm, ::pyl::root_arg(vm, out->items), pk.get(), VAL_NONE);
     }
     return (Set *)v_ptr(out.value());
 }
