@@ -1,0 +1,274 @@
+import gc
+import sys
+import weakref
+from collections import defaultdict
+
+
+# 1) list.sort() buffer-steal, mutation lock, exception restore, Timsort + GC
+seen_len = []
+def obs_key(x):
+    seen_len.append(len(lst_obs))
+    return x
+
+lst_obs = [3, 1, 4, 2]
+lst_obs.sort(key=obs_key)
+assert lst_obs == [1, 2, 3, 4]
+assert seen_len == [0, 0, 0, 0]
+
+lst_mut = [3, 1, 2]
+def evil_key(x):
+    lst_mut.append(99)
+    return x
+try:
+    lst_mut.sort(key=evil_key)
+    assert False, "expected ValueError"
+except ValueError:
+    pass
+
+class EvilLt:
+    def __init__(self, v, target):
+        self.v = v
+        self.target = target
+    def __lt__(self, other):
+        self.target.append(99)
+        return self.v < other.v
+
+lst_mut2 = []
+lst_mut2.append(EvilLt(2, lst_mut2))
+lst_mut2.append(EvilLt(1, lst_mut2))
+try:
+    lst_mut2.sort()
+    assert False, "expected ValueError"
+except ValueError:
+    pass
+
+lst_exc = [30, 10, 20, 40]
+def boom_key(x):
+    if x == 20:
+        raise RuntimeError("boom")
+    return x
+try:
+    lst_exc.sort(key=boom_key)
+    assert False, "expected RuntimeError"
+except RuntimeError:
+    pass
+assert lst_exc == [30, 10, 20, 40], "sort exception should restore elements"
+
+class GcItem:
+    def __init__(self, v):
+        self.v = v
+    def __lt__(self, other):
+        if (self.v ^ other.v) & 7 == 0:
+            _tmp = [i for i in range(16)]
+            gc.collect()
+        return self.v < other.v
+
+def gc_key(item):
+    if item.v % 15 == 0:
+        _tmp = [i for i in range(16)]
+        gc.collect()
+    return item
+
+big_items = [GcItem((i * 37) % 120) for i in range(120)]
+big_items.sort(key=gc_key)
+assert [x.v for x in big_items] == list(range(120))
+print("ok list.sort reentry & GC")
+
+
+# 2) dict / set in-place mutation guards
+class MutKey:
+    def __init__(self, tag, cb):
+        self.tag = tag
+        self.cb = cb
+        self.armed = False
+    def __hash__(self):
+        if self.armed and self.cb is not None:
+            fn = self.cb
+            self.cb = None
+            fn()
+        return hash(self.tag)
+    def __eq__(self, other):
+        return isinstance(other, MutKey) and self.tag == other.tag
+
+# dict.update(dict) mutation
+d_src = {}
+k_mut = MutKey("a", lambda: d_src.__setitem__("extra", 1))
+d_src[k_mut] = 1
+d_src["b"] = 2
+k_mut.armed = True
+d_dst = {}
+try:
+    d_dst.update(d_src)
+    assert False, "expected RuntimeError on dict.update mutation"
+except RuntimeError:
+    pass
+
+# dict.copy() mutation
+d_src2 = {}
+k_mut2 = MutKey("a", lambda: d_src2.__setitem__("extra", 1))
+d_src2[k_mut2] = 1
+d_src2["b"] = 2
+k_mut2.armed = True
+try:
+    d_src2.copy()
+    assert False, "expected RuntimeError on dict.copy mutation"
+except RuntimeError:
+    pass
+
+# set.copy() mutation
+s_src = set()
+k_mut3 = MutKey("a", lambda: s_src.add("extra"))
+s_src.add(k_mut3)
+s_src.add("b")
+k_mut3.armed = True
+try:
+    s_src.copy()
+    assert False, "expected RuntimeError on set.copy mutation"
+except RuntimeError:
+    pass
+
+# set.difference_update(other) mutation
+s_diff = set()
+k_mut4 = MutKey("a", lambda: s_diff.add("extra"))
+s_diff.add(k_mut4)
+s_diff.add("b")
+k_mut4.armed = True
+try:
+    s_diff.difference_update({"x"})
+    assert False, "expected RuntimeError on set.difference_update mutation"
+except RuntimeError:
+    pass
+
+# set.symmetric_difference_update(other) mutation
+s_sym = set()
+k_mut5 = MutKey("a", lambda: s_sym.add("extra"))
+s_sym.add(k_mut5)
+s_sym.add("b")
+k_mut5.armed = True
+try:
+    s_sym.symmetric_difference_update({"x"})
+    assert False, "expected RuntimeError on set.symmetric_difference_update mutation"
+except RuntimeError:
+    pass
+
+# self-operations remain valid
+d_self = {"x": 1, "y": 2}
+d_self.update(d_self)
+assert d_self == {"x": 1, "y": 2}
+
+s_self1 = {1, 2, 3}
+s_self1.difference_update(s_self1)
+assert s_self1 == set()
+
+s_self2 = {1, 2, 3}
+s_self2.symmetric_difference_update(s_self2)
+assert s_self2 == set()
+print("ok dict/set mutation guards")
+
+
+# 3) generator yield inside sum()/any()/all() with gc.collect()
+def gen_gc(n):
+    for i in range(n):
+        _tmp = [j for j in range(10)]
+        gc.collect()
+        yield i
+
+assert sum(x for x in [1, 2, 3, 4] if (gc.collect() or True)) == 10
+assert sum(sum(gen_gc(3)) for _ in range(3)) == 9
+assert any(x == 3 for x in gen_gc(5)) is True
+assert all(x < 10 for x in gen_gc(5)) is True
+print("ok generator inside sum/any/all + GC")
+
+
+# 4) exact-type `in` fast paths + fallback
+factory_calls = 0
+def make_def():
+    global factory_calls
+    factory_calls += 1
+    return 99
+
+dd = defaultdict(make_def, {"a": 1, 2: "two"})
+assert ("a" in dd) is True
+assert ("missing" in dd) is False
+assert (2 in dd) is True
+assert factory_calls == 0
+
+int_list = [10, 20, 30, 40]
+assert (20 in int_list) is True
+assert (25 in int_list) is False
+assert (True in [1, 2]) is True
+assert (1.0 in [1, 2]) is True
+
+class EqProbe:
+    def __init__(self, v):
+        self.v = v
+    def __eq__(self, other):
+        return isinstance(other, EqProbe) and self.v == other.v
+
+assert (EqProbe(2) in [EqProbe(1), EqProbe(2)]) is True
+assert ("k" in {"k": 1}) is True
+assert ("k" in {"k", "m"}) is True
+print("ok exact-type in fast paths")
+
+
+# 5) weakref callback & __del__ reentrancy
+wr_ran = []
+class Target:
+    pass
+
+def bad_wr_cb(ref):
+    wr_ran.append(1)
+    gc.collect()
+    raise RuntimeError("ignored in weakref callback")
+
+t_obj = Target()
+wr_obj = weakref.ref(t_obj, bad_wr_cb)
+del t_obj
+gc.collect()
+gc.collect()
+assert len(wr_ran) == 1
+
+resurrected = []
+class Resurrect:
+    def __init__(self, v):
+        self.v = v
+    def __del__(self):
+        _tmp = [i for i in range(8)]
+        gc.collect()
+        if not resurrected:
+            resurrected.append(self)
+
+r_obj = Resurrect(42)
+del r_obj
+gc.collect()
+gc.collect()
+assert len(resurrected) == 1 and resurrected[0].v == 42
+resurrected.clear()
+gc.collect()
+print("ok weakref & __del__ reentrancy")
+
+
+# 6) sys.settrace reentrancy with allocation + gc.collect()
+trace_hits = 0
+def trace_hook(frame, event, arg):
+    global trace_hits
+    trace_hits += 1
+    if trace_hits % 5 == 0:
+        _tmp = [i for i in range(8)]
+        gc.collect()
+    return trace_hook
+
+def fib(n):
+    if n <= 1:
+        return n
+    return fib(n - 1) + fib(n - 2)
+
+sys.settrace(trace_hook)
+try:
+    res_fib = fib(6)
+finally:
+    sys.settrace(None)
+assert res_fib == 8 and trace_hits > 0
+print("ok sys.settrace reentry")
+
+print("REENTRY ADVERSARIAL OK")

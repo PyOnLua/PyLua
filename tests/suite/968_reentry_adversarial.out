@@ -1,0 +1,7 @@
+ok list.sort reentry & GC
+ok dict/set mutation guards
+ok generator inside sum/any/all + GC
+ok exact-type in fast paths
+ok weakref & __del__ reentrancy
+ok sys.settrace reentry
+REENTRY ADVERSARIAL OK
