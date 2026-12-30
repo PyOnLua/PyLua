@@ -1635,8 +1635,10 @@ bool dict_del_str(VM &vm, Handle<Dict> hd, Str *k) {
 // 分配，OOM 异常会打断 sweep。墓碑按正常语义保留，后续插入/删除的守护会整理。
 // 键恒为 int（Python 侧 int48 立即数）时哈希是纯计算，无用户代码、无分配。
 bool dict_del_int_no_rehash(VM &vm, Handle<Dict> hd, int64_t k) {
+    if (hd->icap == 0 || hd->elive == 0)
+        return false;
     Value kv = pyl_int(vm, k);
-    if (hd->generic || hd->icap == 0 || hd->elive == 0)
+    if (hd->generic)
         return dict_del(vm, hd, kv);
     {
         NoGCGuard ng(vm);

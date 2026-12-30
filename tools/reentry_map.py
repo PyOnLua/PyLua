@@ -151,6 +151,11 @@ generic_category default_error_condition error_code symlink_status
 weakly_canonical permissions S_ISREG S_ISDIR
 vget_low_u8 vget_high_u8 vceqq_u8 vandq_u8 vaddv_u8 vld1q_u8 vdupq_n_u8
 else volatile __volatile__
+bytes_equal hash_bytes is_ascii validate_utf8 validate_and_count_utf8
+ascii_to_upper ascii_to_lower ascii_all_alpha ascii_all_digits ascii_all_alnum ascii_all_space
+find_byte rfind_byte count_byte find_substr find_u64_tagged count_u64_tagged sum_int48_values
+swiss_match_empty swiss_match_tag
+utf8_to_utf16_ascii utf8_to_utf32_ascii utf16_to_utf8_ascii latin1_to_utf8
 """.split())
 # 豁免叶：具名函数但按"调用点不产生重入边"处理（与 EXTERNAL_MORE 的区别：那些是
 # 未解析名；这些是图内真函数）。gc 法证/trace 冷路径——_write/snprintf 纯打印、
@@ -1019,6 +1024,11 @@ NON_REENTRANT_GOLDEN = (
     "hash_int_double_big",
     "find_or_add_slot",
     "call_ic_shape",
+    "str_eq",
+    "dict_probe_str",
+    "exact_eq_fast",
+    "exact_truthy_fast",
+    "dict_try_has_fast",
 )
 
 

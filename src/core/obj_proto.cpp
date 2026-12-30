@@ -3304,11 +3304,27 @@ uint64_t pyl_len(VM &vm, Value v) {
 bool pyl_contains(VM &vm, Value item, Value container) {
     PYL_APICHECK_VALUE(vm, item, "pyl_contains.item");
     PYL_APICHECK_VALUE(vm, container, "pyl_contains.container");
-    // 集合成员快路径：int48/str 键、非 generic 表，无分配/无重入 → 免 Root/Handle 包装。
-    if (v_is_ptr(container) && v_ptr(container)->tt == T_SET) {
+    // 集合/字典/同质列表成员快路径：int48/str 键、非 generic 表或 INT48 列表，无分配/无重入 → 免 Root/Handle 包装。
+    if (v_is_ptr(container)) {
+        GCObject *co = v_ptr(container);
         bool found = false;
-        if (dict_try_has_fast(((Set *)v_ptr(container))->items, item, &found))
-            return found;
+        if (co->tt == T_SET) {
+            if (dict_try_has_fast(((Set *)co)->items, item, &found))
+                return found;
+        } else if (co->tt == T_DICT) {
+            if (dict_try_has_fast((Dict *)co, item, &found))
+                return found;
+        } else if (co->tt == T_DEFAULTDICT) {
+            if (dict_try_has_fast(((DefaultDict *)co)->d, item, &found))
+                return found;
+        } else if (co->tt == T_LIST && v_is_int(item) && list_strat((List *)co) == LIST_STRAT_INT48) {
+            List *l = (List *)co;
+            for (uint32_t i = 0; i < l->size; i++) {
+                if (l->items[i] == item)
+                    return true;
+            }
+            return false;
+        }
     }
     Root<Value> lp_item(RootLocalTag{}, vm, item), lp_cont(RootLocalTag{}, vm, container);
     if (v_is_ptr(container)) {
