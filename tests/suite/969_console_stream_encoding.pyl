@@ -1,0 +1,37 @@
+# 969_console_stream_encoding — 标准流编码：非控制台（重定向/测试捕获）恒 UTF-8；Win 控制台按控制台代码页动态取编码
+import os
+import sys
+import subprocess
+
+assert sys.stdout.encoding == 'utf-8', sys.stdout.encoding
+assert sys.stderr.encoding == 'utf-8', sys.stderr.encoding
+assert sys.stdin.encoding == 'utf-8', sys.stdin.encoding
+assert sys.getdefaultencoding() == 'utf-8'
+
+# 通用 cp<N> 编码名（Win 走 WideCharToMultiByte；POSIX 走 iconv）
+if sys.platform == 'win32':
+    assert 'é'.encode('cp437').hex() == '82'
+    assert b'\x82'.decode('cp437') == 'é'
+
+# 普通文件默认仍 UTF-8，不受控制台代码页影响
+os.makedirs('build/tmp', exist_ok=True)
+_p = 'build/tmp/console_enc_969.txt'
+with open(_p, 'w', encoding='utf-8') as _f:
+    _f.write('中文')
+with open(_p) as _f:
+    assert _f.read() == '中文'
+with open(_p, 'rb') as _f:
+    assert _f.read().hex() == 'e4b8ade69687'
+
+# input() 在重定向 stdin（非控制台）下按 UTF-8 解码；提示与输出按 UTF-8
+_in = 'build/tmp/console_enc_969.in'
+_child = 'build/tmp/console_enc_969_child.pyl'
+with open(_in, 'wb') as _f:
+    _f.write(b'\xe4\xb8\xad\xe6\x96\x87\n')
+with open(_child, 'w', encoding='utf-8') as _f:
+    _f.write("print(input('P: '))\n")
+_r = subprocess.run(sys.executable + ' ' + _child + ' < ' + _in,
+                    capture_output=True, encoding='utf-8')
+assert _r.returncode == 0, _r.returncode
+assert 'P: 中文' in _r.stdout, _r.stdout
+print('console_enc_ok')

@@ -2506,6 +2506,9 @@ bool set_add_str(VM &vm, Handle<Set> s, Str *k); // 已存在返回 false
 File *pyl_new_file(VM &vm, FILE *fp, bool writable, bool binary = false, Str *enc = nullptr, Str *errs = nullptr,
                    Str *name = nullptr, Str *mode_s = nullptr);
 FILE *file_stream(VM &vm, File *f);
+// 文本编码解析：显式 f->enc 优先；标准流在 Win 控制台下取当前控制台代码页对应 "cp<N>"（新分配 Str，
+// 调用方须保证跨 safepoint 存活）；否则 nullptr（文本默认 UTF-8 / binary）。
+Str *file_text_encoding(VM &vm, File *f, FILE *stream);
 Value file_readline_value(VM &vm, File *f); // binary 模式产 bytes；EOF 返回 VAL_UNDEF
 // ---------------- Unicode 大小写 ----
 // 码点级 simple/full case mapping 与判定（表由 tools/gen_case_tables.py 生成；full 优先——CPython str.upper/lower 即
@@ -2546,6 +2549,10 @@ bool pyl_enc_is_ascii(Str *enc); // 编码别名解析后是否 ascii
 // ---------------- 进程边界转码 ----
 // 系统边界（文件名/环境变量等）↔ pyl str(UTF-8) 唯一通道，内部处理恒 UTF-8：Windows 走宽字符 API（UTF-16 中转）
 const char *pyl_preferred_encoding(); // 进程级缓存（Win=GetACP"cp%d" / POSIX=nl_langinfo）
+// 标准流控制台编码（Win 控制台且 CP≠65001 时 "cp<N>"；重定向/POSIX 返回 nullptr=UTF-8）
+const char *pyl_console_stream_encoding(FILE *fp);
+// 原始文本写标准流：Win 控制台按 CP 转码（不可映射退化为 '?'，无 GC/无异常）；其余直写
+void pyl_console_fwrite(FILE *fp, const char *s, size_t n);
 #ifdef _WIN32
 wchar_t *pyl_u8_to_wide(const char *s, uint32_t n);  // UTF-8 → NUL 结尾宽串（尽力 U+FFFD）
 char *pyl_wide_to_u8(const wchar_t *w, uint32_t wn); // 宽串 → NUL 结尾 UTF-8

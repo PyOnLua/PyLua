@@ -1709,7 +1709,11 @@ bool pyl_trygetattr(VM &vm, Value obj, Str *name, Value *out) {
                 return true;
             }
             if (str_eq(name, pyl_str_c(vm, "encoding"))) {
-                *out = (!f->binary && !f->enc) ? v_ptrv(pyl_str_c(vm, "utf-8")) : f->enc ? v_ptrv(f->enc) : VAL_NONE;
+                Str *e = file_text_encoding(vm, f, file_stream(vm, f));
+                if (e)
+                    *out = v_ptrv(e);
+                else
+                    *out = f->binary ? VAL_NONE : v_ptrv(pyl_str_c(vm, "utf-8"));
                 return true;
             }
             if (str_eq(name, pyl_str_c(vm, "errors"))) {
@@ -2700,8 +2704,12 @@ static Value pyl_getattr_impl(VM &vm, Value obj, Str *name, bool use_getattr, bo
                 return f->name ? v_ptrv(f->name) : VAL_NONE;
             if (str_eq(name, pyl_str_c(vm, "mode")))
                 return f->mode_s ? v_ptrv(f->mode_s) : VAL_NONE;
-            if (str_eq(name, pyl_str_c(vm, "encoding"))) // 文本恒 UTF-8（语言不变量）；binary None
-                return (!f->binary && !f->enc) ? v_ptrv(pyl_str_c(vm, "utf-8")) : f->enc ? v_ptrv(f->enc) : VAL_NONE;
+            if (str_eq(name, pyl_str_c(vm, "encoding"))) { // 显式 enc 优先；标准流 Win 控制台按控制台 CP，其余文本=utf-8
+                Str *e = file_text_encoding(vm, f, file_stream(vm, f));
+                if (e)
+                    return v_ptrv(e);
+                return f->binary ? VAL_NONE : v_ptrv(pyl_str_c(vm, "utf-8"));
+            }
             if (str_eq(name, pyl_str_c(vm, "errors")))
                 return f->errs ? v_ptrv(f->errs) : (f->binary ? VAL_NONE : v_ptrv(pyl_str_c(vm, "strict")));
         }

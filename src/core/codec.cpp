@@ -164,6 +164,24 @@ static bool enc_lookup(Str *raw, EncSpec *out) {
             out->cp = c.cp;
             return true;
         }
+    { // 通用 cp<N> / <N>：任意 Windows 代码页（如控制台 CP 437/850/866 等）走 WideCharToMultiByte
+        const char *p = buf;
+        if (strncmp(p, "cp", 2) == 0)
+            p += 2;
+        uint32_t cp = 0;
+        uint32_t digits = 0;
+        while (*p >= '0' && *p <= '9') {
+            if (++digits > 5)
+                return false;
+            cp = cp * 10u + (uint32_t)(*p - '0');
+            p++;
+        }
+        if (digits > 0 && *p == 0 && cp > 0 && cp <= 65535u) {
+            out->kind = ENC_PLATFORM;
+            out->cp = cp;
+            return true;
+        }
+    }
     return false;
 #else
     out->kind = ENC_PLATFORM;
@@ -1770,6 +1788,82 @@ const char *pyl_preferred_encoding() {
 #endif
     return name.c_str();
 }
+
+// 标准流控制台编码（仅 Windows）：fp 恰为标准 C 流且对应句柄是控制台、代码页非 UTF-8 时返回 "cp<CP>"
+// （thread_local 静态缓冲，无分配）；否则 nullptr（UTF-8 语义）。POSIX 恒 nullptr。
+const char *pyl_console_stream_encoding(FILE *fp) {
+#ifdef _WIN32
+    if (!fp)
+        return nullptr;
+    DWORD which;
+    UINT cp;
+    if (fp == stdout) {
+        which = STD_OUTPUT_HANDLE;
+        cp = GetConsoleOutputCP();
+    } else if (fp == stderr) {
+        which = STD_ERROR_HANDLE;
+        cp = GetConsoleOutputCP();
+    } else if (fp == stdin) {
+        which = STD_INPUT_HANDLE;
+        cp = GetConsoleCP();
+    } else {
+        return nullptr;
+    }
+    HANDLE h = GetStdHandle(which);
+    if (!h || h == INVALID_HANDLE_VALUE)
+        return nullptr;
+    DWORD mode = 0;
+    if (!GetConsoleMode(h, &mode))
+        return nullptr; // 重定向到文件/管道：保持 UTF-8
+    if (cp == 0 || cp == CP_UTF8)
+        return nullptr;
+    static thread_local char buf[16];
+    snprintf(buf, sizeof buf, "cp%u", (unsigned)cp);
+    return buf;
+#else
+    (void)fp;
+    return nullptr;
+#endif
+}
+
+#ifdef _WIN32
+// 原始文本写到标准流（错误回溯/提示等不经 File 对象的路径）：控制台代码页非 UTF-8 时 UTF-8→CP 转码，
+// 不可映射字符退化为 '?'；不分配 GC、不抛异常。POSIX / 非控制台直接 fwrite。
+void pyl_console_fwrite(FILE *fp, const char *s, size_t n) {
+    if (n == 0)
+        return;
+    const char *cn = pyl_console_stream_encoding(fp);
+    if (cn) {
+        UINT cp = (UINT)strtoul(cn + 2, nullptr, 10);
+        size_t done = 0;
+        while (done < n) {
+            uint32_t chunk = (n - done > 0x7FFFFFFFull) ? 0x7FFFFFFFu : (uint32_t)(n - done);
+            int wn = MultiByteToWideChar(CP_UTF8, 0, s + done, (int)chunk, nullptr, 0);
+            if (wn <= 0) {
+                fwrite(s + done, 1, chunk, fp);
+                done += chunk;
+                continue;
+            }
+            std::wstring w((size_t)wn, L'\0');
+            MultiByteToWideChar(CP_UTF8, 0, s + done, (int)chunk, &w[0], wn);
+            int bn = WideCharToMultiByte(cp, 0, &w[0], wn, nullptr, 0, nullptr, nullptr);
+            if (bn <= 0) {
+                fwrite(s + done, 1, chunk, fp);
+                done += chunk;
+                continue;
+            }
+            std::string b((size_t)bn, '\0');
+            WideCharToMultiByte(cp, 0, &w[0], wn, &b[0], bn, "?", nullptr);
+            fwrite(b.data(), 1, b.size(), fp);
+            done += chunk;
+        }
+        return;
+    }
+    fwrite(s, 1, n, fp);
+}
+#else
+void pyl_console_fwrite(FILE *fp, const char *s, size_t n) { fwrite(s, 1, n, fp); }
+#endif
 
 #ifdef _WIN32
 wchar_t *pyl_u8_to_wide(const char *s, uint32_t n) {

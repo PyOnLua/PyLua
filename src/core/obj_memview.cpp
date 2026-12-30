@@ -803,13 +803,14 @@ Value file_readline_value(VM &vm, File *f) {
         sb.free_buf(vm);
         return v_ptrv(b);
     }
-    if (f->enc) {
-        if (enc_utf_xm(f->enc))
+    Str *eff = file_text_encoding(vm, f, fp);
+    if (eff) {
+        if (enc_utf_xm(eff))
             pyl_error(vm, EXC_VALUE,
                       "text line reading is not supported for '%.*s' "
                       "(use read() instead)",
-                      (int)f->enc->len, f->enc->data);
-        Str *s = pyl_codec_decode(vm, (const uint8_t *)sb.p, sb.len, f->enc, f->errs);
+                      (int)eff->len, eff->data);
+        Str *s = pyl_codec_decode(vm, (const uint8_t *)sb.p, sb.len, eff, f->errs);
         sb.free_buf(vm);
         return v_ptrv(s);
     }

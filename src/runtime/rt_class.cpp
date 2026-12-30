@@ -494,7 +494,14 @@ static Value n_type_delattr(VM &vm, uint32_t args_base, int nargs, Handle<Dict>)
 static Value n_input(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
     if (nargs >= 1) {
         Str *s = pyl_strvalue(vm, ARG(0));
-        fwrite(s->data, 1, s->len, vm.out);
+        const char *out_cn = pyl_console_stream_encoding(vm.out);
+        if (out_cn) { // 控制台标准流：按控制台代码页编码提示串
+            Str *enc = pyl_str_c(vm, out_cn);
+            Bytes *b = pyl_codec_encode(vm, s, enc, nullptr);
+            fwrite(b->data, 1, b->len, vm.out);
+        } else {
+            fwrite(s->data, 1, s->len, vm.out);
+        }
         fflush(vm.out);
     }
     StrBuf sb;
@@ -511,6 +518,13 @@ static Value n_input(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
         pyl_error(vm, EXC_EOF, "EOF when reading a line");
     if (sb.len > 0 && sb.p[sb.len - 1] == '\r')
         sb.len--;
+    const char *in_cn = pyl_console_stream_encoding(in);
+    if (in_cn) { // 控制台标准流：按控制台代码页解码输入字节
+        Str *enc = pyl_str_c(vm, in_cn);
+        Str *r = pyl_codec_decode(vm, (const uint8_t *)sb.p, sb.len, enc, nullptr);
+        sb.free_buf(vm);
+        return v_ptrv(r);
+    }
     Value _sb_r = v_ptrv(sb.finish(vm, false));
     return _sb_r;
 }

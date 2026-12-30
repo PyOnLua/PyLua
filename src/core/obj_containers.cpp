@@ -365,6 +365,15 @@ FILE *file_stream(VM &vm, File *f) {
     return f->fp;
 }
 
+Str *file_text_encoding(VM &vm, File *f, FILE *stream) {
+    if (f->enc)
+        return f->enc;
+    if (f->binary || !f->std)
+        return nullptr;
+    const char *cn = pyl_console_stream_encoding(stream);
+    return cn ? pyl_str_c(vm, cn) : nullptr;
+}
+
 DictView *pyl_new_dictview(VM &vm, Dict *d, uint8_t kind) {
     DictView *v = (DictView *)gc_alloc(vm, T_DICTVIEW, sizeof(DictView));
     v->d = d;

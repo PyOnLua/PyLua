@@ -69,8 +69,14 @@ static Value n_print(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
             if (outf->closed || !(out = file_stream(vm, outf)))
                 pyl_error(vm, EXC_VALUE, "I/O operation on closed file");
         }
-        if (outf && outf->enc) {
-            Bytes *b = pyl_codec_encode(vm, s, outf->enc, outf->errs);
+        Str *enc = outf ? file_text_encoding(vm, outf, out) : nullptr;
+        if (!enc) { // 默认 stdout（未显式传 file=）也按 Win 控制台代码页编码
+            const char *cn = pyl_console_stream_encoding(out);
+            if (cn)
+                enc = pyl_str_c(vm, cn);
+        }
+        if (enc) {
+            Bytes *b = pyl_codec_encode(vm, s, enc, outf ? outf->errs : nullptr);
             fwrite(b->data, 1, b->len, out);
         } else {
             fwrite(s->data, 1, s->len, out);

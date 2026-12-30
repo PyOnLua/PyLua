@@ -569,8 +569,9 @@ static Value m_file_read(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
         sb.free_buf(vm);
         return v_ptrv(b);
     }
-    if (f->enc) {
-        Str *s = pyl_codec_decode(vm, (const uint8_t *)sb.p, sb.len, f->enc, f->errs);
+    Str *eff = file_text_encoding(vm, f, fp);
+    if (eff) {
+        Str *s = pyl_codec_decode(vm, (const uint8_t *)sb.p, sb.len, eff, f->errs);
         sb.free_buf(vm);
         return v_ptrv(s);
     }
@@ -630,19 +631,21 @@ static Value m_file_write(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
         }
     }
     Str *s = pyl_strvalue(vm, dv);
+    f = as_file(vm, MSELF); // __str__ 可重入搬迁：重取当前 self
     file_check_open(vm, f);
     fp = file_stream(vm, f);
     file_rbuf_sync(f, fp); // __str__ 重入期间文件可能被 seek/read，重新同步一次
-    if (f->enc) {
+    Str *eff = file_text_encoding(vm, f, fp);
+    if (eff) {
         // UTF-8/ASCII(纯 ASCII 源) 直写：str 内部即目标字节，免整串 Bytes 拷贝；
         // 其它编码/错误处理仍走 codec。
-        if (pyl_enc_is_utf8(f->enc) ||
-            (pyl_enc_is_ascii(f->enc) && (s->h.marked & GC_ASCII))) {
+        if (pyl_enc_is_utf8(eff) ||
+            (pyl_enc_is_ascii(eff) && (s->h.marked & GC_ASCII))) {
             size_t w = file_write_checked(vm, fp, s->data, s->len);
             return pyl_int(vm, (int64_t)w);
         }
         // 构造窗：__str__ 产物 s 无根跨 encode 分配窗——钉住
-        Bytes *b = pyl_codec_encode(vm, s, f->enc, f->errs); // 建议整文件单次 write，文档化差异
+        Bytes *b = pyl_codec_encode(vm, s, eff, f->errs); // 建议整文件单次 write，文档化差异
         size_t w2 = file_write_checked(vm, fp, b->data, b->len);
         return pyl_int(vm, (int64_t)w2);
     }
@@ -658,9 +661,10 @@ static Value m_file_writelines(VM &vm, uint32_t args_base, int nargs, Handle<Dic
         pyl_error(vm, EXC_IO, "file not writable");
     // 常见形态 list/tuple[str] + UTF-8/纯 ASCII：一次批量编码进连续缓冲再单次 fwrite，
     // 免逐行 pyl_codec_encode 临时 Bytes 与逐行 fwrite。
+    Str *fenc = file_text_encoding(vm, f, file_stream(vm, f));
     if (!f->binary &&
-        (!f->enc || pyl_enc_is_utf8(f->enc) || pyl_enc_is_ascii(f->enc))) {
-        const bool ascii_enc = f->enc && pyl_enc_is_ascii(f->enc) && !pyl_enc_is_utf8(f->enc);
+        (!fenc || pyl_enc_is_utf8(fenc) || pyl_enc_is_ascii(fenc))) {
+        const bool ascii_enc = fenc && pyl_enc_is_ascii(fenc) && !pyl_enc_is_utf8(fenc);
         Value seq = MARG(1);
         if (v_is_ptr(seq) && (v_ptr(seq)->tt == T_LIST || v_ptr(seq)->tt == T_TUPLE)) {
             const bool is_list = v_ptr(seq)->tt == T_LIST;
@@ -719,11 +723,13 @@ static Value m_file_writelines(VM &vm, uint32_t args_base, int nargs, Handle<Dic
             continue;
         }
         Str *s = pyl_strvalue(vm, out);
+        f = as_file(vm, MSELF); // __str__ 可重入搬迁：重取当前 self
         file_check_open(vm, f);
         FILE *fp = file_stream(vm, f);
         file_rbuf_sync(f, fp); // 同 write：__str__ 期间可能发生 seek/read
-        if (f->enc) {
-            Bytes *b = pyl_codec_encode(vm, s, f->enc, f->errs);
+        Str *eff = file_text_encoding(vm, f, fp);
+        if (eff) {
+            Bytes *b = pyl_codec_encode(vm, s, eff, f->errs);
             file_write_checked(vm, fp, b->data, b->len);
         } else {
             file_write_checked(vm, fp, s->data, s->len);

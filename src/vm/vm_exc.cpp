@@ -633,6 +633,9 @@ bool unwind_find(VM &vm, Frame *entry_ci, Frame **ci_io, Value **base_io, Proto 
 }
 
 // ---- 顶层运行 ----
+// errout 文本输出：Win 控制台按代码页转码（不可映射退化 '?'，不抛异常），其余直写
+static void errout_str(VM &vm, const char *s) { pyl_console_fwrite(vm.errout, s, strlen(s)); }
+
 struct PrintExcLineArgs {
     Value exc;
 };
@@ -640,14 +643,20 @@ static void print_exc_line_guarded(VM &vm, void *ud) {
     PrintExcLineArgs *a = (PrintExcLineArgs *)ud;
     Root<Value> pe(vm, a->exc);
     Str *msg = pyl_strvalue(vm, pe.get());
-    fprintf(vm.errout, "%s: %s\n", pyl_type_name(vm, pe.get()), msg ? msg->data : "");
+    errout_str(vm, pyl_type_name(vm, pe.get()));
+    errout_str(vm, ": ");
+    if (msg)
+        pyl_console_fwrite(vm.errout, msg->data, msg->len);
+    errout_str(vm, "\n");
 }
 static void print_exc_line_safe(VM &vm, Value exc) {
     Root<Value> pe(vm, exc);
     PrintExcLineArgs pa{exc};
     Value inner_err = VAL_NONE;
-    if (pyl_pcall_native(vm, print_exc_line_guarded, &pa, &inner_err) != 0)
-        fprintf(vm.errout, "%s: <exception str() failed>\n", pyl_type_name(vm, pe.get()));
+    if (pyl_pcall_native(vm, print_exc_line_guarded, &pa, &inner_err) != 0) {
+        errout_str(vm, pyl_type_name(vm, pe.get()));
+        errout_str(vm, ": <exception str() failed>\n");
+    }
 }
 
 // raise-from：链式回溯——旧段（cause/context）先打、终段最后（CPython同序）
@@ -659,10 +668,12 @@ static void print_exc_chain(VM &vm, Value exc, const char *final_frames, int dep
     };
     // 预置 OOM 单例：直接打固定文案
     if (v_is_ptr(vm.mem_err) && exc == vm.mem_err) {
-        fprintf(vm.errout, "Traceback (most recent call last):\n");
+        errout_str(vm, "Traceback (most recent call last):\n");
         if (final_frames)
-            fputs(final_frames, vm.errout);
-        fprintf(vm.errout, "MemoryError: out of memory (%llu bytes)\n", (unsigned long long)vm.oom_size);
+            errout_str(vm, final_frames);
+        char mbuf[96];
+        snprintf(mbuf, sizeof mbuf, "MemoryError: out of memory (%llu bytes)\n", (unsigned long long)vm.oom_size);
+        errout_str(vm, mbuf);
         return;
     }
     Value next = VAL_NONE;
@@ -692,12 +703,14 @@ static void print_exc_chain(VM &vm, Value exc, const char *final_frames, int dep
     }
     if (next != VAL_NONE && depth < 16) {
         print_exc_chain(vm, pnext.get(), nullptr, depth + 1);
-        fprintf(vm.errout, "\n%s\n\n", sep);
+        errout_str(vm, "\n");
+        errout_str(vm, sep);
+        errout_str(vm, "\n\n");
     }
-    fprintf(vm.errout, "Traceback (most recent call last):\n");
+    errout_str(vm, "Traceback (most recent call last):\n");
     const Value ev2 = pe.get(); // H-54：递归打印/用户回调后 exc 可能已搬迁，须从根槽重取
     if (final_frames) {
-        fputs(final_frames, vm.errout);
+        errout_str(vm, final_frames);
     } else if (v_is_ptr(ev2) && v_ptr(ev2)->tt == T_INSTANCE) {
         pyl_materialize_lazy_traceback(vm, pe.get());
         const Value evm = pe.get();
@@ -707,7 +720,7 @@ static void print_exc_chain(VM &vm, Value exc, const char *final_frames, int dep
             dict_get_str_internal(vm, ::pyl::root_arg(vm, in2->attrs), pyl_rstr(vm, RID_TRACEBACK), &tbv) &&
             v_is_ptr(tbv) && v_ptr(tbv)->tt == T_STR) {
             Str *s = (Str *)v_ptr(tbv);
-            fwrite(s->data, 1, s->len, vm.errout);
+            pyl_console_fwrite(vm.errout, s->data, s->len);
         }
     }
     const Value ev3 = pe.get();
@@ -726,8 +739,10 @@ void print_exc_safe(VM &vm, Value exc, const char *frames) {
     Root<Value> pe(vm, exc); // 只作 pcall 窗存活根；回退文本从槽重取
     PrintExcArgs pa{exc, frames};
     Value inner_err = VAL_NONE;
-    if (pyl_pcall_native(vm, print_exc_guarded, &pa, &inner_err) != 0)
-        fprintf(vm.errout, "%s: <exception str() failed>\n", pyl_type_name(vm, pe.get()));
+    if (pyl_pcall_native(vm, print_exc_guarded, &pa, &inner_err) != 0) {
+        errout_str(vm, pyl_type_name(vm, pe.get()));
+        errout_str(vm, ": <exception str() failed>\n");
+    }
 }
 
 struct ExitCodeArgs {
@@ -737,8 +752,8 @@ static void print_exit_code_guarded(VM &vm, void *ud) {
     ExitCodeArgs *a = (ExitCodeArgs *)ud;
     Str *s = pyl_strvalue(vm, a->code);
     if (s) {
-        fwrite(s->data, 1, s->len, vm.errout);
-        fputc('\n', vm.errout);
+        pyl_console_fwrite(vm.errout, s->data, s->len);
+        errout_str(vm, "\n");
     }
 }
 
@@ -765,7 +780,7 @@ int system_exit_status(VM &vm, Value exc) {
     ExitCodeArgs a{code};
     Value inner = VAL_NONE;
     if (pyl_pcall_native(vm, print_exit_code_guarded, &a, &inner) != 0)
-        fprintf(vm.errout, "<exception str() failed>\n");
+        errout_str(vm, "<exception str() failed>\n");
     return 1;
 }
 
