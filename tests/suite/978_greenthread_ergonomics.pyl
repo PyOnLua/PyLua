@@ -1,0 +1,330 @@
+# 978_greenthread_ergonomics — Fiber/GreenThread 高阶语法糖与结构化并发回归测试
+import greenthread as gt
+import green
+
+
+# 1. spawn **kwargs / 绑定方法 / 可调用对象 / 自有 priority 参数 / spawn_opt
+def kw_fn(a, b=10, *, scale=1):
+    return (a + b) * scale
+
+
+def own_prio_fn(x, priority='user'):
+    return (x, priority)
+
+
+def sched_prio_log(name, log):
+    log.append(name)
+
+
+class WorkerObj:
+    def __init__(self, base):
+        self.base = base
+
+    def compute(self, x, mul=2):
+        return self.base + x * mul
+
+    def __call__(self, x, offset=1):
+        return self.base + x + offset
+
+
+obj = WorkerObj(100)
+prio_log = []
+
+t_kw = gt.spawn(kw_fn, 3, b=4, scale=2)
+t_own = gt.spawn(own_prio_fn, 7, priority='high')
+t_m = gt.spawn(obj.compute, 5, mul=3)
+t_c = gt.spawn(obj, 9, offset=2)
+t_opt = gt.spawn_opt(kw_fn, 2, kwargs={'b': 3, 'scale': 10}, priority=1)
+gt.spawn(sched_prio_log, 'L', prio_log, priority=5)
+gt.spawn(sched_prio_log, 'H', prio_log, priority=0)
+gt.run()
+print('spawn-kw', t_kw.result, t_own.result, t_m.result, t_c.result, t_opt.result, ''.join(prio_log))
+
+# 2. 顶层自动托管 join / TaskGroup / gather / pmap / race / @gt.main
+t_top = gt.spawn(kw_fn, 5, b=6, scale=3)
+print('top-join', gt.join(t_top))
+
+
+@gt.main
+def decorated_entry(x, mul=2):
+    gt.sleep(0.005)
+    return x * mul
+
+
+print('main-dec', decorated_entry(21, mul=2))
+
+
+@gt.main
+def nested_main_check():
+    # 在 GreenThread 内再次调用 @gt.main 不重入调度器
+    return decorated_entry(8, mul=3)
+
+
+print('main-nested', nested_main_check())
+
+# 3. 顶层 with TaskGroup + limit 排队限流（验证最大活跃数 <= limit）
+active_now = [0]
+peak_active = [0]
+
+
+def limited_job(i):
+    active_now[0] += 1
+    if active_now[0] > peak_active[0]:
+        peak_active[0] = active_now[0]
+    gt.sleep(0.01)
+    active_now[0] -= 1
+    return i * i
+
+
+with gt.TaskGroup(limit=3) as g:
+    for i in range(8):
+        g.spawn(limited_job, i)
+print('tg-limit', peak_active[0] <= 3, g.results())
+
+# 4. TaskGroup fail-fast（子任务失败自动取消兄弟任务；with 块内异常取消子任务）
+cancelled_flag = [False]
+
+
+def slow_sibling():
+    try:
+        gt.sleep(0.5)
+        return 'finished'
+    except BaseException:
+        cancelled_flag[0] = True
+        raise
+
+
+def fail_fast_child():
+    gt.sleep(0.01)
+    raise ValueError('child-boom')
+
+
+try:
+    with gt.TaskGroup() as g:
+        g.spawn(slow_sibling)
+        g.spawn(fail_fast_child)
+    print('tg-failfast', 'FAIL')
+except ValueError as e:
+    print('tg-failfast', str(e), cancelled_flag[0])
+
+body_cancelled = [False]
+
+
+def slow_body_child():
+    try:
+        gt.sleep(0.5)
+    except BaseException:
+        body_cancelled[0] = True
+        raise
+
+
+def body_exc_test():
+    with gt.TaskGroup() as g:
+        g.spawn(slow_body_child)
+        gt.sleep(0.01)
+        raise KeyError('body-boom')
+
+
+try:
+    gt.run_until_complete(body_exc_test)
+    print('tg-body-exc', 'FAIL')
+except KeyError as e:
+    print('tg-body-exc', str(e), body_cancelled[0])
+
+# 5. TaskGroup timeout 整组超时取消子任务并抛 TimeoutError
+timeout_cancelled = [False]
+
+
+def slow_for_timeout():
+    try:
+        gt.sleep(0.5)
+    except BaseException:
+        timeout_cancelled[0] = True
+        raise
+
+
+try:
+    with gt.TaskGroup(timeout=0.02) as g:
+        g.spawn(slow_for_timeout)
+    print('tg-timeout', 'FAIL')
+except TimeoutError:
+    print('tg-timeout', 'ok', timeout_cancelled[0])
+
+# 6. gather（异构调用 + GreenThread + Future + return_exceptions）
+def make_fut():
+    f = gt.Future()
+
+    def _set():
+        gt.sleep(0.005)
+        f.set_result(99)
+
+    gt.spawn(_set)
+    return f
+
+
+def gather_suite():
+    t_pre = gt.spawn(kw_fn, 1, b=2, scale=3)
+    fut = make_fut()
+    res = gt.gather(
+        lambda: 10,
+        (kw_fn, 2, 3),
+        (kw_fn, (4,), {'scale': 5}),
+        t_pre,
+        fut,
+    )
+    res_exc = gt.gather(
+        lambda: 'ok',
+        (fail_fast_child,),
+        return_exceptions=True,
+    )
+    return res, (res_exc[0], type(res_exc[1]).__name__, str(res_exc[1]))
+
+
+print('gather', gt.run_until_complete(gather_suite))
+print('gather-top', gt.gather((kw_fn, 1, 1), (kw_fn, (2,), {'scale': 4})))
+
+# 7. pmap 限并发保序映射
+pmap_peak = [0]
+pmap_cur = [0]
+
+
+def pmap_fn(x):
+    pmap_cur[0] += 1
+    if pmap_cur[0] > pmap_peak[0]:
+        pmap_peak[0] = pmap_cur[0]
+    gt.sleep(0.005)
+    pmap_cur[0] -= 1
+    return x * 10
+
+
+pmap_out = gt.pmap(pmap_fn, range(10), concurrency=3)
+print('pmap', pmap_peak[0] <= 3, pmap_out)
+
+# 8. as_completed（慢任务先提交、快任务先产出 + 超时）
+def ac_suite():
+    def delayed(tag, d):
+        gt.sleep(d)
+        return tag
+
+    t1 = gt.spawn(delayed, 'slow', 0.05)
+    t2 = gt.spawn(delayed, 'fast', 0.005)
+    order = [t.result for t in gt.as_completed([t1, t2], timeout=2.0)]
+
+    t3 = gt.spawn(delayed, 'never', 0.3)
+    t3._supervised = True
+    timed_out = False
+    try:
+        for _ in gt.as_completed([t3], timeout=0.02):
+            pass
+    except TimeoutError:
+        timed_out = True
+    t3.cancel('cleanup')
+    try:
+        gt.join(t3)
+    except BaseException:
+        pass
+    return order, timed_out
+
+
+print('as_completed', gt.run_until_complete(ac_suite))
+
+# 9. race 最快胜出并取消其余任务
+race_loser_cancelled = [False]
+
+
+def race_slow():
+    try:
+        gt.sleep(0.5)
+        return 'slow'
+    except BaseException:
+        race_loser_cancelled[0] = True
+        raise
+
+
+def race_fast():
+    gt.sleep(0.01)
+    return 'fast'
+
+
+print('race', gt.race(race_slow, race_fast), race_loser_cancelled[0])
+
+# 10. with gt.timeout(...) 作用域超时 / 嵌套 / 外部取消不误转
+def timeout_suite():
+    with gt.timeout(0.2) as sc:
+        gt.sleep(0.005)
+        ok_rem = sc.remaining() > 0.0 and not sc.expired
+
+    timed = False
+    try:
+        with gt.timeout(0.02) as sc2:
+            gt.sleep(0.5)
+    except TimeoutError:
+        timed = sc2.expired
+
+    inner_timed = False
+    outer_ok = True
+    try:
+        with gt.timeout(0.5):
+            try:
+                with gt.timeout(0.02):
+                    gt.sleep(0.3)
+            except TimeoutError:
+                inner_timed = True
+            gt.sleep(0.005)
+    except TimeoutError:
+        outer_ok = False
+
+    # 外部主动取消不应被误转为 TimeoutError
+    def ext_cancel_target():
+        with gt.timeout(0.5):
+            gt.sleep(0.5)
+
+    tc = gt.spawn(ext_cancel_target)
+    tc._supervised = True
+    gt.sleep(0.01)
+    tc.cancel('manual')
+    ext_err = ''
+    try:
+        gt.join(tc)
+    except RuntimeError as e:
+        ext_err = type(e).__name__
+
+    return ok_rem, timed, inner_timed, outer_ok, ext_err
+
+
+print('timeout', gt.run_until_complete(timeout_suite))
+
+# 11. Channel with / for / timeout
+def channel_suite():
+    ch = gt.Channel(2)
+
+    def prod():
+        with ch:
+            for i in range(4):
+                ch.send(i * 2)
+
+    p = gt.spawn(prod)
+    items = []
+    for v in ch:
+        items.append(v)
+    gt.join(p)
+
+    ch2 = gt.Channel(1)
+    recv_to = False
+    try:
+        ch2.recv(timeout=0.01)
+    except TimeoutError:
+        recv_to = True
+    ch2.send('after-timeout')
+    got = ch2.recv(timeout=0.5)
+    ch2.close()
+    return items, recv_to, got
+
+
+print('channel', gt.run_until_complete(channel_suite))
+
+# 12. green 别名可用全部新接口
+print('green-alias', all(hasattr(green, k) for k in (
+    'spawn_opt', 'gather', 'pmap', 'as_completed', 'race', 'timeout', 'timeout_at', 'main'
+)))
+print('978 ok')

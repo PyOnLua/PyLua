@@ -1,0 +1,17 @@
+spawn-kw 14 (7, 'high') 115 111 50 HL
+top-join 33
+main-dec 42
+main-nested 24
+tg-limit True [0, 1, 4, 9, 16, 25, 36, 49]
+tg-failfast child-boom True
+tg-body-exc 'body-boom' True
+tg-timeout ok True
+gather ([10, 5, 70, 9, 99], ('ok', 'ValueError', 'child-boom'))
+gather-top [2, 48]
+pmap True [0, 10, 20, 30, 40, 50, 60, 70, 80, 90]
+as_completed (['fast', 'slow'], True)
+race fast True
+timeout (True, True, True, True, 'RuntimeError')
+channel ([0, 2, 4, 6], True, 'after-timeout')
+green-alias True
+978 ok

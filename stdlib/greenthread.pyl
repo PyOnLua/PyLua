@@ -425,16 +425,66 @@ def _thread_future_entry(thread, fut):
             fut.set_exception(e)
 
 
+def _probe_fn():
+    pass
+
+
+_PY_FUNC_TYPE = type(_probe_fn)
+
+
+def _fn_accepts_kw(fn, name):
+    """检测可调用对象是否显式接收名为 name 的关键字参数或 **kwargs。"""
+    code = getattr(fn, '__code__', None)
+    if code is None:
+        inner = getattr(fn, '__func__', None)
+        if inner is not None:
+            code = getattr(inner, '__code__', None)
+        elif callable(fn) and type(fn) is not _PY_FUNC_TYPE:
+            call_fn = getattr(fn, '__call__', None)
+            if call_fn is not None:
+                code = getattr(getattr(call_fn, '__func__', call_fn), '__code__', None)
+    if code is None:
+        return True
+    flags = getattr(code, 'co_flags', 0)
+    if flags & 0x08:
+        return True
+    argcount = int(getattr(code, 'co_argcount', 0))
+    kwonly = int(getattr(code, 'co_kwonlyargcount', 0))
+    varnames = getattr(code, 'co_varnames', ())
+    limit = min(len(varnames), argcount + kwonly)
+    for i in range(limit):
+        if varnames[i] == name:
+            return True
+    return False
+
+
+def _wrap_entry(fn, args, user_kwargs):
+    """将任意可调用对象与关键字参数规范化为 fiber.Fiber 可接受的 (fn, args)。"""
+    if not callable(fn):
+        raise TypeError('target must be callable')
+    if type(fn) is _PY_FUNC_TYPE and not user_kwargs:
+        return fn, args
+    kw = dict(user_kwargs) if user_kwargs else {}
+
+    def _entry():
+        return fn(*args, **kw)
+
+    return _entry, ()
+
+
 class GreenThread:
     """协作式绿色线程句柄：封装底层 Fiber、上下文与调度状态。"""
     def __init__(self, fn, *args, **kwargs):
-        self._ft = fiber.Fiber(fn, *args)
+        priority = int(kwargs.pop('priority', 0))
+        user_kwargs = kwargs.pop('_user_kwargs', None)
+        entry, entry_args = _wrap_entry(fn, args, user_kwargs)
+        self._ft = fiber.Fiber(entry, *entry_args)
         self._context = contextvars.copy_context()
         self._id = id(self._ft)
         self._done = False
         self._result = None
         self._error = None
-        self._priority = int(kwargs.get('priority', 0))
+        self._priority = priority
         self._cancelled = False
         self._supervised = False
         self._seq = _NEXT_SEQ[0]
@@ -547,11 +597,10 @@ def _prune_done():
         t._sync()
 
 
-def spawn(fn: typing.Callable[..., typing.Any], *args: typing.Any, **kwargs: typing.Any) -> GreenThread:
-    """创建并登记新的绿色线程，支持 priority 关键字参数。"""
-    priority = int(kwargs.pop('priority', 0))
-    if kwargs:
-        raise TypeError('spawn() got unexpected keyword argument: ' + str(list(kwargs.keys())[0]))
+def _spawn_internal(fn, args, user_kwargs, priority=0, deadline=None, budget=None):
+    """内部派生实现：执行容量检查、入队调度并可选配置 deadline / budget。"""
+    if not callable(fn):
+        raise TypeError('target must be callable')
     mf = _LIMITS['max_fibers']
     if mf > 0:
         if len(_ALL) >= mf:
@@ -561,13 +610,36 @@ def spawn(fn: typing.Callable[..., typing.Any], *args: typing.Any, **kwargs: typ
     mr = _LIMITS['max_ready']
     if mr > 0 and fiber._sched_stats()[0] >= mr:
         raise CapacityError('max_ready reached')
-    t = GreenThread(fn, *args, priority=priority)
+    prio = int(priority)
+    t = GreenThread(fn, *args, priority=prio, _user_kwargs=user_kwargs)
     try:
-        fiber._sched_add(t._ft, _SWITCH_INTERVAL[0], t._context, priority)
+        fiber._sched_add(t._ft, _SWITCH_INTERVAL[0], t._context, prio)
+        if deadline is not None:
+            t.set_deadline(deadline)
+        if budget is not None:
+            t.set_budget(budget)
     except BaseException:
         _forget(t, True)
         raise
     return t
+
+
+def spawn(fn: typing.Callable[..., typing.Any], *args: typing.Any, **kwargs: typing.Any) -> GreenThread:
+    """创建并登记新的绿色线程，透传 **kwargs（若目标不接收 priority 则用作调度优先级）。"""
+    priority = 0
+    if 'priority' in kwargs and not _fn_accepts_kw(fn, 'priority'):
+        priority = int(kwargs.pop('priority'))
+    return _spawn_internal(fn, args, kwargs if kwargs else None, priority=priority)
+
+
+def spawn_opt(fn: typing.Callable[..., typing.Any], *args: typing.Any,
+              priority: int = 0, deadline: typing.Optional[float] = None,
+              budget: typing.Optional[int] = None,
+              kwargs: typing.Optional[typing.Dict[str, typing.Any]] = None) -> GreenThread:
+    """显式分离调度参数（priority/deadline/budget）与目标函数 kwargs 的派生接口。"""
+    if kwargs is not None and not isinstance(kwargs, dict):
+        raise TypeError('kwargs must be a dict or None')
+    return _spawn_internal(fn, args, kwargs, priority=priority, deadline=deadline, budget=budget)
 
 
 def yield_(value: typing.Any = None) -> typing.Any:
@@ -600,16 +672,20 @@ def run() -> None:
         raise first_err
 
 
-def run_until_complete(fn: typing.Callable[..., typing.Any], *args: typing.Any) -> typing.Any:
-    """启动线程运行 fn(*args) 并驱动调度器直至其完成，返回线程结果。"""
-    t = spawn(fn, *args)
+def run_until_complete(fn: typing.Callable[..., typing.Any], *args: typing.Any, **kwargs: typing.Any) -> typing.Any:
+    """启动线程运行 fn(*args, **kwargs) 并驱动调度器直至其完成，返回线程结果。"""
+    t = _spawn_internal(fn, args, kwargs if kwargs else None)
     run()
     return t.result
 
 
 def join(t: GreenThread, timeout: typing.Optional[float] = None) -> typing.Any:
-    """等待单个 GreenThread 完成，返回底层调度等待结果。"""
-    return fiber._sched_wait(0, t._ft, 0.0 if timeout is None else float(timeout))
+    """等待单个 GreenThread 完成；在 GreenThread 外调用时自动驱动调度器直到其完成。"""
+    if fiber.current() is not None:
+        return fiber._sched_wait(0, t._ft, 0.0 if timeout is None else float(timeout))
+    if t.done:
+        return t.result
+    return run_until_complete(lambda: fiber._sched_wait(0, t._ft, 0.0 if timeout is None else float(timeout)))
 
 
 def _flatten_threads(threads, kwargs):
@@ -1229,26 +1305,94 @@ class CancellationToken:
 
 
 class FiberGroup:
-    """线程组：批量派生、限制并发、取消并汇合子线程，收集首个错误。"""
-    def __init__(self, max_concurrency=None):
+    """结构化并发线程组：支持排队限流(limit)、fail-fast(cancel_on_error)、整组超时与顶层自动托管。"""
+    def __init__(self, max_concurrency=None, *, limit=None, cancel_on_error=True, timeout=None):
         self.children = []
         self.active_count = 0
         self.first_error = None
         self._max_concurrency = max_concurrency
+        self._limit = None
+        self._sem = None
+        if limit is not None:
+            lim = int(limit)
+            if lim < 1:
+                raise ValueError('limit must be >= 1')
+            self._limit = lim
+            self._sem = FiberSemaphore(lim)
+        self._cancel_on_error = bool(cancel_on_error)
+        self._timeout = None if timeout is None else float(timeout)
+        if self._timeout is not None and self._timeout < 0:
+            raise ValueError('timeout must be >= 0')
+        self._cancelling = False
+
+    def _cancel_others(self, exclude):
+        for t in self.children:
+            if t is not exclude and t.alive():
+                t.cancel('group cancelled')
+
+    def _spawn_grouped(self, fn, args, user_kwargs, priority=0, deadline=None, budget=None):
+        if not callable(fn):
+            raise TypeError('target must be callable')
+        if self._sem is None:
+            mc = self._max_concurrency
+            if mc is None:
+                mc = _LIMITS['max_group_concurrency']
+            alive = sum(1 for c in self.children if c.alive())
+            self.active_count = alive
+            if mc > 0 and alive >= mc:
+                raise CapacityError('max_group_concurrency reached')
+        sem = self._sem
+        acquired_before_spawn = False
+        if sem is not None and fiber.current() is not None:
+            sem.acquire(True)
+            acquired_before_spawn = True
+
+        kw = dict(user_kwargs) if user_kwargs else {}
+        group = self
+
+        def _grouped_entry():
+            if sem is not None and not acquired_before_spawn:
+                sem.acquire(True)
+            try:
+                return fn(*args, **kw)
+            except BaseException as e:
+                if not group._cancelling:
+                    if group.first_error is None:
+                        group.first_error = e
+                    if group._cancel_on_error:
+                        group._cancelling = True
+                        group._cancel_others(current())
+                raise
+            finally:
+                if sem is not None:
+                    sem.release()
+
+        try:
+            t = _spawn_internal(_grouped_entry, (), None, priority=priority, deadline=deadline, budget=budget)
+        except BaseException:
+            if acquired_before_spawn and sem is not None:
+                sem.release()
+            raise
+        t._supervised = True
+        self.children.append(t)
+        self.active_count = sum(1 for c in self.children if c.alive())
+        return t
 
     def spawn(self, fn: typing.Callable[..., typing.Any], *args: typing.Any, **kwargs: typing.Any) -> GreenThread:
-        """派生一个子线程加入组中并返回；超过并发上限时抛出 CapacityError。"""
-        mc = self._max_concurrency
-        if mc is None:
-            mc = _LIMITS['max_group_concurrency']
-        alive = sum(1 for c in self.children if c.alive())
-        self.active_count = alive
-        if mc > 0 and alive >= mc:
-            raise CapacityError('max_group_concurrency reached')
-        t = spawn(fn, *args, **kwargs)
-        self.children.append(t)
-        self.active_count = alive + 1
-        return t
+        """派生子线程加入组中（支持 **kwargs）；配置 limit 时自动排队限流。"""
+        priority = 0
+        if 'priority' in kwargs and not _fn_accepts_kw(fn, 'priority'):
+            priority = int(kwargs.pop('priority'))
+        return self._spawn_grouped(fn, args, kwargs if kwargs else None, priority=priority)
+
+    def spawn_opt(self, fn: typing.Callable[..., typing.Any], *args: typing.Any,
+                  priority: int = 0, deadline: typing.Optional[float] = None,
+                  budget: typing.Optional[int] = None,
+                  kwargs: typing.Optional[typing.Dict[str, typing.Any]] = None) -> GreenThread:
+        """显式分离调度参数与用户 kwargs 的组内派生接口。"""
+        if kwargs is not None and not isinstance(kwargs, dict):
+            raise TypeError('kwargs must be a dict or None')
+        return self._spawn_grouped(fn, args, kwargs, priority=priority, deadline=deadline, budget=budget)
 
     def cancel_all(self) -> None:
         """取消组内所有仍存活的子线程。"""
@@ -1266,11 +1410,21 @@ class FiberGroup:
             return None
         return wait_any(self.children, timeout=timeout)
 
-    def join(self, timeout: typing.Optional[float] = None) -> typing.Optional[BaseException]:
-        """等待组内全部子线程完成，返回首个错误（无错误为 None）。"""
+    def _join_in_fiber(self, eff_timeout):
         if self.children:
-            fiber._sched_wait(2, [t._ft for t in self.children], 0.0 if timeout is None else float(timeout))
-        self.first_error = None
+            try:
+                fiber._sched_wait(2, [t._ft for t in self.children], 0.0 if eff_timeout is None else float(eff_timeout))
+            except TimeoutError:
+                if any(not t.done for t in self.children):
+                    self._cancelling = True
+                    self.cancel_all()
+                    try:
+                        fiber._sched_wait(2, [t._ft for t in self.children], 0.0)
+                    except BaseException:
+                        pass
+                    raise
+            except BaseException:
+                pass
         for t in self.children:
             t._sync()
             if t.error is not None and self.first_error is None:
@@ -1278,12 +1432,39 @@ class FiberGroup:
         self.active_count = sum(1 for c in self.children if c.alive())
         return self.first_error
 
+    def join(self, timeout: typing.Optional[float] = None) -> typing.Optional[BaseException]:
+        """等待组内全部子线程完成，返回首个错误（无错误为 None）；超时取消未完成子任务并抛出 TimeoutError。"""
+        eff_timeout = self._timeout if timeout is None else float(timeout)
+        if not self.children:
+            self.active_count = 0
+            return self.first_error
+        if fiber.current() is not None:
+            return self._join_in_fiber(eff_timeout)
+        return run_until_complete(lambda: self._join_in_fiber(eff_timeout))
+
+    def results(self) -> typing.List[typing.Any]:
+        """按派生顺序返回组内全部子任务的结果列表。"""
+        return [t.result for t in self.children]
+
+    def as_completed(self, timeout: typing.Optional[float] = None) -> typing.Any:
+        """按完成顺序逐个产出组内子 GreenThread。"""
+        return as_completed(self.children, timeout=timeout)
+
     def __enter__(self):
         return self
 
     def __exit__(self, exc_type, exc, tb):
+        if exc is not None:
+            if self._cancel_on_error:
+                self._cancelling = True
+                self.cancel_all()
+            try:
+                self.join(timeout=None)
+            except BaseException:
+                pass
+            return False
         err = self.join()
-        if err is not None and exc is None:
+        if err is not None:
             raise err
         return False
 
@@ -1425,13 +1606,43 @@ class Channel:
         self._recvq.append(f)
         return f
 
-    def send(self, item: typing.Any) -> typing.Any:
-        """同步发送 item，必要时协作式等待直到发送完成并返回结果。"""
-        return self.send_future(item).result()
+    def send(self, item: typing.Any, timeout: typing.Optional[float] = None) -> typing.Any:
+        """同步发送 item，必要时协作式等待直到发送完成；支持可选 timeout（超时抛 TimeoutError）。"""
+        f = self.send_future(item)
+        if timeout is None:
+            return f.result()
+        try:
+            return f.result(timeout)
+        except TimeoutError:
+            f.cancel()
+            raise
 
-    def recv(self) -> typing.Any:
-        """同步接收一个数据项，必要时协作式等待并返回数据。"""
-        return self.recv_future().result()
+    def recv(self, timeout: typing.Optional[float] = None) -> typing.Any:
+        """同步接收一个数据项，必要时协作式等待；支持可选 timeout（超时抛 TimeoutError）。"""
+        f = self.recv_future()
+        if timeout is None:
+            return f.result()
+        try:
+            return f.result(timeout)
+        except TimeoutError:
+            f.cancel()
+            raise
+
+    def __iter__(self):
+        return self
+
+    def __next__(self) -> typing.Any:
+        try:
+            return self.recv()
+        except EOFError:
+            raise StopIteration
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        self.close()
+        return False
 
     def send_nowait(self, item: typing.Any) -> bool:
         """非阻塞发送 item，成功返回 True，缓冲已满无法发送返回 False。"""
@@ -1528,3 +1739,359 @@ class Supervisor:
         return True
 
     run = start
+
+
+# ---- 作用域超时（with gt.timeout(seconds) / timeout_at(deadline)）----
+_TIMEOUT_SEQ = [0]
+
+
+class _TimeoutScope:
+    """协作式作用域超时上下文管理器：到期取消当前 GreenThread 并转为 TimeoutError。"""
+    def __init__(self, seconds: typing.Optional[float]):
+        if seconds is not None:
+            seconds = float(seconds)
+            if seconds < 0:
+                raise ValueError('timeout must be >= 0')
+        self._seconds = seconds
+        self._deadline = None
+        self._timer = None
+        self._expired = False
+        self._exited = False
+        self._reason = ''
+
+    @property
+    def expired(self) -> bool:
+        """返回该超时作用域是否已触发到期。"""
+        return self._expired
+
+    @property
+    def deadline(self) -> typing.Optional[float]:
+        """返回单调时钟截止时间戳（无超时为 None）。"""
+        return self._deadline
+
+    def remaining(self) -> typing.Optional[float]:
+        """返回距离超时的剩余秒数（无超时为 None，已到期为 0.0）。"""
+        if self._deadline is None:
+            return None
+        rem = self._deadline - time.monotonic()
+        return 0.0 if rem < 0.0 else rem
+
+    def __enter__(self):
+        if self._seconds is None:
+            return self
+        me = current()
+        if me is None:
+            raise RuntimeError('timeout() must be used inside a GreenThread')
+        _TIMEOUT_SEQ[0] += 1
+        self._reason = '__gt_timeout_%d__' % _TIMEOUT_SEQ[0]
+        self._deadline = time.monotonic() + self._seconds
+        self._expired = False
+        self._exited = False
+
+        def _on_timeout():
+            if not self._exited and me.alive():
+                self._expired = True
+                me.cancel(self._reason)
+
+        if self._seconds == 0.0:
+            _on_timeout()
+        else:
+            self._timer = Timer(self._seconds, _on_timeout).start()
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        self._exited = True
+        if self._timer is not None:
+            self._timer.cancel()
+            self._timer = None
+        if self._expired and exc is not None and isinstance(exc, RuntimeError):
+            msg = str(exc)
+            if self._reason in msg or msg == 'fiber cancelled':
+                raise TimeoutError('operation timed out')
+        return False
+
+
+def timeout(seconds: typing.Optional[float]) -> _TimeoutScope:
+    """创建作用域超时上下文管理器：with gt.timeout(seconds): ..."""
+    return _TimeoutScope(seconds)
+
+
+def timeout_at(deadline: typing.Optional[float]) -> _TimeoutScope:
+    """基于 time.monotonic() 绝对截止时间创建作用域超时上下文管理器。"""
+    if deadline is None:
+        return _TimeoutScope(None)
+    rem = float(deadline) - time.monotonic()
+    return _TimeoutScope(0.0 if rem < 0.0 else rem)
+
+
+# ---- 高阶并发原语（gather / pmap / as_completed / race / @main）----
+def _run_in_fiber(fn):
+    """若已在 GreenThread 内则直接执行 fn()，否则通过 run_until_complete 自动托管运行。"""
+    if fiber.current() is not None:
+        return fn()
+    return run_until_complete(fn)
+
+
+def _parse_call_spec(c):
+    """解析异构调用项：callable | (fn, *args) | (fn, args_tuple, kwargs_dict)。"""
+    if callable(c):
+        return c, (), None
+    if isinstance(c, (tuple, list)) and len(c) >= 1 and callable(c[0]):
+        if len(c) == 3 and isinstance(c[1], tuple) and isinstance(c[2], dict):
+            return c[0], c[1], c[2]
+        return c[0], tuple(c[1:]), None
+    raise TypeError('gather/race expects callable, (fn, *args), (fn, args_tuple, kwargs_dict), or task')
+
+
+def gather(*calls: typing.Any, timeout: typing.Optional[float] = None,
+           cancel_on_error: bool = True, return_exceptions: bool = False) -> typing.List[typing.Any]:
+    """并发执行多个异构调用/任务并按传入顺序返回结果列表；支持顶层直接调用。"""
+    if not calls:
+        return []
+    specs = list(calls)
+
+    def _run():
+        results = [None] * len(specs)
+        with TaskGroup(cancel_on_error=(cancel_on_error and not return_exceptions), timeout=timeout) as g:
+            for idx in range(len(specs)):
+                item = specs[idx]
+
+                def _make_runner(i, spec):
+                    if isinstance(spec, GreenThread):
+                        def _wait_gt():
+                            try:
+                                results[i] = join(spec)
+                            except BaseException as e:
+                                if return_exceptions:
+                                    results[i] = e
+                                else:
+                                    raise
+                        return _wait_gt
+                    if isinstance(spec, Future):
+                        def _wait_fut():
+                            try:
+                                results[i] = spec.result()
+                            except BaseException as e:
+                                if return_exceptions:
+                                    results[i] = e
+                                else:
+                                    raise
+                        return _wait_fut
+                    fn, args, kw = _parse_call_spec(spec)
+                    kw_copy = dict(kw) if kw else {}
+
+                    def _call_fn():
+                        try:
+                            results[i] = fn(*args, **kw_copy)
+                        except BaseException as e:
+                            if return_exceptions:
+                                results[i] = e
+                            else:
+                                raise
+                    return _call_fn
+
+                g.spawn(_make_runner(idx, item))
+        return results
+
+    return _run_in_fiber(_run)
+
+
+def pmap(fn: typing.Callable[..., typing.Any], iterable: typing.Any,
+         concurrency: typing.Optional[int] = None, timeout: typing.Optional[float] = None,
+         cancel_on_error: bool = True) -> typing.List[typing.Any]:
+    """使用纤程并发映射 iterable，支持 concurrency 限流并发数并保序返回结果列表。"""
+    if not callable(fn):
+        raise TypeError('pmap() first argument must be callable')
+    if concurrency is not None:
+        concurrency = int(concurrency)
+        if concurrency < 1:
+            raise ValueError('concurrency must be >= 1')
+    items = list(iterable)
+    n = len(items)
+    if n == 0:
+        return []
+
+    def _run():
+        out = [None] * n
+        with TaskGroup(cancel_on_error=cancel_on_error, timeout=timeout) as g:
+            if concurrency is None or concurrency >= n:
+                for idx in range(n):
+                    def _one(i=idx):
+                        out[i] = fn(items[i])
+                    g.spawn(_one)
+            else:
+                cursor = [0]
+
+                def _worker():
+                    while True:
+                        i = cursor[0]
+                        if i >= n:
+                            return
+                        cursor[0] = i + 1
+                        out[i] = fn(items[i])
+
+                for _ in range(concurrency):
+                    g.spawn(_worker)
+        return out
+
+    return _run_in_fiber(_run)
+
+
+class _AsCompletedIter:
+    """按完成顺序产出任务的普通迭代器（避免生成器 stackless Coroutine 无法直接切出 GreenThread）。"""
+    def __init__(self, pending, timeout):
+        self._pending = pending
+        self._deadline = None if timeout is None else time.monotonic() + float(timeout)
+        self._buffer = []
+        self._all_gt = True
+        for t in pending:
+            if not isinstance(t, GreenThread):
+                self._all_gt = False
+                break
+        if self._all_gt:
+            self._remaining = list(pending)
+            self._ws = None
+            self._by_idx = None
+        else:
+            self._remaining = None
+            self._ws = WaitSet()
+            self._by_idx = {}
+            for idx in range(len(pending)):
+                obj = pending[idx]
+                self._by_idx[idx] = obj
+                self._ws.add(obj, idx)
+
+    def __iter__(self):
+        return self
+
+    def __next__(self):
+        if self._buffer:
+            return self._buffer.pop(0)
+        if self._all_gt:
+            if not self._remaining:
+                raise StopIteration
+            rem = None if self._deadline is None else max(0.0, self._deadline - time.monotonic())
+            if self._deadline is not None and rem <= 0.0:
+                got = [t for t in self._remaining if t.done]
+                if not got:
+                    raise TimeoutError('as_completed() timed out')
+            else:
+                got = select(self._remaining, timeout=rem)
+                if not got:
+                    raise TimeoutError('as_completed() timed out')
+            done_ids = set()
+            for t in got:
+                done_ids.add(id(t))
+                self._buffer.append(t)
+            self._remaining = [t for t in self._remaining if id(t) not in done_ids]
+            return self._buffer.pop(0)
+
+        if not self._by_idx:
+            if self._ws is not None:
+                self._ws.clear()
+            raise StopIteration
+        rem = None if self._deadline is None else max(0.0, self._deadline - time.monotonic())
+        try:
+            got = self._ws.wait(rem)
+        except BaseException:
+            self._ws.clear()
+            raise
+        if not got:
+            self._ws.clear()
+            raise TimeoutError('as_completed() timed out')
+        for idx, _fut in got:
+            if idx in self._by_idx:
+                obj = self._by_idx.pop(idx)
+                self._ws.discard(obj)
+                self._buffer.append(obj)
+        if not self._by_idx:
+            self._ws.clear()
+        if not self._buffer:
+            raise StopIteration
+        return self._buffer.pop(0)
+
+
+def as_completed(tasks: typing.Any, timeout: typing.Optional[float] = None) -> typing.Any:
+    """迭代器：按任务实际完成顺序逐个产出 GreenThread 或 Future，超时抛出 TimeoutError。"""
+    pending = list(tasks)
+    if timeout is not None and float(timeout) < 0:
+        raise ValueError('timeout must be >= 0')
+    return _AsCompletedIter(pending, timeout)
+
+
+def race(*calls: typing.Any, timeout: typing.Optional[float] = None, cancel_losers: bool = True) -> typing.Any:
+    """并发竞争多个调用/任务，返回最先完成者的结果；默认取消其余未完成任务。"""
+    if not calls:
+        raise ValueError('race() requires at least one call')
+    specs = list(calls)
+
+    def _run():
+        tasks = []
+        for spec in specs:
+            if isinstance(spec, GreenThread):
+                spec._supervised = True
+                tasks.append(spec)
+            else:
+                fn, args, kw = _parse_call_spec(spec)
+                t = _spawn_internal(fn, args, kw)
+                t._supervised = True
+                tasks.append(t)
+        try:
+            winner = wait_any(tasks, timeout=timeout)
+        except TimeoutError:
+            if cancel_losers:
+                for t in tasks:
+                    if t.alive():
+                        t.cancel('race timeout')
+                try:
+                    fiber._sched_wait(2, [t._ft for t in tasks], 0.0)
+                except BaseException:
+                    pass
+            raise
+        if winner is None:
+            if cancel_losers:
+                for t in tasks:
+                    if t.alive():
+                        t.cancel('race timeout')
+                try:
+                    fiber._sched_wait(2, [t._ft for t in tasks], 0.0)
+                except BaseException:
+                    pass
+            raise TimeoutError('race() timed out')
+        if cancel_losers:
+            for t in tasks:
+                if t is not winner and t.alive():
+                    t.cancel('race lost')
+            others = [t._ft for t in tasks if t is not winner]
+            if others:
+                try:
+                    fiber._sched_wait(2, others, 0.0)
+                except BaseException:
+                    pass
+        return winner.result
+
+    return _run_in_fiber(_run)
+
+
+def main(fn: typing.Callable[..., typing.Any]) -> typing.Callable[..., typing.Any]:
+    """入口装饰器：自动以 run_until_complete 托管调度器；已在 GreenThread 内时直接调用。"""
+    if not callable(fn):
+        raise TypeError('@greenthread.main target must be callable')
+
+    def _wrapper(*args: typing.Any, **kwargs: typing.Any) -> typing.Any:
+        if fiber.current() is not None:
+            return fn(*args, **kwargs)
+        return run_until_complete(fn, *args, **kwargs)
+
+    for attr in ('__name__', '__qualname__', '__doc__', '__module__'):
+        val = getattr(fn, attr, None)
+        if val is not None:
+            try:
+                setattr(_wrapper, attr, val)
+            except Exception:
+                pass
+    try:
+        _wrapper.__wrapped__ = fn
+    except Exception:
+        pass
+    return _wrapper
