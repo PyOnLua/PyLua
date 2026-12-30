@@ -943,10 +943,7 @@ static pyl_value f_pbkdf2_hmac(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, in
         EXT_FAIL(api, vm, "_hashlib.pbkdf2_hmac: dklen too large");
     }
 
-    const unsigned char *key = (const unsigned char *)keyp;
-    const unsigned char *salt = (const unsigned char *)saltp;
-    // 敏感中间量（密钥/派生密钥/IPAD/OPAD）作用域结束或异常展开时清零（M22）。
-    // 守卫只负责清零、不拥有缓冲：栈数组由栈管理，堆缓冲另由 MallocPtr 唯一持有。
+    // 敏感中间量（IPAD/OPAD/中间摘要）作用域结束或异常展开时清零（M22）。
     struct WipeBuf {
         void *p;
         size_t n;
@@ -957,18 +954,23 @@ static pyl_value f_pbkdf2_hmac(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, in
         }
     };
     size_t need = (size_t)dklen;
-    MallocPtr<unsigned char> outbuf((unsigned char *)malloc(need));
-    if (!outbuf)
-        EXT_FAIL(api, vm, "_hashlib: out of memory");
-    unsigned char *ob = outbuf.get();
-    WipeBuf w_out{ob, need}; // 晚于 outbuf 构造：先清零、再由属主释放（所有出口，含异常展开）
+    void *out_p = nullptr;
+    pyl_value res = api->new_bytes_uninit(vm, need, &out_p);
+    if (res == PYL_UNDEF || api->pending(vm))
+        throw ExtFail{};
+    unsigned char *ob = static_cast<unsigned char *>(out_p);
+    // new_bytes_uninit 之后重取借用指针，严格遵守指针有效期契约
+    keyp = api->bytes_data(vm, api->arg(vm, 1), &klen);
+    saltp = api->bytes_data(vm, api->arg(vm, 2), &slen);
+    const unsigned char *key = (const unsigned char *)keyp;
+    const unsigned char *salt = (const unsigned char *)saltp;
 
     if (openssl_alg_available(alg) && iterations <= (int64_t)INT_MAX && dklen <= (int64_t)INT_MAX &&
         klen <= (size_t)INT_MAX && slen <= (size_t)INT_MAX) {
         const char *pw = klen ? (const char *)key : "";
         const unsigned char *st = slen ? salt : (const unsigned char *)"";
         if (g.PKCS5_PBKDF2_HMAC(pw, (int)klen, st, (int)slen, (int)iterations, g_md[alg], (int)dklen, ob) == 1)
-            return api->new_bytes(vm, ob, need); // 宿主拷贝；w_out 清零、outbuf 释放
+            return res;
         if (g.ERR_clear_error)
             g.ERR_clear_error(); // 失败回退内置实现，保持可用性
     }
@@ -1041,7 +1043,7 @@ static pyl_value f_pbkdf2_hmac(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, in
         produced += take;
         block_index++;
     }
-    return api->new_bytes(vm, ob, need); // 宿主拷贝；w_out 清零、outbuf 释放
+    return res;
 } catch (const ExtFail &) {
     return PYL_UNDEF;
 } catch (const std::bad_alloc &) {
