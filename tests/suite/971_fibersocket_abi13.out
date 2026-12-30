@@ -16,7 +16,7 @@ nneg ok
 nkey ok
 nsetkey ok
 ndelkey ok
-nstats ['bufsize', 'closed', 'family', 'fd', 'rx_len', 'type'] 1
+nstats ['bufsize', 'closed', 'family', 'fd', 'rx_len', 'type'] 0
 nrx 8 8 True False
 nmv b'one\ntwo\n' True
 niter [b'one\n', b'two\n'] 0
@@ -33,4 +33,5 @@ detach True -1 True
 wrap b'wrap' 4096
 with True
 with_closed True False
+nclosed 1
 FS_ABI13 OK

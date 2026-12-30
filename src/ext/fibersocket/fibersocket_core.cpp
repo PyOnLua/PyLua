@@ -44,6 +44,7 @@ typedef SOCKET sock_t;
 #include <netdb.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
+#include <poll.h>
 #include <sys/select.h>
 #include <sys/socket.h>
 #include <sys/time.h>
@@ -404,11 +405,19 @@ static void chk_open(const pyl_ApiV1 *api, pyl_vm *vm, SocketState *st, const ch
 static void alloc_rx(const pyl_ApiV1 *api, pyl_vm *vm, SocketState *st, size_t cap, const char *fn) {
     if (cap == 0 || cap > kMaxBufSize)
         fail_builtin(api, vm, "ValueError", std::string(fn) + ": bufsize out of range");
-    st->rx.reset(static_cast<char *>(malloc(cap)));
-    if (!st->rx)
-        throw std::bad_alloc();
+    // 惰性分配：仅记录容量，首次 recv_into_self 写入时再实际 malloc
+    st->rx.reset();
     st->cap = cap;
     st->start = st->end = 0;
+}
+
+static void ensure_rx(SocketState *st) {
+    if (!st->rx) {
+        st->rx.reset(static_cast<char *>(malloc(st->cap)));
+        if (!st->rx)
+            throw std::bad_alloc();
+        st->start = st->end = 0;
+    }
 }
 
 static bool set_nonblocking(sock_t s) {
@@ -501,6 +510,43 @@ static bool format_addr(const struct sockaddr *sa, socklen_t sl, char *host, siz
     return true;
 }
 
+struct GaiBlockingCtx {
+    const char *host;
+    const char *port;
+    const struct addrinfo *hints;
+    struct addrinfo *res;
+    int rc;
+};
+
+static int gai_blocking_cb(void *ud) {
+    GaiBlockingCtx *ctx = static_cast<GaiBlockingCtx *>(ud);
+    ctx->rc = getaddrinfo(ctx->host, ctx->port, ctx->hints, &ctx->res);
+    return 0;
+}
+
+static int gai_coop(const pyl_ApiV1 *api, pyl_vm *vm, const char *host, const char *port,
+                    const struct addrinfo *hints, struct addrinfo **out_res) {
+    *out_res = nullptr;
+    if (host && *host && !(hints->ai_flags & AI_CANONNAME)) {
+        struct addrinfo num_hints = *hints;
+        num_hints.ai_flags |= AI_NUMERICHOST;
+        struct addrinfo *num_res = nullptr;
+        if (getaddrinfo(host, port, &num_hints, &num_res) == 0 && num_res) {
+            *out_res = num_res;
+            return 0;
+        }
+    }
+    GaiBlockingCtx ctx{host, port, hints, nullptr, 0};
+    int berr = 0;
+    if (api->blocking_call(vm, gai_blocking_cb, &ctx, &berr) == 0 && !berr) {
+        *out_res = ctx.res;
+        return ctx.rc;
+    }
+    if (api->pending(vm))
+        throw ExtFail{};
+    return getaddrinfo(host, port, hints, out_res);
+}
+
 static void resolve_target(const pyl_ApiV1 *api, pyl_vm *vm, SocketState *st, const char *host, const char *port,
                            bool passive, struct sockaddr_storage &out, socklen_t &outlen, const char *fn) {
     struct addrinfo hints;
@@ -521,7 +567,7 @@ static void resolve_target(const pyl_ApiV1 *api, pyl_vm *vm, SocketState *st, co
         port = NULL;
     }
     struct addrinfo *raw = NULL;
-    int rc = getaddrinfo(host, port, &hints, &raw);
+    int rc = gai_coop(api, vm, host, port, &hints, &raw);
     AddrInfoPtr res(raw);
     if (rc != 0 || !res)
         fail_gai(api, vm, rc ? rc : sock_einval());
@@ -1178,6 +1224,7 @@ static pyl_value m_recv_into_self(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab,
     int flags = nargs >= 2 ? (int)need_int(api, vm, 1, "recv_into_self") : 0;
     if (nbytes < 0)
         fail_builtin(api, vm, "ValueError", "recv_into_self: bad size");
+    ensure_rx(st);
     if (st->start > 0)
         st->rx_compact();
     size_t free_space = st->cap - st->end;
@@ -1342,7 +1389,7 @@ static pyl_value m_stats(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int narg
         api->new_int(vm, (st && !st->closed && st->fd != SOCK_INVALID) ? (int64_t)(intptr_t)st->fd : -1),
         api->new_int(vm, st ? st->family : 0),
         api->new_int(vm, st ? st->type : 0),
-        api->new_int(vm, (st && !st->closed) ? 1 : 0),
+        api->new_int(vm, (!st || st->closed) ? 1 : 0),
         api->new_int(vm, st ? (int64_t)st->rx_avail() : 0),
         api->new_int(vm, st ? (int64_t)st->cap : 0),
     };
@@ -1754,13 +1801,7 @@ static int h_equal(const pyl_ApiV1 *api, pyl_vm *vm, void *self, pyl_value other
     void *oself = nullptr;
     if (api->plugin_self(vm, other, &FS_SOCKET_HOOKS, &oself) != 1)
         return -1; // NotImplemented
-    if (oself == self)
-        return 1;
-    SocketState *a = static_cast<SocketState *>(self);
-    SocketState *b = static_cast<SocketState *>(oself);
-    if (a && b && !a->closed && !b->closed && a->fd != SOCK_INVALID && a->fd == b->fd)
-        return 1;
-    return 0;
+    return (oself == self) ? 1 : 0;
 }
 
 static uint64_t h_hash(const pyl_ApiV1 *api, pyl_vm *vm, void *self, int *err) {
@@ -1800,9 +1841,11 @@ static int h_buffer(const pyl_ApiV1 *api, pyl_vm *vm, void *self, pyl_buffer_inf
     (void)api;
     (void)vm;
     SocketState *st = static_cast<SocketState *>(self);
-    if (!st || !out || !st->rx)
+    if (!st || !out)
         return 0;
-    out->data = (st->end > st->start) ? (void *)(st->rx.get() + st->start) : (void *)st->rx.get();
+    static char kEmptyRx = 0;
+    out->data = (st->rx && st->end > st->start) ? (void *)(st->rx.get() + st->start)
+                                                : (st->rx ? (void *)st->rx.get() : (void *)&kEmptyRx);
     out->len = st->rx_avail();
     out->itemsize = 1;
     out->readonly = 1;
@@ -1942,6 +1985,7 @@ static pyl_value f_wrap(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int nargs
 }
 
 static int select_ready(sock_t fd, int mask, double timeout_s) {
+#ifdef _WIN32
     for (;;) {
         fd_set rf, wf;
         FD_ZERO(&rf);
@@ -1966,19 +2010,9 @@ static int select_ready(sock_t fd, int mask, double timeout_s) {
             tv.tv_usec = us;
             ptv = &tv;
         }
-#ifdef _WIN32
         int rc = select(0, (mask & 1) ? &rf : NULL, (mask & 2) ? &wf : NULL, NULL, ptv);
-#else
-        int rc = select((int)fd + 1, (mask & 1) ? &rf : NULL, (mask & 2) ? &wf : NULL, NULL, ptv);
-#endif
-        if (rc < 0) {
-            int e = last_err();
-#ifndef _WIN32
-            if (e == EINTR)
-                continue;
-#endif
-            return -e; // 负值表示错误码（调用方转 raise_os）；-0 不会出现
-        }
+        if (rc < 0)
+            return -last_err();
         if (rc == 0)
             return 0;
         int out = 0;
@@ -1988,6 +2022,40 @@ static int select_ready(sock_t fd, int mask, double timeout_s) {
             out |= 2;
         return out ? out : 0;
     }
+#else
+    for (;;) {
+        struct pollfd pfd;
+        pfd.fd = fd;
+        pfd.events = 0;
+        if (mask & 1)
+            pfd.events |= POLLIN;
+        if (mask & 2)
+            pfd.events |= POLLOUT;
+        pfd.revents = 0;
+        int tmo = -1;
+        if (timeout_s >= 0.0) {
+            double ms = timeout_s * 1000.0;
+            if (ms > (double)INT_MAX)
+                ms = (double)INT_MAX;
+            tmo = (int)ms;
+        }
+        int rc = poll(&pfd, 1, tmo);
+        if (rc < 0) {
+            int e = last_err();
+            if (e == EINTR)
+                continue;
+            return -e;
+        }
+        if (rc == 0)
+            return 0;
+        int out = 0;
+        if ((mask & 1) && (pfd.revents & (POLLIN | POLLERR | POLLHUP | POLLNVAL)))
+            out |= 1;
+        if ((mask & 2) && (pfd.revents & (POLLOUT | POLLERR | POLLHUP | POLLNVAL)))
+            out |= 2;
+        return out ? out : 0;
+    }
+#endif
 }
 
 static pyl_value f_wait_ready(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int nargs, pyl_kw *kw, void *user) {
@@ -2159,7 +2227,7 @@ static pyl_value f_getaddrinfo(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, in
         hints.ai_protocol = (int)proto;
         hints.ai_flags = (int)flags;
         struct addrinfo *raw = NULL;
-        int rc = getaddrinfo(host[0] ? host : NULL, port[0] ? port : NULL, &hints, &raw);
+        int rc = gai_coop(api, vm, host[0] ? host : NULL, port[0] ? port : NULL, &hints, &raw);
         AddrInfoPtr res(raw);
         if (rc != 0 || !res)
             fail_gai(api, vm, rc ? rc : sock_einval());
@@ -2247,7 +2315,7 @@ static pyl_value f_gethostbyname(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, 
         hints.ai_family = AF_INET;
         hints.ai_socktype = SOCK_STREAM;
         struct addrinfo *raw = NULL;
-        int rc = getaddrinfo(host, NULL, &hints, &raw);
+        int rc = gai_coop(api, vm, host, NULL, &hints, &raw);
         AddrInfoPtr res(raw);
         if (rc != 0 || !res)
             fail_gai(api, vm, rc ? rc : sock_einval());

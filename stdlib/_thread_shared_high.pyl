@@ -100,6 +100,13 @@ class SharedQueue:
             data = bytes(slot.view())
         if data == _SQ_EOF:
             self._eof = True
+            try:
+                with _ts.reserve_slot(self._block, 0.0) as slot:
+                    mv = slot.view()
+                    mv[0:len(_SQ_EOF)] = _SQ_EOF
+                    slot.commit(len(_SQ_EOF))
+            except BaseException:
+                pass
             raise EOFError('SharedQueue is closed')
         return serialize.loads(data)
 
@@ -109,12 +116,12 @@ class SharedQueue:
         except TimeoutError:
             return None
 
-    def close(self):
+    def close(self, timeout=1.0):
         if self._put_closed:
             return
         self._put_closed = True
         try:
-            with _ts.reserve_slot(self._block, 0.05) as slot:
+            with _ts.reserve_slot(self._block, timeout) as slot:
                 mv = slot.view()
                 mv[0:len(_SQ_EOF)] = _SQ_EOF
                 slot.commit(len(_SQ_EOF))

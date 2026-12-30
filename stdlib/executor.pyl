@@ -110,6 +110,7 @@ def _spill_encode(obj, threshold, spill_blocks):
     if getattr(cls, '__module__', None) == '_thread_shared_high':
         name = cls.__name__
         if name in ('SharedQueue', 'SharedBuffer', 'SharedCounter'):
+            spill_blocks.append(obj)
             return ('__pyl_ts_wrap__', name, obj.region_id)
     if threshold > 0 and isinstance(obj, (bytes, bytearray, memoryview)):
         n = len(obj)

@@ -124,6 +124,7 @@ print('with_closed', ca.closed, bool(ca))
 cb.close()
 
 na.close()
+print('nclosed', na.stats()['closed'])
 nb.close()
 a.close()
 b.close()

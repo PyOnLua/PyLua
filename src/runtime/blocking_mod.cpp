@@ -230,6 +230,7 @@ struct SyncBlockReq {
     bool done = false;
     int rc = 0;
     std::atomic<int> refs{2};
+    std::atomic<bool> cancelled{false};
     bool async = false;
     uint64_t target_id = 0;
     uint32_t target_gen = 0;
@@ -268,9 +269,11 @@ static void sync_job_done(uint64_t, bool, void *, int, void *ud) {
         wake = req->wake;
     }
     if (async) {
-        // worker 线程只投递外部事件队列，不触碰 VM；队满时短暂重试等待 VM 线程消费。
+        // worker 线程只投递外部事件队列，不触碰 VM；取消或重试超限时主动退出避免死锁。
         if (q && tid) {
-            while (!pyl_event_queue_post(*q, tid, gen, (uint8_t)FiberEventType::WAKE, 0, 0, 0)) {
+            for (int tries = 0; tries < 100 && !req->cancelled.load(std::memory_order_acquire); ++tries) {
+                if (pyl_event_queue_post(*q, tid, gen, (uint8_t)FiberEventType::WAKE, 0, 0, 0))
+                    break;
                 std::this_thread::sleep_for(std::chrono::milliseconds(1));
             }
         }
@@ -346,6 +349,7 @@ int pyl_blocking_run_sync(VM &vm, int (*fn)(void *), void *ud, int *err) {
         }
         // 取消/异常唤醒或不可挂起兜底：必须等 worker 完成后再返回，保证调用方栈上的
         // fn/ud（ABI blocking_call 同步契约）在 worker 运行期始终有效。
+        req->cancelled.store(true, std::memory_order_release);
         {
             std::unique_lock<std::mutex> lk(req->mu);
             req->cv.wait(lk, [&] { return req->done; });

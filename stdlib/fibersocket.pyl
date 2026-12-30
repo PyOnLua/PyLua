@@ -619,7 +619,7 @@ class socket:
         return next(self._sock)
 
     def __call__(self, data, flags=0):
-        return self._sock(data, int(flags))
+        return self.send(data, int(flags))
 
     def __eq__(self, other):
         if not isinstance(other, socket):
