@@ -833,12 +833,19 @@ static int bind_named(const pyl_ApiV1 *api, pyl_vm *vm, Cur &cu, pyl_value param
                 return -1;
             }
         }
-        kv = api->new_str(vm, key, klen);
-        if (api->pending(vm)) {
-            bind_abort(cu);
-            return -1;
+        if (api->type(vm, params) == PYL_T_DICT) {
+            int found = 0;
+            val = api->dict_get_cstr(vm, params, key, &found, &err);
+            if (!err && !found)
+                err = 1;
+        } else {
+            kv = api->new_str(vm, key, klen);
+            if (api->pending(vm)) {
+                bind_abort(cu);
+                return -1;
+            }
+            val = api->getitem(vm, params, kv, &err);
         }
-        val = api->getitem(vm, params, kv, &err);
         if (err) {
             // 先格式化进栈副本再收语句（finalize 后 pname 失效）
             char m2[512];
@@ -886,9 +893,9 @@ static int bind_positional(const pyl_ApiV1 *api, pyl_vm *vm, Cur &cu, pyl_value 
                   nbind, (long long)n);
         return -1;
     }
+    bool is_seq = (api->type(vm, params) == PYL_T_LIST || api->type(vm, params) == PYL_T_TUPLE);
     for (i = 0; i < nbind; i++) {
         uint32_t tmark = api->temp_mark(vm); // 本参的 key/v 句柄绑定后释放
-        pyl_value key = api->new_int(vm, i);
         pyl_value v;
         if ((i & 1023) == 0) {
             api->gc_poll(vm); // getitem 造保护 thunk；params 在实参区有根
@@ -897,7 +904,12 @@ static int bind_positional(const pyl_ApiV1 *api, pyl_vm *vm, Cur &cu, pyl_value 
                 return -1;
             }
         }
-        v = api->getitem(vm, params, key, &err);
+        if (is_seq) {
+            v = api->seq_get(vm, params, i, &err);
+        } else {
+            pyl_value key = api->new_int(vm, i);
+            v = api->getitem(vm, params, key, &err);
+        }
         if (err) {
             bind_abort(cu);
             raise_prog(api, vm, "parameters are of unsupported type");
@@ -1074,7 +1086,7 @@ static int exec_sql(sqlite3 *db, const char *sql, int nbytes) {
 static pyl_value make_row(const pyl_ApiV1 *api, pyl_vm *vm, Cur &cu) {
     int n = cu.ncols;
     int i;
-    pyl_value row = api->new_list(vm);
+    pyl_value row = api->new_list_n(vm, (size_t)n);
     // 精确根：new_str/new_bytes 只分配、list_push 只扩容，均不产 safepoint；
     // 列值一建出即入 row，row 无需逐列挂根。
     for (i = 0; i < n; i++) {
@@ -1460,9 +1472,9 @@ static pyl_value cur_executemany(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, 
 
     sqlite3_stmt *st0 = cu.st.get(); // 全程绑定的目标语句（重入 close/execute 后不得再碰）
     uint64_t gen0 = cu.st_gen;
+    bool is_seq = (api->type(vm, seq) == PYL_T_LIST || api->type(vm, seq) == PYL_T_TUPLE);
     uint32_t mk = api->temp_mark(vm); // 每轮参数项的临时句柄在水位后，逐轮释放
     for (i = 0; i < count; i++) {
-        pyl_value key = api->new_int(vm, i);
         pyl_value item;
         int rrc;
         if ((i & 1023) == 0)
@@ -1471,7 +1483,12 @@ static pyl_value cur_executemany(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, 
             raise_prog(api, vm, "Cannot operate on a closed cursor.");
             return PYL_UNDEF;
         }
-        item = api->getitem(vm, seq, key, &err);
+        if (is_seq) {
+            item = api->seq_get(vm, seq, i, &err);
+        } else {
+            pyl_value key = api->new_int(vm, i);
+            item = api->getitem(vm, seq, key, &err);
+        }
         if (err) {
             raise_prog(api, vm, "executemany() argument 2 must be a sequence");
             return PYL_UNDEF;
@@ -1572,7 +1589,7 @@ static pyl_value cur_fetchmany(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, in
         n = api->as_int(vm, api->arg(vm, 0), &ok);
     if (!ok || n < 0)
         n = 1;
-    rows = api->new_list(vm);
+    rows = api->new_list_n(vm, cu.st ? (size_t)(n < 4096 ? n : 4096) : 0);
     if (cu.st) {
         // 批量取行：每行结束释放该行 new_* 产生的临时句柄（row 已入 rows，rows 句柄在
         // 水位之前），否则整个 fetchall 的 O(行×列) 句柄/根一直累积到返回。
@@ -1669,7 +1686,7 @@ static pyl_value cur_description(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, 
     (void)ab;
     (void)nargs;
     (void)kw;
-    names = api->new_list(vm);
+    names = api->new_list_n(vm, cu.st ? (size_t)cu.ncols : 0);
     if (!cu.st)
         return names;
     for (i = 0; i < cu.ncols; i++) {
@@ -1681,7 +1698,7 @@ static pyl_value cur_description(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, 
 
 static pyl_value cur_decltypes(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int nargs, pyl_kw *kw, void *user) {
     Cur &cu = *static_cast<Cur *>(user);
-    pyl_value out = api->new_list(vm);
+    pyl_value out = api->new_list_n(vm, cu.st ? (size_t)cu.ncols : 0);
     (void)ab;
     (void)nargs;
     (void)kw;
