@@ -797,7 +797,8 @@ static void coroutine_entry_body(VM &vm, Coroutine *co, bool stackless) {
             }
             if (vm.mon)
                 vm.mon->in_cb_mask = mon0;
-            pyl_addr_root_land(vm, addr0);
+            // MISC_YIELD 返回时已把 vm.co 切回 caller，落点必须按当前协程 co 摘除局部地址锚根。
+            pyl_addr_root_land_co(co, addr0);
             if (ex.yielded) {
                 co->roots_n = co_roots_n0;
                 // 首次挂起起才可能需要在 GC 时执行 finally/close：仅首次登记老年代终结候选表
@@ -809,6 +810,16 @@ static void coroutine_entry_body(VM &vm, Coroutine *co, bool stackless) {
                     return; // 状态已留在 Coroutine（pc/ci/status/yield_value），调用方栈继续
                 Coroutine *caller = co->prev;
                 FiberContext *cc = fib_enclosing_ctx(vm, caller);
+#ifdef PYLUA_APICHECK
+                if (vm.pause_n != 0 || vm.gc.move_freeze != 0 || co->no_switch_depth != 0) {
+                    fprintf(stderr,
+                            "[apicheck] coro_yield_switch: unsafe switch state (pause_n=%u move_freeze=%u no_switch_depth=%u)\n",
+                            (unsigned)vm.pause_n, (unsigned)vm.gc.move_freeze, (unsigned)co->no_switch_depth);
+                    abort();
+                }
+                if (vm.gc.heap)
+                    vm.gc.heap->assert_gc_allowed("coro_yield_switch");
+#endif
                 co->fiber_ctx->switch_to(*cc, true);
                 // 被再次 resume：pyl_resume 已恢复 vm.co/status/resume_arg。
                 vm.co = co;
@@ -953,6 +964,16 @@ Value pyl_resume(VM &vm, Coroutine *co, Value arg, bool *errored) {
         vm.reentry_depth = reentry_d0 + co->saved_reentry_depth;
         vm.gc.exec_depth = (uint16_t)(exec_d0 + co->saved_exec_depth);
         g_fiber_vm = &vm;
+#ifdef PYLUA_APICHECK
+        if (vm.pause_n != 0 || vm.gc.move_freeze != 0) {
+            fprintf(stderr,
+                    "[apicheck] coro_resume_switch: unsafe switch state (pause_n=%u move_freeze=%u)\n",
+                    (unsigned)vm.pause_n, (unsigned)vm.gc.move_freeze);
+            abort();
+        }
+        if (vm.gc.heap)
+            vm.gc.heap->assert_gc_allowed("coro_resume_switch");
+#endif
         caller_ctx->switch_to(*co_ctx);
     }
 

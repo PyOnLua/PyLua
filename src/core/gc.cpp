@@ -1372,6 +1372,16 @@ void gc_drain_weak_callbacks(VM &vm) {
         return;
     if (vm.gc.weak_drain_depth >= 32)
         return;
+#ifdef PYLUA_APICHECK
+    vm.gc.heap->assert_gc_allowed("gc_drain_weak_callbacks");
+    if (vm.gc.heap->phase() == mm::Heap::Phase::MinorMark ||
+        vm.gc.heap->phase() == mm::Heap::Phase::MajorAtomic ||
+        (vm.gc.heap->phase() == mm::Heap::Phase::Idle && vm.gc.heap->in_gc())) {
+        fprintf(stderr, "[apicheck] gc_drain_weak_callbacks: invalid GC state phase=%d in_gc=%d\n",
+                (int)vm.gc.heap->phase(), (int)vm.gc.heap->in_gc());
+        abort();
+    }
+#endif
     struct DepthGuard {
         uint32_t *d = nullptr;
         explicit DepthGuard(uint32_t &x) : d(&x) { ++*d; }
@@ -1465,6 +1475,13 @@ static void gc_drain_finalizers_outside_gc(VM &vm) {
         return;
     if (g.heap->phase() != mm::Heap::Phase::Idle)
         return;
+#ifdef PYLUA_APICHECK
+    if (g.heap->in_gc()) {
+        fprintf(stderr, "[apicheck] gc_drain_finalizers_outside_gc: in_gc is true while phase == Idle\n");
+        abort();
+    }
+    g.heap->assert_gc_allowed("gc_drain_finalizers_outside_gc");
+#endif
     g.heap->drain_pending_finalizers();
 }
 

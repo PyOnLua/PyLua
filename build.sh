@@ -114,6 +114,8 @@ if [ "$MODE" = "check" ]; then  # 静态检查档（2026-11-23 计划 L4）：�
   # gc_barrier* 在增量 major 标记期会漏标；规则须能报阳例并放行 helper/major_marking。
   python -X utf8 tools/r26_barrier_controls.py || exit 1
   echo "== check: R26 barrier controls PASS =="
+  python -X utf8 tools/reentry_golden_controls.py || exit 1
+  echo "== check: R27 reentry golden controls PASS =="
   # getenv 编码门禁（2026-11-24 台账③）：中文 env 值端到端——CRT 的 ACP(如 cp936)
   # 字节必须经宽通道转码为 UTF-8 str（此前的缺陷形态：GBK 字节原样当 UTF-8 返回）。
   # 名保持 ASCII（bash 赋值位不收非 ASCII 名）；值走完整 ACP→UTF-8 路径。

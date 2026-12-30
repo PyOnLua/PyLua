@@ -1024,15 +1024,18 @@ def main():
         # check_reentry_calls 的调用——REENTRY_CALLS 手工名单不在重入闭包内须报错（防分类器
         # 根集合漏入口）。内存管理.md §R13→R24 记载同步
         r24 = reentry_map.check_reentry_calls()
+        # R27 非重入防回退清单（P0 门禁）：核心非重入原语不得落入重入闭包或静默失踪
+        r27 = reentry_map.check_non_reentrant_golden()
     except Exception as ex:  # 分类器自身异常=门禁失效，按失败处理
         r14, r15, r16, r17 = [], [], [], []
         r24 = [f"[R24 重入闭包交叉校验] 分类器异常：{ex!r}"]
+        r27 = []
     print(f"  R5 命中 {len(r5r6)}（R6 已退役）；R7 命中 {len(r7)}；R8 命中 {len(r8)}；"
           f"R9 命中 {len(r9)}；R10 命中 {len(r10)}；R11 命中 {len(r11)}；R12 命中 {len(r12)}；"
           f"R13 已退役；R14 命中 {len(r14)}{'' if R14_ENABLED else '（未启用）'}；R15 命中 {len(r15)}；"
           f"R16 命中 {len(r16)}；R17 命中 {len(r17)}；R18 命中 {len(r18)}；R19 已退役；"
           f"R20 已退役；R21 已退役；R22 已退役；R23 命中 {len(r23)}；"
-          f"R24 命中 {len(r24)}；R25 命中 {len(r25)}；R26 命中 {len(r26)}")
+          f"R24 命中 {len(r24)}；R25 命中 {len(r25)}；R26 命中 {len(r26)}；R27 命中 {len(r27)}")
     fails.extend(r5r6)
     fails.extend(r7)
     fails.extend(r8)
@@ -1049,6 +1052,7 @@ def main():
     fails.extend(r24)
     fails.extend(r25)
     fails.extend(r26)
+    fails.extend(r27)
 
     if fails:
         print("\n==== 未覆盖（需处置：补保护 / 豁免写理由）====")

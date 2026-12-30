@@ -3288,8 +3288,9 @@ inline void addr_root_detach(AddrRootNode &n) {
         co->addr_root_n--;
 }
 // 落点水位：入口记 count；落点把被抛弃帧里的地址锚根批量摘除（不跑析构）。
-inline void pyl_addr_root_land(VM &vm, uint32_t mark) {
-    Coroutine *co = pyl_addr_root_co(vm);
+inline void pyl_addr_root_land_co(Coroutine *co, uint32_t mark) {
+    if (!co)
+        return;
 #ifdef PYLUA_APICHECK
     if (co->addr_root_n < mark) {
         fprintf(stderr, "[apicheck] Root<Value> 地址锚水位倒挂: n=%u < mark=%u\n", co->addr_root_n, mark);
@@ -3306,6 +3307,9 @@ inline void pyl_addr_root_land(VM &vm, uint32_t mark) {
         n->linked = false;
         co->addr_root_n--;
     }
+}
+inline void pyl_addr_root_land(VM &vm, uint32_t mark) {
+    pyl_addr_root_land_co(pyl_addr_root_co(vm), mark);
 }
 // StrBuf 的 RAII 守卫：析构确定性释放缓冲（finish() 已清 p，free_buf 幂等），
 // 正常出口与异常展开都无需手工清理链。

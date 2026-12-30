@@ -134,6 +134,23 @@ pyl_jit_backedge_due jit_ir_compile_loop jit_ir_compile_bridge
 call_depth_guard reentry_guard NoGCGuard
 is_young major_marking major_active write_barrier_value write_barrier_holder
 write_barrier_dirty_chunk note_weak_slot note_old_finalizable note_allocation
+uint32_t size_t to_chars from_chars lower_bound upper_bound stable_sort remove_if
+binary_search make_heap push_heap pop_heap countr_zero _BitScanForward64
+YieldProcessor GetCurrentProcess GetModuleFileNameA GetModuleHandleW GetModuleHandleExW
+CreateFileA SetUnhandledExceptionFilter SetLastError FindFirstFileW FindClose
+GetFileAttributesW GetHandleInformation GetSystemDirectoryW
+SystemTimeToTzSpecificLocalTime FileTimeToSystemTime InitializeProcThreadAttributeList
+UpdateProcThreadAttribute DeleteProcThreadAttributeList WSAPoll clearerr fputc
+fseeko ftello _fseeki64 _ftelli64 _lseeki64 _wputenv _wgetcwd _wchmod _wcsicmp
+unsetenv chmod access lstat geteuid execve mkstemp localeconv
+pthread_detach pthread_attr_getstack pthread_getattr_np pthread_attr_destroy
+pthread_get_stackaddr_np pthread_get_stacksize_np _beginthreadex
+_set_thread_local_invalid_parameter_handler _set_invalid_parameter_handler
+LoadLibraryExW call_once hardware_concurrency nanoseconds microseconds
+generic_category default_error_condition error_code symlink_status
+weakly_canonical permissions S_ISREG S_ISDIR
+vget_low_u8 vget_high_u8 vceqq_u8 vandq_u8 vaddv_u8 vld1q_u8 vdupq_n_u8
+else volatile __volatile__
 """.split())
 # 豁免叶：具名函数但按"调用点不产生重入边"处理（与 EXTERNAL_MORE 的区别：那些是
 # 未解析名；这些是图内真函数）。gc 法证/trace 冷路径——_write/snprintf 纯打印、
@@ -974,6 +991,57 @@ def load_reentry_calls():
         return []
 
 
+# 必须保持非重入的核心原语防回退清单（P0 门禁）：任何一项若消失或落入重入闭包即报错
+NON_REENTRANT_GOLDEN = (
+    "gc_barrier",
+    "gc_barrier_chunk",
+    "gc_barrier_holder",
+    "gc_fill_barrier_needed",
+    "gc_is_young_object",
+    "gc_is_old",
+    "gc_assert_allowed",
+    "gc_block_free",
+    "gc_on_object_moved",
+    "gc_on_weak_clear",
+    "gc_relocate_fixup",
+    "gc_pin_frame",
+    "gc_unpin",
+    "gc_unpin_at",
+    "gc_unpin_frame",
+    "pyl_str_finalize",
+    "pyl_str_alloc_size",
+    "pyl_str_cp_hint",
+    "pyl_type_name",
+    "dict_ctrl",
+    "dict_ctrl_set",
+    "dict_h2",
+    "dict_after_delete",
+    "dict_key_plain",
+    "hash_ptr",
+    "hash_int_double_big",
+    "find_or_add_slot",
+    "call_ic_shape",
+)
+
+
+def check_non_reentrant_golden(golden=NON_REENTRANT_GOLDEN):
+    """P0 非重入防回退门禁：golden 中的每个函数必须存在且不在重入闭包内。"""
+    funcs, re_names = analyze()
+    by_name = {}
+    for f in funcs:
+        by_name.setdefault(f["name"], []).append(f)
+    fails = []
+    for name in golden:
+        if name not in by_name:
+            fails.append(f"[R27 非重入清单] `{name}` 未在源码中找到（函数改名/删除？请同步更新 NON_REENTRANT_GOLDEN）")
+            continue
+        if name in re_names:
+            causes = ", ".join(sorted({f"{Path(f['path']).name}:{f['line'] + 1}({f['cause']})"
+                                       for f in by_name[name] if f["re"]}))
+            fails.append(f"[R27 非重入清单] `{name}` 落入重入闭包：{causes}")
+    return fails
+
+
 def check_reentry_calls():
     """交叉校验（原 R13 里与标记无关的那一半，保留）：返回问题清单，空=通过。
     trav_check 手工维护的 REENTRY_CALLS 必须全在重入闭包内——防分类器根集合漏了入口。"""
@@ -1005,6 +1073,10 @@ def main():
           f"未解析 {causes['unres']}，同名合并 {causes['same-name']}）；不重入 {len(safe)}")
     miss = [n for n in load_reentry_calls() if n not in re_names]
     print(f"交叉校验 REENTRY_CALLS：{len(miss)} 个不在闭包内" + (f" → {miss}" if miss else ""))
+    golden_fails = check_non_reentrant_golden()
+    print(f"非重入防回退清单：{len(NON_REENTRANT_GOLDEN)} 项，违规 {len(golden_fails)} 项")
+    for gf in golden_fails:
+        print(f"  FAIL {gf}")
     if args.unresolved:
         cnt = Counter()
         for f in funcs:
@@ -1012,7 +1084,7 @@ def main():
                 cnt[u] += 1
         print(f"未解析名字 {len(cnt)} 个：")
         print(" ".join(f"{k}:{v}" for k, v in cnt.most_common()))
-    return 1 if miss else 0
+    return 1 if (miss or golden_fails) else 0
 
 
 if __name__ == "__main__":

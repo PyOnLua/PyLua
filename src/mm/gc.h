@@ -273,6 +273,7 @@ class Heap {
         return phase_ == Phase::MajorPropagate || phase_ == Phase::MajorAtomic;
     }
     [[nodiscard]] Phase phase() const noexcept { return phase_; }
+    [[nodiscard]] bool in_gc() const noexcept { return in_gc_; }
     [[nodiscard]] uint8_t current_white() const noexcept { return current_white_; }
     [[nodiscard]] uint8_t mark_epoch() const noexcept { return mark_epoch_; }
     // 增量 major 存活判定：BLACK 且 epoch==当前。
