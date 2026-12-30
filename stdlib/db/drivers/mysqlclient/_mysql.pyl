@@ -109,7 +109,7 @@ def _escape_item(conn, item, d):
 class result:
     """结果集对象（替代上游 `_mysql.result`）。"""
 
-    def __init__(self, connection, use=0, converter={}):
+    def __init__(self, connection, use=0, converter=None):
         self.connection = connection
         if use:
             self._res = connection._h.use_result()

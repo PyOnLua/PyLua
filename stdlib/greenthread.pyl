@@ -54,7 +54,7 @@ def _report_future_cb_error(e):
     try:
         import sys
         print('Exception in Future callback:', e, file=sys.stderr)
-    except BaseException:
+    except Exception:
         pass
 
 
@@ -75,7 +75,7 @@ def _future_async_drain():
         if fn is not None:
             try:
                 fn()
-            except BaseException:
+            except Exception:
                 pass
 
 
@@ -86,7 +86,7 @@ def _future_async_waiting():
             try:
                 if fn():
                     return True
-            except BaseException:
+            except Exception:
                 pass
     return False
 

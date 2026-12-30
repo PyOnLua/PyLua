@@ -77,7 +77,7 @@ class ServerCommands:
     def client_list(
         self,
         _type: typing.Optional[str] = None,
-        client_id: typing.List[typing.Any] = [],
+        client_id: typing.Optional[typing.List[typing.Any]] = None,
         **kwargs: typing.Any
     ) -> typing.Any:
         """列出当前连接的客户端信息，可按类型或客户端 ID 过滤。"""
@@ -87,6 +87,8 @@ class ServerCommands:
             if str(_type).lower() not in types:
                 raise DataError(f'CLIENT LIST _type must be one of {types!r}')
             args.extend(['TYPE', _type])
+        if client_id is None:
+            client_id = []
         if not isinstance(client_id, list):
             raise DataError('client_id must be a list')
         if client_id:
@@ -97,7 +99,7 @@ class ServerCommands:
     def client_list_iter(
         self,
         _type: typing.Optional[str] = None,
-        client_id: typing.List[typing.Any] = [],
+        client_id: typing.Optional[typing.List[typing.Any]] = None,
         **kwargs: typing.Any
     ) -> typing.Iterator[typing.Any]:
         """以迭代器方式遍历当前连接的客户端信息。"""

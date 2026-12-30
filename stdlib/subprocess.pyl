@@ -87,7 +87,12 @@ def _build_cmd(args, executable=None):
     if isinstance(args, str):
         return args
     parts = [str(x) for x in args]
-    if executable is not None:
+    if not parts:
+        if executable is not None:
+            parts = [str(executable)]
+        else:
+            return ''
+    elif executable is not None:
         parts[0] = str(executable)
     if os.name == 'nt':
         return ' '.join(_quote_win(p) for p in parts)
@@ -98,11 +103,16 @@ def _with_cwd(cmd, cwd):
     if not cwd:
         return cmd
     if os.name == 'nt':
-        # 引号内 & | < > 是字面量；只拒绝能跳出引号/换行的字符。
+        # 引号内 & | < > 是字面量；只拒绝能跳出引号/换行的字符，并将尾部连续反斜杠加倍防吞掉闭合引号。
         if '"' in cwd or '\n' in cwd or '\r' in cwd or '%' in cwd:
             raise ValueError('subprocess: cwd contains a character unsupported '
                              'under cmd.exe: %r' % (cwd,))
-        return 'cd /d "' + cwd + '" && ' + cmd
+        bs = 0
+        i = len(cwd) - 1
+        while i >= 0 and cwd[i] == '\\':
+            bs += 1
+            i -= 1
+        return 'cd /d "' + cwd + ('\\' * bs) + '" && ' + cmd
     return 'cd ' + shlex.quote(cwd) + ' && ' + cmd
 
 

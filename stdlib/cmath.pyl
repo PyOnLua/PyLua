@@ -15,6 +15,7 @@ _ComplexLike: TypeAlias = int | float | _C | SupportsComplex
 
 _PI = 3.14159265358979323846
 _PI_2 = 1.57079632679489661923
+_LN2 = 0.69314718055994530942
 _LN10 = 2.302585092994045684
 
 inf = float('inf')

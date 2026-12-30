@@ -1,0 +1,59 @@
+import cmath
+import collections
+import greenthread
+import os
+import subprocess
+from redis.commands.search.index_definition import IndexDefinition
+
+
+# 1) cmath.acosh() large input (_LN2 defined)
+r = cmath.acosh(1.5e308)
+assert abs(r.real - 710.29482) < 1e-3 and r.imag == 0.0
+r2 = cmath.acosh(-1.5e308)
+assert abs(r2.real - 710.29482) < 1e-3 and abs(r2.imag - cmath.pi) < 1e-9
+print("ok cmath.acosh large")
+
+
+# 2) collections.namedtuple after dead-code cleanup
+Empty = collections.namedtuple("Empty", [])
+assert Empty() == () and Empty()._asdict() == {}
+Single = collections.namedtuple("Single", ["x"], defaults=[7])
+s = Single()
+assert s.x == 7 and s._replace(x=9).x == 9
+Point = collections.namedtuple("Point", ["x", "y"], defaults=[10])
+p = Point(3)
+assert (p.x, p.y) == (3, 10)
+p2 = Point(y=20, x=4)
+assert p2 == (4, 20) and p2._asdict() == {"x": 4, "y": 20}
+assert Point._make([5, 6]) == (5, 6)
+print("ok namedtuple")
+
+
+# 3) subprocess._with_cwd / _build_cmd edge cases
+assert subprocess._build_cmd([], "echo") == "echo"
+assert subprocess._build_cmd([]) == ""
+if os.name == "nt":
+    assert subprocess._with_cwd("echo ok", "C:\\tmp\\") == 'cd /d "C:\\tmp\\\\" && echo ok'
+    assert subprocess._with_cwd("echo ok", "C:\\tmp") == 'cd /d "C:\\tmp" && echo ok'
+print("ok subprocess quoting")
+
+
+# 4) IndexDefinition immutable default prefix=() & prefix=None guard
+d1 = IndexDefinition()
+d2 = IndexDefinition(prefix=["a:"])
+assert d1.args == ["SCORE", 1.0] and d2.args == ["PREFIX", 1, "a:", "SCORE", 1.0]
+try:
+    IndexDefinition(prefix=None)
+    assert False, "expected TypeError"
+except TypeError:
+    pass
+print("ok IndexDefinition")
+
+
+# 5) greenthread.Future.cancel()
+f = greenthread.Future()
+assert f.cancel() is True
+assert f.done() is True and f.cancelled() is True
+print("ok greenthread.Future.cancel")
+
+print("STDLIB AUDIT FIXES OK")

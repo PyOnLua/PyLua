@@ -448,7 +448,7 @@ class CMSCommands:
 
     def merge(self, destKey: str, numKeys: int,
               srcKeys: typing.Iterable[typing.Any],
-              weights: typing.Iterable[typing.Any] = []) -> typing.Any:
+              weights: typing.Iterable[typing.Any] = ()) -> typing.Any:
         """合并多个 CMS（CMS.MERGE）。"""
         params = [destKey, numKeys]
         params.extend(srcKeys)

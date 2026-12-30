@@ -205,27 +205,6 @@ def namedtuple(name: str, fields: typing.Union[str, typing.Iterable[str]], *,
     ndef = len(defaults) if defaults is not None else 0
     if ndef > len(fl):
         raise TypeError('Got more default values than fields')
-    def _gather(vals, kw):
-        # 位置/关键字合并 + defaults 落位（CPython namedtuple.__new__ 同型）
-        if len(vals) > len(fl):
-            raise TypeError(name + ' expects at most ' + str(len(fl)) + ' values')
-        for k in kw:
-            if k not in fl:
-                raise TypeError(name + ' got an unexpected keyword argument ' + repr(k))
-        out = []
-        for i in range(len(fl)):
-            f = fl[i]
-            if i < len(vals):
-                if f in kw:
-                    raise TypeError(name + ' got multiple values for argument ' + repr(f))
-                out.append(vals[i])
-            elif f in kw:
-                out.append(kw[f])
-            elif len(fl) - i <= ndef:
-                out.append(defaults[i - (len(fl) - ndef)])
-            else:
-                raise TypeError(name + ' missing required argument ' + repr(f))
-        return out
 
     def __init__(self, *vals, **kw):
         pass  # 校验与字段落位在 __new__；这里避免二次 _gather
@@ -272,26 +251,13 @@ def namedtuple(name: str, fields: typing.Union[str, typing.Iterable[str]], *,
         if kw:
             raise ValueError('Got unexpected field names: ' + str(list(kw.keys())))
         return type(self)(*vals)
-    def __new__(_cls, *args, **kwargs):
-        # Python 函数形态的 __new__（CPython namedtuple 的 __new__ 同样是脚本函数）——typing 的
-        # _make_nmtuple 要在 `nm_tpl.__new__.__annotate__` 上挂字段注解，内建 __new__ 不支持设属性。
-        # tuple 子类：载荷 = 位置/关键字/defaults 合并后的完整字段值；字段名同时写入实例属性，
-        # 读字段走普通属性快路径（免 property 回调）。
-        if not kwargs and len(args) == len(fl):
-            vals = args
-        else:
-            vals = tuple(_gather(args, kwargs))
-        obj = tuple.__new__(_cls, vals)
-        for i in range(len(fl)):
-            object.__setattr__(obj, fl[i], vals[i])
-        return obj
     def __getnewargs__(self):
         return tuple(self)
     field_defaults = {}
     for i in range(len(fl) - ndef, len(fl)):
         field_defaults[fl[i]] = defaults[i - (len(fl) - ndef)]
     # 生成定参 __new__：位置/关键字/defaults 由函数签名直接处理，字段同时写实例属性
-    _gen_ns = {'__pyl_tnew': tuple.__new__, '__pyl_setattr': object.__setattr__}
+    _gen_ns = {}
     _params = []
     for i in range(len(fl)):
         f = fl[i]
@@ -303,12 +269,6 @@ def namedtuple(name: str, fields: typing.Union[str, typing.Iterable[str]], *,
         else:
             _params.append(f)
     _sig = '_cls' + (', ' + ', '.join(_params) if _params else '')
-    if len(fl) == 0:
-        _tup = '()'
-    elif len(fl) == 1:
-        _tup = '(' + fl[0] + ',)'
-    else:
-        _tup = '(' + ', '.join(fl) + ')'
     _src = 'def __new__(' + _sig + '):\n'
     _src = _src + '    return __pyl_nt_new(_cls' + (', ' + ', '.join(fl) if fl else '') + ')\n'
     exec(_src, _gen_ns)
