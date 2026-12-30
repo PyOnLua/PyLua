@@ -1355,7 +1355,9 @@ vm_handle_exception_landing(VM &vm, Frame *entry_ci, Coroutine *entry_co, uint32
                 if (vm.co->active_frames)
                     vm.co->active_frames--;
                 vm.co->ci->next = nullptr;
-                stack_shrink_top(vm.co, (uint32_t)(bad->func - vm.co->vs.slots));
+                stack_shrink_top(vm.co, (vm.co->ci == frame_stack_base(vm.co->fs))
+                                            ? (uint32_t)(bad->func - vm.co->vs.slots)
+                                            : bad->entry_top);
                 ci_free(vm, bad);
             }
             entry_co->roots_n = roots_n0;
@@ -5140,8 +5142,11 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                                                 nargs * sizeof(Value));
                                     vm.co->vs.slots[fi + 1] = b->self;
                                     vm.co->vs.slots[fi] = b->func;
-                                    if (vm_try_native_fast(vm, (Native *)f2, fi, 1, nargs + 1))
+                                    if (vm_try_native_fast(vm, (Native *)f2, fi, 1, nargs + 1)) {
+                                        if (vm.co->vs.top > vm.co->ci->frame_top)
+                                            stack_shrink_top(vm.co, vm.co->ci->frame_top);
                                         VM_BREAK();
+                                    }
                                     uint32_t roots0 = vm.co->roots_n;
                                     Value r;
                                     bool _vm_landed = false;

@@ -140,13 +140,21 @@ struct Arm64Asm {
     }
     void asr_ri(int rd, int rn, uint32_t sh) { emit32(0x9340FC00u | ((sh & 63u) << 16) | ((uint32_t)(rn & 31) << 5) | (uint32_t)(rd & 31)); }
 
+    void emit_add_disp(int rn, int32_t disp) {
+        mov_i64(X17, (uint64_t)(int64_t)disp);
+        if (rn == 31) {
+            mov_from_sp(X16);
+            add_rrr(X17, X16, X17);
+        } else {
+            add_rrr(X17, rn, X17);
+        }
+    }
     // 内存读写（无符号偏移，按元素宽度缩放；超界则经 X17 计算偏移）
     void ldr64(int rt, int rn, int32_t disp) {
         if (disp >= 0 && (disp % 8) == 0 && (disp / 8) < 4096) {
             emit32(0xF9400000u | (((uint32_t)(disp / 8) & 0xFFFu) << 10) | ((uint32_t)(rn & 31) << 5) | (uint32_t)(rt & 31));
         } else {
-            mov_i64(X17, (uint64_t)(int64_t)disp);
-            add_rrr(X17, rn, X17);
+            emit_add_disp(rn, disp);
             emit32(0xF9400000u | ((uint32_t)X17 << 5) | (uint32_t)(rt & 31));
         }
     }
@@ -154,8 +162,7 @@ struct Arm64Asm {
         if (disp >= 0 && (disp % 8) == 0 && (disp / 8) < 4096) {
             emit32(0xF9000000u | (((uint32_t)(disp / 8) & 0xFFFu) << 10) | ((uint32_t)(rn & 31) << 5) | (uint32_t)(rt & 31));
         } else {
-            mov_i64(X17, (uint64_t)(int64_t)disp);
-            add_rrr(X17, rn, X17);
+            emit_add_disp(rn, disp);
             emit32(0xF9000000u | ((uint32_t)X17 << 5) | (uint32_t)(rt & 31));
         }
     }
@@ -163,8 +170,7 @@ struct Arm64Asm {
         if (disp >= 0 && (disp % 4) == 0 && (disp / 4) < 4096) {
             emit32(0xB9400000u | (((uint32_t)(disp / 4) & 0xFFFu) << 10) | ((uint32_t)(rn & 31) << 5) | (uint32_t)(rt & 31));
         } else {
-            mov_i64(X17, (uint64_t)(int64_t)disp);
-            add_rrr(X17, rn, X17);
+            emit_add_disp(rn, disp);
             emit32(0xB9400000u | ((uint32_t)X17 << 5) | (uint32_t)(rt & 31));
         }
     }
@@ -172,8 +178,7 @@ struct Arm64Asm {
         if (disp >= 0 && (disp % 4) == 0 && (disp / 4) < 4096) {
             emit32(0xB9000000u | (((uint32_t)(disp / 4) & 0xFFFu) << 10) | ((uint32_t)(rn & 31) << 5) | (uint32_t)(rt & 31));
         } else {
-            mov_i64(X17, (uint64_t)(int64_t)disp);
-            add_rrr(X17, rn, X17);
+            emit_add_disp(rn, disp);
             emit32(0xB9000000u | ((uint32_t)X17 << 5) | (uint32_t)(rt & 31));
         }
     }
@@ -181,8 +186,7 @@ struct Arm64Asm {
         if (disp >= 0 && disp < 4096) {
             emit32(0x39400000u | (((uint32_t)disp & 0xFFFu) << 10) | ((uint32_t)(rn & 31) << 5) | (uint32_t)(rt & 31));
         } else {
-            mov_i64(X17, (uint64_t)(int64_t)disp);
-            add_rrr(X17, rn, X17);
+            emit_add_disp(rn, disp);
             emit32(0x39400000u | ((uint32_t)X17 << 5) | (uint32_t)(rt & 31));
         }
     }
@@ -191,8 +195,7 @@ struct Arm64Asm {
             emit32(0x79400000u | (((uint32_t)(disp / 2) & 0xFFFu) << 10) | ((uint32_t)(rn & 31) << 5) |
                    (uint32_t)(rt & 31));
         } else {
-            mov_i64(X17, (uint64_t)(int64_t)disp);
-            add_rrr(X17, rn, X17);
+            emit_add_disp(rn, disp);
             emit32(0x79400000u | ((uint32_t)X17 << 5) | (uint32_t)(rt & 31));
         }
     }
@@ -200,8 +203,7 @@ struct Arm64Asm {
         if (disp >= 0 && disp < 4096) {
             emit32(0x39000000u | (((uint32_t)disp & 0xFFFu) << 10) | ((uint32_t)(rn & 31) << 5) | (uint32_t)(rt & 31));
         } else {
-            mov_i64(X17, (uint64_t)(int64_t)disp);
-            add_rrr(X17, rn, X17);
+            emit_add_disp(rn, disp);
             emit32(0x39000000u | ((uint32_t)X17 << 5) | (uint32_t)(rt & 31));
         }
     }
@@ -224,8 +226,7 @@ struct Arm64Asm {
         if (disp >= 0 && (disp % 8) == 0 && (disp / 8) < 4096) {
             emit32(0xFD400000u | (((uint32_t)(disp / 8) & 0xFFFu) << 10) | ((uint32_t)(rn & 31) << 5) | (uint32_t)(dt & 31));
         } else {
-            mov_i64(X17, (uint64_t)(int64_t)disp);
-            add_rrr(X17, rn, X17);
+            emit_add_disp(rn, disp);
             emit32(0xFD400000u | ((uint32_t)X17 << 5) | (uint32_t)(dt & 31));
         }
     }
@@ -233,8 +234,7 @@ struct Arm64Asm {
         if (disp >= 0 && (disp % 8) == 0 && (disp / 8) < 4096) {
             emit32(0xFD000000u | (((uint32_t)(disp / 8) & 0xFFFu) << 10) | ((uint32_t)(rn & 31) << 5) | (uint32_t)(dt & 31));
         } else {
-            mov_i64(X17, (uint64_t)(int64_t)disp);
-            add_rrr(X17, rn, X17);
+            emit_add_disp(rn, disp);
             emit32(0xFD000000u | ((uint32_t)X17 << 5) | (uint32_t)(dt & 31));
         }
     }
@@ -337,7 +337,7 @@ struct Arm64Emitter {
     int add_bail(uint32_t snap_id, bool record_exit = false) {
         int l = a.new_label();
         int32_t eid = -1;
-        if (record_exit && snap_id < fn.snaps.size()) {
+        if (record_exit && !fn.is_bridge && guard_exits.size() < 16 && snap_id < fn.snaps.size()) {
             eid = (int32_t)guard_exits.size();
             guard_exits.push_back({fn.snaps[snap_id].pc});
         }

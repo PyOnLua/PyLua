@@ -554,7 +554,7 @@ struct RParser {
                     if (peekc() != ')')
                         return fail("missing ), unterminated comment");
                     pos++;               // ')'
-                    if (peekc() == -1) { // 注释耗尽模式：零宽真
+                    if (peekc() == -1 || peekc() == '|' || peekc() == ')') { // 注释耗尽或到达分支/组尾：零宽真
                         out.k = RNode::SEQ;
                         return true;
                     }
@@ -1782,6 +1782,7 @@ struct RexCtx {
     bool in_behind = false;      // 变宽后顾子程序：消费字符计入步数（主模式线性扫描不计）
     int32_t end_require = -1;    // 后顾：子匹配必须恰好结束在此位置（支持变宽回溯；M17）
     bool is_str = false;         // 主串为 str：通配/字符类按 UTF-8 码点消费（bytes 仍按字节）
+    bool is_ascii = false;       // 主串为纯 ASCII：R_REP 可走零分配 rex_rep_bytes
 };
 
 static bool rex_word(uint8_t c) {
@@ -2235,8 +2236,8 @@ __attribute__((noinline)) static bool rex_exec(RexCtx &c, uint32_t pc, uint32_t 
             continue;
         }
         case R_REP: {
-            // 单字符原子的 *：先一口气吃满，再按贪婪 / 惰性序逐个起点尝试后继。
-            bool r = c.is_str ? rex_rep_str(c, pc, sp, prog) : rex_rep_bytes(c, pc, sp, prog);
+            // 单字符原子的 *：先一口气吃满，再按贪婪 / 惰性序逐个起点尝试后继；纯 ASCII 走零分配字节路径。
+            bool r = (c.is_str && !c.is_ascii) ? rex_rep_str(c, pc, sp, prog) : rex_rep_bytes(c, pc, sp, prog);
             c.depth--;
             return r;
         }
@@ -2261,6 +2262,7 @@ struct SubjV {
     const char *p;
     uint32_t n;
     bool is_b;
+    bool is_ascii = false;
 };
 
 // ---------------- 匹配驱动 ----
@@ -2297,6 +2299,7 @@ static bool re_search_from(VM &vm, const RegexProg &prog, const SubjV &s, uint32
     ctx.caps = caps;
     ctx.per_start_reset = prog.per_start_reset;
     ctx.is_str = !s.is_b;
+    ctx.is_ascii = s.is_ascii;
     // 主模式总预算对两类都生效：非重置族用累计 steps，直接比较；重置族用 steps_prior 累计。
     ctx.step_total = RE_STEP_LIMIT + RE_STEP_PER_POS_MAIN * (uint64_t)(limit - start + 1);
     // 前后顾总额：零宽/可空模式的主循环每起点重置，但 look 子程序的累计步数不重置，
@@ -2358,12 +2361,12 @@ static bool re_search_from(VM &vm, const RegexProg &prog, const SubjV &s, uint32
 static SubjV subj_view(VM &vm, Value v, const char *who) {
     if (v_is_ptr(v) && v_ptr(v)->tt == T_STR) {
         Str *s = (Str *)v_ptr(v);
-        return {s->data, s->len, false};
+        return {s->data, s->len, false, (s->h.flags & GC_ASCII) != 0};
     }
     if (v_is_memview(v))
         pyl_error(vm, EXC_TYPE, "%s: memoryview is not supported (use bytes(mv))", who);
     if (v_is_byteslike(v))
-        return {(const char *)v_bl_data(v), v_bl_len(v), true};
+        return {(const char *)v_bl_data(v), v_bl_len(v), true, true};
     pyl_error(vm, EXC_TYPE, "%s expects str or bytes", who);
 }
 // pattern×subject 混型拒绝（CPython：cannot use a string pattern on a bytes-like object）
@@ -2418,7 +2421,7 @@ static Value re_do_match(VM &vm, Regex *re, Value subj, int mode, uint32_t pos, 
         endpos = sv.n;
     if (pos > endpos || pos > sv.n)
         return VAL_NONE;
-    SubjV view{sv.p, endpos, sv.is_b};
+    SubjV view{sv.p, endpos, sv.is_b, sv.is_ascii};
     std::vector<int32_t> caps(2 * (prog->ngroups + 1));
     bool ok = false;
     if (view.n - pos < prog->min_len)
@@ -2432,6 +2435,7 @@ static Value re_do_match(VM &vm, Regex *re, Value subj, int mode, uint32_t pos, 
         ctx.caps = caps.data();
         ctx.full_anchor = (mode == 2);
         ctx.is_str = !view.is_b;
+        ctx.is_ascii = view.is_ascii;
         for (uint32_t i = 0; i < caps.size(); i++)
             caps[i] = -1;
         caps[0] = (int32_t)pos;

@@ -311,7 +311,7 @@ class PermHandle {
     PermHandle(PermHandle &&o) noexcept : api_(o.api_), vm_(o.vm_), val_(o.val_) {
         o.api_ = nullptr;
         o.vm_ = nullptr;
-        o.val_ = PYL_NONE;
+        o.val_ = PYL_UNDEF;
     }
     PermHandle &operator=(PermHandle &&o) noexcept {
         if (this != &o) {
@@ -321,7 +321,7 @@ class PermHandle {
             val_ = o.val_;
             o.api_ = nullptr;
             o.vm_ = nullptr;
-            o.val_ = PYL_NONE;
+            o.val_ = PYL_UNDEF;
         }
         return *this;
     }
@@ -352,7 +352,7 @@ class PermHandle {
 
     PermHandle clone() const { return valid() ? retain(api_, vm_, val_) : PermHandle(); }
 
-    bool valid() const noexcept { return val_ != PYL_NONE && val_ != PYL_UNDEF; }
+    bool valid() const noexcept { return val_ != PYL_UNDEF; }
     explicit operator bool() const noexcept { return valid(); }
     Value get() const noexcept { return val_; }
 
@@ -360,21 +360,21 @@ class PermHandle {
         Value r = val_;
         api_ = nullptr;
         vm_ = nullptr;
-        val_ = PYL_NONE;
+        val_ = PYL_UNDEF;
         return r;
     }
     void reset() noexcept {
-        if (api_ && vm_ && val_ != PYL_NONE && val_ != PYL_UNDEF)
+        if (api_ && vm_ && val_ != PYL_UNDEF)
             api_->handle_release(vm_, val_);
         api_ = nullptr;
         vm_ = nullptr;
-        val_ = PYL_NONE;
+        val_ = PYL_UNDEF;
     }
 
   private:
     const pyl_ApiV1 *api_ = nullptr;
     pyl_vm *vm_ = nullptr;
-    Value val_ = PYL_NONE;
+    Value val_ = PYL_UNDEF;
 };
 
 // ============================================================================

@@ -1002,7 +1002,7 @@ bool Lexer::lex_fstring_inner(std::vector<FStrPart> &parts, char quote, bool tri
                     char prev = pv > 0 ? expr[pv - 1] : 0;
                     bool exprish = (prev >= 'a' && prev <= 'z') || (prev >= 'A' && prev <= 'Z') ||
                                    (prev >= '0' && prev <= '9') || prev == '_' || (unsigned char)prev >= 0x80 ||
-                                   prev == ')' || prev == ']' || prev == '\'' || prev == '"';
+                                   prev == ')' || prev == ']' || prev == '}' || prev == '\'' || prev == '"';
                     if (exprish) {
                         p.eq = expr.substr(0, el);   // 原文整体（含 '=' 与尾空格）
                         p.expr = expr.substr(0, pv); // 真表达式（去空白/=: 保留原文其余部分）
@@ -1029,6 +1029,10 @@ bool Lexer::lex_fstring_inner(std::vector<FStrPart> &parts, char quote, bool tri
                         return false;
                     }
                     if (e == '\n') {
+                        if (!triple) {
+                            err = {line, "unterminated f-string spec"};
+                            return false;
+                        }
                         line++;
                         spec.push_back('\n');
                         pos++;

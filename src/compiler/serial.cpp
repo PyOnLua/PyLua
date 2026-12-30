@@ -866,10 +866,12 @@ static Proto *deser_proto(VM &vm, Reader &r, int depth) {
         case OP_ISLTK:
         case OP_ISLEK:
         case OP_ISGTK:
-        case OP_ISGEK:
-            if (((uint32_t)i_c(inst) | ((uint32_t)i_k(inst) << 8)) >= nk)
+        case OP_ISGEK: {
+            uint32_t kx = (uint32_t)i_c(inst) | ((uint32_t)i_k(inst) << 8);
+            if (kx >= nk || ks[kx].tag == 7)
                 return nullptr;
             break;
+        }
         case OP_CALL_GLOBAL: {
             uint32_t kx = (uint32_t)i_c(inst) | ((uint32_t)i_k(inst) << 8);
             if (i_b(inst) == 0 || kx >= nk || ks[kx].tag != 3)

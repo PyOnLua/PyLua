@@ -42,6 +42,8 @@
 // 兼容下限：v13 为当前 ABI 基线，v1–v12 的 .pil 必须按本头重编，不得加载。
 // loadlib/import 的版本探测统一按 [MIN, VERSION] 闭区间放行。
 #define PYL_ABI_MIN_VERSION 13
+#define PYL_API_HAS(api, field)                                                                                        \
+    ((api) && (api)->struct_size >= (uint32_t)(offsetof(pyl_ApiV1, field) + sizeof(((pyl_ApiV1 *)0)->field)))
 
 // 就绪位（aio_watch / aio_watch_cb 的 mask）
 #define PYL_AIO_READ 1u
@@ -228,7 +230,8 @@ typedef int (*pyl_blocking_fn)(void *ud);
 // 当前版本号 13（不保留 v12 及更早兼容，旧 .pil 须按本头重编）。
 // 布局变更后旧 .pil 必须重编；后续版本只能尾加。
 struct pyl_ApiV1 {
-    int abi_version; // 恒 = PYL_ABI_VERSION
+    int abi_version;      // 恒 = PYL_ABI_VERSION
+    uint32_t struct_size; // = sizeof(struct pyl_ApiV1)，供插件探测表尾新增槽位
 
     // —— 实参（仅在当前调用内有效，在协程栈上自动保活） ——
     pyl_value (*arg)(pyl_vm *, int i);          // 第 i 个位置实参（0 起）；越界 PYL_UNDEF

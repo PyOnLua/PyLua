@@ -240,9 +240,6 @@ static Value nf_local_delete(VM &vm, uint32_t args_base, int nargs, Handle<Dict>
     Root<Value> rk(vm, kv);
     Root<Dict> rd(vm, d);
     bool removed = dict_del(vm, rd.handle(), rk.get());
-    if (vm.co && vm.co->fiber_locals != d) {
-        // dict_del 可重入但不应替换 fiber_locals；防御式刷新
-    }
     return removed ? VAL_TRUE : VAL_FALSE;
 }
 
@@ -1452,6 +1449,7 @@ static Value nf_io_wait(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
     }
     fiber_check_can_suspend(vm, cur); // 登记 aio watch 之前
     GreenRt *rt = green_rt(vm);
+    rt->waits.reserve(rt->waits.size() + 1); // 先预留：防 aio_watch/timer_add 后 push_back OOM 泄漏
     uint64_t io_tok = rt->next_io_token++;
     if (pyl_aio_watch(vm, nullptr, (intptr_t)fd, (uint32_t)mask, (int64_t)io_tok, 0) != 0)
         pyl_error(vm, EXC_IO, "cannot watch fd for fiber I/O");
@@ -1462,23 +1460,30 @@ static Value nf_io_wait(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
     w.io_fd = (intptr_t)fd;
     w.io_mask = (uint32_t)mask;
     w.token = rt->next_token++;
-    ensure_event_registered(vm, cur);
-    w.node.fiber = FiberHandle{cur->fiber_id, cur->fiber_generation};
-    w.node.token = w.token;
-    w.node.status = WaitStatus::PENDING;
-    w.state.type = FiberWaitType::WAIT_IO;
-    w.state.token = w.token;
-    w.state.pending_count = 1;
-    w.state.completed_count = 0;
-    w.state.result_kind = WaitCompleteKind::NONE;
-    if (has_timeout) {
-        uint64_t ns = timeout_s <= 0.0 ? 1ull : green_secs_to_ns(timeout_s);
-        w.deadline_ns = green_now_ns() + ns;
-        w.timer_id = rt->timers.add(ns);
+    try {
+        ensure_event_registered(vm, cur);
+        w.node.fiber = FiberHandle{cur->fiber_id, cur->fiber_generation};
+        w.node.token = w.token;
+        w.node.status = WaitStatus::PENDING;
+        w.state.type = FiberWaitType::WAIT_IO;
+        w.state.token = w.token;
+        w.state.pending_count = 1;
+        w.state.completed_count = 0;
+        w.state.result_kind = WaitCompleteKind::NONE;
+        if (has_timeout) {
+            uint64_t ns = timeout_s <= 0.0 ? 1ull : green_secs_to_ns(timeout_s);
+            w.deadline_ns = green_now_ns() + ns;
+            w.timer_id = rt->timers.add(ns);
+        }
+        cur->green_wait_token = w.token;
+        rt->wait_count++;
+        rt->waits.push_back(std::move(w));
+    } catch (...) {
+        if (w.timer_id)
+            rt->timers.cancel(w.timer_id);
+        pyl_aio_unwatch(vm, nullptr, (intptr_t)fd, (uint32_t)mask, (int64_t)io_tok);
+        throw;
     }
-    cur->green_wait_token = w.token;
-    rt->wait_count++;
-    rt->waits.push_back(std::move(w));
     cur->green_state = 3;
     Value r = green_suspend_current(vm, cur);
     cur->green_wait_token = 0;

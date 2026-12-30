@@ -108,6 +108,8 @@ Proto *Codegen::finish_proto(FnState *fs, const char *name_c, int npos, Node *va
                              std::vector<Str *> &param_names, std::vector<Str *> &kwonly_names, int nposonly) {
     // nposonly：param_names 里开头几个是仅位置的（`/` 之前；PEP 570）
     peephole(fs);
+    if (fs->err && !fs->err->msg.empty())
+        return nullptr;
     thread_jumps(fs->code);
     Str *qual = nullptr;
     if (fs->name && fs->prev)

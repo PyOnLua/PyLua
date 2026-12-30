@@ -388,7 +388,7 @@ template <typename T> struct Conv<std::vector<T>> {
 };
 
 // map/unordered_map 共用一对辅助（key_type/mapped_type 提取）
-template <typename M> static Value map_conv_to(VM &vm, const M &m) {
+template <typename M> inline Value map_conv_to(VM &vm, const M &m) {
     Root<Dict> d(vm, pyl_new_dict(vm)); // 容器跨填装保活
     for (const auto &kv : m) {
         Value kvv = Conv<typename M::key_type>::to(vm, kv.first);
@@ -399,7 +399,7 @@ template <typename M> static Value map_conv_to(VM &vm, const M &m) {
     }
     return v_ptrv(d);
 }
-template <typename M> static M map_conv_from(VM &vm, Value v) {
+template <typename M> inline M map_conv_from(VM &vm, Value v) {
     using K = typename M::key_type;
     using V = typename M::mapped_type;
     static_assert(!host_nested_cstr_v<K> && !host_nested_cstr_v<V>,
@@ -509,7 +509,7 @@ template <typename... Ts> struct Conv<std::tuple<Ts...>> {
         list_push(vm, l.raw(ng), elem);
     }
     template <size_t... I> static Value to_impl(VM &vm, const std::tuple<Ts...> &v, std::index_sequence<I...>) {
-        Root<List> l(vm, pyl_new_list(vm)); // 同 pair：List 挂根后其 items 即根集
+        Root<List> l(vm, pyl_new_list_n(vm, (uint32_t)sizeof...(Ts))); // 预分配免 NoGCGuard 内扩容
         int dummy[] = {0, (push_one<Ts>(vm, l, std::get<I>(v)), 0)...};
         (void)dummy;
         return v_ptrv(pyl_new_tuple(vm, l->items, l->size));
@@ -677,7 +677,7 @@ template <typename... Args> struct HostCallArgs {
     void refresh() { refresh_all(std::index_sequence_for<Args...>{}); }
 };
 
-template <typename Ret, typename Fn> static Value host_conv_ret(VM &vm, Fn &&fn) {
+template <typename Ret, typename Fn> inline Value host_conv_ret(VM &vm, Fn &&fn) {
     using DR = std::remove_cv_t<std::remove_reference_t<Ret>>;
     DR res = fn();
     return Conv<Ret>::to(vm, res);
@@ -726,7 +726,7 @@ static inline Instance *host_self(VM &vm, Value self, Type *owner, const char *w
 }
 
 // 拦截 C++ 异常跨越 VM 落点/ABI 边界：catch 块退出后再调 pyl_error，避免异常对象在跨边界展开中析构时序不一致
-template <typename F> static inline Value host_try_call(VM &vm, F &&fn) {
+template <typename F> inline Value host_try_call(VM &vm, F &&fn) {
 #if defined(__cpp_exceptions) || defined(__EXCEPTIONS)
     char ebuf[512];
     bool caught = false;
@@ -757,7 +757,7 @@ template <typename F> static inline Value host_try_call(VM &vm, F &&fn) {
 }
 
 // 成员函数：self=ARG0（宿主指针存 Instance::host，脚本不可写），实参 ARG1..N
-template <typename T> static T *self_ptr(VM &vm, uint32_t ab, Type *owner) {
+template <typename T> inline T *self_ptr(VM &vm, uint32_t ab, Type *owner) {
     Instance *in = host_self(vm, vm.co->vs.slots[ab], owner, "native method");
     void *h = inst_host(in);
     if (!h || inst_host_type(in) != owner)
@@ -873,7 +873,7 @@ template <typename M> struct MemberBox {
     Type *owner;
     MemberBox(M p, Type *o) : m(p), owner(o) {}
 };
-template <typename M> static void *member_box(M m, Type *owner) { return new MemberBox<M>(m, owner); }
+template <typename M> inline void *member_box(M m, Type *owner) { return new MemberBox<M>(m, owner); }
 
 // 构造器桥载荷：引擎 + 绑定的类（self 校验用）。malloc 分配、free 释放（见 free_ctor_box / ctor()）
 struct CtorBox {

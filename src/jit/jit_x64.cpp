@@ -1445,8 +1445,10 @@ struct X64Emitter {
                 a.bind_label(l_ok);
                 break;
             }
-            default:
+            case IR_VTUPLE:
                 break;
+            default:
+                return false;
             }
         }
 

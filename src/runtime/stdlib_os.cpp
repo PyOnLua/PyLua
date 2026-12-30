@@ -1189,11 +1189,14 @@ static Value os_write_fd(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
         pyl_error(vm, EXC_TYPE, "write() argument must be bytes-like");
     uint32_t n = v_bl_len(ARG(1));
     const char *p = (const char *)v_bl_data(ARG(1));
+    if (n == 0)
+        return pyl_int(vm, 0);
 #ifdef _WIN32
+    unsigned wn = n > (uint32_t)INT_MAX ? (unsigned)INT_MAX : (unsigned)n;
     int r;
     {
         IphGuard iph;
-        r = _write((int)fd, p, (unsigned)n);
+        r = _write((int)fd, p, wn);
     }
 #else
     ssize_t r = write((int)fd, p, (size_t)n);

@@ -37,9 +37,11 @@ static inline pyl_value hret(VM &vm, Value v);
 // H-12：ABI 槽调用脚本期间的 ext_self 保存/恢复（异常展开也恢复）。
 struct ExtSelfGuard {
     VM &vm;
-    PluginObj *save;
-    explicit ExtSelfGuard(VM &v) : vm(v), save(v.ext_self) {}
-    ~ExtSelfGuard() { vm.ext_self = save; }
+    Value save_v;
+    Root<Value> pin;
+    explicit ExtSelfGuard(VM &v)
+        : vm(v), save_v(v.ext_self ? v_ptrv(v.ext_self) : VAL_NONE), pin(RootLocalTag{}, v, save_v) {}
+    ~ExtSelfGuard() { vm.ext_self = v_is_ptr(pin.get()) ? (PluginObj *)v_ptr(pin.get()) : nullptr; }
     ExtSelfGuard(const ExtSelfGuard &) = delete;
     ExtSelfGuard &operator=(const ExtSelfGuard &) = delete;
 };
@@ -55,7 +57,8 @@ Value ext_trampoline(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
     int32_t volatile save_n = vm.ext_nargs;
     Value save_kw_v = vm.ext_kw ? v_ptrv(vm.ext_kw) : VAL_NONE;
     Root<Value> lp_skw(RootLocalTag{}, vm, save_kw_v);
-    PluginObj *volatile save_self = vm.ext_self;
+    Value save_self_v = vm.ext_self ? v_ptrv(vm.ext_self) : VAL_NONE;
+    Root<Value> lp_sself(RootLocalTag{}, vm, save_self_v);
     vm.ext_args_base = args_base;
     vm.ext_nargs = nargs;
     Dict *kwp = kw ? (Dict *)v_ptr(kw.value()) : nullptr;
@@ -86,7 +89,7 @@ Value ext_trampoline(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
         pyl_land_recover(vm, co0, ci0, top0, entry_roots_n, pause_d0, addr_root_n0);
         abi_frame_release(vm, abi_base);
         vm.abi_temp_floor = save_abi_floor;
-        vm.ext_self = save_self;
+        vm.ext_self = v_is_ptr(save_self_v) ? (PluginObj *)v_ptr(save_self_v) : nullptr;
         vm.ext_args_base = save_base;
         vm.ext_nargs = save_n;
         vm.ext_kw = v_is_ptr(save_kw_v) ? (Dict *)v_ptr(save_kw_v) : nullptr;
@@ -97,7 +100,7 @@ Value ext_trampoline(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
         pyl_land_recover(vm, co0, ci0, top0, entry_roots_n, pause_d0, addr_root_n0);
         abi_frame_release(vm, abi_base);
         vm.abi_temp_floor = save_abi_floor;
-        vm.ext_self = save_self;
+        vm.ext_self = v_is_ptr(save_self_v) ? (PluginObj *)v_ptr(save_self_v) : nullptr;
         vm.ext_args_base = save_base;
         vm.ext_nargs = save_n;
         vm.ext_kw = v_is_ptr(save_kw_v) ? (Dict *)v_ptr(save_kw_v) : nullptr;
@@ -107,7 +110,7 @@ Value ext_trampoline(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
     }
     abi_frame_release(vm, abi_base);
     vm.abi_temp_floor = save_abi_floor;
-    vm.ext_self = save_self;
+    vm.ext_self = v_is_ptr(save_self_v) ? (PluginObj *)v_ptr(save_self_v) : nullptr;
     vm.ext_args_base = save_base;
     vm.ext_nargs = save_n;
     vm.ext_kw = v_is_ptr(save_kw_v) ? (Dict *)v_ptr(save_kw_v) : nullptr;
@@ -548,12 +551,12 @@ static pyl_value x_new_dict(pyl_vm *v) {
 }
 static pyl_value x_new_module(pyl_vm *v, const char *name) {
     VM &vm = as_vm(v);
+    AbiSlotGuard asg(vm);
     try {
         // 先清字段（gc_alloc 不清零）；到返回之间只有分配——不是 GC 点，无需挂根
         Module *m = (Module *)gc_alloc(vm, T_MODULE, sizeof(Module));
         m->name = nullptr;
         m->globals = nullptr;
-        api_ret(vm, v_ptrv(m));
         m->name = pyl_str_c(vm, name ? name : "plugin");
         gc_barrier(vm, (GCObject *)m, v_ptrv(m->name));
         m->globals = pyl_new_dict(vm);
@@ -1526,7 +1529,9 @@ static pyl_value x_pcall(pyl_vm *v, pyl_value fn, const pyl_value *args, int n, 
         if (vm.err_pending) {
             if (err)
                 *err = 1;
-            return api_ret(vm, vm.err);
+            Value e = vm.err;
+            vm.err_pending = 0;
+            return api_ret(vm, e);
         }
         Value out;
         int rc = 1;
@@ -1545,7 +1550,9 @@ static pyl_value x_pcall(pyl_vm *v, pyl_value fn, const pyl_value *args, int n, 
             abi_oom_pending(vm);
         if (err)
             *err = 1;
-        return api_ret(vm, vm.err);
+        Value e = vm.err;
+        vm.err_pending = 0;
+        return api_ret(vm, e);
     }
 }
 // v3：受保护原生调用。fn 是插件侧 C 回调，整段运行在 pyl_pcall_native 的 catch 落点内，
@@ -1570,7 +1577,8 @@ static int x_pcall_native(pyl_vm *v, int (*fn)(pyl_vm *, void *), void *ud, pyl_
     PcallNativeCtx c{fn, ud};
     Value out = VAL_NONE;
     VM &vm = as_vm(v);
-    PluginObj *saved_self = vm.ext_self;
+    Value saved_self_v = vm.ext_self ? v_ptrv(vm.ext_self) : VAL_NONE;
+    Root<Value> lp_sself(RootLocalTag{}, vm, saved_self_v);
     int rc = 1;
     try {
         rc = pyl_pcall_native(vm, x_pcall_native_adapter, &c, &out);
@@ -1578,7 +1586,7 @@ static int x_pcall_native(pyl_vm *v, int (*fn)(pyl_vm *, void *), void *ud, pyl_
         abi_oom_pending(vm);
         out = VAL_NONE;
     }
-    vm.ext_self = saved_self;
+    vm.ext_self = v_is_ptr(saved_self_v) ? (PluginObj *)v_ptr(saved_self_v) : nullptr;
     if (rc && err)
         *err = api_ret(vm, out);
     return rc;
@@ -1695,7 +1703,8 @@ Value pyl_ext_plugin_call(VM &vm, PluginObj *po, uint32_t args_base, int nargs, 
     int32_t volatile save_n = vm.ext_nargs;
     Value save_kw_v = vm.ext_kw ? v_ptrv(vm.ext_kw) : VAL_NONE;
     Root<Value> lp_skw(RootLocalTag{}, vm, save_kw_v);
-    PluginObj *volatile save_self = vm.ext_self;
+    Value save_self_v = vm.ext_self ? v_ptrv(vm.ext_self) : VAL_NONE;
+    Root<Value> lp_sself(RootLocalTag{}, vm, save_self_v);
     vm.ext_args_base = args_base;
     vm.ext_nargs = nargs;
     Dict *kwp = kw ? (Dict *)v_ptr(kw.value()) : nullptr;
@@ -1723,7 +1732,7 @@ Value pyl_ext_plugin_call(VM &vm, PluginObj *po, uint32_t args_base, int nargs, 
         pyl_land_recover(vm, co0, ci0, top0, entry_roots_n, pause_d0, addr_root_n0);
         abi_frame_release(vm, abi_base);
         vm.abi_temp_floor = save_abi_floor;
-        vm.ext_self = save_self;
+        vm.ext_self = v_is_ptr(save_self_v) ? (PluginObj *)v_ptr(save_self_v) : nullptr;
         vm.ext_args_base = save_base;
         vm.ext_nargs = save_n;
         vm.ext_kw = v_is_ptr(save_kw_v) ? (Dict *)v_ptr(save_kw_v) : nullptr;
@@ -1732,7 +1741,7 @@ Value pyl_ext_plugin_call(VM &vm, PluginObj *po, uint32_t args_base, int nargs, 
         pyl_land_recover(vm, co0, ci0, top0, entry_roots_n, pause_d0, addr_root_n0);
         abi_frame_release(vm, abi_base);
         vm.abi_temp_floor = save_abi_floor;
-        vm.ext_self = save_self;
+        vm.ext_self = v_is_ptr(save_self_v) ? (PluginObj *)v_ptr(save_self_v) : nullptr;
         vm.ext_args_base = save_base;
         vm.ext_nargs = save_n;
         vm.ext_kw = v_is_ptr(save_kw_v) ? (Dict *)v_ptr(save_kw_v) : nullptr;
@@ -1742,7 +1751,7 @@ Value pyl_ext_plugin_call(VM &vm, PluginObj *po, uint32_t args_base, int nargs, 
     }
     abi_frame_release(vm, abi_base);
     vm.abi_temp_floor = save_abi_floor;
-    vm.ext_self = save_self;
+    vm.ext_self = v_is_ptr(save_self_v) ? (PluginObj *)v_ptr(save_self_v) : nullptr;
     vm.ext_args_base = save_base;
     vm.ext_nargs = save_n;
     vm.ext_kw = v_is_ptr(save_kw_v) ? (Dict *)v_ptr(save_kw_v) : nullptr;
@@ -1754,13 +1763,15 @@ namespace {
 struct HookFrame {
     ReentryGuard reentry_guard;
     VM &vm;
-    PluginObj *save_self;
+    Value save_self_v;
+    Root<Value> pin_self;
     uint32_t base;
     uint32_t save_floor;
     bool active;
     HookFrame(VM &v, PluginObj *po)
-        : reentry_guard(v, "ext_hook"), vm(v), save_self(v.ext_self), base(abi_frame_mark(v)),
-          save_floor(v.abi_temp_floor), active(true) {
+        : reentry_guard(v, "ext_hook"), vm(v), save_self_v(v.ext_self ? v_ptrv(v.ext_self) : VAL_NONE),
+          pin_self(RootLocalTag{}, v, save_self_v), base(abi_frame_mark(v)), save_floor(v.abi_temp_floor),
+          active(true) {
         v.ext_self = po;
         v.abi_temp_floor = base;
     }
@@ -1770,7 +1781,7 @@ struct HookFrame {
         active = false;
         abi_frame_release(vm, base);
         vm.abi_temp_floor = save_floor;
-        vm.ext_self = save_self;
+        vm.ext_self = v_is_ptr(save_self_v) ? (PluginObj *)v_ptr(save_self_v) : nullptr;
     }
     ~HookFrame() { finish(); }
     HookFrame(const HookFrame &) = delete;
@@ -2760,6 +2771,7 @@ static int x_fiber_event_wait(pyl_vm *v, intptr_t fd, uint32_t mask, double time
 // API 表实例（v5；object.cpp T_PLUGIN 分发共用——pyl.h extern 声明）
 const pyl_ApiV1 pyl_ext_api_v1 = {
     PYL_ABI_VERSION,
+    (uint32_t)sizeof(pyl_ApiV1),
     x_arg,
     x_nargs,
     x_kwarg,

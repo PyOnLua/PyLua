@@ -1113,6 +1113,10 @@ struct Parser {
                 }
             advance();
             if (at_op(P_COLON)) { // 上界
+                if (tp->star || tp->dstar) {
+                    err = {cur().line, "cannot use bound on TypeVarTuple or ParamSpec"};
+                    return false;
+                }
                 advance();
                 tp->a = parse_expr();
                 if (!tp->a)
@@ -1746,6 +1750,10 @@ struct Parser {
         Node *n = nd(NK_PatMap);
         if (!at_op(P_RC)) {
             while (true) {
+                if (n->b) {
+                    err = {cur().line, "mapping rest pattern '**' must be the last element"};
+                    return nullptr;
+                }
                 if (at_op(P_DSTAR)) { // **rest（至多一个，置尾；CPython 拒绝 **_ —— 对齐）
                     if (n->b) {
                         err = {cur().line, "multiple ** patterns in mapping pattern"};

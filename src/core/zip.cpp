@@ -553,17 +553,27 @@ static bool zip_cached_file_ok(const fs::path &dest, const char *expect, uint32_
     return ok;
 }
 
+struct ZipDataGuard {
+    VM &vm;
+    char *p = nullptr;
+    ~ZipDataGuard() {
+        if (p) {
+            gc_block_free(vm, p, 0);
+            p = nullptr;
+        }
+    }
+};
+
 // .pil-in-.plz：条目解包到缓存目录，返回真实路径（malloc；调用方 free）。
 char *pyl_zip_extract(VM &vm, const char *zip_path, const char *entry) {
     uint32_t len = 0;
     char *data = pyl_zip_read_entry(vm, zip_path, entry, &len);
     if (!data)
         pyl_error(vm, EXC_IMPORT, "zip: entry '%s' missing in '%s'", entry, zip_path);
+    ZipDataGuard data_guard{vm, data};
 
-    if (!zip_entry_name_ok(entry)) {
-        gc_block_free(vm, data, 0); // 错误路径先释放（对齐 357/361 形态）
+    if (!zip_entry_name_ok(entry))
         pyl_error(vm, EXC_IMPORT, "zip: invalid entry name '%s'", entry);
-    }
 
     const char *env = getenv("PYLUAPLZCACHE");
     std::string base;
@@ -613,22 +623,16 @@ char *pyl_zip_extract(VM &vm, const char *zip_path, const char *entry) {
     if (base_is_default) {
         fs::create_directories(fs_path_of(base), ec);
         if (ec) {
-            gc_block_free(vm, data, 0);
-            data = nullptr;
             std::string ds = fs_path_u8(fs_path_of(base));
             pyl_error(vm, EXC_IMPORT, "zip: cannot create cache dir '%s'", ds.c_str());
         }
         if (!cache_dir_owned(fs_path_of(base))) {
-            gc_block_free(vm, data, 0);
-            data = nullptr;
             std::string ds = fs_path_u8(fs_path_of(base));
             pyl_error(vm, EXC_IMPORT, "zip: unsafe cache dir '%s'", ds.c_str());
         }
         std::error_code pec0;
         fs::permissions(fs_path_of(base), fs::perms::owner_all, pec0);
         if (pec0 || !cache_dir_safe(fs_path_of(base))) { // chmod 后重新 lstat 校验
-            gc_block_free(vm, data, 0);
-            data = nullptr;
             std::string ds = fs_path_u8(fs_path_of(base));
             pyl_error(vm, EXC_IMPORT, "zip: cannot protect cache dir '%s'", ds.c_str());
         }
@@ -642,7 +646,6 @@ char *pyl_zip_extract(VM &vm, const char *zip_path, const char *entry) {
     } else {
         fs::create_directories(dir, ec);
         if (ec) {
-            gc_block_free(vm, data, 0);
             std::string ds = fs_path_u8(dir);
             pyl_error(vm, EXC_IMPORT, "zip: cannot create cache dir '%s'", ds.c_str());
         }
@@ -650,14 +653,12 @@ char *pyl_zip_extract(VM &vm, const char *zip_path, const char *entry) {
         // 多用户主机：目录名可预测，他人预建或符号链接目录不往里写（写进去的文件事后可被换掉）
         {
             if (!cache_dir_owned(dir)) {
-                gc_block_free(vm, data, 0);
                 std::string ds = fs_path_u8(dir);
                 pyl_error(vm, EXC_IMPORT, "zip: unsafe cache dir '%s'", ds.c_str());
             }
             std::error_code pec;
             fs::permissions(dir, fs::perms::owner_all, pec);
             if (pec || !cache_dir_safe(dir)) { // chmod 后重新 lstat 复核 0700
-                gc_block_free(vm, data, 0);
                 std::string ds = fs_path_u8(dir);
                 pyl_error(vm, EXC_IMPORT, "zip: cannot protect cache dir '%s'", ds.c_str());
             }
@@ -670,18 +671,14 @@ char *pyl_zip_extract(VM &vm, const char *zip_path, const char *entry) {
         {
             std::string tp = fs_path_u8(tmpf);
             FILE *f = fs_fopen_path(tmpf, "wb");
-            if (!f) {
-                gc_block_free(vm, data, 0);
+            if (!f)
                 pyl_error(vm, EXC_IMPORT, "zip: cannot write '%s'", tp.c_str());
-            }
             size_t wr = fwrite(data, 1, len, f);
             int c_rc = fclose(f);
             f = nullptr; // R12：规范 §8 释放后置空
             if (wr != (size_t)len || c_rc != 0) {
                 std::error_code rec;
                 fs::remove(tmpf, rec);
-                gc_block_free(vm, data, 0);
-                data = nullptr;
                 pyl_error(vm, EXC_IMPORT, "zip: short write '%s'", tp.c_str());
             }
         }
@@ -691,13 +688,12 @@ char *pyl_zip_extract(VM &vm, const char *zip_path, const char *entry) {
             std::error_code rec;
             fs::remove(tmpf, rec);
             if (!zip_cached_file_ok(dest, data, len)) {
-                gc_block_free(vm, data, 0);
-                data = nullptr;
                 std::string ds = fs_path_u8(dest);
                 pyl_error(vm, EXC_IMPORT, "zip: cannot place '%s'", ds.c_str());
             }
         }
     }
+    data_guard.p = nullptr;
     gc_block_free(vm, data, 0);
     data = nullptr; // R12：规范 §8 释放后置空
     std::string out = fs_path_u8(dest);

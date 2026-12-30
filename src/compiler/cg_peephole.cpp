@@ -1092,7 +1092,7 @@ void peephole(FnState *fs) {
             int kx = -1;
             if (lop == OP_LOADK) {
                 uint32_t bx = i_bx(ld);
-                if (bx < 512)
+                if (bx < 512 && bx < fs->k.size() && fs->k[bx] != VAL_UNDEF)
                     kx = (int)bx;
             } else {
                 int32_t imm = i_sbx(ld);
