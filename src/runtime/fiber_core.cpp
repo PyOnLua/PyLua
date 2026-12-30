@@ -57,7 +57,7 @@ Value nf_resume(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
     return r;
 }
 
-inline Coroutine *enclosing_stackful_caller(Coroutine *caller) {
+Coroutine *enclosing_stackful_caller(Coroutine *caller) {
     while (caller && caller->stackless)
         caller = caller->prev;
     return caller;

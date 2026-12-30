@@ -169,7 +169,7 @@ def classify(fieldname: str, typ: str, managed: set):
 def parse_trav_bodies(gc_text: str):
     """返回 (结构体名→trav 函数体, trav_none 注册的 tag 列表)。"""
     bodies = {}
-    for m in re.finditer(r"static\s+void\s+(gc_trav_\w+)\s*\([^)]*\)\s*\{", gc_text):
+    for m in re.finditer(r"(?:static\s+)?void\s+(gc_trav_\w+)\s*\([^)]*\)\s*\{", gc_text):
         depth, i = 1, m.end()
         while i < len(gc_text) and depth:
             if gc_text[i] == "{":

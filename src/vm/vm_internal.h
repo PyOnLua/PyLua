@@ -171,7 +171,7 @@ PYL_MM_NOINLINE Value type_dunder_fill(VM& vm, Type* t, Value Type::*field, uint
 PYL_MM_NOINLINE Value vm_get_global_slow(VM& vm, Frame*& ci, Value*& base, Proto*& proto, uint32_t pcidx, uint32_t c9);
 PYL_MM_NOINLINE void vm_op_concat_slow(VM& vm, uint32_t a, uint32_t b, uint32_t c);
 void vm_op_setfield_inst_slow(VM& vm, Value obj, Str* name, Value val, ICSlot* ic);
-void vm_op_setfield_gen_slow(VM& vm, Value obj, Str* name, uint32_t val_reg);
+void vm_op_setfield_gen_slow(VM& vm, Value obj, Str* name, Value val);
 int vm_op_call_list(VM& vm, Instruction inst, Instruction* pc);
 void vm_op_concat_generic(VM& vm, uint32_t a, uint32_t b0, uint32_t c0);
 [[noreturn]] void vm_op_raise(VM& vm, Instruction inst);

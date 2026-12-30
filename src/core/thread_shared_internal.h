@@ -335,4 +335,9 @@ Value m_ts_sync_counter_add(VM &vm, uint32_t args_base, int nargs, Handle<Dict>)
 Value m_ts_sync_counter_exchange(VM &vm, uint32_t args_base, int nargs, Handle<Dict>);
 Value m_ts_sync_counter_cas(VM &vm, uint32_t args_base, int nargs, Handle<Dict>);
 
+void *pyl_ts_internal_queue_create(VM &vm, uint32_t req_capacity, uint32_t slot_size);
+void pyl_ts_internal_queue_destroy(void *queue);
+int pyl_ts_internal_queue_push(void *queue, const uint8_t *data, uint32_t len);
+int pyl_ts_internal_queue_pop(void *queue, std::string &out);
+
 } // namespace pyl

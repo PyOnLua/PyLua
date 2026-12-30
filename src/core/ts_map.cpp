@@ -63,7 +63,7 @@ static SharedObj *ts_map_from_value(VM &vm, Value bv, const char *who) {
     return s;
 }
 
-inline uint64_t ts_map_arena_off(const ThreadSharedRegion *r) {
+uint64_t ts_map_arena_off(const ThreadSharedRegion *r) {
     return align_up64((uint64_t)TS_MAP_BUCKETS_OFF + (uint64_t)r->elem_count * TS_MAP_BUCKET_SIZE, 64);
 }
 
