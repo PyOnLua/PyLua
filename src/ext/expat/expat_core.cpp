@@ -66,20 +66,14 @@ static int get_handler(ParseCtx &c, const char *name, pyl_value *out) {
         XML_StopParser(c.parser, XML_FALSE);
         return 0;
     }
-    // dict 查找（str 键）无用户代码 / 无 GC 安全点：key 与结果都不需挂根
-    pyl_value key = api->new_str(vm, name, strlen(name));
+    int found = 0;
+    pyl_value v = api->dict_get_cstr(vm, c.handlers, name, &found, &err);
     if (api->pending(vm)) {
         c.failed = 1;
         XML_StopParser(c.parser, XML_FALSE);
         return 0;
     }
-    pyl_value v = api->getitem(vm, c.handlers, key, &err);
-    if (api->pending(vm)) {
-        c.failed = 1;
-        XML_StopParser(c.parser, XML_FALSE);
-        return 0;
-    }
-    if (err)
+    if (err || !found)
         return 0;
     if (v == PYL_NONE || v == PYL_UNDEF)
         return 0;
@@ -156,13 +150,13 @@ static pyl_value content_value(ParseCtx &c, const XML_Content *m, int depth) {
         XML_StopParser(c.parser, XML_FALSE);
         return PYL_NONE;
     }
-    pyl_value l = api->new_list(vm);
+    pyl_value l = api->new_list_n(vm, 4);
     unsigned int i;
     pyl_value kids;
     api->list_push(vm, l, api->new_int(vm, (int)m->type));
     api->list_push(vm, l, api->new_int(vm, (int)m->quant));
     api->list_push(vm, l, m->name ? api->new_str(vm, m->name, strlen(m->name)) : PYL_NONE);
-    kids = api->new_list(vm);
+    kids = api->new_list_n(vm, (size_t)m->numchildren);
     for (i = 0; i < m->numchildren; i++) {
         if (c.failed || api->pending(vm))
             break;
@@ -195,7 +189,7 @@ static void XMLCALL cb_start(void *ud, const XML_Char *name, const XML_Char **at
         }
     }
     if (c.ordered) {
-        attrs = api->new_list(vm);
+        attrs = api->new_list_n(vm, (size_t)n);
         for (i = 0; i < n && !api->pending(vm); i += 2) {
             pyl_value ak = api->new_str(vm, atts[i], strlen(atts[i]));
             if (api->pending(vm))
@@ -488,7 +482,7 @@ static int XMLCALL cb_external_ref(XML_Parser parser, const XML_Char *context, c
 
 static pyl_value err_result(const pyl_ApiV1 *api, pyl_vm *vm, int code, int line, int col, int64_t byte,
                             const char *msg) {
-    pyl_value l = api->new_list(vm);
+    pyl_value l = api->new_list_n(vm, 6);
     api->list_push(vm, l, api->new_int(vm, 0));
     api->list_push(vm, l, api->new_int(vm, code));
     api->list_push(vm, l, api->new_int(vm, line));
@@ -699,7 +693,7 @@ static pyl_value f_parse(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int narg
                           XML_ErrorString(e));
     }
     {
-        pyl_value l = api->new_list(vm);
+        pyl_value l = api->new_list_n(vm, 6);
         api->list_push(vm, l, api->new_int(vm, 1));
         api->list_push(vm, l, api->new_int(vm, 0));
         api->list_push(vm, l, api->new_int(vm, (int64_t)XML_GetCurrentLineNumber64(po.p.get())));
