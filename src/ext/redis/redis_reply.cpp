@@ -97,6 +97,38 @@ pyl_value redis_bignum_text(const pyl_ApiV1 *api, pyl_vm *vm, pyl_value v) {
 
 void redis_collect_argv(const pyl_ApiV1 *api, pyl_vm *vm, pyl_value argv, std::vector<std::string> &out) {
     int err = 0;
+    int t = api->type(vm, argv);
+    if (t == PYL_T_LIST || t == PYL_T_TUPLE) {
+        int64_t len = api->len(vm, argv, &err);
+        if (err || api->pending(vm)) {
+            if (!api->pending(vm))
+                api->raise(vm, "_redis: argv must be a sequence of bytes");
+            throw ExtFail{};
+        }
+        out.reserve(out.size() + (size_t)len);
+        uint32_t mark = api->temp_mark(vm);
+        for (int64_t i = 0; i < len; i++) {
+            pyl_value item = api->seq_get(vm, argv, i, &err);
+            if (err || api->pending(vm)) {
+                if (!api->pending(vm))
+                    api->raise(vm, "_redis: argv must be a sequence of bytes");
+                throw ExtFail{};
+            }
+            if (api->type(vm, item) != PYL_T_BYTES) {
+                api->raise(vm, "_redis: command arguments must be bytes");
+                throw ExtFail{};
+            }
+            size_t n = 0;
+            const void *p = api->bytes_data(vm, item, &n); // 借用缓冲（item 存活期内有效）
+            if (!p && n) {
+                api->raise(vm, "_redis: argument buffer unavailable");
+                throw ExtFail{};
+            }
+            out.emplace_back(p ? (const char *)p : "", n);
+            api->temp_release(vm, mark);
+        }
+        return;
+    }
     pyl_value it = api->getiter(vm, argv, &err);
     if (err || api->pending(vm)) {
         if (!api->pending(vm))
@@ -162,7 +194,7 @@ pyl_value redis_convert_reply(const pyl_ApiV1 *api, pyl_vm *vm, const redisReply
     case REDIS_REPLY_ARRAY:
     case REDIS_REPLY_SET:
     case REDIS_REPLY_PUSH: {
-        pyl_value lst = api->new_list(vm);
+        pyl_value lst = api->new_list_n(vm, r->elements);
         if (api->pending(vm))
             throw ExtFail{};
         uint32_t mark = api->temp_mark(vm);
