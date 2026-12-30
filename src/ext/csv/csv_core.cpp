@@ -410,11 +410,11 @@ static bool set_bool(const pyl_ApiV1 *api, pyl_vm *vm, pyl_value v, bool dflt) {
 static pyl_value make_dialect(const pyl_ApiV1 *api, pyl_vm *vm, pyl_value base) {
     if (base != PYL_UNDEF && api->type(vm, base) == PYL_T_STR) {
         pyl_value reg = get_registry(api, vm);
-        int err = 0;
-        pyl_value dv = api->getitem(vm, reg, base, &err);
+        int found = 0, err = 0;
+        pyl_value dv = api->dict_get(vm, reg, base, &found, &err);
         if (api->pending(vm))
             throw ExtFail{};
-        if (err)
+        if (err || !found)
             csv_throw(api, vm, "unknown dialect");
         base = dv;
     }
@@ -936,19 +936,11 @@ static bool is_numeric(const pyl_ApiV1 *api, pyl_vm *vm, pyl_value v) {
 
 static std::string strvalue_bytes(const pyl_ApiV1 *api, pyl_vm *vm, pyl_value v) {
     int err = 0;
-    pyl_value strfn = api->find_global(vm, "builtins", "str", &err);
+    pyl_value sv = api->str_value(vm, v, &err);
     if (api->pending(vm))
         throw ExtFail{};
     if (err) {
-        api->raise(vm, "_csv: builtins.str unavailable");
-        throw ExtFail{};
-    }
-    pyl_value sv = api->pcall(vm, strfn, &v, 1, &err);
-    if (api->pending(vm))
-        throw ExtFail{};
-    if (err) {
-        if (!api->pending(vm))
-            api->raise_value(vm, sv);
+        api->raise(vm, "_csv: str() conversion failed");
         throw ExtFail{};
     }
     if (api->type(vm, sv) != PYL_T_STR) {
@@ -1265,33 +1257,9 @@ static pyl_value f_writer(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int nar
             throw ExtFail{};
         if (err)
             fail_builtin(api, vm, "TypeError", "argument 1 must have a \"write\" method");
-        int cerr = 0;
-        pyl_value cfn = api->find_global(vm, "builtins", "callable", &cerr);
+        bool callable = api->callable(vm, wv) != 0;
         if (api->pending(vm))
             throw ExtFail{};
-        if (cerr) {
-            api->raise(vm, "_csv: builtins.callable unavailable");
-            throw ExtFail{};
-        }
-        pyl_value cr = api->pcall(vm, cfn, &wv, 1, &cerr);
-        if (api->pending(vm))
-            throw ExtFail{};
-        if (cerr) {
-            if (!api->pending(vm))
-                api->raise_value(vm, cr);
-            throw ExtFail{};
-        }
-        bool callable = (cr == PYL_TRUE);
-        if (cr != PYL_TRUE && cr != PYL_FALSE) {
-            int tr = 0;
-            int tv = api->truth(vm, cr, &tr);
-            if (tr || api->pending(vm)) {
-                if (!api->pending(vm))
-                    api->raise(vm, "_csv: invalid boolean argument");
-                throw ExtFail{};
-            }
-            callable = tv != 0;
-        }
         if (!callable)
             fail_builtin(api, vm, "TypeError", "argument 1 must have a \"write\" method");
         std::unique_ptr<CsvWriter> owner(new (std::nothrow) CsvWriter());
@@ -1377,20 +1345,11 @@ static pyl_value f_unregister_dialect(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t
             fail_builtin(api, vm, "TypeError", "unregister_dialect() takes 1 argument");
         pyl_value reg = get_registry(api, vm);
         int err = 0;
-        pyl_value popfn = api->getattr(vm, reg, "pop", &err);
+        int deleted = api->dict_del(vm, reg, api->arg(vm, 0), &err);
         if (api->pending(vm))
             throw ExtFail{};
-        if (err) {
-            api->raise(vm, "_csv module not registered");
-            throw ExtFail{};
-        }
-        pyl_value key = api->arg(vm, 0);
-        pyl_value res = api->pcall(vm, popfn, &key, 1, &err);
-        if (api->pending(vm))
-            throw ExtFail{};
-        if (err)
+        if (err || deleted <= 0)
             csv_throw(api, vm, "unknown dialect");
-        (void)res;
         return PYL_NONE;
     } catch (const ExtFail &) {
         return PYL_UNDEF;
@@ -1409,11 +1368,11 @@ static pyl_value f_get_dialect(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, in
         if (nargs != 1)
             fail_builtin(api, vm, "TypeError", "get_dialect() takes 1 argument");
         pyl_value reg = get_registry(api, vm);
-        int err = 0;
-        pyl_value dv = api->getitem(vm, reg, api->arg(vm, 0), &err);
+        int found = 0, err = 0;
+        pyl_value dv = api->dict_get(vm, reg, api->arg(vm, 0), &found, &err);
         if (api->pending(vm))
             throw ExtFail{};
-        if (err)
+        if (err || !found)
             csv_throw(api, vm, "unknown dialect");
         return dv;
     } catch (const ExtFail &) {
@@ -1435,29 +1394,14 @@ static pyl_value f_list_dialects(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, 
         pyl_value out = api->new_list(vm);
         if (api->pending(vm))
             throw ExtFail{};
-        int err = 0;
-        pyl_value it = api->getiter(vm, reg, &err);
-        if (api->pending(vm))
-            throw ExtFail{};
-        if (err) {
-            api->raise(vm, "_csv module not registered");
-            throw ExtFail{};
-        }
-        while (true) {
-            pyl_value k = PYL_NONE;
-            int r = api->iternext(vm, it, &k, &err);
-            if (api->pending(vm))
-                throw ExtFail{};
-            if (r < 0) {
-                if (!api->pending(vm))
-                    api->raise_value(vm, k);
-                throw ExtFail{};
-            }
-            if (r == 0)
-                break;
+        pylua::DictCursor cur(api, vm, reg);
+        pyl_value k = PYL_NONE;
+        while (cur.next(&k, nullptr)) {
             if (api->list_push(vm, out, k) != 0 || api->pending(vm))
                 throw ExtFail{};
         }
+        if (cur.error() || api->pending(vm))
+            throw ExtFail{};
         return out;
     } catch (const ExtFail &) {
         return PYL_UNDEF;
@@ -1529,27 +1473,9 @@ static void mod_set(const pyl_ApiV1 *api, pyl_vm *vm, pyl_value m, const char *n
 }
 
 static pyl_value make_error_class(const pyl_ApiV1 *api, pyl_vm *vm) {
-    int err = 0;
-    pyl_value cc = api->find_global(vm, "builtins", "__create_class__", &err);
-    if (api->pending(vm) || err)
-        return PYL_UNDEF;
-    pyl_value exc = api->find_global(vm, "builtins", "Exception", &err);
-    if (api->pending(vm) || err)
-        return PYL_UNDEF;
-    pyl_value bases = api->new_tuple(vm, &exc, 1);
-    pyl_value ns = api->new_dict(vm);
-    pyl_value name = api->new_str(vm, "Error", 5);
-    if (api->pending(vm))
+    pyl_value cls = api->new_exception_type(vm, "_csv", "Error", PYL_NONE);
+    if (cls == PYL_UNDEF || api->pending(vm))
         throw ExtFail{};
-    pyl_value args[3] = {name, bases, ns};
-    pyl_value cls = api->pcall(vm, cc, args, 3, &err);
-    if (api->pending(vm))
-        throw ExtFail{};
-    if (err) {
-        if (!api->pending(vm))
-            api->raise_value(vm, cls);
-        throw ExtFail{};
-    }
     return cls;
 }
 
