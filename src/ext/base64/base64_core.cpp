@@ -74,6 +74,16 @@ static pyl_value finish(const pyl_ApiV1 *api, pyl_vm *vm, const OutBuf &out, siz
     return api->new_bytes(vm, out.base, n);
 }
 
+// 零拷贝直接分配输出 bytes（ABI v13 new_bytes_uninit）
+static pyl_value alloc_bytes_uninit(const pyl_ApiV1 *api, pyl_vm *vm, size_t len, uint8_t **out_p) {
+    void *p = nullptr;
+    pyl_value res = api->new_bytes_uninit(vm, len, &p);
+    if (res == PYL_UNDEF || api->pending(vm))
+        throw ExtFail{};
+    *out_p = static_cast<uint8_t *>(p);
+    return res;
+}
+
 // ---------------- 取参 ----------------
 
 // 必填 bytes-like：取不到 → TypeError（与内置版同文）。返回零拷贝只读视图。
@@ -773,12 +783,14 @@ static pyl_value f_b64_encode(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int
     no_kw(api, vm);
     need_args(api, vm, 1, "b64_encode(data, altchars=None)");
     size_t n = 0;
-    const uint8_t *d = need_bytes(api, vm, api->arg(vm, 0), &n, "b64_encode");
+    (void)need_bytes(api, vm, api->arg(vm, 0), &n, "b64_encode");
     uint8_t alt[2];
     const uint8_t *altp = opt_small(api, vm, api->arg(vm, 1), alt, 2, "altchars") ? alt : nullptr;
-    OutBuf out(b64_enc_len(n));
-    b64_enc(d, n, altp, out.base);
-    return finish(api, vm, out, b64_enc_len(n));
+    uint8_t *out_p = nullptr;
+    pyl_value res = alloc_bytes_uninit(api, vm, b64_enc_len(n), &out_p);
+    const uint8_t *d = need_bytes(api, vm, api->arg(vm, 0), &n, "b64_encode");
+    b64_enc(d, n, altp, out_p);
+    return res;
 }
 EXT_ENTRY_CATCH(api, vm, base64)
 
@@ -857,9 +869,11 @@ static pyl_value f_b64_decode(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int
     }
 #endif
     size_t outn = b64_count(api, vm, d, n, tab, strict);
-    OutBuf out(outn);
-    b64_write(d, n, tab, altp, out.base, outn);
-    return finish(api, vm, out, outn);
+    uint8_t *out_p = nullptr;
+    pyl_value res = alloc_bytes_uninit(api, vm, outn, &out_p);
+    d = need_bytes(api, vm, api->arg(vm, 0), &n, "b64_decode");
+    b64_write(d, n, tab, altp, out_p, outn);
+    return res;
 }
 EXT_ENTRY_CATCH(api, vm, base64)
 
@@ -871,13 +885,15 @@ static pyl_value f_b32_encode(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int
     no_kw(api, vm);
     need_args(api, vm, 2, "b32_encode(data, alphabet)");
     size_t n = 0;
-    const uint8_t *d = need_bytes(api, vm, api->arg(vm, 0), &n, "b32_encode");
+    (void)need_bytes(api, vm, api->arg(vm, 0), &n, "b32_encode");
     uint8_t alpha[32];
     if (!opt_small(api, vm, api->arg(vm, 1), alpha, 32, "alphabet"))
         TYPE_FAIL(api, vm, "base64: alphabet must be a 32-byte bytes-like object");
-    OutBuf out(b32_enc_len(n));
-    b32_enc(d, n, alpha, out.base);
-    return finish(api, vm, out, b32_enc_len(n));
+    uint8_t *out_p = nullptr;
+    pyl_value res = alloc_bytes_uninit(api, vm, b32_enc_len(n), &out_p);
+    const uint8_t *d = need_bytes(api, vm, api->arg(vm, 0), &n, "b32_encode");
+    b32_enc(d, n, alpha, out_p);
+    return res;
 }
 EXT_ENTRY_CATCH(api, vm, base64)
 
@@ -918,10 +934,12 @@ static pyl_value f_b16_encode(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int
     no_kw(api, vm);
     need_args(api, vm, 1, "b16_encode(data)");
     size_t n = 0;
+    (void)need_bytes(api, vm, api->arg(vm, 0), &n, "b16_encode");
+    uint8_t *out_p = nullptr;
+    pyl_value res = alloc_bytes_uninit(api, vm, n * 2, &out_p);
     const uint8_t *d = need_bytes(api, vm, api->arg(vm, 0), &n, "b16_encode");
-    OutBuf out(n * 2);
-    b16_enc(d, n, out.base);
-    return finish(api, vm, out, n * 2);
+    b16_enc(d, n, out_p);
+    return res;
 }
 EXT_ENTRY_CATCH(api, vm, base64)
 
@@ -951,10 +969,12 @@ static pyl_value f_b85_encode(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int
     no_kw(api, vm);
     need_args(api, vm, 1, "b85_encode(data)");
     size_t n = 0;
+    (void)need_bytes(api, vm, api->arg(vm, 0), &n, "b85_encode");
+    uint8_t *out_p = nullptr;
+    pyl_value res = alloc_bytes_uninit(api, vm, b85_enc_len(n), &out_p);
     const uint8_t *d = need_bytes(api, vm, api->arg(vm, 0), &n, "b85_encode");
-    OutBuf out(b85_enc_len(n));
-    size_t outn = b85_enc(d, n, out.base);
-    return finish(api, vm, out, outn);
+    (void)b85_enc(d, n, out_p);
+    return res;
 }
 EXT_ENTRY_CATCH(api, vm, base64)
 
