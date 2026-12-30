@@ -250,7 +250,7 @@ static double argf(const pyl_ApiV1 *api, pyl_vm *vm, int i) {
 }
 
 static pyl_value ret2(const pyl_ApiV1 *api, pyl_vm *vm, pcx v) {
-    pyl_value lst = api->new_list(vm);
+    pyl_value lst = api->new_list_n(vm, 2);
     api->list_push(vm, lst, api->new_float(v.re));
     api->list_push(vm, lst, api->new_float(v.im));
     return lst;
