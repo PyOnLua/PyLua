@@ -1271,6 +1271,148 @@ static pyl_value f_hold_alive(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
   return api->new_int(vm, got);
 }
 
+// ---------------- v13 ABI 扩展测试 ----------------
+static pyl_value f_v13_buf_test(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
+                                int nargs, pyl_kw* kw, void* user) {
+  (void)ab; (void)kw; (void)user;
+  if (nargs != 1) {
+    api->raise(vm, "v13_buf_test expects 1 arg");
+    return PYL_UNDEF;
+  }
+  pyl_buffer_info bi;
+  int err = 0;
+  int ok = api->buffer_info(vm, api->arg(vm, 0), &bi, &err);
+  if (err) return PYL_UNDEF;
+  if (!ok) return PYL_NONE;
+  if (!bi.readonly && bi.data && bi.len > 0) {
+    unsigned char* p = (unsigned char*)bi.data;
+    p[0] ^= 0x55;
+  }
+  pyl_value items[4] = {
+    api->new_int(vm, (int64_t)bi.len),
+    api->new_int(vm, (int64_t)bi.itemsize),
+    api->new_int(vm, bi.readonly),
+    api->new_int(vm, bi.kind),
+  };
+  return api->new_tuple(vm, items, 4);
+}
+
+static pyl_value f_v13_new_bytes_uninit(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
+                                        int nargs, pyl_kw* kw, void* user) {
+  (void)ab; (void)kw; (void)user;
+  (void)nargs;
+  void* p = NULL;
+  pyl_value b = api->new_bytes_uninit(vm, 4, &p);
+  if (b == PYL_UNDEF) return PYL_UNDEF;
+  if (p) memcpy(p, "ABCD", 4);
+  return b;
+}
+
+static pyl_value f_v13_new_bytearray(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
+                                     int nargs, pyl_kw* kw, void* user) {
+  (void)ab; (void)kw; (void)user;
+  (void)nargs;
+  return api->new_bytearray(vm, NULL, 3);
+}
+
+static pyl_value f_v13_containers(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
+                                  int nargs, pyl_kw* kw, void* user) {
+  (void)ab; (void)kw; (void)user;
+  if (nargs != 2) {
+    api->raise(vm, "v13_containers expects (dict, obj)");
+    return PYL_UNDEF;
+  }
+  int err = 0;
+  pyl_value d = api->arg(vm, 0);
+  pyl_value obj = api->arg(vm, 1);
+
+  pyl_value lst = api->new_list_n(vm, 4);
+  api->list_push(vm, lst, api->new_int(vm, 10));
+  api->list_push(vm, lst, api->new_int(vm, 20));
+  if (api->list_set(vm, lst, -1, api->new_int(vm, 99), &err) != 0 || err) return PYL_UNDEF;
+  pyl_value v1 = api->seq_get(vm, lst, 1, &err);
+  if (err) return PYL_UNDEF;
+
+  int found = 0;
+  pyl_value dv = api->dict_get_cstr(vm, d, "k1", &found, &err);
+  if (err) return PYL_UNDEF;
+  pyl_value dv2 = api->dict_get(vm, d, api->new_str(vm, "k2", 2), &found, &err);
+  if (err) return PYL_UNDEF;
+  if (api->dict_del(vm, d, api->new_str(vm, "delme", 5), &err) < 0 || err) return PYL_UNDEF;
+
+  size_t cur = 0;
+  pyl_value dk = PYL_NONE, dval = PYL_NONE;
+  int64_t sum = 0;
+  while (api->dict_next(vm, d, &cur, &dk, &dval) == 1) {
+    int ok = 0;
+    sum += api->as_int(vm, dval, &ok);
+  }
+
+  if (api->delitem(vm, lst, api->new_int(vm, 0), &err) != 0 || err) return PYL_UNDEF;
+  if (api->delattr(vm, obj, "temp_attr", &err) != 0 || err) return PYL_UNDEF;
+
+  pyl_value out[5] = {lst, v1, dv, dv2, api->new_int(vm, sum)};
+  return api->new_tuple(vm, out, 5);
+}
+
+static pyl_value f_v13_protocols(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
+                                 int nargs, pyl_kw* kw, void* user) {
+  (void)ab; (void)kw; (void)user;
+  if (nargs != 2) {
+    api->raise(vm, "v13_protocols expects (a, b)");
+    return PYL_UNDEF;
+  }
+  int err = 0;
+  pyl_value a = api->arg(vm, 0);
+  pyl_value b = api->arg(vm, 1);
+  pyl_value sa = api->str_value(vm, a, &err);
+  if (err) return PYL_UNDEF;
+  int ca = api->callable(vm, a);
+  int cb = api->callable(vm, b);
+  int eq = api->equal(vm, a, b, &err);
+  if (err) return PYL_UNDEF;
+  int lt = api->compare(vm, a, b, PYL_CMP_LT, &err);
+  if (err) return PYL_UNDEF;
+  uint64_t ha = api->hash(vm, a, &err);
+  if (err) return PYL_UNDEF;
+  pyl_value jmod = api->import_module(vm, "json", &err);
+  if (err) return PYL_UNDEF;
+  pyl_value exc_cls = api->new_exception_type(vm, "testext", "V13Error", PYL_NONE);
+  if (exc_cls == PYL_UNDEF) return PYL_UNDEF;
+
+  pyl_value out[8] = {
+    sa,
+    api->new_int(vm, ca),
+    api->new_int(vm, cb),
+    api->new_int(vm, eq),
+    api->new_int(vm, lt),
+    api->new_int_u64(vm, ha),
+    jmod,
+    exc_cls,
+  };
+  return api->new_tuple(vm, out, 8);
+}
+
+static pyl_value f_v13_raise_from(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
+                                  int nargs, pyl_kw* kw, void* user) {
+  (void)ab; (void)nargs; (void)kw; (void)user;
+  int err = 0;
+  api->raise(vm, "inner cause");
+  if (!api->pending(vm)) {
+    api->raise(vm, "expected pending");
+    return PYL_UNDEF;
+  }
+  pyl_value cause = api->get_pending(vm);
+  api->clear_pending(vm);
+  if (api->pending(vm)) {
+    api->raise(vm, "clear_pending failed");
+    return PYL_UNDEF;
+  }
+  pyl_value outer = api->new_exception(vm, "builtins", "ValueError", "outer error", &err);
+  if (err) return PYL_UNDEF;
+  return api->raise_from(vm, outer, cause);
+}
+
 // ---------------- 模块入口 ----------------
 pyl_value pyl_module_testext(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
                              int nargs, pyl_kw* kw, void* user) {
@@ -1331,5 +1473,12 @@ pyl_value pyl_module_testext(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
   api->module_set(vm, m, "v6_probe", api->new_function(vm, f_v6_probe, NULL));
   // ---- 句柄保活 ----
   api->module_set(vm, m, "hold_alive", api->new_function(vm, f_hold_alive, NULL));
+  // ---- v13 ----
+  api->module_set(vm, m, "v13_buf_test", api->new_function(vm, f_v13_buf_test, NULL));
+  api->module_set(vm, m, "v13_new_bytes_uninit", api->new_function(vm, f_v13_new_bytes_uninit, NULL));
+  api->module_set(vm, m, "v13_new_bytearray", api->new_function(vm, f_v13_new_bytearray, NULL));
+  api->module_set(vm, m, "v13_containers", api->new_function(vm, f_v13_containers, NULL));
+  api->module_set(vm, m, "v13_protocols", api->new_function(vm, f_v13_protocols, NULL));
+  api->module_set(vm, m, "v13_raise_from", api->new_function(vm, f_v13_raise_from, NULL));
   return m;
 }

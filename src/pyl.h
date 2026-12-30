@@ -2716,6 +2716,7 @@ int pyl_lookup_attr(VM &vm, Value obj, Str *name, Value *raw); // IC 消费：1=
 // 描述符/可重入路径返回 false 由调用方回落完整 super_getattr。
 bool pyl_super_method_lookup(VM &vm, Super *sp, Str *name, Value *fn_out, Value *self_out);
 void pyl_prepare_throw(VM &vm, Value exc);                     // 登记 pending + 隐式 __context__，不抛
+void exc_link(VM &vm, Value exc, const char *key, Value val); // 挂接 __cause__ / __context__ / __suppress_context__
 [[noreturn]] void pyl_throw(VM &vm, Value exc);
 int pyl_pcall(VM &vm, Value f, Value *args, uint32_t nargs, Value *out); // 0 ok / 1 err(out=exc)
 // 原生保护调用：pyl_pcall 同款落点下运行 fn(vm, ud)——fn 内抛错（分配失败/脚本异常上抛）被本层接住，*out=异常值、返回 1

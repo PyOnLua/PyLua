@@ -8229,6 +8229,62 @@ static void test_plugin_type_vm_cycle() {
   mark("[ptcycle] done\n");
 }
 
+// ABI v13：缓冲区零拷贝 / 容器直通 / 核心对象协议 / 异常链
+static void test_abi_v13_core() {
+  mark("[abi13] enter\n");
+  if (!ck_file_exists("build/testext.pil")) {
+    printf("SKIP abi_v13_core: build/testext.pil missing\n");
+    return;
+  }
+  static const char* kSrc =
+      "m = loadlib('build/testext.pil', 'pyl_module_testext')()\n"
+      "assert m.abi_version() == 13\n"
+      "assert m.v13_buf_test(b'abc') == (3, 1, 1, 1)\n"
+      "ba = bytearray(b'\\x00\\x01')\n"
+      "assert m.v13_buf_test(ba) == (2, 1, 0, 2)\n"
+      "assert ba[0] == 0x55\n"
+      "mv = memoryview(ba)\n"
+      "assert m.v13_buf_test(mv) == (2, 1, 0, 3)\n"
+      "assert ba[0] == 0x00\n"
+      "assert m.v13_buf_test(123) is None\n"
+      "assert m.v13_new_bytes_uninit() == b'ABCD'\n"
+      "assert m.v13_new_bytearray() == bytearray(b'\\x00\\x00\\x00')\n"
+      "class Box:\n"
+      "    def __init__(self):\n"
+      "        self.temp_attr = 1\n"
+      "bx = Box()\n"
+      "d = {'k1': 3, 'k2': 4, 'delme': 100}\n"
+      "lst, v1, dv, dv2, dsum = m.v13_containers(d, bx)\n"
+      "assert lst == [99] and v1 == 99 and dv == 3 and dv2 == 4 and dsum == 7\n"
+      "assert 'delme' not in d and not hasattr(bx, 'temp_attr')\n"
+      "sa, ca, cb, eq, lt, ha, jmod, exc_cls = m.v13_protocols(10, 20)\n"
+      "assert sa == '10' and ca == 0 and cb == 0 and eq == 0 and lt == 1\n"
+      "assert ha == hash(10) and hasattr(jmod, 'loads')\n"
+      "assert issubclass(exc_cls, Exception) and exc_cls.__name__ == 'V13Error'\n"
+      "class C:\n"
+      "    def __init__(self, x):\n"
+      "        self.x = x\n"
+      "    def __call__(self):\n"
+      "        return self.x\n"
+      "    def __lt__(self, other):\n"
+      "        return self.x < other.x\n"
+      "sa2, ca2, cb2, eq2, lt2, ha2, _, _ = m.v13_protocols(C(1), C(2))\n"
+      "assert ca2 == 1 and cb2 == 1 and lt2 == 1\n"
+      "caught = None\n"
+      "try:\n"
+      "    m.v13_raise_from()\n"
+      "except ValueError as e:\n"
+      "    caught = e\n"
+      "assert caught is not None and isinstance(caught.__cause__, RuntimeError)\n";
+  VM* v = vm_create();
+  CHECK(v != nullptr);
+  if (v) {
+    CHECK(run_src_in(*v, kSrc) == 0);
+    vm_destroy(v);
+  }
+  mark("[abi13] done\n");
+}
+
 // new_object 失败窗口（2026-12-09 审核 P1）：宿主在“self/hooks 已挂、句柄尚未交付”
 // 的窗口 OOM 后必须清空 hooks/self，GC 不得再跑插件 free——否则与插件 on_fail 二次释放。
 // 真实 OOM 的 type 懒建/句柄表增长窗不可控，用宿主测试接缝精确注入一次失败。
@@ -10403,6 +10459,7 @@ int main(int argc, char** argv) {
     {"ctypes_vm_state", test_ctypes_vm_state},
     {"loadlib_vm_cycle", test_loadlib_vm_cycle},
     {"plugin_type_vm_cycle", test_plugin_type_vm_cycle},
+    {"abi_v13_core", test_abi_v13_core},
     {"new_object_fail_cleanup", test_new_object_fail_cleanup},
     {"new_object_protected_fail", test_new_object_protected_fail},
     {"sys_exit", test_sys_exit},

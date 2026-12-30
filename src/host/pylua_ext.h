@@ -34,10 +34,12 @@
 // v12（payload 池并入 OldSpace）：VM::gc 删除 GcPoolClass pool[32]（裸 payload 块改走
 //   mm::OldSpace 的原始块页），VM 内部布局变化；凡内联 pyl.h 读 VM 字段的插件必须重编，
 //   旧 v11 插件加载期拒绝。GC 对象布局与函数槽表不变。
-#define PYL_ABI_VERSION 12
-// 兼容下限：v12 为当前 ABI 基线，v1–v11 的 .pil 必须按本头重编，不得加载。
+// v13（ABI 能力扩展）：表尾追加 22 槽（缓冲区零拷贝 3 + 容器直通/删除 9 + 核心对象协议 7 + 异常链 3，
+//   共 92 槽），新增 pyl_buffer_info / PYL_BUF_* / PYL_CMP_*；所有 .pil 必须按本头重建。
+#define PYL_ABI_VERSION 13
+// 兼容下限：v13 为当前 ABI 基线，v1–v12 的 .pil 必须按本头重编，不得加载。
 // loadlib/import 的版本探测统一按 [MIN, VERSION] 闭区间放行。
-#define PYL_ABI_MIN_VERSION 12
+#define PYL_ABI_MIN_VERSION 13
 
 // 就绪位（aio_watch / aio_watch_cb 的 mask）
 #define PYL_AIO_READ 1u
@@ -84,6 +86,34 @@ enum {
     PYL_T_INSTANCE,
     PYL_T_PLUGIN,
     PYL_T_OTHER, // file/regex/channel/迭代器等其余句柄类
+};
+
+// buffer_info 视图种类（v13）
+enum {
+    PYL_BUF_BYTES = 1,
+    PYL_BUF_BYTEARRAY = 2,
+    PYL_BUF_MEMORYVIEW = 3,
+    PYL_BUF_ARRAY = 4,
+    PYL_BUF_SHARED = 5,
+};
+
+// 零拷贝缓冲区视图（v13）：data 指针有效期至下次可能触发分配/GC/容器扩容的 api 调用
+typedef struct pyl_buffer_info {
+    void *data;
+    size_t len;      // 总字节数
+    size_t itemsize; // 元素字节数（bytes/bytearray=1）
+    int readonly;    // 1=只读（bytes / readonly memoryview），0=可写
+    int kind;        // PYL_BUF_*
+} pyl_buffer_info;
+
+// compare 比较算子（v13）
+enum {
+    PYL_CMP_LT = 0,
+    PYL_CMP_LE = 1,
+    PYL_CMP_EQ = 2,
+    PYL_CMP_NE = 3,
+    PYL_CMP_GT = 4,
+    PYL_CMP_GE = 5,
 };
 
 // 插件函数形状（api 表每调用首参传入——无插件全局态要求；user 为
@@ -150,10 +180,11 @@ typedef struct pyl_obj_hooks {
 // 可用 raise_value 重新抛出，或在 C 回调边界吞掉（ctypes 语义）。
 typedef int (*pyl_pcall_native_fn)(pyl_vm *, void *ud);
 
-// ---- API 表（函数槽 70 个）----
+// ---- API 表（函数槽 92 个）----
 // v1 28 + v2 3 + v3 1 + v4 2 + v5 7 + v6 17（事件桥 8 + 通用 8 + 就绪回调 1）
-// + v7 gc_poll 1 + v8 10（句柄 7 + byte_len 1 + temp_mark/temp_release 2）+ v9 pending 1。
-// 当前版本号 12（v10–v12 不新增函数槽；不保留 v11 及更早兼容，旧 .pil 须按本头重编）。
+// + v7 gc_poll 1 + v8 10（句柄 7 + byte_len 1 + temp_mark/temp_release 2）+ v9 pending 1
+// + v13 22（buffer 3 + 容器/删除 9 + 核心协议 7 + 异常链 3）。
+// 当前版本号 13（不保留 v12 及更早兼容，旧 .pil 须按本头重编）。
 // 布局变更后旧 .pil 必须重编；后续版本只能尾加。
 struct pyl_ApiV1 {
     int abi_version; // 恒 = PYL_ABI_VERSION
@@ -338,6 +369,40 @@ struct pyl_ApiV1 {
     // raise* 登记后为真。C 侧助手函数打 pending 后返回哨兵，调用方用本槽统一早退；
     // 宿主边界负责重抛（见头文件顶部 v9 说明）。
     int (*pending)(pyl_vm *);
+
+    // ---- v13 表尾追加（22 槽）：缓冲区/容器直通/核心协议/异常链 ----
+    // 缓冲区零拷贝视图：1=成功填充 *out；0=非缓冲区对象；出错 *err=1 并返回 0。
+    int (*buffer_info)(pyl_vm *, pyl_value v, pyl_buffer_info *out, int *err);
+    // 预分配未初始化 bytes（len>0 时 *out_data 指向可写载荷，适合加密/解码/接收直写）。
+    pyl_value (*new_bytes_uninit)(pyl_vm *, size_t len, void **out_data);
+    // 构造 bytearray（data==NULL 且 len>0 时分配并清零 len 字节）。
+    pyl_value (*new_bytearray)(pyl_vm *, const void *data, size_t len);
+
+    // 容器直通与删除原语
+    pyl_value (*new_list_n)(pyl_vm *, size_t cap);
+    pyl_value (*seq_get)(pyl_vm *, pyl_value seq, int64_t idx, int *err);
+    int (*list_set)(pyl_vm *, pyl_value list, int64_t idx, pyl_value val, int *err);
+    pyl_value (*dict_get)(pyl_vm *, pyl_value dict, pyl_value key, int *found, int *err);
+    pyl_value (*dict_get_cstr)(pyl_vm *, pyl_value dict, const char *key, int *found, int *err);
+    int (*dict_del)(pyl_vm *, pyl_value dict, pyl_value key, int *err);
+    // 步进遍历 dict（无迭代器分配）：*cursor 初值传 0；1=产出 *key/*val，0=结束，-1=出错。
+    int (*dict_next)(pyl_vm *, pyl_value dict, size_t *cursor, pyl_value *key, pyl_value *val);
+    int (*delitem)(pyl_vm *, pyl_value obj, pyl_value key, int *err);
+    int (*delattr)(pyl_vm *, pyl_value obj, const char *name, int *err);
+
+    // 核心 Python 对象协议
+    pyl_value (*str_value)(pyl_vm *, pyl_value v, int *err);
+    int (*callable)(pyl_vm *, pyl_value v);
+    int (*equal)(pyl_vm *, pyl_value a, pyl_value b, int *err);
+    int (*compare)(pyl_vm *, pyl_value a, pyl_value b, int op, int *err);
+    uint64_t (*hash)(pyl_vm *, pyl_value v, int *err);
+    pyl_value (*new_exception_type)(pyl_vm *, const char *module, const char *name, pyl_value base);
+    pyl_value (*import_module)(pyl_vm *, const char *name, int *err);
+
+    // pending 异常读取/清除与异常链（raise exc from cause）
+    pyl_value (*get_pending)(pyl_vm *);
+    void (*clear_pending)(pyl_vm *);
+    pyl_value (*raise_from)(pyl_vm *, pyl_value exc, pyl_value cause);
 };
 
 #ifdef __cplusplus
