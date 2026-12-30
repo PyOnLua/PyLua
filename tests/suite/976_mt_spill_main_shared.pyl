@@ -1,0 +1,52 @@
+# 976_mt_spill_main_shared — Phase 3: Auto-Spill / __main__ 单文件支持 / SharedQueue & SharedBuffer & SharedCounter
+import executor as ex
+import threads
+import thread_shared as ts
+
+
+def double_val(x):
+    return x * 2
+
+
+def sum_bytes_len(data):
+    return (type(data).__name__, len(data), data[0], data[-1])
+
+
+def use_shared(sq, sb, sc, item):
+    sc.inc(3)
+    sb.write(b'OK', 0)
+    sq.put(item)
+    return sc.get()
+
+
+if __name__ == '__main__':
+    # 1. 单文件 __main__ 顶层函数直接 pmap & TaskGroup & threads.spawn
+    print('main-pmap', ex.pmap(double_val, [1, 2, 3, 4], workers=2))
+    with ex.TaskGroup(workers=2) as g:
+        f1 = g.submit(double_val, 21)
+    print('main-tg', f1.result())
+    t_main = threads.spawn(double_val, args=(15,))
+    print('main-threads', threads.join(t_main))
+
+    # 2. Auto-Spill：超过 32KB 的 bytes / bytearray 自动溢出到 thread_shared
+    big_b = b'A' * 100000
+    big_ba = bytearray(b'B' * 80000)
+    with ex.Executor(workers=2) as pool:
+        r1 = pool.submit(sum_bytes_len, big_b).result(5.0)
+        r2 = pool.submit(sum_bytes_len, big_ba).result(5.0)
+        print('spill', r1, r2)
+
+    # 3. 高层共享容器 SharedQueue / SharedBuffer / SharedCounter 直接传参
+    sq = ts.SharedQueue(capacity=8, slot_size=256)
+    sb = ts.SharedBuffer(16)
+    sc = ts.SharedCounter(10)
+    with ex.Executor(workers=2) as pool:
+        v1 = pool.submit(use_shared, sq, sb, sc, {'k': 1}).result(5.0)
+        v2 = pool.submit(use_shared, sq, sb, sc, {'k': 2}).result(5.0)
+    sq.close()
+    items = [x['k'] for x in sq]
+    items.sort()
+    print('shared-high', v1 >= 13, v2 >= 13, sc.get(), sb.read(2), items)
+
+    ex.shutdown_default(True)
+    print('976 ok')

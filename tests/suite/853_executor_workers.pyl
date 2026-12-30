@@ -46,11 +46,13 @@ big = ex.submit(jobs.make_bytes, 100000)
 bv = big.result(5.0)
 print('worker-big-result', len(bv), bv[0], bv[99999])
 
+ex_nospill = executor.Executor(workers=1, max_pending=4, auto_spill=False)
 try:
-    ex.submit(jobs.identity, b'x' * 70000)
+    ex_nospill.submit(jobs.identity, b'x' * 70000)
     print('worker-too-large none')
 except ValueError:
     print('worker-too-large ValueError')
+ex_nospill.shutdown(True)
 
 try:
     ex.submit(lambda x: x + 1, 1)

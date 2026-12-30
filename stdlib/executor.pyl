@@ -70,6 +70,84 @@ def _decode_remote_error(payload, task_id):
     return RemoteTaskError(rtype, msg, tb, task_id)
 
 
+_MAIN_MOD_CACHE = {}
+
+
+def _resolve_main_file():
+    import os
+    import sys
+    m = sys.modules.get('__main__')
+    p = getattr(m, '__file__', None) if m is not None else None
+    if not p and len(getattr(sys, 'argv', ())) > 0:
+        cand = sys.argv[0]
+        if isinstance(cand, str) and cand and os.path.isfile(cand):
+            p = cand
+    if not p or not os.path.isfile(p):
+        return None
+    return os.path.abspath(p)
+
+
+def _load_worker_module(modspec):
+    if isinstance(modspec, tuple) and len(modspec) == 2 and modspec[0] == '__main_file__':
+        path = modspec[1]
+        cached = _MAIN_MOD_CACHE.get(path)
+        if cached is not None:
+            return cached
+        import types
+        mod = types.ModuleType('__pyl_worker_main__')
+        mod.__file__ = path
+        with open(path, 'r', encoding='utf-8') as f:
+            src = f.read()
+        code = compile(src, path, 'exec')
+        exec(code, mod.__dict__)
+        _MAIN_MOD_CACHE[path] = mod
+        return mod
+    return __import__(modspec)
+
+
+def _spill_encode(obj, threshold, spill_blocks):
+    cls = type(obj)
+    if getattr(cls, '__module__', None) == '_thread_shared_high':
+        name = cls.__name__
+        if name in ('SharedQueue', 'SharedBuffer', 'SharedCounter'):
+            return ('__pyl_ts_wrap__', name, obj.region_id)
+    if threshold > 0 and isinstance(obj, (bytes, bytearray, memoryview)):
+        n = len(obj)
+        if n >= threshold:
+            import thread_shared as ts
+            buf = ts.buffer(n)
+            mv = memoryview(buf)
+            mv[0:n] = obj
+            spill_blocks.append(buf)
+            kind = 'bytearray' if isinstance(obj, bytearray) else 'bytes'
+            return ('__pyl_ts_spill__', kind, n, ts.id(buf))
+    if isinstance(obj, tuple):
+        return tuple(_spill_encode(x, threshold, spill_blocks) for x in obj)
+    if isinstance(obj, list):
+        return [_spill_encode(x, threshold, spill_blocks) for x in obj]
+    if isinstance(obj, dict):
+        return {k: _spill_encode(v, threshold, spill_blocks) for k, v in obj.items()}
+    return obj
+
+
+def _spill_decode(obj):
+    if isinstance(obj, tuple):
+        if len(obj) == 4 and obj[0] == '__pyl_ts_spill__':
+            import thread_shared as ts
+            buf = ts.attach(obj[3])
+            raw = bytes(memoryview(buf)[0:obj[2]])
+            return bytearray(raw) if obj[1] == 'bytearray' else raw
+        if len(obj) == 3 and obj[0] == '__pyl_ts_wrap__':
+            import _thread_shared_high as high
+            return getattr(high, obj[1]).attach(obj[2])
+        return tuple(_spill_decode(x) for x in obj)
+    if isinstance(obj, list):
+        return [_spill_decode(x) for x in obj]
+    if isinstance(obj, dict):
+        return {k: _spill_decode(v) for k, v in obj.items()}
+    return obj
+
+
 def _worker_loop(exec_id):
     while True:
         job = _ex.next_job(exec_id)
@@ -79,12 +157,14 @@ def _worker_loop(exec_id):
         payload = job[1]
         try:
             meta = serialize.loads(payload)
-            modname = meta[0]
+            modspec = meta[0]
             qual = meta[1]
             args_ser = meta[2]
-            m = __import__(modname)
+            m = _load_worker_module(modspec)
             fn = _resolve_qual(m, qual)
             args, kwargs = serialize.loads(args_ser, _cls_table(m))
+            args = _spill_decode(args)
+            kwargs = _spill_decode(kwargs)
             res = _ex.call(fn, args, kwargs)
             out = serialize.dumps(res)
             _ex.complete(exec_id, task_id, 1, out)
@@ -127,7 +207,7 @@ def _exec_local_entry(fut, fn, args, kwargs):
 
 
 def _run_chunk(modname, qual, items):
-    m = __import__(modname)
+    m = _load_worker_module(modname)
     fn = _resolve_qual(m, qual)
     out = []
     for item in items:
@@ -149,12 +229,15 @@ class Executor:
     """任务执行器：workers=0 时本地执行，workers>0 时使用常驻 worker 线程池。"""
 
     def __init__(self, workers=0, max_pending=256, slot_size=65536,
-                 backpressure=True, enqueue_timeout=None):
+                 backpressure=True, enqueue_timeout=None,
+                 auto_spill=True, spill_threshold=32768):
         self.workers = int(workers)
         self.max_pending = int(max_pending)
         self.slot_size = int(slot_size)
         self._backpressure = bool(backpressure)
         self._enqueue_timeout = enqueue_timeout
+        self._auto_spill = bool(auto_spill)
+        self._spill_threshold = int(spill_threshold)
         if self.workers < 0:
             raise ValueError('workers must be >= 0')
         if self.workers > 0:
@@ -283,6 +366,9 @@ class Executor:
     def _resolve_future(self, fut, ok, payload):
         if fut.done():
             return
+        spill = getattr(fut, '_spill_blocks', None)
+        if spill is not None:
+            fut._spill_blocks = None
         if ok:
             try:
                 val = serialize.loads(payload)
@@ -344,6 +430,11 @@ class Executor:
                              'use workers=0 for local callables')
         if getattr(fn, '__self__', None) is not None:
             raise ValueError('worker task cannot be a bound method; submit a module-level function')
+        if mod == '__main__':
+            p = _resolve_main_file()
+            if p is None:
+                raise ValueError('__main__ function requires a script file (__file__) for worker threads')
+            return ('__main_file__', p), qual
         return mod, qual
 
     def _submit_local(self, fn, args, kwargs):
@@ -357,7 +448,7 @@ class Executor:
             _exec_local_entry(fut, fn, args, kwargs)
         return fut
 
-    def _submit_remote_payload(self, payload):
+    def _submit_remote_payload(self, payload, spill_blocks=None):
         self._set_pump_active(True)
         try:
             tid = _ex.submit(self._exec_id, payload)
@@ -371,6 +462,8 @@ class Executor:
             return None
         self._pending += 1
         fut = self._make_future(tid)
+        if spill_blocks:
+            fut._spill_blocks = spill_blocks
         early = self._early.pop(tid, None)
         if early is not None:
             self._pending -= 1
@@ -383,11 +476,15 @@ class Executor:
 
     def _prepare_remote_payload(self, fn, args, kwargs):
         mod, qual = self._check_remote_fn(fn)
+        spill_blocks = []
+        if self._auto_spill:
+            args = _spill_encode(args, self._spill_threshold, spill_blocks)
+            kwargs = _spill_encode(kwargs, self._spill_threshold, spill_blocks)
         args_ser = serialize.dumps((args, kwargs))
         payload = serialize.dumps((mod, qual, args_ser))
         if len(payload) > self.slot_size:
             raise ValueError('executor task payload exceeds slot_size; pass thread_shared region ids for large data')
-        return payload
+        return payload, spill_blocks
 
     def submit_nowait(self, fn: Any, *args: Any, **kwargs: Any) -> Any:
         """非阻塞提交任务 fn(*args, **kwargs)；队列满时立即抛出 ExecutorBusy。"""
@@ -395,8 +492,8 @@ class Executor:
             raise RuntimeError('executor is shut down')
         if self._exec_id == 0:
             return self._submit_local(fn, args, kwargs)
-        payload = self._prepare_remote_payload(fn, args, kwargs)
-        fut = self._submit_remote_payload(payload)
+        payload, spill_blocks = self._prepare_remote_payload(fn, args, kwargs)
+        fut = self._submit_remote_payload(payload, spill_blocks)
         if fut is None:
             raise ExecutorBusy('executor task queue is full')
         return fut
@@ -407,8 +504,8 @@ class Executor:
             raise RuntimeError('executor is shut down')
         if self._exec_id == 0:
             return self._submit_local(fn, args, kwargs)
-        payload = self._prepare_remote_payload(fn, args, kwargs)
-        fut = self._submit_remote_payload(payload)
+        payload, spill_blocks = self._prepare_remote_payload(fn, args, kwargs)
+        fut = self._submit_remote_payload(payload, spill_blocks)
         if fut is not None:
             return fut
         if not self._backpressure:
@@ -421,7 +518,7 @@ class Executor:
             if self._stopping:
                 raise RuntimeError('executor is shut down')
             self._collect_completed()
-            fut = self._submit_remote_payload(payload)
+            fut = self._submit_remote_payload(payload, spill_blocks)
             if fut is not None:
                 return fut
             if deadline is not None and time.monotonic() >= deadline:

@@ -1,0 +1,182 @@
+# _thread_shared_high — thread_shared 高层容器封装（SharedQueue / SharedBuffer / SharedCounter）
+import serialize
+import thread_shared as _ts
+
+_SQ_EOF = b'__PYL_SQ_EOF_V1__'
+
+
+class SharedBuffer:
+    """进程内共享字节区高层封装：支持读写切片、len、with 作用域与跨线程 region_id 传递。"""
+
+    def __init__(self, size=0, name=None, _block=None):
+        if _block is not None:
+            self._block = _block
+        else:
+            self._block = _ts.buffer(int(size), name)
+
+    @classmethod
+    def attach(cls, region_id):
+        return cls(_block=_ts.attach(int(region_id)))
+
+    @classmethod
+    def open(cls, name):
+        return cls(_block=_ts.open(name))
+
+    @property
+    def region_id(self):
+        return _ts.id(self._block)
+
+    def view(self):
+        return memoryview(self._block)
+
+    def write(self, data, offset=0):
+        off = int(offset)
+        mv = memoryview(self._block)
+        raw = memoryview(data) if not isinstance(data, (bytes, bytearray, memoryview)) else data
+        n = len(raw)
+        if off < 0 or off + n > len(mv):
+            raise ValueError('write out of SharedBuffer bounds')
+        mv[off:off + n] = raw
+        return n
+
+    def read(self, n=None, offset=0):
+        off = int(offset)
+        mv = memoryview(self._block)
+        total = len(mv)
+        if off < 0 or off > total:
+            raise ValueError('offset out of SharedBuffer bounds')
+        end = total if n is None else min(total, off + int(n))
+        return bytes(mv[off:end])
+
+    def __len__(self):
+        return len(memoryview(self._block))
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        self._block = None
+        return False
+
+
+class SharedQueue:
+    """进程内有界 MPMC 共享队列高层封装：支持任意可序列化对象、for 迭代、with 作用域与 close。"""
+
+    def __init__(self, capacity=64, slot_size=4096, name=None, _block=None):
+        if _block is not None:
+            self._block = _block
+        else:
+            self._block = _ts.queue(int(capacity), int(slot_size), name)
+        self._put_closed = False
+        self._eof = False
+
+    @classmethod
+    def attach(cls, region_id):
+        return cls(_block=_ts.attach(int(region_id)))
+
+    @classmethod
+    def open(cls, name):
+        return cls(_block=_ts.open(name))
+
+    @property
+    def region_id(self):
+        return _ts.id(self._block)
+
+    def put(self, obj, timeout=None):
+        if self._put_closed:
+            raise RuntimeError('SharedQueue is closed')
+        raw = serialize.dumps(obj)
+        with _ts.reserve_slot(self._block, timeout) as slot:
+            mv = slot.view()
+            if len(raw) > len(mv):
+                raise ValueError('serialized item exceeds SharedQueue slot_size')
+            mv[0:len(raw)] = raw
+            slot.commit(len(raw))
+
+    def get(self, timeout=None):
+        if self._eof:
+            raise EOFError('SharedQueue is closed')
+        with _ts.acquire_slot(self._block, timeout) as slot:
+            data = bytes(slot.view())
+        if data == _SQ_EOF:
+            self._eof = True
+            raise EOFError('SharedQueue is closed')
+        return serialize.loads(data)
+
+    def try_get(self):
+        try:
+            return self.get(0.0)
+        except TimeoutError:
+            return None
+
+    def close(self):
+        if self._put_closed:
+            return
+        self._put_closed = True
+        try:
+            with _ts.reserve_slot(self._block, 0.05) as slot:
+                mv = slot.view()
+                mv[0:len(_SQ_EOF)] = _SQ_EOF
+                slot.commit(len(_SQ_EOF))
+        except BaseException:
+            pass
+
+    def __iter__(self):
+        return self
+
+    def __next__(self):
+        try:
+            return self.get()
+        except EOFError:
+            raise StopIteration
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        self.close()
+        return False
+
+
+class SharedCounter:
+    """进程内原子计数器高层封装：支持 get/set/inc/dec 与跨线程 region_id 传递。"""
+
+    def __init__(self, initial=0, name=None, _block=None):
+        if _block is not None:
+            self._impl = _block
+        else:
+            self._impl = _ts.counter(int(initial), name)
+
+    @classmethod
+    def attach(cls, region_id):
+        return cls(_block=_ts.attach(int(region_id)))
+
+    @classmethod
+    def open(cls, name):
+        return cls(_block=_ts.open(name))
+
+    @property
+    def _block(self):
+        return self._impl._block
+
+    @property
+    def region_id(self):
+        return _ts.id(self._impl)
+
+    def get(self):
+        return self._impl.load()
+
+    def set(self, value):
+        self._impl.store(int(value))
+
+    def inc(self, delta=1):
+        return self._impl.add(int(delta)) + int(delta)
+
+    def dec(self, delta=1):
+        return self._impl.add(-int(delta)) - int(delta)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        return False

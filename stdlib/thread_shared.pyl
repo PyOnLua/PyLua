@@ -39,6 +39,7 @@ _SYNC_NAMES = {
     'spinlock',
 }
 _SLOT_NAMES = {'Slot', 'reserve_slot', 'acquire_slot'}
+_HIGH_NAMES = {'SharedQueue', 'SharedBuffer', 'SharedCounter'}
 _MAP_NAMES = {
     'SharedMap', '_to_bytes', 'map_add_f32', 'map_add_f64', 'map_add_i16', 'map_add_i32',
     'map_add_i64', 'map_add_i8', 'map_add_u16', 'map_add_u32', 'map_add_u64', 'map_add_u8',
@@ -61,7 +62,8 @@ def _wrap(block):
 
 
 def _unblock(x):
-    if getattr(type(x), '__module__', None) == '_thread_shared_sync' and hasattr(x, '_block'):
+    mod = getattr(type(x), '__module__', None)
+    if mod in ('_thread_shared_sync', '_thread_shared_high') and hasattr(x, '_block'):
         return x._block
     return x
 
@@ -73,6 +75,8 @@ def __getattr__(name):
         import _thread_shared_slot as _m
     elif name in _MAP_NAMES:
         import _thread_shared_map as _m
+    elif name in _HIGH_NAMES:
+        import _thread_shared_high as _m
     else:
         raise AttributeError("module 'thread_shared' has no attribute '%s'" % name)
     v = getattr(_m, name)

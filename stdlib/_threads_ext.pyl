@@ -70,6 +70,11 @@ def _scan_encode(obj, extra_ch):
         idx = len(extra_ch)
         extra_ch.append(obj._raw)
         return ('__pyl_th_ch__', idx)
+    cls = type(obj)
+    if getattr(cls, '__module__', None) == '_thread_shared_high':
+        name = cls.__name__
+        if name in ('SharedQueue', 'SharedBuffer', 'SharedCounter'):
+            return ('__pyl_ts_wrap__', name, obj.region_id)
     if isinstance(obj, tuple):
         return tuple(_scan_encode(x, extra_ch) for x in obj)
     if isinstance(obj, list):
@@ -83,6 +88,9 @@ def _scan_decode(obj, wrapped_extra):
     if isinstance(obj, tuple):
         if len(obj) == 2 and obj[0] == '__pyl_th_ch__':
             return Channel(_raw=wrapped_extra[obj[1]])
+        if len(obj) == 3 and obj[0] == '__pyl_ts_wrap__':
+            import _thread_shared_high as high
+            return getattr(high, obj[1]).attach(obj[2])
         return tuple(_scan_decode(x, wrapped_extra) for x in obj)
     if isinstance(obj, list):
         return [_scan_decode(x, wrapped_extra) for x in obj]
@@ -107,6 +115,42 @@ def _has_channel_obj(obj):
     return False
 
 
+_MAIN_MOD_CACHE = {}
+
+
+def _resolve_main_file():
+    import os
+    import sys
+    m = sys.modules.get('__main__')
+    p = getattr(m, '__file__', None) if m is not None else None
+    if not p and len(getattr(sys, 'argv', ())) > 0:
+        cand = sys.argv[0]
+        if isinstance(cand, str) and cand and os.path.isfile(cand):
+            p = cand
+    if not p or not os.path.isfile(p):
+        return None
+    return os.path.abspath(p)
+
+
+def _load_main_file(path):
+    cached = _MAIN_MOD_CACHE.get(path)
+    if cached is not None:
+        return cached
+    import types
+    mod = types.ModuleType('__pyl_worker_main__')
+    mod.__file__ = path
+    with open(path, 'r', encoding='utf-8') as f:
+        src = f.read()
+    code = compile(src, path, 'exec')
+    exec(code, mod.__dict__)
+    _MAIN_MOD_CACHE[path] = mod
+    return mod
+
+
+def _v2_entry():
+    return None
+
+
 def _resolve_target(ref):
     if isinstance(ref, str):
         i = ref.rfind('.')
@@ -122,6 +166,11 @@ def _resolve_target(ref):
             raise ValueError('threads.spawn callable cannot be a closure or lambda')
         if getattr(ref, '__self__', None) is not None:
             raise ValueError('threads.spawn callable cannot be a bound method')
+        if mod == '__main__':
+            p = _resolve_main_file()
+            if p is None:
+                raise ValueError('__main__ function requires a script file (__file__) for threads.spawn')
+            return ('__main_file__', p), qual
         return mod, qual
     raise TypeError("threads.spawn expects 'module.func' string or module-level callable")
 
@@ -137,12 +186,19 @@ def prepare_v2(ref, args, channels, kwargs):
     enc_args = _scan_encode(args, extra_ch)
     enc_kw = _scan_encode(kw, extra_ch)
     ch_list.extend(extra_ch)
+    if isinstance(mod, tuple) and len(mod) == 2 and mod[0] == '__main_file__':
+        envelope = ('__pyl_th_v2__', base_idx, ('__pyl_main_call__', mod[1], qual, enc_args), enc_kw)
+        return '_threads_ext', '_v2_entry', envelope, ch_list
     envelope = ('__pyl_th_v2__', base_idx, enc_args, enc_kw)
     return mod, qual, envelope, ch_list
 
 
 def run_v2(mod_obj, qual, base_idx, enc_args, enc_kw, cids):
     try:
+        if isinstance(enc_args, tuple) and len(enc_args) == 4 and enc_args[0] == '__pyl_main_call__':
+            mod_obj = _load_main_file(enc_args[1])
+            qual = enc_args[2]
+            enc_args = enc_args[3]
         cur = mod_obj
         for part in qual.split('.'):
             cur = getattr(cur, part)

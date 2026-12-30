@@ -1,0 +1,6 @@
+main-pmap [2, 4, 6, 8]
+main-tg 42
+main-threads 30
+spill ('bytes', 100000, 65, 65) ('bytearray', 80000, 66, 66)
+shared-high True True 16 b'OK' [1, 2]
+976 ok
