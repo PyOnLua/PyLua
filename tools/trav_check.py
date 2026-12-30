@@ -944,7 +944,7 @@ def check_young_barrier_skip(files_text):
 def main():
     objs_h = ROOT / "src" / "pyl_objects.h"
     h_text = strip_comments((objs_h if objs_h.exists() else PYL_H).read_text(encoding="utf-8"))
-    gc_text = GC_CPP.read_text(encoding="utf-8")
+    gc_text = GC_CPP.read_text(encoding="utf-8") + "\n" + (ROOT / "src" / "core" / "gc_traverse.cpp").read_text(encoding="utf-8")
 
     structs = parse_managed_structs(h_text)
     managed = set(structs)
