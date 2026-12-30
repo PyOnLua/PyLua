@@ -993,7 +993,7 @@ static Value n_st_pack(VM &vm, uint32_t ab, int nargs, Handle<Dict>) {
                     break;
                 uint32_t limit = it.size - 1;
                 uint32_t cp = bn < limit ? bn : limit;
-                dst[0] = (uint8_t)cp;
+                dst[0] = (uint8_t)(cp > 255 ? 255 : cp);
                 if (cp)
                     memcpy(dst + 1, bp, cp);
             }

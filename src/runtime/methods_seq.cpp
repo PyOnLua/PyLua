@@ -562,15 +562,23 @@ static Value m_list_sort(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw)
                         Value tia = r_ti->items[a];
                         Value tka2 = r_tk->items[a];
                         NoGCGuard ng(vm);
-                        r_snap.raw(ng)->items[k] = tia;
-                        r_keys.raw(ng)->items[k] = tka2;
+                        List *snap_p = r_snap.raw(ng);
+                        List *keys_p = r_keys.raw(ng);
+                        snap_p->items[k] = tia;
+                        keys_p->items[k] = tka2;
+                        gc_barrier_chunk(vm, (GCObject *)snap_p, k >> 6, tia);
+                        gc_barrier_chunk(vm, (GCObject *)keys_p, k >> 6, tka2);
                         a++;
                     } else {
                         Value ib = r_snap->items[b];
                         Value kb2 = r_keys->items[b];
                         NoGCGuard ng(vm);
-                        r_snap.raw(ng)->items[k] = ib;
-                        r_keys.raw(ng)->items[k] = kb2;
+                        List *snap_p = r_snap.raw(ng);
+                        List *keys_p = r_keys.raw(ng);
+                        snap_p->items[k] = ib;
+                        keys_p->items[k] = kb2;
+                        gc_barrier_chunk(vm, (GCObject *)snap_p, k >> 6, ib);
+                        gc_barrier_chunk(vm, (GCObject *)keys_p, k >> 6, kb2);
                         b++;
                     }
                     k++;
@@ -603,16 +611,24 @@ static Value m_list_sort(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw)
                         Value ia = r_snap->items[a];
                         Value ka2 = r_keys->items[a];
                         NoGCGuard ng(vm);
-                        r_snap.raw(ng)->items[k] = ia;
-                        r_keys.raw(ng)->items[k] = ka2;
+                        List *snap_p = r_snap.raw(ng);
+                        List *keys_p = r_keys.raw(ng);
+                        snap_p->items[k] = ia;
+                        keys_p->items[k] = ka2;
+                        gc_barrier_chunk(vm, (GCObject *)snap_p, k >> 6, ia);
+                        gc_barrier_chunk(vm, (GCObject *)keys_p, k >> 6, ka2);
                     } else {
                         k--;
                         b--;
                         Value tib = r_ti->items[b];
                         Value tkb2 = r_tk->items[b];
                         NoGCGuard ng(vm);
-                        r_snap.raw(ng)->items[k] = tib;
-                        r_keys.raw(ng)->items[k] = tkb2;
+                        List *snap_p = r_snap.raw(ng);
+                        List *keys_p = r_keys.raw(ng);
+                        snap_p->items[k] = tib;
+                        keys_p->items[k] = tkb2;
+                        gc_barrier_chunk(vm, (GCObject *)snap_p, k >> 6, tib);
+                        gc_barrier_chunk(vm, (GCObject *)keys_p, k >> 6, tkb2);
                     }
                 }
                 if (b > 0) {

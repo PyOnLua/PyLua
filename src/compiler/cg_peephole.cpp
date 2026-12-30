@@ -528,6 +528,7 @@ void compute_liveness(PeepCtx &pc, Live &lv) {
         changed = false;
         for (int i = n - 1; i >= 0; i--) {
             uint64_t outm[4] = {0, 0, 0, 0};
+            uint64_t exm[4] = {0, 0, 0, 0};
             if (!pc.deleted[i]) {
                 Op op = (Op)i_op(code[(size_t)i]);
                 if (op == OP_JMP) {
@@ -554,15 +555,17 @@ void compute_liveness(PeepCtx &pc, Live &lv) {
                     add_in(outm, i + 1);
                 }
                 for (int h : ex[(size_t)i])
-                    add_in(outm, h);
+                    add_in(exm, h);
             } else {
                 add_in(outm, i + 1);
             }
             const uint64_t *um = &use[(size_t)i * 4];
             const uint64_t *dm = &def[(size_t)i * 4];
             uint64_t inm[4];
-            for (int w = 0; w < 4; w++)
-                inm[w] = um[w] | (outm[w] & ~dm[w]);
+            for (int w = 0; w < 4; w++) {
+                inm[w] = um[w] | exm[w] | (outm[w] & ~dm[w]);
+                outm[w] |= exm[w];
+            }
             bool diff = !meq(inm, &lv.in[(size_t)i * 4]) || !meq(outm, &lv.out[(size_t)i * 4]);
             if (diff) {
                 for (int w = 0; w < 4; w++) {
@@ -736,7 +739,8 @@ void peephole(FnState *fs) {
         switch (op) {
         case OP_MOVE: {
             int b = i_b(inst);
-            rw_src(b);
+            if (!i_k(inst) || !(b >= 0 && b < PE_MAXR && alias_move[b] >= 0 && !i_k(code[(size_t)alias_move[b]])))
+                rw_src(b);
             nw = mk_iABC(OP_MOVE, i_a(inst), b, i_c(inst)) | (inst & (1u << 15));
             code[(size_t)i] = nw;
             // def A + 建立 alias[A]=b

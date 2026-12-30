@@ -556,7 +556,7 @@ static bool descr_field_get(VM &vm, Value obj, Str *name, Value *out) {
                 Root<Value> lpf(RootLocalTag{}, vm, f);
                 Function *fn = (Function *)v_ptr(lpf.get());
                 Value av;
-                if (dict_get_str(vm, ::pyl::root_arg(vm, fn->attrs), abl, &av) && v_truthy_raw(av)) {
+                if (dict_get_str(vm, ::pyl::root_arg(vm, fn->attrs), abl, &av) && pyl_truthy(vm, av)) {
                     *out = VAL_TRUE;
                     return true;
                 }

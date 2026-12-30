@@ -15,8 +15,20 @@ bool FiberWorkerPool::start() {
         return true;
     stopping_ = false;
     running_ = true;
-    for (size_t i = 0; i < max_workers_; ++i)
-        workers_.emplace_back([this]() { worker_loop(); });
+    try {
+        for (size_t i = 0; i < max_workers_; ++i)
+            workers_.emplace_back([this]() { worker_loop(); });
+    } catch (...) {
+        stopping_ = true;
+        running_ = false;
+        cv_.notify_all();
+        for (auto &t : workers_) {
+            if (t.joinable())
+                t.join();
+        }
+        workers_.clear();
+        throw;
+    }
     return true;
 }
 

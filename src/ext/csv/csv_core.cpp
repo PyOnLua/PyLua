@@ -1400,6 +1400,8 @@ static pyl_value f_list_dialects(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, 
             if (api->list_push(vm, out, k) != 0 || api->pending(vm))
                 throw ExtFail{};
         }
+        if (cur.error() && !api->pending(vm))
+            api->raise(vm, "_csv: _dialects registry is not a dict");
         if (cur.error() || api->pending(vm))
             throw ExtFail{};
         return out;

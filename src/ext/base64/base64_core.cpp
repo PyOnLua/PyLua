@@ -572,7 +572,9 @@ static size_t b16_dec(const pyl_ApiV1 *api, pyl_vm *vm, const uint8_t *d, size_t
 static size_t b85_enc_len(size_t n) {
     if (n > (SIZE_MAX / 5u) * 4u - 5u)
         throw std::bad_alloc();
-    return (n + 3) / 4 * 5;
+    size_t full = n / 4;
+    size_t rem = n % 4;
+    return full * 5 + (rem ? rem + 1 : 0);
 }
 
 static void b85_emit(uint8_t *&o, uint32_t w) {
@@ -597,8 +599,11 @@ static size_t b85_enc(const uint8_t *d, size_t n, uint8_t *o) {
         for (size_t k = 0; k < rem; k++)
             w = (w << 8) | d[i + k];
         w <<= (4 - rem) * 8;
-        b85_emit(p, w);
-        p -= (4 - rem);
+        uint8_t tmp[5];
+        uint8_t *tp = tmp;
+        b85_emit(tp, w);
+        memcpy(p, tmp, rem + 1);
+        p += rem + 1;
     }
     return (size_t)(p - o);
 }

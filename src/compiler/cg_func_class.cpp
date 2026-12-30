@@ -673,6 +673,8 @@ int Codegen::gen_def(FnState *fs, Node *e, bool bind_name) {
     // OOM 异常路径的局部容器析构由栈展开执行，CxxGuard 仅做幂等兜底（审计-11 H14c）
     for (int i = nparams_total; i < (int)e->kids.size(); i++)
         collect_bound(e->kids[i], bound, gdecl, nldecl, order);
+    if (e->kind == NK_Lambda && e->b)
+        collect_bound(e->b, bound, gdecl, nldecl, order);
 
     std::vector<Str *> param_names;
     for (int i = 0; i < nparams_total; i++) {

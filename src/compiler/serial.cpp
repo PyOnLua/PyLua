@@ -716,6 +716,10 @@ static Proto *deser_proto(VM &vm, Reader &r, int depth) {
         return nullptr;
     if (ncode == 0 || nup == 0)
         return nullptr;
+    if (flags & ~(PF_GENERATOR | PF_CLASSBODY | PF_VARARGS | PF_ASYNC | PF_ASYNCGEN))
+        return nullptr;
+    if ((flags & (PF_ASYNC | PF_ASYNCGEN)) && !(flags & PF_GENERATOR))
+        return nullptr;
     if (depth == 0 && (nup != 1 || (flags & PF_GENERATOR)))
         return nullptr;
     for (uint32_t i = 0; i < npn; i++)
@@ -757,8 +761,8 @@ static Proto *deser_proto(VM &vm, Reader &r, int depth) {
         // handler == ncode 亦越界（pc 越过末指令执行）——>= 收口
         if (tbs[i].start > tbs[i].end || tbs[i].end > ncode || tbs[i].handler >= ncode || after_extend[tbs[i].handler])
             return nullptr;
-        // hend 为区间终点（== ncode 合法：RERAISE 恰为末指令），仅界外拒收
-        if (tbs[i].hend > ncode)
+        // hend 为区间终点（== ncode 合法：RERAISE 恰为末指令），须 >= handler 且 <= ncode
+        if (tbs[i].hend < tbs[i].handler || tbs[i].hend > ncode)
             return nullptr;
         // 进处理器时写 base[depth]（异常对象槽）：depth 必须落在帧内
         if (tbs[i].depth >= maxstack)

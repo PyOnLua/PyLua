@@ -1794,6 +1794,8 @@ int pyl_aio_unwatch(VM &vm, void *owner, intptr_t fd, uint32_t mask, int64_t tok
     // 只摘请求的位：按 mask 重叠判定会整条删除，丢掉未取消的另一方向兴趣（审计-11 M8）。
     bool hit = false;
 #ifdef _WIN32
+    bool need_wait = false;
+    uint64_t target_gen = 0;
     {
         std::lock_guard<std::mutex> g(st.ready_m);
         auto it = st.ready.find(fd);
@@ -1813,12 +1815,19 @@ int pyl_aio_unwatch(VM &vm, void *owner, intptr_t fd, uint32_t mask, int64_t tok
             }
             if (v.empty())
                 st.ready.erase(it);
-            if (hit)
-                st.ready_gen++;
+            if (hit) {
+                target_gen = ++st.ready_gen;
+                need_wait = st.ready_thread_ok && !st.ready_stop;
+            }
         }
     }
-    if (hit)
+    if (hit) {
         win_ready_kick(st);
+        if (need_wait) {
+            std::unique_lock<std::mutex> lk(st.ready_m);
+            st.ready_cv.wait(lk, [&] { return st.ready_applied_gen >= target_gen || st.ready_stop; });
+        }
+    }
 #else
     if (fd < 0 || fd > INT_MAX)
         return -1;
@@ -1867,6 +1876,8 @@ void pyl_aio_release_owner(VM &vm, void *owner) {
     auto own = [&](const ReadyWatch &r) { return r.owner == owner; };
 #ifdef _WIN32
     bool changed = false;
+    bool need_wait = false;
+    uint64_t target_gen = 0;
     {
         std::lock_guard<std::mutex> g(st.ready_m);
         for (auto it = st.ready.begin(); it != st.ready.end();) {
@@ -1879,11 +1890,18 @@ void pyl_aio_release_owner(VM &vm, void *owner) {
             else
                 ++it;
         }
-        if (changed)
-            st.ready_gen++;
+        if (changed) {
+            target_gen = ++st.ready_gen;
+            need_wait = st.ready_thread_ok && !st.ready_stop;
+        }
     }
-    if (changed)
+    if (changed) {
         win_ready_kick(st);
+        if (need_wait) {
+            std::unique_lock<std::mutex> lk(st.ready_m);
+            st.ready_cv.wait(lk, [&] { return st.ready_applied_gen >= target_gen || st.ready_stop; });
+        }
+    }
 #else
     for (auto it = st.fds.begin(); it != st.fds.end();) {
         size_t before = it->second.rdy.size();

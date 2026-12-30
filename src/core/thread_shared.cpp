@@ -2610,7 +2610,9 @@ static Value m_ts_map_get_str(VM &vm, uint32_t args_base, int nargs, Handle<Dict
     ts_apply_one_kw(vm, &def, kw, "default", "get_str");
     if (def == VAL_UNDEF)
         def = VAL_NONE;
-    Value r = pyl_thread_shared_map_get(vm, MSELF, ARG(1), def, true);
+    Value r = pyl_thread_shared_map_get(vm, MSELF, ARG(1), VAL_UNDEF, true);
+    if (r == VAL_UNDEF)
+        return def;
     if (v_is_ptr(r) && v_ptr(r)->tt == T_BYTES) {
         Bytes *b = (Bytes *)v_ptr(r);
         Str *s =
@@ -3376,6 +3378,8 @@ static Value m_ts_sync_cond_wait(VM &vm, uint32_t args_base, int nargs, Handle<D
         wr = ts_park_wait(vm, *park, lk, to, [&] { return cc->seq != captured || cc->wake_credits > 0; });
         if (wr == 1 && cc->seq == captured && cc->wake_credits > 0)
             cc->wake_credits--;
+        else if (wr == 1 && cc->seq != captured && cc->wake_credits > 0)
+            park->cv.notify_one();
         if (cc->waiters > 0)
             cc->waiters--;
         if (cc->wake_credits > cc->waiters)

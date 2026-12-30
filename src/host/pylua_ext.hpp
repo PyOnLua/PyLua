@@ -484,9 +484,23 @@ inline int blocking_call(const pyl_ApiV1 *api, pyl_vm *vm, Fn &&fn, int *err = n
         return -1;
     }
     using F = std::remove_reference_t<Fn>;
-    auto trampoline = +[](void *ud) -> int { return (*static_cast<F *>(ud))(); };
+    struct State {
+        F *fn;
+        std::exception_ptr eptr;
+    } state{&fn, nullptr};
+    auto trampoline = +[](void *ud) -> int {
+        auto *st = static_cast<State *>(ud);
+        try {
+            return (*st->fn)();
+        } catch (...) {
+            st->eptr = std::current_exception();
+            return -1;
+        }
+    };
     int local_err = 0;
-    int rc = api->blocking_call(vm, trampoline, &fn, &local_err);
+    int rc = api->blocking_call(vm, trampoline, &state, &local_err);
+    if (state.eptr)
+        std::rethrow_exception(state.eptr);
     if (err)
         *err = local_err;
     return rc;

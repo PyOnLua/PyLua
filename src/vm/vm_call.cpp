@@ -919,9 +919,33 @@ static Value prim_type_call(VM &vm, Type *t, uint32_t args_base, int nargs, Hand
             return pyl_int(vm, i);
         if (v_is_double(a0)) {
             double d = v_dbl(a0);
-            if (d != d || d >= 9.2e18 || d <= -9.2e18)
-                return pyl_error_soft(vm, EXC_OVERFLOW, "cannot convert float to int");
-            return pyl_int(vm, (int64_t)d); // 截断向零（CPython 语义）
+            if (std::isnan(d))
+                return pyl_error_soft(vm, EXC_VALUE, "cannot convert float NaN to integer");
+            if (std::isinf(d))
+                return pyl_error_soft(vm, EXC_OVERFLOW, "cannot convert float infinity to integer");
+            if (d > -9223372036854775808.0 && d < 9223372036854775808.0)
+                return pyl_int(vm, (int64_t)d); // 截断向零（CPython 语义）
+            bool neg = d < 0.0;
+            double ad = std::fabs(d);
+            int exp = 0;
+            double m = std::frexp(ad, &exp);
+            uint64_t mant = (uint64_t)(m * 9007199254740992.0); // m in [0.5, 1) * 2^53 -> 53-bit exact integer
+            int shift = exp - 53;
+            uint8_t mag[140] = {};
+            int byte_off = shift >> 3;
+            int bit_off = shift & 7;
+            uint64_t lo = mant << bit_off;
+            uint64_t hi = bit_off ? (mant >> (64 - bit_off)) : 0;
+            for (int k = 0; k < 8 && byte_off + k < (int)sizeof(mag); k++)
+                mag[byte_off + k] = (uint8_t)((lo >> (k * 8)) & 0xFFu);
+            if (hi && byte_off + 8 < (int)sizeof(mag))
+                mag[byte_off + 8] = (uint8_t)(hi & 0xFFu);
+            uint32_t mag_len = (uint32_t)sizeof(mag);
+            while (mag_len > 1 && mag[mag_len - 1] == 0)
+                mag_len--;
+            BigInt *bi = bi_from_mag_bytes(vm, mag, mag_len, true);
+            bi->neg = neg ? 1 : 0;
+            return bi_canonical(vm, bi);
         }
         if (v_is_ptr(a0) && v_ptr(a0)->tt == T_STR) {
             Str *s = (Str *)v_ptr(a0);

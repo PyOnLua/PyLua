@@ -106,12 +106,11 @@ void Codegen::collect_bound(Node *n, std::set<Str *> &bound, std::set<Str *> &gd
         }
         collect_bound(n->b, bound, gdecl, nldecl, order);
         return;
-    case NK_TypeAlias: // type X = 值（PEP 695）：绑定别名名；右值按普通表达式下钻（类型参数属包装作用域）
+    case NK_TypeAlias: // type X = 值（PEP 695）：绑定别名名；右值在惰性 thunk 作用域内求值
         if (!bound.count(n->str)) {
             bound.insert(n->str);
             order.push_back(n->str);
         }
-        collect_bound(n->a, bound, gdecl, nldecl, order);
         return;
     case NK_AugAssign:
         bind_name(n->a);

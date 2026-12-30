@@ -602,6 +602,7 @@ static void new_object_init(VM &vm, void *ud) {
     if (take_test_newobj_failure(w->hooks))
         pyl_error(vm, EXC_MEMORY, "test: injected new_object failure");
     w->po->type = pyl_plugin_type(vm, w->hooks);
+    gc_barrier(vm, (GCObject *)w->po, v_ptrv(w->po->type));
     // v8：插件对象字段持有的是句柄；句柄表已覆盖根，不再登记 mark 链。
     w->out = api_ret(vm, v_ptrv(w->po));
 }
@@ -1003,17 +1004,21 @@ static pyl_value x_pcall_kw(pyl_vm *v, pyl_value fn, const pyl_value *args, int 
             pyl_land_recover(vm, co0, ci0, top0, entry_roots_n, pause_d0, addr_root_n0);
             if (!vm.err_pending)
                 abi_oom_pending(vm);
+            Value e = vm.err;
+            vm.err_pending = 0;
             if (err)
                 *err = 1;
-            return api_ret(vm, vm.err);
+            return api_ret(vm, e);
         }
     } catch (...) {
         // 外层：kw 解码/Root<Value> 构造（gc_pin 扩容 OOM）等前置段失败。
         if (!vm.err_pending)
             abi_oom_pending(vm);
+        Value e = vm.err;
+        vm.err_pending = 0;
         if (err)
             *err = 1;
-        return api_ret(vm, vm.err);
+        return api_ret(vm, e);
     }
 }
 static pyl_value x_kwargs(pyl_vm *v) {

@@ -1,0 +1,177 @@
+import base64
+import binascii
+import collections
+import gc
+import io
+import struct
+import _csv
+
+# 1. C1: list.sort() Timsort merge write barriers across reentrant __lt__ + GC
+class SortItem:
+    def __init__(self, k):
+        self.k = k
+        self.tag = [k, k + 1]
+    def __lt__(self, other):
+        if (self.k ^ other.k) & 7 == 0:
+            _tmp = [i for i in range(16)]
+            gc.collect()
+        return self.k < other.k
+
+arr = [SortItem((i * 37) % 100) for i in range(80)]
+arr.sort()
+assert [x.k for x in arr] == sorted([(i * 37) % 100 for i in range(80)])
+print("C1_sort_gc ok")
+
+# 2. C2 / H6: JIT Shape young GC + mixed min/max + abs(float)
+class Box:
+    def __init__(self, v):
+        self.v = v
+    def get(self):
+        return self.v
+
+def jit_loop(n):
+    s = 0.0
+    m = 0
+    for i in range(n):
+        b = Box(i)
+        if i % 50 == 0:
+            gc.collect()
+        v = b.get()
+        m = min(v & 1, 2.5)
+        s += abs(float(v))
+    return type(m).__name__, m, s
+
+tname, mval, sval = jit_loop(200)
+assert tname == "int" and mval == 1, (tname, mval)
+print("C2_H6_jit ok", tname, mval)
+
+# 3. H3: base64.b85encode / b85decode round-trip for lengths 0..10
+for n in range(11):
+    raw = bytes([(i * 31 + 7) & 0xFF for i in range(n)])
+    enc = base64.b85encode(raw)
+    dec = base64.b85decode(enc)
+    assert dec == raw, (n, enc, dec)
+assert base64.b85encode(b"a") == b"VE", base64.b85encode(b"a")
+print("H3_b85 ok")
+
+# 4. H4: lambda walrus := does not pollute enclosing local or global
+g_walrus = 99
+f_lam = lambda: (g_walrus := 123) + g_walrus
+assert f_lam() == 246 and g_walrus == 99, g_walrus
+
+def outer_lam():
+    x = 10
+    f = lambda: (x := 20) + x
+    r = f()
+    return r, x
+
+assert outer_lam() == (40, 10), outer_lam()
+print("H4_lambda_walrus ok")
+
+# 5. H5: pyl_eq False vs NotImplemented (no double __eq__ call on explicit False)
+calls = []
+class EqRec:
+    def __init__(self, name, ret):
+        self.name = name
+        self.ret = ret
+    def __eq__(self, other):
+        calls.append(self.name)
+        return self.ret
+
+a = EqRec("A", False)
+b = EqRec("B", True)
+assert (a == b) is False
+assert calls == ["A"], calls
+calls.clear()
+c = EqRec("C", NotImplemented)
+assert (c == b) is True
+assert calls == ["C", "B"], calls
+print("H5_eq ok")
+
+# 6. Medium: dunder falsy heap return & (unhashable, val) in d.items()
+class FalsyDunder:
+    def __contains__(self, x):
+        return []
+    def __ne__(self, other):
+        return ""
+    def __lt__(self, other):
+        return {}
+
+fd = FalsyDunder()
+assert (1 in fd) is False
+assert (fd != fd) is False
+assert (fd < fd) is False
+assert (([1], 2) in {1: 2}.items()) is False
+print("M_dunder_items ok")
+
+# 7. Medium: int(float) large finite -> BigInt, NaN -> ValueError, inf -> OverflowError
+assert int(1e20) == 100000000000000000000
+assert int(-1e20) == -100000000000000000000
+try:
+    int(float("nan"))
+    assert False
+except ValueError:
+    pass
+try:
+    int(float("inf"))
+    assert False
+except OverflowError:
+    pass
+print("M_int_float ok")
+
+# 8. Medium: BytesIO.write(b"") after seek
+bio = io.BytesIO()
+bio.seek(100)
+assert bio.write(b"") == 0
+assert bio.getvalue() == b""
+print("M_bio_empty ok")
+
+# 9. Medium: struct.pack '300p' clamps length byte to 255
+packed = struct.pack("300p", b"a" * 260)
+assert packed[0] == 255, packed[0]
+assert struct.unpack("300p", packed)[0] == b"a" * 255
+print("M_struct_p ok")
+
+# 10. Medium: binascii.hexlify positive vs negative bytes_per_sep
+assert binascii.hexlify(b"\x01\x02\x03", b":", 2) == b"01:0203"
+assert binascii.hexlify(b"\x01\x02\x03", b":", -2) == b"0102:03"
+print("M_hexlify ok")
+
+# 11. Medium: deque(maxlen=0).insert raises IndexError
+dq = collections.deque(maxlen=0)
+try:
+    dq.insert(0, 1)
+    assert False
+except IndexError:
+    pass
+print("M_deque_insert ok")
+
+# 12. Medium: memoryview 'P' high bit & singleton-axis contiguity
+mv = memoryview(bytearray(8)).cast("P")
+big_p = (1 << 63) + 12345
+mv[0] = big_p
+assert mv[0] == big_p
+mv2 = memoryview(bytearray(8)).cast("B", shape=(2, 4))[::2]
+assert mv2.shape == (1, 4) and mv2.c_contiguous is True
+print("M_memview ok")
+
+# 13. Medium: type X = (y := int) does not pollute enclosing y
+y_outer = 42
+def test_type_alias():
+    type X = (y_outer := int)
+    return y_outer
+assert test_type_alias() == 42
+print("M_type_alias ok")
+
+# 14. Medium: _csv.list_dialects with mutated non-dict _dialects raises cleanly
+orig_d = _csv._dialects
+try:
+    _csv._dialects = []
+    try:
+        _csv.list_dialects()
+        assert False
+    except Exception:
+        pass
+finally:
+    _csv._dialects = orig_d
+print("M_csv_dialects ok")

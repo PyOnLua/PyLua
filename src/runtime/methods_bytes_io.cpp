@@ -458,6 +458,9 @@ static size_t file_write_checked(VM &vm, FILE *fp, const void *p, size_t n) {
     }
     return w;
 }
+static int file_seek64(FILE *fp, int64_t off, int whence);
+static int64_t file_tell64(FILE *fp);
+
 static Value m_file_read(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
     File *f = as_file(vm, MSELF);
     file_check_readable(vm, f);
@@ -482,15 +485,17 @@ static Value m_file_read(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
     }
     // 常规可寻址文件：先探测剩余字节数，二进制全量读直填 Bytes（免 StrBuf 增长与二次拷贝），
     // 文本读按上界预留 StrBuf 容量（避免多轮 realloc）。
-    long fsize = -1;
+    int64_t fsize = -1;
     if (!f->std && n < 0) {
-        long cur = ftell(fp);
-        if (cur >= 0 && fseek(fp, 0, SEEK_END) == 0) {
-            long end = ftell(fp);
-            if (end >= cur && fseek(fp, cur, SEEK_SET) == 0)
+        int64_t cur = file_tell64(fp);
+        if (cur >= 0 && file_seek64(fp, 0, SEEK_END) == 0) {
+            int64_t end = file_tell64(fp);
+            if (end >= cur && file_seek64(fp, cur, SEEK_SET) == 0) {
                 fsize = end - cur;
-            else
+            } else {
+                (void)file_seek64(fp, cur, SEEK_SET);
                 clearerr(fp);
+            }
         } else {
             clearerr(fp);
         }

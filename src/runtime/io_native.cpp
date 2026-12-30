@@ -231,6 +231,8 @@ static size_t sio_write_ascii(VM &vm, StringIo *io, const char *data, uint32_t l
 }
 
 static size_t bio_write_bytes(VM &vm, BytesIo *io, const uint8_t *data, uint32_t ls) {
+    if (ls == 0)
+        return 0;
     uint64_t p = io->pos, n = io->len;
     if (p >= n) {
         if (p > n) {

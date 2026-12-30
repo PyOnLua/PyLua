@@ -257,7 +257,7 @@ bool pyl_ne(VM &vm, Value a, Value b) {
                 Value r = pyl_call(vm, f, args, 2);
                 // NotImplemented：本侧未实现——试对侧 __ne__，再回落 !__eq__（CPython 同）
                 if (!v_is_notimpl(vm, r))
-                    return v_truthy_raw(r);
+                    return pyl_truthy(vm, r);
             }
         }
     }
@@ -917,7 +917,7 @@ bool pyl_eq(VM &vm, Value a, Value b) {
     // payload_for_eq 已换好载荷，这里直接走同标签容器比较（勿重复调用：MRO 查找有成本）。
     if (!v_is_ptr(a) || !v_is_ptr(b)) {
         // 实例与其他：调用 __eq__（左侧优先，右侧反射兜底）
-        auto try_eq = [&](Value &lhs, Value &rhs) -> bool {
+        auto try_eq = [&](Value &lhs, Value &rhs) -> int {
             if (v_is_ptr(lhs) && v_ptr(lhs)->tt == T_INSTANCE) {
                 Root<Value> pl(RootLocalTag{}, vm, lhs), pr(RootLocalTag{}, vm, rhs);
                 Instance *in = (Instance *)v_ptr(lhs);
@@ -925,17 +925,19 @@ bool pyl_eq(VM &vm, Value a, Value b) {
                 if (v_is_ptr(f) && v_ptr(f)->tt == T_FUNCTION) {
                     Value args[2] = {lhs, rhs};
                     Value r = pyl_call(vm, f, args, 2);
-                    // NotImplemented：本侧未实现——视同假，交反射/恒等兜底
-                    return !v_is_notimpl(vm, r) && v_truthy_raw(r);
+                    if (v_is_notimpl(vm, r))
+                        return -1;
+                    return pyl_truthy(vm, r) ? 1 : 0;
                 }
             }
-            return false;
+            return -1;
         };
         Root<Value> pa(RootLocalTag{}, vm, a), pb(RootLocalTag{}, vm, b);
-        if (try_eq(a, b))
-            return true;
+        int eq = try_eq(a, b);
+        if (eq >= 0)
+            return eq != 0;
         if (v_is_ptr(b) && v_ptr(b)->tt == T_INSTANCE && (!v_is_ptr(a) || v_ptr(a)->tt != T_INSTANCE))
-            return try_eq(b, a); // 右侧实例反射
+            return try_eq(b, a) == 1; // 右侧实例反射
         return false;
     }
     GCObject *oa = v_ptr(a), *ob = v_ptr(b);
@@ -972,7 +974,7 @@ bool pyl_eq(VM &vm, Value a, Value b) {
             ob = v_ptr(b);
         }
         // 左侧实例 __eq__ 优先，失败后右侧实例反射（Python 反射协议近似）
-        auto try_eq_one = [&](Value &lhs, Value &rhs) -> bool {
+        auto try_eq_one = [&](Value &lhs, Value &rhs) -> int {
             if (v_is_ptr(lhs) && v_ptr(lhs)->tt == T_INSTANCE) {
                 Root<Value> pl(RootLocalTag{}, vm, lhs), pr(RootLocalTag{}, vm, rhs);
                 Instance *in = (Instance *)v_ptr(lhs);
@@ -980,13 +982,16 @@ bool pyl_eq(VM &vm, Value a, Value b) {
                 if (v_is_ptr(f) && v_ptr(f)->tt == T_FUNCTION) {
                     Value args[2] = {lhs, rhs};
                     Value r = pyl_call(vm, f, args, 2);
-                    return !v_is_notimpl(vm, r) && v_truthy_raw(r); // NotImplemented：同 try_eq
+                    if (v_is_notimpl(vm, r))
+                        return -1;
+                    return pyl_truthy(vm, r) ? 1 : 0;
                 }
             }
-            return false;
+            return -1;
         };
-        if (try_eq_one(a, b))
-            return true;
+        int eq = try_eq_one(a, b);
+        if (eq >= 0)
+            return eq != 0;
         oa = v_ptr(a);
         ob = v_ptr(b);
         // bytes/bytearray 跨类型按内容相等（CPython：b'a' == bytearray(b'a') 为 True）
@@ -1026,9 +1031,9 @@ bool pyl_eq(VM &vm, Value a, Value b) {
             // 视图只与 bytes/bytearray 按内容比较；其余类型回落反射（旧版未校验即按 ByteArray 解包 → 越界读/崩溃）
             if (v_is_byteslike(other))
                 return mv_eq_buffer(vm, ::pyl::root_arg(vm, x), other);
-            return try_eq_one(b, a);
+            return try_eq_one(b, a) == 1;
         }
-        return try_eq_one(b, a);
+        return try_eq_one(b, a) == 1;
     }
     switch (oa->tt) {
     case T_STR:
@@ -1171,20 +1176,23 @@ bool pyl_eq(VM &vm, Value a, Value b) {
     }
     case T_INSTANCE: {
         Root<Value> pa(RootLocalTag{}, vm, a), pb(RootLocalTag{}, vm, b); // 搬迁后 a/b 自动更新，反射调用不再用旧局部
-        auto try_eq_inst = [&](Value &lhs, Value &rhs) -> bool {
+        auto try_eq_inst = [&](Value &lhs, Value &rhs) -> int {
             Root<Value> pl(RootLocalTag{}, vm, lhs), pr(RootLocalTag{}, vm, rhs);
             Instance *in = (Instance *)v_ptr(lhs);
             Value f = type_find_attr(vm, in->type, pyl_rstr(vm, RID_EQ));
             if (v_is_ptr(f) && v_ptr(f)->tt == T_FUNCTION) {
                 Value args[2] = {lhs, rhs};
                 Value r = pyl_call(vm, f, args, 2);
-                return !v_is_notimpl(vm, r) && v_truthy_raw(r); // NotImplemented：视同假
+                if (v_is_notimpl(vm, r))
+                    return -1;
+                return pyl_truthy(vm, r) ? 1 : 0;
             }
-            return false;
+            return -1;
         };
-        if (try_eq_inst(a, b))
-            return true;
-        return try_eq_inst(b, a); // 右侧反射（同类不同类均可定义 __eq__）
+        int eq = try_eq_inst(a, b);
+        if (eq >= 0)
+            return eq != 0;
+        return try_eq_inst(b, a) == 1; // 右侧反射（同类不同类均可定义 __eq__）
     }
     case T_SET: { // set/frozenset 混比相等（与 Python 一致，frozen 不参与）
         Set *sa = (Set *)oa, *sb = (Set *)ob;
@@ -1320,7 +1328,7 @@ static int instance_cmp_chain(VM &vm, Value a, Value b, uint8_t cmpop, bool *han
     auto op = [&](Value self, Value other, Rid rid) -> int { // 1=真, 0=假, -1=未处理
         if (!try_dunder(self, other, rid, &r))
             return -1;
-        return v_truthy_raw(r) ? 1 : 0;
+        return pyl_truthy(vm, r) ? 1 : 0;
     };
     // 仅有 __lt__ 的类也可算 <=/>/>=（本仓既有扩展）：op 专用 dunder 未定义时回落到三值链。
     auto three_way = [&]() -> int {
@@ -1328,7 +1336,7 @@ static int instance_cmp_chain(VM &vm, Value a, Value b, uint8_t cmpop, bool *han
         auto t3 = [&](Value x, Value y, Rid rid) -> int {
             if (!try_dunder(x, y, rid, &rr))
                 return -1;
-            return v_truthy_raw(rr) ? 1 : 0;
+            return pyl_truthy(vm, rr) ? 1 : 0;
         };
         bool any_ltgt = false;
         int t = t3(A(), B(), RID_LT);
@@ -1360,7 +1368,7 @@ static int instance_cmp_chain(VM &vm, Value a, Value b, uint8_t cmpop, bool *han
                 return 1;
             Value ee;
             bool he = try_dunder(A(), B(), RID_EQ, &ee);
-            return (he && v_truthy_raw(ee)) ? 0 : -1;
+            return (he && pyl_truthy(vm, ee)) ? 0 : -1;
         }
         t = t3(A(), B(), RID_GE);
         if (t >= 0) {
@@ -1368,7 +1376,7 @@ static int instance_cmp_chain(VM &vm, Value a, Value b, uint8_t cmpop, bool *han
                 return -1;
             Value ee;
             bool he = try_dunder(A(), B(), RID_EQ, &ee);
-            return (he && v_truthy_raw(ee)) ? 0 : 1;
+            return (he && pyl_truthy(vm, ee)) ? 0 : 1;
         }
         return -1000000; // 无任何比较钩子
     };
@@ -3192,11 +3200,12 @@ void pyl_delitem(VM &vm, Value obj, Value key) {
             return;
         }
         if (o->tt == T_PLUGIN) {
+            Root<Value> lpk(RootLocalTag{}, vm, key);
             PluginObj *po = (PluginObj *)o;
             const pyl_obj_hooks *hk = po->hooks;
             if (hk && PYL_OBJ_HAS(hk, delitem) && hk->delitem) {
-                if (pyl_ext_hook_delitem(vm, po, key) != 0) {
-                    Str *r = pyl_repr(vm, key);
+                if (pyl_ext_hook_delitem(vm, po, lpk.get()) != 0) {
+                    Str *r = pyl_repr(vm, lpk.get());
                     pyl_error(vm, EXC_KEY, "%s", r->data);
                 }
                 return;
@@ -3473,12 +3482,29 @@ bool pyl_contains(VM &vm, Value item, Value container) {
             // items：item 需为 (k, v) 二元组；按键 O(1) 查找后比值（旧版线性扫全表 → O(N)）
             if (!(v_is_ptr(item) && v_ptr(item)->tt == T_TUPLE && ((Tuple *)v_ptr(item))->len == 2))
                 return false;
-            Tuple *t = (Tuple *)v_ptr(item);
-            Value out;
-            if (!dict_get(vm, ::pyl::root_arg(vm, v->d), t->items[0], &out))
+            struct ItemsFindCtx {
+                Dict *d = nullptr;
+                Value k = VAL_NONE;
+                Value out = VAL_NONE;
+                bool hit = false;
+            } ctx{v->d, ((Tuple *)v_ptr(item))->items[0], VAL_NONE, false};
+            Value exc = VAL_NONE;
+            int rc = pyl_pcall_native(
+                vm,
+                [](VM &v2, void *ud) {
+                    ItemsFindCtx *c = (ItemsFindCtx *)ud;
+                    c->hit = dict_get(v2, ::pyl::root_arg(v2, c->d), c->k, &c->out);
+                },
+                &ctx, &exc);
+            if (rc != 0) {
+                if (exc_is(vm, exc, EXC_TYPE))
+                    return false;
+                pyl_throw(vm, exc);
+            }
+            if (!ctx.hit)
                 return false;
-            Root<Value> po(vm, out);
-            t = (Tuple *)v_ptr(item);
+            Root<Value> po(vm, ctx.out);
+            Tuple *t = (Tuple *)v_ptr(item);
             return pyl_eq(vm, po.get(), t->items[1]);
         }
         case T_LIST: {
@@ -3606,7 +3632,7 @@ bool pyl_contains(VM &vm, Value item, Value container) {
                     Value args[2] = {container, item}; // 传不钉：双侧只作实参传出
                     Value r = pyl_call(vm, f, args, 2);
                     if (!v_is_notimpl(vm, r))
-                        return v_truthy_raw(r);
+                        return pyl_truthy(vm, r);
                 }
             }
             break; // 回落到迭代
@@ -3631,7 +3657,7 @@ bool pyl_contains(VM &vm, Value item, Value container) {
                 // 传不钉：双侧操作数只作为实参传出，调用后不再解引用——无需 pin
                 Value r = pyl_call(vm, f, args, 2);
                 if (!v_is_notimpl(vm, r))
-                    return v_truthy_raw(r); // NotImplemented：回落迭代（CPython 同）
+                    return pyl_truthy(vm, r); // NotImplemented：回落迭代（CPython 同）
             }
             break; // 回退到迭代
         }

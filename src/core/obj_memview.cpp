@@ -394,11 +394,21 @@ void mv_pack_one(VM &vm, uint8_t *p, uint8_t fmt, uint32_t itemsize, Value v) {
         mv_store_int(p, 8, u);
         return;
     }
-    case 'P': {
+    case 'P': { // 无符号指针宽整数：与 'Q'/'N' 及 mv_unpack_one 一致
+        uint64_t u;
         int64_t x;
-        if (!v_as_int64(vm, v, &x))
+        if (v_as_int64(vm, v, &x)) {
+            if (x < 0)
+                pyl_error(vm, EXC_VALUE, "memoryview: invalid value for format 'P'");
+            u = (uint64_t)x;
+        } else if (v_is_bigint(v)) {
+            BigInt *b = (BigInt *)v_ptr(v);
+            if (!bi_as_u64(b, &u))
+                pyl_error(vm, EXC_VALUE, "memoryview: invalid value for format 'P'");
+        } else {
             pyl_error(vm, EXC_TYPE, "memoryview: invalid type for format 'P'");
-        mv_store_int(p, 8, (uint64_t)x);
+        }
+        mv_store_int(p, 8, u);
         return;
     }
     case '?':
@@ -521,12 +531,12 @@ uint8_t mv_contig_of(uint8_t ndim, uint32_t itemsize, const int64_t *shape, cons
     bool c = true, f = true;
     int64_t csuf = itemsize, fpref = itemsize;
     for (int i = (int)ndim - 1; i >= 0; i--) {
-        if (strides[i] != csuf)
+        if (shape[i] != 1 && strides[i] != csuf)
             c = false;
         csuf *= shape[i];
     }
     for (uint32_t i = 0; i < ndim; i++) {
-        if (strides[i] != fpref)
+        if (shape[i] != 1 && strides[i] != fpref)
             f = false;
         fpref *= shape[i];
     }

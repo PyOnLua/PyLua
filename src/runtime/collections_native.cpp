@@ -497,10 +497,10 @@ static Value m_deque_insert(VM &vm, uint32_t args_base, int nargs, Handle<Dict>)
         pyl_error(vm, EXC_TYPE, "'%s' object cannot be interpreted as an integer", pyl_type_name(vm, iv));
     Root<Value> pself(vm, pyl_payload(vm, MSELF, PK_DEQUE));
     Deque *dq = deque_of(vm, pself.get(), "insert");
+    if (dq->maxlen >= 0 && (int64_t)dq->size >= dq->maxlen)
+        pyl_error(vm, EXC_INDEX, "deque already at its maximum size");
     if (dq->maxlen == 0)
         return VAL_NONE;
-    if (dq->maxlen > 0 && (int64_t)dq->size >= dq->maxlen)
-        pyl_error(vm, EXC_INDEX, "deque already at its maximum size");
     int64_t n = (int64_t)dq->size;
     if (idx < 0) {
         idx += n;

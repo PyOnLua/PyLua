@@ -141,8 +141,12 @@ void redis_collect_argv(const pyl_ApiV1 *api, pyl_vm *vm, pyl_value argv, std::v
         int ierr = 0;
         int r = api->iternext(vm, it, &item, &ierr);
         if (r < 0) {
-            if (!api->pending(vm) && item != PYL_NONE && item != PYL_UNDEF)
-                api->raise_value(vm, item);
+            if (!api->pending(vm)) {
+                if (item != PYL_NONE && item != PYL_UNDEF)
+                    api->raise_value(vm, item);
+                else
+                    api->raise(vm, "_redis: iterator error");
+            }
             throw ExtFail{};
         }
         if (r == 0)

@@ -1495,13 +1495,12 @@ static bool vm_land_current_error(VM &vm, Frame *entry_ci, Coroutine *entry_co, 
     ci = vm.co->ci;
     base = ci->base;
     proto = ci->proto;
-    if (!proto || !proto->code)
-        return false;
-    if (ci == orig_ci && pc > proto->code && pc <= proto->code + proto->ncode) {
+    if (proto && proto->code && !vm.mon_any && ci == orig_ci && pc > proto->code &&
+        pc <= proto->code + proto->ncode) {
         uint32_t fault = (uint32_t)(pc - 1 - proto->code);
-    if (vm_try_land_same_frame(vm, entry_co, roots_n0, addr_root_n0, mon_cb0, vm.err, fault, ci, base, proto, pc,
-                               true))
-        return true;
+        if (vm_try_land_same_frame(vm, entry_co, roots_n0, addr_root_n0, mon_cb0, vm.err, fault, ci, base, proto, pc,
+                                   true))
+            return true;
     }
     return vm_handle_exception_landing(vm, entry_ci, entry_co, roots_n0, addr_root_n0, mon_cb0, pause_depth0, true,
                                        ci, base, proto, pc);
@@ -2314,7 +2313,7 @@ static inline int vm_foriter_try_fast(VM &vm, Instruction inst, Frame *&ci, Valu
                 return 1;
             }
         }
-    } else if (v_is_ptr(itv) && v_ptr(itv)->tt == T_COROUTINE) {
+    } else if (v_is_ptr(itv) && v_ptr(itv)->tt == T_COROUTINE && !vm.co->green_mode) {
         Coroutine *g = (Coroutine *)v_ptr(itv);
         if (g->stackless && !g->asyncgen && g->status == CO_SUSPENDED && !g->green_mode && !g->err_flag &&
             g->gen_func == VAL_NONE && g->ci && g->ci != frame_stack_base(g->fs)) {
@@ -4727,7 +4726,7 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                             base = ci->base;
                             proto = ci->proto;
                             pc = caller->pc + 1;
-                            DISPATCH_NEXT();
+                            VM_BREAK();
                         }
                         // 【2026-11-22 结构化退役】gc_suspend_touch 删除
                         co->yield_value = yv;
@@ -5584,7 +5583,7 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                         base = ci->base;
                         proto = ci->proto;
                         pc = caller->pc;
-                        DISPATCH_NEXT();
+                        VM_BREAK();
                     }
                     if (co->ci == entry_ci || co->ci == frame_stack_base(co->fs)) {
                         pyl_gc_pause_exit_check(vm, pause_depth0, "pylV_execute");
@@ -6536,17 +6535,12 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                         if (all_str) { // 一次分配结果串，省掉每个中间串
                             if (total > 0x7FFFFFFFu)
                                 pyl_error(vm, EXC_MEMORY, "string too large");
-                            // ASCII 与否必须在分配前定：非 ASCII 结果的尾部要多分配码点长度槽。
-                            // 顺手填值：拼接的码点数 = 各段码点数之和（各段的槽顺带算好）。
                             uint64_t cps = 0;
                             if (!all_ascii) {
                                 for (uint32_t r = b0; r <= c0; r++)
                                     cps += pyl_str_cplen_vm(vm, (Str *)v_ptr(vm.co->ci->base[r]));
                             }
-                            Str *out = (Str *)gc_alloc(vm, T_STR,
-                                                       pyl_str_alloc_size((uint32_t)total, !all_ascii));
-                            out->hash = 0;
-                            out->len = (uint32_t)total;
+                            Str *out = pyl_str_alloc(vm, (uint32_t)total, !all_ascii);
                             uint32_t off = 0;
                             for (uint32_t r = b0; r <= c0; r++) {
                                 Str *s = (Str *)v_ptr(vm.co->ci->base[r]);
@@ -6554,11 +6548,7 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                                     memcpy(out->data + off, s->data, s->len);
                                 off += s->len;
                             }
-                            out->data[(uint32_t)total] = 0;
-                            if (all_ascii)
-                                out->h.marked |= GC_ASCII;
-                            else
-                                pyl_str_cp_hint(out, (uint32_t)cps);
+                            out = pyl_str_finalize(vm, out, (uint32_t)total, all_ascii, (uint32_t)cps);
                             vm.co->ci->base[i_a(inst)] = v_ptrv(out);
                             gc_safepoint_blocked(vm);
                             VM_BREAK();
@@ -7796,7 +7786,6 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
             return ExecOutcome{vm.err, 0};
         } catch (...) {
             // P0：非 PylThrown（std::bad_alloc/foreign）收口全局状态，再转成 PylThrown(MemoryError) 交给外层落点。
-            pyl_addr_root_land(vm, addr_root_n0);
             if (vm.mon)
                 vm.mon->in_cb_mask = mon_cb0;
             if (!vm.err_pending) {
@@ -7812,6 +7801,7 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                 g->status = CO_DEAD;
                 Coroutine *caller = g->prev;
                 g->prev = nullptr;
+                pyl_addr_root_land_co(g, 0);
                 co_finalize_dead(vm, g);
                 if (caller) {
                     vm.co = caller;
@@ -7822,8 +7812,10 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                 }
                 vm.co->status = CO_RUNNING;
             }
-            if (vm.co == entry_co)
+            if (vm.co == entry_co) {
                 entry_co->roots_n = roots_n0;
+                pyl_addr_root_land(vm, addr_root_n0);
+            }
             pyl_gc_pause_exit_check(vm, pause_depth0, "pylV_execute");
             throw PylThrown{};
         }

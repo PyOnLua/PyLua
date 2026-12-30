@@ -1004,6 +1004,11 @@ static Value n_callable(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
         Instance *in = (Instance *)v_ptr(v);
         return type_find_attr(vm, in->type, pyl_str_c(vm, "__call__")) != VAL_UNDEF ? VAL_TRUE : VAL_FALSE;
     }
+    case T_PLUGIN: {
+        PluginObj *po = (PluginObj *)v_ptr(v);
+        const pyl_obj_hooks *hk = po->hooks;
+        return (hk && PYL_OBJ_HAS(hk, call) && hk->call) ? VAL_TRUE : VAL_FALSE;
+    }
     default:
         return VAL_FALSE;
     }

@@ -85,16 +85,16 @@ static Value bn_hexlify(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
     uint64_t step = bps < 0 ? (~(uint64_t)bps + 1u) : (uint64_t)bps;
     if (step == 0)
         pyl_error(vm, EXC_VALUE, "bytes_per_sep cannot be zero");
-    // 分组：正数从左按 step 个字节一组；负数从右对齐（首组 (n % step) 或 step）
+    // 分组：正数从右对齐（首组 (n % step) 或 step）；负数从左按 step 个字节一组（与 CPython / memoryview.hex 一致）
     uint64_t ngroups;
     uint64_t first_group = 0;
     if (bps > 0) {
-        ngroups = (npairs + step - 1) / step;
-        first_group = step;
-    } else {
         uint64_t rem = npairs % step;
         ngroups = (npairs + step - 1) / step;
         first_group = rem ? rem : step;
+    } else {
+        ngroups = (npairs + step - 1) / step;
+        first_group = step;
     }
     if (npairs == 0) {
         return v_ptrv(pyl_new_bytes(vm, nullptr, 0));
