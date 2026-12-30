@@ -219,7 +219,7 @@ static pyl_value res_fetch_rows(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, i
         n = -1;
     rowtype = madb_rowtype_arg(api, vm, nargs, 1);
     named_cls = nargs >= 3 ? api->arg(vm, 2) : PYL_NONE;
-    list = api->new_list(vm);
+    list = (n > 0) ? api->new_list_n(vm, (size_t)(n < 4096 ? n : 4096)) : api->new_list(vm);
     if (api->pending(vm))
         return PYL_UNDEF;
     uint32_t mk = api->temp_mark(vm); // 每行结束释放该行的临时句柄（list 在水位之前）

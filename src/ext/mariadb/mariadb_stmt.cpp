@@ -161,7 +161,7 @@ static void bind_param(const pyl_ApiV1 *api, pyl_vm *vm, MadbStmt *s, unsigned i
         size_t tn = 0;
         int err = 0, k, ncomp, type;
         int64_t a[8];
-        pyl_value tagv = api->getitem(vm, v, api->new_int(vm, 0), &err);
+        pyl_value tagv = api->seq_get(vm, v, 0, &err);
         const char *ts;
         madb_time tm;
         if (err || api->type(vm, tagv) != PYL_T_STR)
@@ -185,7 +185,7 @@ static void bind_param(const pyl_ApiV1 *api, pyl_vm *vm, MadbStmt *s, unsigned i
         }
         memset(&tm, 0, sizeof tm);
         for (k = 0; k < ncomp; k++) {
-            pyl_value c = api->getitem(vm, v, api->new_int(vm, k + 1), &err);
+            pyl_value c = api->seq_get(vm, v, k + 1, &err);
             int okc = 0;
             if (err)
                 goto bad;
@@ -363,7 +363,7 @@ static pyl_value stmt_execute(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int
                 madb_raise_db(api, vm, "ProgrammingError", "Prepared statement is closed");
                 return PYL_UNDEF;
             }
-            v = api->getitem(vm, params, api->new_int(vm, i), &err);
+            v = api->seq_get(vm, params, i, &err);
             if (err) {
                 madb_raise_builtin(api, vm, "TypeError", "mariadb: cannot read parameter %d", i);
                 return PYL_UNDEF;
@@ -646,7 +646,7 @@ static pyl_value stmt_fetch_rows(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, 
         n = -1;
     rowtype = madb_rowtype_arg(api, vm, nargs, 1);
     named_cls = nargs >= 3 ? api->arg(vm, 2) : PYL_NONE;
-    list = api->new_list(vm);
+    list = (n > 0) ? api->new_list_n(vm, (size_t)(n < 4096 ? n : 4096)) : api->new_list(vm);
     if (api->pending(vm))
         return PYL_UNDEF;
     uint32_t mk = api->temp_mark(vm); // 每行结束释放该行的临时句柄（list 在水位之前）
