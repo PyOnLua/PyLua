@@ -338,6 +338,8 @@ struct GreenRt {
 
 static bool green_has_active_external_wait(GreenRt *rt) {
     for (auto &w : rt->waits) {
+        if (w.mode == 9)
+            return true; // 跨线程外部事件等待（blocking_call GreenThread 协作）
         if (w.mode != 5)
             continue;
         auto it = rt->wait_queues.find(w.queue_id);
@@ -349,6 +351,8 @@ static bool green_has_active_external_wait(GreenRt *rt) {
 
 static bool green_has_non_external_wait(GreenRt *rt) {
     for (auto &w : rt->waits) {
+        if (w.mode == 9)
+            continue; // 外部事件等待（mode=9）由 active external 判定，不阻止调度器等待
         if (w.mode != 5)
             return true;
         auto it = rt->wait_queues.find(w.queue_id);
@@ -360,7 +364,7 @@ static bool green_has_non_external_wait(GreenRt *rt) {
 
 static bool green_has_io_wait(GreenRt *rt) {
     for (auto &w : rt->waits)
-        if (w.mode == 7)
+        if (w.mode == 7 || w.mode == 8)
             return true;
     return false;
 }
@@ -747,7 +751,7 @@ static void green_drop_wait(VM &vm, GreenRt *rt, size_t i) {
             }
         }
     }
-    if (w.mode == 7 && w.io_token) {
+    if ((w.mode == 7 || w.mode == 8) && w.io_token) {
         pyl_aio_unwatch(vm, nullptr, w.io_fd, w.io_mask, (int64_t)w.io_token);
         w.io_token = 0;
     }
@@ -755,6 +759,20 @@ static void green_drop_wait(VM &vm, GreenRt *rt, size_t i) {
         rt->waits[i] = std::move(rt->waits.back()); // GreenWait 只移动：WaitNode::result 唯一持有附加数据
     rt->waits.pop_back();
     (void)vm;
+}
+
+// 异常/失败清理：按 (waiter, token) 摘除尚未完成的等待（含 aio watch / timer 清理）。
+static bool green_drop_wait_by_token(VM &vm, GreenRt *rt, Coroutine *co, uint64_t token) {
+    if (!rt || !co || !token)
+        return false;
+    for (size_t i = 0; i < rt->waits.size(); ++i) {
+        GreenWait &w = rt->waits[i];
+        if (w.waiter == co && w.token == token) {
+            green_drop_wait(vm, rt, i);
+            return true;
+        }
+    }
+    return false;
 }
 
 static inline uint64_t green_secs_to_ns(double secs) {
@@ -893,6 +911,10 @@ static Value nf_sched_run(VM &vm, uint32_t, int, Handle<Dict>) {
                         rt->timeout_count++;
                         green_trace(vm, rt, w.waiter, GT_TIMEOUT, 4);
                         green_wake_waiter(vm, w, v_ptrv(rla), 0);
+                    } else if (w.mode == 8 || w.mode == 9) { // 插件 fd 等待 / 外部事件等待：超时作为正常返回 0
+                        rt->timeout_count++;
+                        green_trace(vm, rt, w.waiter, GT_TIMEOUT, w.mode);
+                        green_wake_waiter(vm, w, VAL_NONE, 0, WaitCompleteKind::TIMEOUT);
                     } else {
                         Value terr = pyl_make_exc(vm, EXC_TIMEOUT, "wait timed out");
                         Root<Value> rterr(vm, terr);
@@ -934,7 +956,7 @@ static Value nf_sched_run(VM &vm, uint32_t, int, Handle<Dict>) {
                 bool can = false;
                 Value wake = VAL_NONE;
                 uint8_t kind = 0;
-                if (w.mode == 3 || w.mode == 5 || w.mode == 7) {
+                if (w.mode == 3 || w.mode == 5 || w.mode == 7 || w.mode == 8 || w.mode == 9) {
                     ++i;
                     continue;
                 } else if (w.mode == 2) { // wait_all
@@ -1037,7 +1059,7 @@ static Value nf_sched_run(VM &vm, uint32_t, int, Handle<Dict>) {
                     for (auto &ev : ctx.events) {
                         for (size_t i = 0; i < rt->waits.size(); ++i) {
                             GreenWait &w = rt->waits[i];
-                            if (w.mode != 7 || w.io_token != ev.token)
+                            if ((w.mode != 7 && w.mode != 8) || w.io_token != ev.token)
                                 continue;
                             if (ev.status == 3 || ev.status == 4) {
                                 Value v = pyl_int(vm, ev.status == 3 ? 1 : 2);
@@ -1461,6 +1483,200 @@ static Value nf_io_wait(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
     Value r = green_suspend_current(vm, cur);
     cur->green_wait_token = 0;
     return r;
+}
+
+// 插件侧 Fiber 协作等待公共前置检查：返回 0 可挂起；否则写入 *err 错误码并返回 -1。
+static int green_plugin_wait_precheck(VM &vm, Coroutine *cur, int *err) {
+    if (vm.err_pending) {
+        if (err)
+            *err = PYL_FIBER_WAIT_ERR_ABORTED;
+        return -1;
+    }
+    if (!cur || cur == &vm.main_co || !cur->green_mode || !cur->prev || !cur->fiber_ctx) {
+        if (err)
+            *err = PYL_FIBER_WAIT_ERR_NOT_GREEN;
+        return -1;
+    }
+    Coroutine *caller = cur->prev;
+    Coroutine *caller_stackful = enclosing_stackful_caller(caller);
+    if (!caller || !caller_stackful || !caller_stackful->fiber_ctx) {
+        if (err)
+            *err = PYL_FIBER_WAIT_ERR_NOT_GREEN;
+        return -1;
+    }
+    if (cur->no_switch_depth > 0 || (vm.resume_top && vm.native_depth > vm.resume_top->native_depth)) {
+        if (err)
+            *err = PYL_FIBER_WAIT_ERR_CANNOT_SUSPEND;
+        return -1;
+    }
+    return 0;
+}
+
+// 插件 ABI：在 GreenThread 内等待 fd 可读/可写（等价 fiber._io_wait 的 C 入口，mode=8）。
+// 返回 >0=就绪位（1 读 / 2 写），0=超时，-1=失败（*err=PYL_FIBER_WAIT_ERR_*）。
+static int fiber_event_wait_impl(VM &vm, intptr_t fd, uint32_t mask, double timeout_s, int *err) {
+    if (err)
+        *err = 0;
+    if (fd < 0 || mask == 0 || (mask & ~((uint32_t)(PYL_AIO_READ | PYL_AIO_WRITE))) != 0 || timeout_s != timeout_s) {
+        if (err)
+            *err = PYL_FIBER_WAIT_ERR_INVALID;
+        return -1;
+    }
+    Coroutine *cur = vm.co;
+    if (green_plugin_wait_precheck(vm, cur, err) != 0)
+        return -1;
+    if (timeout_s == 0.0)
+        return 0; // 非阻塞轮询：调用方刚从 recv/connect 等得到 EWOULDBLOCK，直接报告超时
+    GreenRt *rt = green_rt(vm);
+    ensure_event_registered(vm, cur);
+    try {
+        rt->waits.reserve(rt->waits.size() + 1);
+    } catch (...) {
+        if (err)
+            *err = PYL_FIBER_WAIT_ERR_FAILED;
+        return -1;
+    }
+    uint64_t io_tok = rt->next_io_token++;
+    if (pyl_aio_watch(vm, nullptr, fd, mask, (int64_t)io_tok, 0) != 0) {
+        if (err)
+            *err = PYL_FIBER_WAIT_ERR_FAILED;
+        return -1;
+    }
+    GreenWait w;
+    w.waiter = cur;
+    w.mode = 8;
+    w.io_token = io_tok;
+    w.io_fd = fd;
+    w.io_mask = mask;
+    w.token = rt->next_token++;
+    const uint64_t tok = w.token;
+    w.node.fiber = FiberHandle{cur->fiber_id, cur->fiber_generation};
+    w.node.token = w.token;
+    w.node.status = WaitStatus::PENDING;
+    w.state.type = FiberWaitType::WAIT_IO;
+    w.state.token = w.token;
+    w.state.pending_count = 1;
+    w.state.completed_count = 0;
+    w.state.result_kind = WaitCompleteKind::NONE;
+    if (timeout_s > 0.0) {
+        uint64_t ns = green_secs_to_ns(timeout_s);
+        if (ns == 0)
+            ns = 1;
+        w.deadline_ns = green_now_ns() + ns;
+        w.timer_id = rt->timers.add(ns);
+    }
+    const uint64_t timer_id = w.timer_id;
+    try {
+        rt->waits.push_back(std::move(w));
+    } catch (...) {
+        if (timer_id)
+            rt->timers.cancel(timer_id);
+        pyl_aio_unwatch(vm, nullptr, fd, mask, (int64_t)io_tok);
+        if (err)
+            *err = PYL_FIBER_WAIT_ERR_FAILED;
+        return -1;
+    }
+    cur->green_wait_token = tok;
+    rt->wait_count++;
+    cur->green_state = 3;
+    Value r = VAL_NONE;
+    try {
+        r = green_suspend_current(vm, cur);
+    } catch (const PylThrown &) {
+        cur->green_wait_token = 0;
+        green_drop_wait_by_token(vm, rt, cur, tok);
+        if (err)
+            *err = PYL_FIBER_WAIT_ERR_ABORTED; // vm.err_pending 保留，调用方须立即返回
+        return -1;
+    } catch (...) {
+        cur->green_wait_token = 0;
+        green_drop_wait_by_token(vm, rt, cur, tok);
+        if (err)
+            *err = PYL_FIBER_WAIT_ERR_FAILED;
+        throw;
+    }
+    cur->green_wait_token = 0;
+    if (r == VAL_NONE || !v_is_int(r))
+        return 0; // 超时
+    int bits = (int)v_int(r);
+    return bits > 0 ? bits : 0;
+}
+
+// 内部：等待一次外部事件（mode=9；blocking_call GreenThread 协作使用；WAKE 等事件唤醒当前 Fiber）。
+// 返回 1=事件唤醒，0=超时，-1=失败（*err=PYL_FIBER_WAIT_ERR_*；ABORTED 时保留 pending 异常）。
+static int fiber_external_wait_impl(VM &vm, double timeout_s, int *err) {
+    if (err)
+        *err = 0;
+    if (timeout_s != timeout_s) {
+        if (err)
+            *err = PYL_FIBER_WAIT_ERR_INVALID;
+        return -1;
+    }
+    Coroutine *cur = vm.co;
+    if (green_plugin_wait_precheck(vm, cur, err) != 0)
+        return -1;
+    if (timeout_s == 0.0)
+        return 0;
+    GreenRt *rt = green_rt(vm);
+    ensure_event_registered(vm, cur);
+    try {
+        rt->waits.reserve(rt->waits.size() + 1);
+    } catch (...) {
+        if (err)
+            *err = PYL_FIBER_WAIT_ERR_FAILED;
+        return -1;
+    }
+    GreenWait w;
+    w.waiter = cur;
+    w.mode = 9;
+    w.token = rt->next_token++;
+    const uint64_t tok = w.token;
+    w.node.fiber = FiberHandle{cur->fiber_id, cur->fiber_generation};
+    w.node.token = w.token;
+    w.node.status = WaitStatus::PENDING;
+    w.state.type = FiberWaitType::WAIT_EVENT;
+    w.state.token = w.token;
+    w.state.pending_count = 1;
+    w.state.completed_count = 0;
+    w.state.result_kind = WaitCompleteKind::NONE;
+    if (timeout_s > 0.0) {
+        uint64_t ns = green_secs_to_ns(timeout_s);
+        if (ns == 0)
+            ns = 1;
+        w.deadline_ns = green_now_ns() + ns;
+        w.timer_id = rt->timers.add(ns);
+    }
+    const uint64_t timer_id = w.timer_id;
+    try {
+        rt->waits.push_back(std::move(w));
+    } catch (...) {
+        if (timer_id)
+            rt->timers.cancel(timer_id);
+        if (err)
+            *err = PYL_FIBER_WAIT_ERR_FAILED;
+        return -1;
+    }
+    cur->green_wait_token = tok;
+    rt->wait_count++;
+    cur->green_state = 3;
+    Value r = VAL_NONE;
+    try {
+        r = green_suspend_current(vm, cur);
+    } catch (const PylThrown &) {
+        cur->green_wait_token = 0;
+        green_drop_wait_by_token(vm, rt, cur, tok);
+        if (err)
+            *err = PYL_FIBER_WAIT_ERR_ABORTED;
+        return -1;
+    } catch (...) {
+        cur->green_wait_token = 0;
+        green_drop_wait_by_token(vm, rt, cur, tok);
+        if (err)
+            *err = PYL_FIBER_WAIT_ERR_FAILED;
+        throw;
+    }
+    cur->green_wait_token = 0;
+    return (r != VAL_NONE) ? 1 : 0;
 }
 
 // WaitQueue 没有独立于等待者的状态（唤醒不累积：无等待者时的 wake 即丢失），因此无等待者的
@@ -2025,6 +2241,14 @@ static Value nf_sched_deadlock_info(VM &vm, uint32_t, int, Handle<Dict>) {
 
 } // namespace
 
+int pyl_fiber_event_wait(VM &vm, intptr_t fd, uint32_t mask, double timeout_s, int *err) {
+    return fiber_event_wait_impl(vm, fd, mask, timeout_s, err);
+}
+
+int pyl_fiber_external_wait(VM &vm, double timeout_s, int *err) {
+    return fiber_external_wait_impl(vm, timeout_s, err);
+}
+
 void pyl_green_cancel_fiber(VM &vm, Coroutine *co, const char *reason) {
     if (!co || co == &vm.main_co || co->status == CO_DEAD)
         return;
@@ -2107,7 +2331,7 @@ static bool event_wake_waiting(VM &vm, Coroutine *co, FiberEvent &ev) {
             break;
         case FiberEventType::TIMEOUT:
         case FiberEventType::WAKE:
-            wake = VAL_NONE;
+            wake = (ev.type == FiberEventType::WAKE && w.mode == 9) ? pyl_int(vm, 1) : VAL_NONE;
             break;
         default:
             wake = pyl_int(vm, (int64_t)ev.payload.a);

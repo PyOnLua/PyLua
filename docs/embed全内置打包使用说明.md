@@ -17,7 +17,7 @@ PyOnLua 的脚本标准库默认以**文件形态**部署：`stdlib/*.pyl` 构�
 
 它**只内嵌脚本标准库**，不包括：
 
-- 外置原生插件 `.pil`（`_ctypes.pil`、`_base64.pil`、`_csv.pil`、`_socket.pil`、`_ssl.pil`、`_complex.pil`、`_hashlib.pil`、`_aes_gcm_siv.pil`、`pyexpat.pil`、`_sqlite3.pil`、`_mariadb.pil`、`_mysqlclient.pil`、`_psycopg.pil`、`_redis.pil` 等）；
+- 外置原生插件 `.pil`（`_ctypes.pil`、`_base64.pil`、`_csv.pil`、`_socket.pil`、`_fibersocket.pil`、`_ssl.pil`、`_complex.pil`、`_hashlib.pil`、`_aes_gcm_siv.pil`、`pyexpat.pil`、`_sqlite3.pil`、`_mariadb.pil`、`_mysqlclient.pil`、`_psycopg.pil`、`_redis.pil` 等）；
 - 这些插件依赖的第三方动态库（`sqlite3.dll`、`libmariadb.dll`、`libpq.dll`、OpenSSL `libssl/libcrypto` 等）；
 - 运行期数据文件、locale 资源、用户脚本与用户数据；
 - 未登记进内嵌名单的脚本模块/包（当前 `email`/`html`/`http`/`urllib`/`xml` 等不在内嵌表，见 §2.4）。

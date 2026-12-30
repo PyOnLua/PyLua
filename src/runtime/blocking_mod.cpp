@@ -4,6 +4,7 @@
 #include "../core/fiber_worker.h"
 #include "../core/fiber_event.h"
 
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <deque>
@@ -218,6 +219,9 @@ int pyl_blocking_poll(VM &vm, uint64_t task_id, uint64_t *out, int *err) {
 }
 
 namespace {
+// 同步阻塞调用请求：refs 由调用方与 worker 各持一份（异常退出/取消时由 worker 收尾释放）。
+// GreenThread 协作路径下由 worker 完成回调向 ExternalEventQueue 投递 FiberEvent(WAKE) 唤醒
+// 挂在 GreenWait(mode=9) 上的当前 Fiber；非 GreenThread 仍走 condition_variable 阻塞等待。
 struct SyncBlockReq {
     int (*fn)(void *) = nullptr;
     void *ud = nullptr;
@@ -225,18 +229,55 @@ struct SyncBlockReq {
     std::condition_variable cv;
     bool done = false;
     int rc = 0;
+    std::atomic<int> refs{2};
+    bool async = false;
+    uint64_t target_id = 0;
+    uint32_t target_gen = 0;
+    ExternalEventQueue *event_queue = nullptr;
+    void *wake = nullptr;
 };
+static void sync_req_release(SyncBlockReq *req) {
+    if (req && req->refs.fetch_sub(1, std::memory_order_acq_rel) == 1)
+        delete req;
+}
 static void sync_job_run(void *arg, void **result, int *errp) {
     SyncBlockReq *req = (SyncBlockReq *)arg;
-    req->rc = req->fn ? req->fn(req->ud) : -1;
+    int rc = req && req->fn ? req->fn(req->ud) : -1;
+    if (req) {
+        std::lock_guard<std::mutex> lk(req->mu);
+        req->rc = rc;
+    }
     *result = nullptr;
     *errp = 0;
 }
 static void sync_job_done(uint64_t, bool, void *, int, void *ud) {
     SyncBlockReq *req = (SyncBlockReq *)ud;
-    std::lock_guard<std::mutex> lk(req->mu);
-    req->done = true;
-    req->cv.notify_one();
+    bool async = false;
+    uint64_t tid = 0;
+    uint32_t gen = 0;
+    ExternalEventQueue *q = nullptr;
+    void *wake = nullptr;
+    {
+        std::lock_guard<std::mutex> lk(req->mu);
+        req->done = true;
+        req->cv.notify_all(); // 非 GreenThread 等待者 / 取消与回退兜底
+        async = req->async;
+        tid = req->target_id;
+        gen = req->target_gen;
+        q = req->event_queue;
+        wake = req->wake;
+    }
+    if (async) {
+        // worker 线程只投递外部事件队列，不触碰 VM；队满时短暂重试等待 VM 线程消费。
+        if (q && tid) {
+            while (!pyl_event_queue_post(*q, tid, gen, (uint8_t)FiberEventType::WAKE, 0, 0, 0)) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+        }
+        if (wake)
+            pyl_aio_wake(wake);
+    }
+    sync_req_release(req);
 }
 } // namespace
 
@@ -259,22 +300,76 @@ int pyl_blocking_run_sync(VM &vm, int (*fn)(void *), void *ud, int *err) {
         }
         st->started = true;
     }
+    Coroutine *cur = vm.co;
+    bool green = cur && cur != &vm.main_co && cur->green_mode && !cur->stackless && cur->prev && cur->fiber_ctx &&
+                 cur->no_switch_depth == 0 && !(vm.resume_top && vm.native_depth > vm.resume_top->native_depth);
+    ExternalEventQueue *event_queue = nullptr;
+    if (green) {
+        if (cur->fiber_id == 0)
+            pyl_event_register(vm, cur);
+        event_queue = pyl_event_queue_handle(vm);
+    }
     uint64_t task_id = 0;
     {
         std::lock_guard<std::mutex> lk(st->mu);
         task_id = st->next_id++;
     }
-    SyncBlockReq req;
-    req.fn = fn;
-    req.ud = ud;
-    if (!st->pool.submit(task_id, sync_job_run, &req, sync_job_done, &req)) {
+    std::unique_ptr<SyncBlockReq> owner(new SyncBlockReq());
+    SyncBlockReq *req = owner.get();
+    req->fn = fn;
+    req->ud = ud;
+    if (green) {
+        req->async = true;
+        req->target_id = cur->fiber_id;
+        req->target_gen = cur->fiber_generation;
+        req->event_queue = event_queue;
+        req->wake = st->wake;
+    }
+    if (!st->pool.submit(task_id, sync_job_run, req, sync_job_done, req)) {
         if (err)
             *err = 1;
         return -1;
     }
-    std::unique_lock<std::mutex> lk(req.mu);
-    req.cv.wait(lk, [&] { return req.done; });
-    return req.rc;
+    owner.release(); // worker 持一份 ref；调用方持另一份
+    int rc = -1;
+    if (green) {
+        int werr = 0;
+        int wr = pyl_fiber_external_wait(vm, -1.0, &werr);
+        if (wr >= 0) {
+            // 正常事件唤醒：worker 已在投递 WAKE 前完成 fn 并写入 rc。
+            std::lock_guard<std::mutex> lk(req->mu);
+            rc = req->rc;
+            sync_req_release(req);
+            if (err)
+                *err = 0;
+            return rc;
+        }
+        // 取消/异常唤醒或不可挂起兜底：必须等 worker 完成后再返回，保证调用方栈上的
+        // fn/ud（ABI blocking_call 同步契约）在 worker 运行期始终有效。
+        {
+            std::unique_lock<std::mutex> lk(req->mu);
+            req->cv.wait(lk, [&] { return req->done; });
+            rc = req->rc;
+        }
+        sync_req_release(req);
+        if (vm.err_pending) {
+            if (err)
+                *err = 1;
+            return -1;
+        }
+        if (err)
+            *err = 0;
+        return rc;
+    }
+    {
+        std::unique_lock<std::mutex> lk(req->mu);
+        req->cv.wait(lk, [&] { return req->done; });
+        rc = req->rc;
+    }
+    sync_req_release(req);
+    if (err)
+        *err = 0;
+    return rc;
 }
 
 void pyl_blocking_set_queue_limit(VM &vm, uint64_t limit) {

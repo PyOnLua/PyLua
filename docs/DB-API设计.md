@@ -6,7 +6,7 @@
 > （产物 `build/Lib/_sqlite3.pil`），用例 588–592 + 593（包布局）+ 594/595（扩展接口）。
 > 顶层 `stdlib/dbapi.pyl` / `stdlib/sqlite3.pyl` 为兼容 shim（`import dbapi` / `import sqlite3` 不变）。
 > 实施中的细节偏差在各节内以「实施备注」标出。
-> 前置依赖已落地：插件 ABI v5 能力（2026-12-04），当前 ABI 为 v13 / 96 槽（[插件开发](插件开发.md) §2）。
+> 前置依赖已落地：插件 ABI v5 能力（2026-12-04），当前 ABI 为 v13 / 97 槽（[插件开发](插件开发.md) §2）。
 > **本文只覆盖公共层 + SQLite 驱动。第二个驱动 MariaDB（对齐 PyPI 包 `mariadb` 的接口）另见
 > [MariaDB数据库驱动使用说明及示例.md](子模块/MariaDB数据库驱动使用说明及示例.md)**；**PostgreSQL 驱动（对齐 psycopg 3 接口，含异步与进阶功能）
 > 另见 [PostgreSQL数据库驱动_psycopg3兼容使用说明及示例.md](子模块/PostgreSQL数据库驱动_psycopg3兼容使用说明及示例.md)**——两者都只复用 `db.dbapi` 的异常身份，不继承公共基类。
@@ -39,7 +39,7 @@
 
 ### 2.1 `.pil` ABI 约束
 
-插件 ABI 当前为 **v13 / 96 槽**（`src/host/pylua_ext.h`；`pyl_value` 为句柄、句柄本身即根，见 [插件开发.md](插件开发.md) §2）：
+插件 ABI 当前为 **v13 / 97 槽**（`src/host/pylua_ext.h`；`pyl_value` 为句柄、句柄本身即根，见 [插件开发.md](插件开发.md) §2）：
 
 - 能构造 `int/float/str/bytes/list/dict/tuple/set/frozenset/module/function/T_PLUGIN`；
 - 能按 `module.cls` 实例化并抛出已存在的脚本异常类（`new_exception` / `raise_exception`），失败按类型化异常传播；

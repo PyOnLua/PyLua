@@ -1,0 +1,15 @@
+echo [100000, 100000] True True True
+nonblock True
+timeout ok
+line b'line1\n'
+readuntil b'line2\nend;'
+rest b'tail'
+bulk 150000 0 255 0 239
+srv2 b'ping'
+cli2 b'pong'
+udp b'udp-data' 127.0.0.1 True
+opts 1 0.5 8192
+result True
+main_timeout ok
+main_rw b'ok'
+FS_FIBER OK

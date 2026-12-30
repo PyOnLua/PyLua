@@ -4,9 +4,11 @@
 // 只包含 host/pylua_ext.h + host/pylua_ext.hpp，与宿主零符号耦合。
 #include "host/pylua_ext.hpp"
 
+#include <chrono>
 #include <cstdlib>
 #include <cstring>
 #include <new>
+#include <thread>
 
 // 入口/版本探测符号必须是 C 链接（宿主按未修饰名 dlsym；C++ 名修饰会找不到）
 extern "C" int pyl_abi_version(void) { return PYL_ABI_VERSION; }
@@ -446,6 +448,81 @@ pyl_value f_v13_hpp_exc_guard(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int
   });
 }
 
+// ---- Fiber 协作等待槽 fiber_event_wait 探针 ----
+// fiber_wait(fd, mask[, timeout]) → (ret, err, pending)
+pyl_value f_fiber_wait(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int nargs,
+                       pyl_kw* kw, void* user) {
+  (void)ab; (void)kw; (void)user;
+  try {
+    if (nargs < 2) {
+      api->raise(vm, "fiber_wait expects (fd, mask[, timeout])");
+      return PYL_UNDEF;
+    }
+    int ok = 0;
+    int64_t fd = api->as_int(vm, api->arg(vm, 0), &ok);
+    if (!ok) {
+      api->raise(vm, "fiber_wait: fd must be int");
+      return PYL_UNDEF;
+    }
+    int64_t mask = api->as_int(vm, api->arg(vm, 1), &ok);
+    if (!ok) {
+      api->raise(vm, "fiber_wait: mask must be int");
+      return PYL_UNDEF;
+    }
+    double timeout = -1.0;
+    if (nargs >= 3 && api->type(vm, api->arg(vm, 2)) != PYL_T_NONE) {
+      timeout = api->as_float(vm, api->arg(vm, 2), &ok);
+      if (!ok) {
+        api->raise(vm, "fiber_wait: timeout must be a number or None");
+        return PYL_UNDEF;
+      }
+    }
+    int err = 0;
+    int r = api->fiber_event_wait(vm, (intptr_t)fd, (uint32_t)mask, timeout, &err);
+    if (api->pending(vm))
+      return PYL_UNDEF; // ABORTED：保留 pending，由宿主重抛
+    pyl_value out[3] = {api->new_int(vm, r), api->new_int(vm, err),
+                        api->new_int(vm, api->pending(vm) ? 1 : 0)};
+    return api->new_tuple(vm, out, 3);
+  } catch (...) {
+    api->raise(vm, "fiber_wait: C++ exception escaped");
+    return PYL_UNDEF;
+  }
+}
+
+// blocking_sleep(ms) → ms：经 ABI blocking_call 执行；GreenThread 内应协作挂起而非阻塞调度器
+pyl_value f_blocking_sleep(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int nargs,
+                           pyl_kw* kw, void* user) {
+  (void)ab; (void)kw; (void)user;
+  try {
+    if (nargs < 1) {
+      api->raise(vm, "blocking_sleep expects ms");
+      return PYL_UNDEF;
+    }
+    int ok = 0;
+    int64_t ms = api->as_int(vm, api->arg(vm, 0), &ok);
+    if (!ok || ms < 0 || ms > 30000) {
+      api->raise(vm, "blocking_sleep: bad ms");
+      return PYL_UNDEF;
+    }
+    int berr = 0;
+    int brc = pylua::blocking_call(api, vm, [ms]() -> int {
+      std::this_thread::sleep_for(std::chrono::milliseconds((long long)ms));
+      return 0;
+    }, &berr);
+    if (api->pending(vm))
+      return PYL_UNDEF;
+    if (berr || brc != 0) {
+      api->raise(vm, "blocking_sleep failed (err=%d rc=%d)", berr, brc);
+      return PYL_UNDEF;
+    }
+    return api->new_int(vm, ms);
+  } catch (...) {
+    api->raise(vm, "blocking_sleep: C++ exception escaped");
+    return PYL_UNDEF;
+  }
+}
+
 }  // namespace
 
 extern "C" pyl_value pyl_module_testcxx(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
@@ -470,5 +547,7 @@ extern "C" pyl_value pyl_module_testcxx(const pyl_ApiV1* api, pyl_vm* vm, uint32
   api->module_set(vm, m, "share_dtor_count", api->new_function(vm, f_share_dtor_count, nullptr));
   api->module_set(vm, m, "v13_hpp_helpers", api->new_function(vm, f_v13_hpp_helpers, nullptr));
   api->module_set(vm, m, "v13_hpp_exc_guard", api->new_function(vm, f_v13_hpp_exc_guard, nullptr));
+  api->module_set(vm, m, "fiber_wait", api->new_function(vm, f_fiber_wait, nullptr));
+  api->module_set(vm, m, "blocking_sleep", api->new_function(vm, f_blocking_sleep, nullptr));
   return m;
 }

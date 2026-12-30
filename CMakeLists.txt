@@ -254,6 +254,19 @@ set_target_properties(_socket PROPERTIES PREFIX "" SUFFIX ".pil"
   RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/Lib)
 add_dependencies(_socket stdlib_lib)
 
+# ---- Fiber 协作非阻塞 socket 原生核插件（ABI v13）：_fibersocket.pil ----
+# stdlib/fibersocket.pyl 前端；原生 Socket 对象提供非阻塞原语、缓冲区零拷贝、容器直通与对象协议钩子。
+add_library(_fibersocket MODULE src/ext/fibersocket/fibersocket_core.cpp)
+pyl_ext_cxx(_fibersocket)
+target_include_directories(_fibersocket PRIVATE src)
+if(WIN32)
+  target_link_libraries(_fibersocket PRIVATE ws2_32)
+endif()
+set_target_properties(_fibersocket PROPERTIES PREFIX "" SUFFIX ".pil"
+  LIBRARY_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/Lib
+  RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/Lib)
+add_dependencies(_fibersocket stdlib_lib)
+
 # ---- ctypes 二进制底座插件（2026-11-23 轮）：_ctypes.pil ----
 # vendored libffi 3.4.8 剪枝集（与 build.sh 同口径）：Win x64 = ffiw64.c+win64.S；
 # POSIX x64 = ffi64.c+unix64.S。dlmalloc.c 不单独编译（closures.c 头文件式消费）。

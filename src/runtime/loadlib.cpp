@@ -2735,6 +2735,26 @@ static int x_shared_data(pyl_vm *v, pyl_value val, void **out_data, size_t *out_
     return 1;
 }
 
+// v13 同版本表尾追加：插件侧 Fiber 协作等待（仅 GreenThread 可挂起；见 pyl_fiber_event_wait）
+static int x_fiber_event_wait(pyl_vm *v, intptr_t fd, uint32_t mask, double timeout_s, int *err) {
+    VM &vm = as_vm(v);
+    if (err)
+        *err = 0;
+    try {
+        return pyl_fiber_event_wait(vm, fd, mask, timeout_s, err);
+    } catch (const PylThrown &) {
+        if (err)
+            *err = PYL_FIBER_WAIT_ERR_ABORTED;
+        return -1;
+    } catch (...) {
+        if (!vm.err_pending)
+            abi_oom_pending(vm);
+        if (err)
+            *err = PYL_FIBER_WAIT_ERR_FAILED;
+        return -1;
+    }
+}
+
 // API 表实例（v5；object.cpp T_PLUGIN 分发共用——pyl.h extern 声明）
 const pyl_ApiV1 pyl_ext_api_v1 = {
     PYL_ABI_VERSION,
@@ -2843,6 +2863,7 @@ const pyl_ApiV1 pyl_ext_api_v1 = {
     x_green_yield,
     x_green_cancelled,
     x_shared_data,
+    x_fiber_event_wait,
 };
 
 // ---- loadlib(path, symbol) 内建 ----

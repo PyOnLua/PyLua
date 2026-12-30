@@ -1,0 +1,36 @@
+consts 2 1 True
+gai 2 1 0 ('127.0.0.1', 80)
+inet 7f000001 127.0.0.1
+endian 256 16777216 True
+nonblock True True
+nrepr True True
+nbool True 0
+neq True False True
+napply 1 0.75
+nreset 0 None
+ntimeout 0.5
+ntimeout2 None
+nattr user-attr
+nattr2 False
+nneg ok
+nkey ok
+nsetkey ok
+ndelkey ok
+nstats ['bufsize', 'closed', 'family', 'fd', 'rx_len', 'type'] 1
+nrx 8 8 True False
+nmv b'one\ntwo\n' True
+niter [b'one\n', b'two\n'] 0
+nplugin_send b'abc' b'abc'
+ntake b'ABC' b'DEF'
+nshared_recv 7 b'shared!'
+nshared_recv2 4 b'0123'
+ndrain b'4567'
+nshared_send b'shared!'
+ncall 2 b'xy'
+ncreate_opts 8192 0.25
+nbind_seq 127.0.0.1 True
+detach True -1 True
+wrap b'wrap' 4096
+with True
+with_closed True False
+FS_ABI13 OK

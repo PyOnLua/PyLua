@@ -507,6 +507,20 @@ inline int blocking_call(const pyl_ApiV1 *api, pyl_vm *vm, Fn &&fn, int *err = n
 }
 
 // ============================================================================
+// fiber_event_wait — 插件侧 Fiber 协作等待 fd 就绪（ABI v13 同版本表尾追加）
+// ============================================================================
+// 返回 >0 就绪位（1 读 / 2 写）、0 超时、-1 失败（*err=PYL_FIBER_WAIT_ERR_*）。
+inline int fiber_event_wait(const pyl_ApiV1 *api, pyl_vm *vm, intptr_t fd, uint32_t mask, double timeout_s = -1.0,
+                            int *err = nullptr) {
+    if (!api || !vm) {
+        if (err)
+            *err = PYL_FIBER_WAIT_ERR_FAILED;
+        return -1;
+    }
+    return api->fiber_event_wait(vm, fd, mask, timeout_s, err);
+}
+
+// ============================================================================
 // take_pending — 原子取出并清除当前 pending 异常（ABI v13）
 // ============================================================================
 inline Value take_pending(const pyl_ApiV1 *api, pyl_vm *vm) {

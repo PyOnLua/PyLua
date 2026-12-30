@@ -81,7 +81,7 @@ gt.run_until_complete(main)
 - **仅用于演示/阻塞桥接**：`_blocking.run_delay` 是测试/示例用阻塞函数；生产代码应使用 `executor` 提交真实阻塞任务，或为原生库注册自己的 `NATIVE_BLOCKING` 函数（C++ 侧）。
 - **返回值限制**：worker 只能回传立即数（`int`/`float`/`bool`/`None` 等）；返回 Python 对象/容器会以错误码失败；需要返回复杂结果请用 `executor` + `serialize` 或 `thread_shared`。
 - **参数限制**：`NATIVE_BLOCKING` 最多 8 个位置参数，不支持关键字参数；参数在提交时复制/校验，worker 不得解引用 VM 指针。
-- **阻塞语义**：`run_delay` 阻塞 worker 线程（不是 VM 线程）；等待 Future 时在 Fiber/asyncio 中让出，不要在主上下文直接 `time.sleep` 等待。
+- **阻塞语义**：`run_delay` 阻塞 worker 线程（不是 VM 线程）；等待 Future 时在 Fiber/asyncio 中让出，不要在主上下文直接 `time.sleep` 等待。插件 ABI `blocking_call` 在 GreenThread 内已协作化（挂起当前 Fiber，worker 完成经 `FiberEvent(WAKE)`/`ExternalEventQueue` 唤醒），非 GreenThread 仍同步等待；回归见 `tests/suite/973_fiber_wait_blocking_coop.pyl`。
 - **worker 池**：默认 4 线程 / 队列上限 1024；可在 VM 级 `fiber_limits` 配置 `max_native_queue`；队列满提交失败（错误码/异常按实现）。
 - **pump 生命周期**：`_ensure_pump` 惰性创建；`vm_destroy` 先 `pyl_blocking_destroy` 再销毁事件队列；不要在 VM 销毁后继续使用 Future/任务。
 - **asyncio 集成**：`greenthread.Future.__await__` 桥接；`blocking` 完成会 `AioWake` 唤醒 poll；在 asyncio 中可 `await`/`gather`/`wait_for`，超时取消只影响等待方，不杀 worker 任务。

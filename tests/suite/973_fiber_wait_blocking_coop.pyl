@@ -1,0 +1,78 @@
+# 973_fiber_wait_blocking_coop — ABI v13 同版本表尾追加 fiber_event_wait 槽（不升版本号）
+# 与 blocking_call GreenThread 协作化（调度器挂起 Fiber，worker 完成经 ExternalEventQueue WAKE 唤醒）。
+import greenthread as gt
+import fibersocket as fs
+import time
+
+m = loadlib("build/testcxx.pil", "pyl_module_testcxx")()
+
+a, b = fs.socketpair()
+# 非 GreenThread：返回 NOT_GREEN；非法参数返回 INVALID（3）；timeout=0 在主线程仍先判上下文
+print('notgreen', m.fiber_wait(a.fileno(), 1, 0.0))
+print('badmask', m.fiber_wait(a.fileno(), 0, 0.0))
+print('badfd', m.fiber_wait(-1, 1, 0.0))
+
+
+def main():
+    ticks = [0]
+    stop = [False]
+
+    def ticker():
+        while not stop[0]:
+            ticks[0] += 1
+            gt.sleep(0.002)
+
+    tk = gt.spawn(ticker)
+    t0 = time.monotonic()
+    r_to = m.fiber_wait(a.fileno(), 1, 0.02)
+    dt = time.monotonic() - t0
+    print('timeout', r_to, dt >= 0.01, ticks[0] > 0)
+    print('zero', m.fiber_wait(a.fileno(), 1, 0.0))
+
+    def sender():
+        gt.sleep(0.02)
+        b.send(b'z')
+
+    ts = gt.spawn(sender)
+    r_rd = m.fiber_wait(a.fileno(), 1, 1.0)
+    print('ready', r_rd, a.recv(1))
+    gt.join(ts)
+    stop[0] = True
+    gt.join(tk)
+
+    # blocking_call GreenThread 协作：worker 睡眠期间 ticker 仍可运行
+    ticks2 = [0]
+    stop2 = [False]
+
+    def ticker2():
+        while not stop2[0]:
+            ticks2[0] += 1
+            gt.sleep(0.005)
+
+    tk2 = gt.spawn(ticker2)
+    r_bs = m.blocking_sleep(120)
+    stop2[0] = True
+    gt.join(tk2)
+    print('blocking', r_bs, ticks2[0] > 0)
+
+    def job(ms):
+        return m.blocking_sleep(ms)
+
+    f1 = gt.spawn(job, 100)
+    f2 = gt.spawn(job, 100)
+    print('concurrent', gt.join(f1), gt.join(f2))
+
+    def zerojob():
+        return m.blocking_sleep(0)
+
+    z = gt.spawn(zerojob)
+    print('instant', gt.join(z))
+    return True
+
+
+print('result', gt.run_until_complete(main))
+# 非 GreenThread 仍保留同步阻塞行为
+print('main_blocking', m.blocking_sleep(10))
+a.close()
+b.close()
+print('FIBER_WAIT_COOP OK')

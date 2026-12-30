@@ -80,6 +80,7 @@
 | [aes_gcm_siv](aes_gcm_siv.md) | `_aes_gcm_siv`（`.pil`） | `aes_gcm_siv` | RFC 8452 AES-GCM-SIV AEAD（key 16/32、nonce 12、tag 16） |
 | [complex / cmath](complex.md) | `_complex`（`.pil`） | `complex` / `cmath` | 复数类型（脚本类）与复数数学函数 |
 | [sqlite3](sqlite3.md) | `_sqlite3`（`.pil`，动态加载系统 SQLite） | `sqlite3`（`db.drivers.sqlite3`） | DB-API 2.0 SQLite 驱动（qmark/命名占位符、事务、Row、转换器、UDF） |
+| [fibersocket](fibersocket.md) | `_fibersocket`（`.pil`，ABI v13） | `fibersocket` | Fiber 协作非阻塞 socket（GreenThread `fiber._io_wait` 等待；缓冲区零拷贝/容器直通/对象协议钩子；TCP/UDP/地址解析） |
 
 ### 1.5 使用说明、专题与数据库驱动文档
 

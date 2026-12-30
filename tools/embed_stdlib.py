@@ -62,6 +62,7 @@ LAZY = [  # 懒加载（首次 import 时；decimal/base64/csv=_decimal/_base64/
     "bisect", "operator", "collections", "codecs", "datetime",
     "subprocess", "argparse", "io", "typing", "pathlib", "logging",
     "socket", "ssl", "select", "selectors", "socketserver", "ipaddress", "gzip", "zipfile",
+    "fibersocket",
     # typing 轮新增的 8 个（H-10：漏登记触发 embed 构建未登记模块守卫 FATAL）
     "_collections_abc", "_typing", "_weakrefset", "abc",
     "inspect", "keyword", "types", "warnings",

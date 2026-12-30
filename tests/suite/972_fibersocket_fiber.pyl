@@ -1,0 +1,150 @@
+# 972_fibersocket_fiber — fibersocket 的 Fiber 协作能力：
+# GreenThread 内 _io_wait 协作等待、多 Fiber 并发回环大包、ticker 证明不阻塞调度器、
+# 非阻塞/超时、行缓冲读取、create_connection/create_server、UDP、主线程 wait_ready 回退。
+import fibersocket as fs
+import greenthread as gt
+
+
+def main():
+    srv = fs.socket(fs.AF_INET, fs.SOCK_STREAM)
+    srv.bind(('127.0.0.1', 0))
+    srv.listen(8)
+    port = srv.getsockname()[1]
+    ticks = [0]
+    stop = [False]
+
+    def ticker():
+        while not stop[0]:
+            ticks[0] += 1
+            gt.sleep(0.002)
+
+    def client(ch):
+        c = fs.socket()
+        c.connect(('127.0.0.1', port))
+        payload = bytes([ch]) * 100000
+        c.sendall(payload)
+        got = c.recv_exact(len(payload))
+        c.close()
+        return got == payload
+
+    tk = gt.spawn(ticker)
+    t1 = gt.spawn(client, 65)
+    t2 = gt.spawn(client, 66)
+    lens = []
+    for _ in range(2):
+        conn, addr = srv.accept()
+        data = conn.recv_exact(100000)
+        conn.sendall(data)
+        conn.close()
+        lens.append(len(data))
+    stop[0] = True
+    gt.join(tk)
+    ok1 = gt.join(t1)
+    ok2 = gt.join(t2)
+    srv.close()
+    print('echo', sorted(lens), ok1, ok2, ticks[0] > 0)
+
+    # 非阻塞 / 超时（均协作路径）
+    a, b = fs.socketpair()
+    a.setblocking(False)
+    try:
+        a.recv(1)
+        print('nonblock FAIL')
+    except BlockingIOError as e:
+        print('nonblock', e.errno == fs.EWOULDBLOCK)
+    a.settimeout(0.02)
+    try:
+        a.recv(1)
+        print('timeout FAIL')
+    except TimeoutError:
+        print('timeout ok')
+
+    # 行/分隔符/流缓冲；sender 让出后写入
+    def sender():
+        gt.sleep(0.01)
+        b.sendall(b'line1\nline2\nend;tail')
+
+    ts = gt.spawn(sender)
+    print('line', a.readline())
+    print('readuntil', a.readuntil(b';'))
+    print('rest', a.read_exact(4))
+    gt.join(ts)
+    a.close()
+    b.close()
+
+    # 零拷贝 recv_into + sendall(memoryview 切片)
+    x, y = fs.socketpair()
+
+    def bulk():
+        buf = bytearray(150000)
+        for i in range(len(buf)):
+            buf[i] = i & 255
+        y.sendall(memoryview(buf))
+
+    tb = gt.spawn(bulk)
+    dst = bytearray(150000)
+    mv = memoryview(dst)
+    got = 0
+    while got < len(dst):
+        k = x.recv_into(mv if got == 0 else mv[got:], len(dst) - got)
+        if k == 0:
+            break
+        got += k
+    gt.join(tb)
+    print('bulk', got, dst[0], dst[255], dst[256], dst[149999])
+    x.close()
+    y.close()
+
+    # create_connection / create_server
+    srv2 = fs.create_server(('127.0.0.1', 0))
+    port2 = srv2.getsockname()[1]
+
+    def cli2():
+        c = fs.create_connection(('127.0.0.1', port2), timeout=2.0)
+        c.sendall(b'ping')
+        r = c.recv(16)
+        c.close()
+        return r
+
+    tc = gt.spawn(cli2)
+    conn2, _ = srv2.accept()
+    print('srv2', conn2.recv(16))
+    conn2.sendall(b'pong')
+    conn2.close()
+    print('cli2', gt.join(tc))
+    srv2.close()
+
+    # UDP sendto/recvfrom（协作等待）
+    u1 = fs.socket(fs.AF_INET, fs.SOCK_DGRAM)
+    u2 = fs.socket(fs.AF_INET, fs.SOCK_DGRAM)
+    u1.bind(('127.0.0.1', 0))
+    u2.bind(('127.0.0.1', 0))
+    u1.sendto(b'udp-data', u2.getsockname())
+    data, addr = u2.recvfrom(64)
+    print('udp', data, addr[0], addr[1] == u1.getsockname()[1])
+    u1.close()
+    u2.close()
+
+    # 选项字典 / stats / 上下文管理
+    q = fs.socket(fs.AF_INET, fs.SOCK_STREAM, 0, bufsize=8192)
+    q.apply({'nodelay': 1, 'timeout': 0.5})
+    print('opts', q['nodelay'], q.gettimeout(), q.stats()['bufsize'])
+    q.close()
+    return True
+
+
+print('result', gt.run_until_complete(main))
+
+# 主线程（非 GreenThread）回退原生 select 等待
+m1, m2 = fs.socketpair()
+m1.settimeout(0.02)
+try:
+    m1.recv(1)
+    print('main_timeout FAIL')
+except TimeoutError:
+    print('main_timeout ok')
+m2.send(b'ok')
+print('main_rw', m1.recv(2))
+m1.close()
+m2.close()
+print('FS_FIBER OK')

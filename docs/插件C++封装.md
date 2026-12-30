@@ -173,7 +173,8 @@ if (!st) { /* MemoryError */ }
 - **`PermHandle`**：仅移动持久句柄所有权（`PermHandle::retain` / `adopt` / `clone` / `release` / `reset`），析构自动 `handle_release`。
 - **`DictCursor(api, vm, dict)`**：封装 `dict_next`，每轮 `next(&k, &v)` 自动截回临时句柄水位，零迭代器分配。
 - **`BufferView(api, vm, obj)` / `SharedView(api, vm, obj)`**：分别封装 `buffer_info` 与 `shared_data`，提供 `ok()` / `writable()` / `bytes()` / `mutable_bytes()` / `len()`。
-- **`blocking_call(api, vm, fn, &err)`**：支持 C++ lambda 的 `api->blocking_call` 封装（`fn` 在 `FiberWorkerPool` 后台线程执行，严禁触碰 `vm`/`api`）。
+- **`blocking_call(api, vm, fn, &err)`**：支持 C++ lambda 的 `api->blocking_call` 封装（`fn` 在 `FiberWorkerPool` 后台线程执行，严禁触碰 `vm`/`api`；GreenThread 内调用会挂起当前 Fiber，worker 完成经 `FiberEvent(WAKE)`/`ExternalEventQueue` 唤醒）。
+- **`fiber_event_wait(api, vm, fd, mask, timeout_s, &err)`**：封装 `api->fiber_event_wait`（ABI v13 同版本表尾追加槽）；GreenThread 内协作等待 fd 就绪，返回 `>0` 就绪位 / `0` 超时 / `-1`（`*err=PYL_FIBER_WAIT_ERR_*`）。
 - **`ext_entry(api, vm, fn)` / `take_pending(api, vm)`**：`ext_entry` 在 `extern "C"` 入口捕获 `std::bad_alloc`/`std::exception`/`...` 并转为 pending；`take_pending` 原子取出并清除当前 pending 异常。
 
 ## 7. v8 句柄生命周期

@@ -2905,6 +2905,11 @@ Value pyl_native_invoke(VM &vm, Native *n, uint32_t args_base, int nargs, Handle
 int pyl_blocking_poll(VM &vm, uint64_t task_id, uint64_t *out, int *err);
 int pyl_blocking_run_sync(VM &vm, int (*fn)(void *), void *ud, int *err);
 void pyl_blocking_destroy(VM &vm);
+// Fiber 协作等待（内部 / 插件 ABI slot）：返回值与错误码见 host/pylua_ext.h 的 PYL_FIBER_WAIT_ERR_*。
+// >0=就绪位（1 可读 / 2 可写），0=超时，-1=失败（*err 置错误码）。
+// *err==ABORTED 时表示被取消/异常唤醒且 vm 已置 pending 异常，调用方应立即返回待宿主重抛。
+int pyl_fiber_event_wait(VM &vm, intptr_t fd, uint32_t mask, double timeout_s, int *err);
+int pyl_fiber_external_wait(VM &vm, double timeout_s, int *err);
 void pyl_fiber_executor_destroy(VM &vm); // Fiber 执行器：停止/join workers，释放队列与唤醒引用
 void rt_register_fiber_executor(VM &vm);
 void pyl_blocking_set_queue_limit(VM &vm, uint64_t limit);

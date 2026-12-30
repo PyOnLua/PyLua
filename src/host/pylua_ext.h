@@ -34,8 +34,10 @@
 // v12（payload 池并入 OldSpace）：VM::gc 删除 GcPoolClass pool[32]（裸 payload 块改走
 //   mm::OldSpace 的原始块页），VM 内部布局变化；凡内联 pyl.h 读 VM 字段的插件必须重编，
 //   旧 v11 插件加载期拒绝。GC 对象布局与函数槽表不变。
-// v13（ABI 能力扩展）：表尾追加 22 槽（缓冲区零拷贝 3 + 容器直通/删除 9 + 核心对象协议 7 + 异常链 3，
-//   共 92 槽），新增 pyl_buffer_info / PYL_BUF_* / PYL_CMP_*；所有 .pil 必须按本头重建。
+// v13（ABI 能力扩展）：表尾追加 26 槽（缓冲区零拷贝 3 + 容器直通/删除 9 + 核心对象协议 7 + 异常链 3 +
+//   Fiber/共享区 4，共 96 槽），新增 pyl_buffer_info / PYL_BUF_* / PYL_CMP_*；所有 .pil 必须按本头重建。
+// v13 同版本表尾追加（不提升版本号）：再追加 1 槽 fiber_event_wait（共 97 槽；插件侧 Fiber 协作等待，
+//   错误码 PYL_FIBER_WAIT_ERR_*）。版本号仍为 13，旧 .pil 前缀槽位不变。
 #define PYL_ABI_VERSION 13
 // 兼容下限：v13 为当前 ABI 基线，v1–v12 的 .pil 必须按本头重编，不得加载。
 // loadlib/import 的版本探测统一按 [MIN, VERSION] 闭区间放行。
@@ -106,6 +108,15 @@ enum {
     PYL_BUF_ARRAY = 4,
     PYL_BUF_SHARED = 5,
     PYL_BUF_PLUGIN = 6,
+};
+
+// fiber_event_wait 错误码（v13 同版本表尾追加；与宿主 pyl.h PylFiberWaitErr 数值一致）
+enum {
+    PYL_FIBER_WAIT_ERR_NOT_GREEN = 1,       // 当前不在可挂起的 GreenThread（主线程/普通 Fiber）
+    PYL_FIBER_WAIT_ERR_CANNOT_SUSPEND = 2,  // NoSwitchGuard / 跨原生回调边界，禁止切出
+    PYL_FIBER_WAIT_ERR_INVALID = 3,         // fd/mask/timeout 参数非法
+    PYL_FIBER_WAIT_ERR_ABORTED = 4,         // 被取消/异常唤醒（vm 已置 pending 异常，须立即返回）
+    PYL_FIBER_WAIT_ERR_FAILED = 5,          // 等待登记或唤醒失败
 };
 
 // 零拷贝缓冲区视图（v13）：data 指针有效期至下次可能触发分配/GC/容器扩容的 api 调用
@@ -210,7 +221,7 @@ typedef int (*pyl_pcall_native_fn)(pyl_vm *, void *ud);
 // 返回 0 表示成功，非 0 为插件自定义错误码。
 typedef int (*pyl_blocking_fn)(void *ud);
 
-// ---- API 表（函数槽 96 个）----
+// ---- API 表（函数槽 97 个）----
 // v1 28 + v2 3 + v3 1 + v4 2 + v5 7 + v6 17（事件桥 8 + 通用 8 + 就绪回调 1）
 // + v7 gc_poll 1 + v8 10（句柄 7 + byte_len 1 + temp_mark/temp_release 2）+ v9 pending 1
 // + v13 26（buffer 3 + 容器/删除 9 + 核心协议 7 + 异常链 3 + Fiber/共享区 4）。
@@ -444,6 +455,15 @@ struct pyl_ApiV1 {
     int (*green_cancelled)(pyl_vm *);
     // thread_shared 零拷贝共享区数据视图（仅 Buffer/Array 类型）：1 = 成功，0 = 非共享数据区。
     int (*shared_data)(pyl_vm *, pyl_value v, void **out_data, size_t *out_len, int *out_writable);
+
+    // ---- v13 同版本表尾追加（不提升版本号）：插件侧 Fiber 协作等待 ----
+    // 在 GreenThread 内挂起当前 Fiber 直到 fd 可读/可写或超时；mask 用 PYL_AIO_READ/PYL_AIO_WRITE。
+    // timeout_s: <0 无限等待；0 立即返回超时；>0 秒超时。仅允许在可挂起的 GreenThread 内调用
+    // （主线程/普通 Fiber/NoSwitchGuard/跨原生回调边界返回 -1 并置错误码）。
+    // 返回：>0 = 就绪位（1=可读 / 2=可写）；0 = 超时；-1 = 失败且 *err = PYL_FIBER_WAIT_ERR_*。
+    // *err == PYL_FIBER_WAIT_ERR_ABORTED 时宿主已置 pending 异常（取消/等待错误），插件须立即
+    // 返回 PYL_UNDEF 让宿主重抛，不要覆盖 pending。
+    int (*fiber_event_wait)(pyl_vm *, intptr_t fd, uint32_t mask, double timeout_s, int *err);
 };
 
 #ifdef __cplusplus

@@ -1,0 +1,130 @@
+# 971_fibersocket_abi13 — _fibersocket.pil / fibersocket 脚本前端的 ABI v13 特性：
+# 缓冲区零拷贝（buffer_info/shared_data/new_bytes_uninit）、容器直通（new_list_n/dict_next/
+# seq_get/dict_get_cstr/str_value/compare）、对象协议全套钩子（getattr/setattr/delattr/
+# getitem/setitem/delitem/iter/next/len/contains/call/repr/str/bool/equal/hash/enter/exit/buffer）。
+import _fibersocket as nfs
+import fibersocket as fs
+import thread_shared as ts
+
+print('consts', fs.AF_INET, fs.SOCK_STREAM, fs.SOCK_DGRAM > 0)
+g = fs.getaddrinfo('127.0.0.1', 80, fs.AF_INET, fs.SOCK_STREAM)
+print('gai', g[0][0], g[0][1], g[0][2], g[0][4])
+print('inet', fs.inet_pton(fs.AF_INET, '127.0.0.1').hex(), fs.inet_ntoa(b'\x7f\x00\x00\x01'))
+print('endian', fs.htons(1), fs.htonl(1), fs.ntohs(fs.htons(0x1234)) == 0x1234)
+
+# 非阻塞 errno / detail 构造（BlockingIOError 子类 + errno/strerror 属性）
+a, b = fs.socketpair()
+a.setblocking(False)
+try:
+    a.recv(1)
+    print('nonblock NONE')
+except BlockingIOError as e:
+    print('nonblock', e.errno == fs.EWOULDBLOCK, len(e.strerror) > 0)
+a.setblocking(True)
+
+# 原生对象协议全套钩子
+na, nb = nfs.socketpair()
+print('nrepr', repr(na).startswith('<fibersocket.Socket'), str(na).startswith('fibersocket.Socket'))
+print('nbool', bool(na), len(na))
+print('neq', na == na, na == nb, isinstance({na: 1}, dict))
+na.apply({'nodelay': 1, 'timeout': 0.75})
+print('napply', na['nodelay'], na.timeout)
+del na['nodelay']
+del na.timeout
+print('nreset', na['nodelay'], na.timeout)
+na.timeout = 0.5
+print('ntimeout', na.timeout)
+del na.timeout
+print('ntimeout2', na.timeout)
+na.tag = 'user-attr'
+print('nattr', na.tag)
+del na.tag
+print('nattr2', hasattr(na, 'tag'))
+try:
+    na['sndbuf'] = -1
+    print('nneg FAIL')
+except ValueError:
+    print('nneg ok')
+try:
+    _ = na[123]
+    print('nkey FAIL')
+except KeyError:
+    print('nkey ok')
+try:
+    na['bogus'] = 1
+    print('nsetkey FAIL')
+except KeyError:
+    print('nsetkey ok')
+try:
+    del na['bogus']
+    print('ndelkey FAIL')
+except KeyError:
+    print('ndelkey ok')
+print('nstats', sorted(na.stats().keys()), na.stats()['closed'])
+
+# 内部接收缓冲：buffer hook（只读 memoryview）、len、contains、iter/next、rx_take
+na.send(b'one\ntwo\n')
+print('nrx', nb.recv_into_self(64), len(nb), b'two' in nb, b'zzz' in nb)
+print('nmv', bytes(memoryview(nb)), memoryview(nb).readonly)
+print('niter', list(nb), len(nb))
+# 插件 buffer 视图作零拷贝发送源（send(memoryview(plugin_obj))）
+na.send(b'abc')
+nb.recv_into_self(16)
+nb.send(memoryview(nb))
+print('nplugin_send', na.recv(16), bytes(memoryview(nb)))
+nb.rx_clear()
+# new_bytes_uninit：rx_take 已知长度直填
+na.send(b'ABCDEF')
+nb.recv_into_self(16)
+print('ntake', nb.rx_take(3), bytes(memoryview(nb)))
+nb.rx_clear()
+
+# shared_data：thread_shared.Buffer 作为 recv_into 目标与 send 源（零拷贝跨线程共享区）
+sb = ts.buffer(16)
+na.send(b'shared!')
+n = nb.recv_into(sb.view(), 16)
+print('nshared_recv', n, bytes(sb.view()[:n]))
+na.send(b'01234567')
+out = ts.buffer(4)
+m = nb.recv_into(out.view(), 4)
+print('nshared_recv2', m, bytes(out.view()[:m]))
+print('ndrain', nb.recv(8))
+nb.send(sb.view()[:7])
+print('nshared_send', na.recv(16))
+
+# 对象 call 钩子：sock(data) 等价 send(data)
+print('ncall', na(b'xy'), nb.recv(8))
+
+# create 选项字典（dict_get_cstr 读 bufsize + DictCursor 遍历 timeout）
+opts = nfs.create(nfs.AF_INET, nfs.SOCK_STREAM, 0, 1024, {'bufsize': 8192, 'timeout': 0.25})
+print('ncreate_opts', opts.stats()['bufsize'], opts.timeout)
+opts.close()
+# seq_get：单序列地址参数 (host, port)
+l = nfs.create(nfs.AF_INET, nfs.SOCK_STREAM)
+l.bind(('127.0.0.1', 0))
+l.listen(2)
+print('nbind_seq', l.getsockname()[0], l.getsockname()[1] > 0)
+l.close()
+
+# detach / wrap 生命周期
+da, db = fs.socketpair()
+fd = da.detach()
+print('detach', da.closed, da.fileno(), fd >= 0)
+raw = nfs.wrap(fd, nfs.AF_INET, nfs.SOCK_STREAM, 0, 4096)
+db.send(b'wrap')
+print('wrap', raw.recv(8), raw.stats()['bufsize'])
+raw.close()
+db.close()
+
+# with：原生 enter/exit 钩子
+ca, cb = fs.socketpair()
+with ca as s:
+    print('with', s is ca)
+print('with_closed', ca.closed, bool(ca))
+cb.close()
+
+na.close()
+nb.close()
+a.close()
+b.close()
+print('FS_ABI13 OK')

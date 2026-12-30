@@ -1,0 +1,758 @@
+# fibersocket — 面向 Fiber 协作的 socket 脚本前端（原生层 = 外置 _fibersocket.pil）
+#
+# 定位：同步阻塞风格的 socket API，但等待在内核非阻塞套接字 + 协作等待上完成：
+#   * GreenThread 内：ewouldblock 时调用 fiber._io_wait(fd, mask, timeout)，让出当前 Fiber，
+#     由调度器驱动 aio poll 唤醒；不阻塞 OS 线程。
+#   * 非 Fiber（主线程/普通脚本）：回退到原生 wait_ready（select）阻塞等待，语义同同步 socket。
+# 原生层 _fibersocket 使用 ABI v13：缓冲区零拷贝（buffer_info/shared_data/new_bytes_uninit）、
+# 容器直通（new_list_n/dict_next/seq_get/str_value/compare）、对象协议全套钩子、Fiber 协作提示。
+from _fibersocket import (
+    AF_INET, AF_INET6, AF_UNSPEC, SOCK_STREAM, SOCK_DGRAM,
+    SOL_SOCKET, SO_REUSEADDR, SO_KEEPALIVE, SO_BROADCAST, SO_ERROR,
+    SO_SNDBUF, SO_RCVBUF, TCP_NODELAY, IPPROTO_TCP, IPPROTO_IP,
+    IPPROTO_IPV6, IPV6_V6ONLY, SHUT_RD, SHUT_WR, SHUT_RDWR,
+    AI_PASSIVE, AI_CANONNAME, AI_NUMERICHOST, AI_NUMERICSERV,
+    MSG_PEEK, EWOULDBLOCK, EAGAIN, EINPROGRESS, EALREADY, EISCONN,
+    ECONNRESET, ECONNREFUSED, ETIMEDOUT, EADDRINUSE, EADDRNOTAVAIL,
+    EINVAL, EBADF, ENOTSOCK,
+)
+import _fibersocket
+import fiber as _fiber
+import time as _time
+
+error_string = _fibersocket.error_string
+
+
+class _LazyTyping:
+    """按需加载 typing 模块的代理，避免导入本模块时立即加载 typing。"""
+    def __getattr__(self, name):
+        """首次访问属性时导入 typing 并转交属性读取。"""
+        import typing as _t
+        return getattr(_t, name)
+
+
+typing = _LazyTyping()
+
+error = OSError
+timeout = TimeoutError
+
+
+class herror(OSError):
+    """主机名解析错误。"""
+
+
+class gaierror(OSError):
+    """地址解析错误。"""
+
+
+class AddressFamily:
+    """套接字地址族常量。"""
+    AF_INET = AF_INET
+    AF_INET6 = AF_INET6
+    AF_UNSPEC = AF_UNSPEC
+
+
+class SocketKind:
+    """套接字类型常量。"""
+    SOCK_STREAM = SOCK_STREAM
+    SOCK_DGRAM = SOCK_DGRAM
+
+
+_GT = None
+
+
+def _in_green():
+    """当前是否运行在 greenthread 的 GreenThread 中（决定协作等待路径）。"""
+    global _GT
+    if _fiber.current() is None:
+        return False
+    if _GT is None:
+        try:
+            import greenthread as _g
+            _GT = _g
+        except BaseException:
+            _GT = False
+    if _GT is False:
+        return False
+    return _GT.current() is not None
+
+
+def _is_would_block(e):
+    return e == EWOULDBLOCK or e == EAGAIN or e == EINPROGRESS or e == EALREADY
+
+
+def _sockaddr(family, host, port):
+    if family == AF_INET6:
+        return (host, port, 0, 0)
+    return (host, port)
+
+
+def _addr(address):
+    host = address[0]
+    port = address[1]
+    return host, int(port)
+
+
+class socket:
+    """协作式套接字：非阻塞原生 _fibersocket.Socket + Fiber 协作等待封装。"""
+
+    def __init__(self, family=AF_INET, type=SOCK_STREAM, proto=0, fileno=None,
+                 bufsize=65536, options=None):
+        self._rbuf = bytearray()
+        if fileno is not None:
+            self._sock = _fibersocket.wrap(int(fileno), int(family), int(type),
+                                           int(proto), int(bufsize))
+            if options is not None:
+                self._sock.apply(options)
+        else:
+            self._sock = _fibersocket.create(int(family), int(type), int(proto),
+                                             int(bufsize), options)
+
+    @classmethod
+    def _from_native(cls, ns):
+        obj = object.__new__(cls)
+        obj._sock = ns
+        obj._rbuf = bytearray()
+        return obj
+
+    # ---- 属性 / 句柄 ----
+    @property
+    def family(self):
+        return self._sock.family
+
+    @property
+    def type(self):
+        return self._sock.type
+
+    @property
+    def proto(self):
+        return self._sock.proto
+
+    @property
+    def fd(self):
+        return self._sock.fd
+
+    @property
+    def closed(self):
+        return self._sock.closed
+
+    @property
+    def timeout(self):
+        """当前超时设置（None / 0 / 秒），转发到原生对象协议属性。"""
+        return self.gettimeout()
+
+    @timeout.setter
+    def timeout(self, value):
+        self.settimeout(value)
+
+    @timeout.deleter
+    def timeout(self):
+        del self._sock.timeout
+
+    @property
+    def blocking(self):
+        """是否协作式阻塞（timeout is None）。"""
+        return self.gettimeout() is None
+
+    @blocking.setter
+    def blocking(self, flag):
+        self.setblocking(flag)
+
+    def fileno(self):
+        """返回底层描述符；已关闭返回 -1。"""
+        return self._sock.fileno()
+
+    def _chk(self):
+        if self._sock.closed or self._sock.fd < 0:
+            raise OSError(EBADF, 'Bad file descriptor')
+
+    def close(self):
+        """关闭套接字（幂等）。"""
+        self._rbuf = bytearray()
+        self._sock.close()
+
+    def detach(self):
+        """分离并返回底层描述符，对象不再管理该 fd。"""
+        fd = self._sock.detach()
+        self._rbuf = bytearray()
+        return fd
+
+    def shutdown(self, how):
+        """关闭一个或两个方向的传输（SHUT_RD / SHUT_WR / SHUT_RDWR）。"""
+        self._chk()
+        self._sock.shutdown(int(how))
+
+    # ---- 超时 / 阻塞语义 ----
+    def gettimeout(self):
+        """返回超时秒数：None = 协作式无限等待；0 = 非阻塞；>0 = 秒。"""
+        t = self._sock.timeout
+        if t is None or t < 0:
+            return None
+        return t
+
+    def settimeout(self, value):
+        """设置超时：None 无限协作等待，0 非阻塞，>0 秒抛 TimeoutError。"""
+        if value is None:
+            self._sock.timeout = None
+            return
+        v = float(value)
+        if v < 0:
+            raise ValueError('Timeout value out of range')
+        self._sock.timeout = v
+
+    def setblocking(self, flag):
+        """flag 为真等价 settimeout(None)；为假等价 settimeout(0)。"""
+        self.settimeout(None if flag else 0.0)
+
+    def getblocking(self):
+        """返回是否处于协作式阻塞（timeout is None）。"""
+        return self.gettimeout() is None
+
+    def _deadline(self):
+        t = self._sock.timeout
+        if t is None or t < 0:
+            return None
+        if t == 0:
+            return 0.0
+        return _time.monotonic() + t
+
+    def _wait(self, mask, deadline):
+        t = self._sock.timeout
+        if t is not None and t == 0:
+            raise BlockingIOError(EWOULDBLOCK, error_string(EWOULDBLOCK))
+        fd = self._sock.fileno()
+        if fd < 0:
+            raise OSError(EBADF, 'Bad file descriptor')
+        if _in_green():
+            if deadline is None:
+                _fiber._io_wait(fd, mask, None)
+                return
+            rem = deadline - _time.monotonic()
+            if rem <= 0:
+                raise TimeoutError('timed out')
+            _fiber._io_wait(fd, mask, rem)
+            return
+        if deadline is None:
+            _fibersocket.wait_ready(fd, mask, None)
+            return
+        while True:
+            rem = deadline - _time.monotonic()
+            if rem <= 0:
+                raise TimeoutError('timed out')
+            if _fibersocket.wait_ready(fd, mask, rem) > 0:
+                return
+
+    # ---- 连接 / 监听 ----
+    def bind(self, address):
+        """绑定本地地址 (host, port)。"""
+        self._chk()
+        host, port = _addr(address)
+        self._sock.bind(host, port)
+
+    def listen(self, backlog=128):
+        """开始监听（backlog 默认 128）。"""
+        self._chk()
+        self._sock.listen(int(backlog))
+
+    def connect(self, address):
+        """连接到远程地址 (host, port)；阻塞/超时/非阻塞均协作进行。"""
+        self._chk()
+        host, port = _addr(address)
+        deadline = self._deadline()
+        try:
+            self._sock.connect(host, port)
+            return
+        except BlockingIOError:
+            if self._sock.timeout == 0:
+                raise
+        while True:
+            self._wait(2, deadline)
+            err = self._sock.connect_result()
+            if err == 0:
+                return
+            if _is_would_block(err):
+                continue
+            raise OSError(err, error_string(err))
+
+    def connect_ex(self, address):
+        """连接并在失败时返回 errno（不抛 OSError）。"""
+        try:
+            self.connect(address)
+            return 0
+        except OSError as ex:
+            e = getattr(ex, 'errno', None)
+            return e if e is not None else 1
+
+    def accept(self):
+        """接受连接，返回 (新 socket, 对端地址)。"""
+        self._chk()
+        deadline = self._deadline()
+        while True:
+            try:
+                r = self._sock.accept()
+                ns = socket._from_native(r[0])
+                return (ns, _sockaddr(ns.family, r[1], r[2]))
+            except BlockingIOError:
+                if self._sock.timeout == 0:
+                    raise
+                self._wait(1, deadline)
+
+    # ---- 收发 ----
+    def recv(self, bufsize, flags=0):
+        """接收最多 bufsize 字节；EOF 返回 b''。"""
+        self._chk()
+        n = int(bufsize)
+        if n < 0:
+            raise ValueError('negative buffersize in recv')
+        deadline = self._deadline()
+        while True:
+            try:
+                return self._sock.recv(n, int(flags))
+            except BlockingIOError:
+                if self._sock.timeout == 0:
+                    raise
+                self._wait(1, deadline)
+
+    def recv_into(self, buffer, nbytes=0, flags=0):
+        """接收数据直写可写缓冲区（零拷贝），返回接收字节数。"""
+        self._chk()
+        n = int(nbytes)
+        if n < 0:
+            raise ValueError('negative buffersize in recv_into')
+        deadline = self._deadline()
+        while True:
+            try:
+                return self._sock.recv_into(buffer, n, int(flags))
+            except BlockingIOError:
+                if self._sock.timeout == 0:
+                    raise
+                self._wait(1, deadline)
+
+    def recvfrom(self, bufsize, flags=0):
+        """接收数据报，返回 (bytes, 对端地址)。"""
+        self._chk()
+        n = int(bufsize)
+        if n < 0:
+            raise ValueError('negative buffersize in recvfrom')
+        deadline = self._deadline()
+        while True:
+            try:
+                r = self._sock.recvfrom(n, int(flags))
+                return (r[0], _sockaddr(self.family, r[1], r[2]))
+            except BlockingIOError:
+                if self._sock.timeout == 0:
+                    raise
+                self._wait(1, deadline)
+
+    def recvfrom_into(self, buffer, nbytes=0, flags=0):
+        """接收数据报直写可写缓冲区，返回 (nbytes, 对端地址)。"""
+        self._chk()
+        n = int(nbytes)
+        if n < 0:
+            raise ValueError('negative buffersize in recvfrom_into')
+        deadline = self._deadline()
+        while True:
+            try:
+                r = self._sock.recvfrom_into(buffer, n, int(flags))
+                return (r[0], _sockaddr(self.family, r[1], r[2]))
+            except BlockingIOError:
+                if self._sock.timeout == 0:
+                    raise
+                self._wait(1, deadline)
+
+    def recv_into_self(self, nbytes=0, flags=0):
+        """接收追加进原生内部缓冲（len(sock)/memoryview(sock)/next(sock) 使用）。"""
+        self._chk()
+        n = int(nbytes)
+        if n < 0:
+            raise ValueError('negative buffersize in recv_into_self')
+        deadline = self._deadline()
+        while True:
+            try:
+                return self._sock.recv_into_self(n, int(flags))
+            except BlockingIOError:
+                if self._sock.timeout == 0:
+                    raise
+                self._wait(1, deadline)
+
+    def rx_take(self, nbytes=0):
+        """取出原生内部缓冲的前 nbytes 字节（0 = 全部）并消费。"""
+        return self._sock.rx_take(int(nbytes))
+
+    def rx_clear(self):
+        """清空原生内部接收缓冲。"""
+        self._sock.rx_clear()
+
+    def view(self):
+        """返回原生内部接收缓冲当前未读字节的只读 memoryview（零拷贝）。"""
+        return memoryview(self._sock)
+
+    def send(self, data, flags=0):
+        """发送数据（接受任意支持缓冲区协议的对象），返回实际发送字节数。"""
+        self._chk()
+        mv = memoryview(data)
+        deadline = self._deadline()
+        while True:
+            try:
+                return self._sock.send(mv, int(flags))
+            except BlockingIOError:
+                if self._sock.timeout == 0:
+                    raise
+                self._wait(2, deadline)
+
+    def sendall(self, data, flags=0):
+        """发送全部数据（零拷贝 memoryview 切片迭代，阻塞/超时/非阻塞协作）。"""
+        self._chk()
+        mv = memoryview(data)
+        total = len(mv)
+        if total == 0:
+            return None
+        deadline = self._deadline()
+        off = 0
+        while off < total:
+            try:
+                chunk = mv if off == 0 else mv[off:]
+                k = self._sock.send(chunk, int(flags))
+            except BlockingIOError:
+                if self._sock.timeout == 0:
+                    raise
+                self._wait(2, deadline)
+                continue
+            if k <= 0:
+                raise BrokenPipeError(32, 'Broken pipe')
+            off += k
+        return None
+
+    def sendto(self, data, address, flags=0):
+        """发送数据报到指定地址，返回发送字节数。"""
+        self._chk()
+        mv = memoryview(data)
+        host, port = _addr(address)
+        deadline = self._deadline()
+        while True:
+            try:
+                return self._sock.sendto(mv, host, port, int(flags))
+            except BlockingIOError:
+                if self._sock.timeout == 0:
+                    raise
+                self._wait(2, deadline)
+
+    # ---- 流式读取（协作式缓冲） ----
+    def recv_exact(self, n):
+        """精确读取 n 字节；EOF 前不足抛 EOFError。"""
+        n = int(n)
+        if n < 0:
+            raise ValueError('negative size in recv_exact')
+        if n == 0:
+            return b''
+        out = bytearray(n)
+        mv = memoryview(out)
+        got = 0
+        while got < n:
+            k = self.recv_into(mv if got == 0 else mv[got:], n - got)
+            if k == 0:
+                raise EOFError('connection closed')
+            got += k
+        return bytes(out)
+
+    def read(self, n=-1):
+        """流式读取：n < 0 读到 EOF；否则最多读 n 字节（不足仅 EOF 缩短）。"""
+        self._chk()
+        n = int(n)
+        if n == 0:
+            return b''
+        if n < 0:
+            chunks = []
+            if self._rbuf:
+                chunks.append(bytes(self._rbuf))
+                self._rbuf = bytearray()
+            while True:
+                d = self.recv(65536)
+                if not d:
+                    break
+                chunks.append(d)
+            return b''.join(chunks)
+        while len(self._rbuf) < n:
+            d = self.recv(65536)
+            if not d:
+                break
+            self._rbuf += d
+        out = bytes(self._rbuf[:n])
+        del self._rbuf[:n]
+        return out
+
+    def readline(self, limit=-1):
+        """按行读取（含行尾 \\n；EOF 时返回残余；limit > 0 限长）。"""
+        self._chk()
+        limit = int(limit)
+        while True:
+            i = self._rbuf.find(b'\n')
+            if i >= 0:
+                end = i + 1
+                if limit > 0 and end > limit:
+                    end = limit
+                line = bytes(self._rbuf[:end])
+                del self._rbuf[:end]
+                return line
+            if limit > 0 and len(self._rbuf) >= limit:
+                line = bytes(self._rbuf[:limit])
+                del self._rbuf[:limit]
+                return line
+            d = self.recv(65536)
+            if not d:
+                if not self._rbuf:
+                    return b''
+                line = bytes(self._rbuf)
+                self._rbuf = bytearray()
+                return line
+            self._rbuf += d
+
+    def readuntil(self, sep=b'\n'):
+        """读取直到分隔符 sep（含分隔符）。"""
+        self._chk()
+        if not isinstance(sep, (bytes, bytearray)):
+            raise TypeError('separator must be bytes-like')
+        sep = bytes(sep)
+        if not sep:
+            raise ValueError('separator must not be empty')
+        while True:
+            i = self._rbuf.find(sep)
+            if i >= 0:
+                end = i + len(sep)
+                out = bytes(self._rbuf[:end])
+                del self._rbuf[:end]
+                return out
+            d = self.recv(65536)
+            if not d:
+                if not self._rbuf:
+                    return b''
+                out = bytes(self._rbuf)
+                self._rbuf = bytearray()
+                return out
+            self._rbuf += d
+
+    def read_exact(self, n):
+        """经流缓冲精确读取 n 字节；不足 EOF 抛 EOFError。"""
+        self._chk()
+        n = int(n)
+        if n < 0:
+            raise ValueError('negative size in read_exact')
+        while len(self._rbuf) < n:
+            d = self.recv(min(65536, n - len(self._rbuf)))
+            if not d:
+                raise EOFError('connection closed')
+            self._rbuf += d
+        out = bytes(self._rbuf[:n])
+        del self._rbuf[:n]
+        return out
+
+    # ---- 选项 / 地址 ----
+    def setsockopt(self, level, optname, value):
+        """设置原始套接字选项。"""
+        self._chk()
+        self._sock.setsockopt(int(level), int(optname), value)
+
+    def getsockopt(self, level, optname, buflen=None):
+        """读取原始套接字选项（默认 4 字节 int；buflen > 4 返回 bytes）。"""
+        self._chk()
+        if buflen is None:
+            return self._sock.getsockopt(int(level), int(optname))
+        return self._sock.getsockopt(int(level), int(optname), int(buflen))
+
+    def getsockname(self):
+        """返回本地地址。"""
+        self._chk()
+        r = self._sock.getsockname()
+        return _sockaddr(self.family, r[0], r[1])
+
+    def getpeername(self):
+        """返回对端地址。"""
+        self._chk()
+        r = self._sock.getpeername()
+        return _sockaddr(self.family, r[0], r[1])
+
+    def apply(self, options):
+        """批量应用命名选项字典（走原生 dict_next 遍历）。"""
+        self._sock.apply(options)
+
+    def stats(self):
+        """返回原生 Socket 状态字典（fd/family/type/closed/rx_len/bufsize）。"""
+        return self._sock.stats()
+
+    # ---- 命名选项对象协议（转发到原生 getitem/setitem/delitem） ----
+    def __getitem__(self, key):
+        return self._sock[key]
+
+    def __setitem__(self, key, value):
+        self._sock[key] = value
+
+    def __delitem__(self, key):
+        del self._sock[key]
+
+    # ---- 上下文 / 显示 / 比较 ----
+    def __enter__(self):
+        self._sock.__enter__()
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        return self._sock.__exit__(exc_type, exc_val, exc_tb)
+
+    def __repr__(self):
+        return repr(self._sock)
+
+    def __str__(self):
+        return str(self._sock)
+
+    def __bool__(self):
+        return bool(self._sock)
+
+    def __len__(self):
+        return len(self._sock)
+
+    def __contains__(self, item):
+        return item in self._sock
+
+    def __iter__(self):
+        return self
+
+    def __next__(self):
+        return next(self._sock)
+
+    def __call__(self, data, flags=0):
+        return self._sock(data, int(flags))
+
+    def __eq__(self, other):
+        if not isinstance(other, socket):
+            return NotImplemented
+        return self._sock == other._sock
+
+    def __hash__(self):
+        return hash(self._sock)
+
+
+SocketType = socket
+
+
+# ---------------------------------------------------------------- 模块级函数
+
+def getaddrinfo(host, port, family=0, type=0, proto=0, flags=0):
+    """解析主机名/服务名，返回 (family, type, proto, canonname, sockaddr) 列表。"""
+    p = '' if port is None else str(port)
+    try:
+        rows = _fibersocket.getaddrinfo(host, p, int(family), int(type), int(proto), int(flags))
+    except OSError as ex:
+        raise gaierror(getattr(ex, 'errno', 0), getattr(ex, 'strerror', str(ex)))
+    out = []
+    for e in rows:
+        out.append((e[0], e[1], e[2], e[3], _sockaddr(e[0], e[4], e[5])))
+    return out
+
+
+def gethostname():
+    """返回本机主机名。"""
+    return _fibersocket.gethostname()
+
+
+def gethostbyname(hostname):
+    """把主机名解析为 IPv4 地址字符串。"""
+    try:
+        return _fibersocket.gethostbyname(hostname)
+    except OSError as ex:
+        raise gaierror(getattr(ex, 'errno', 0), getattr(ex, 'strerror', str(ex)))
+
+
+def inet_pton(address_family, ip_string):
+    """文本 IP 地址转 4/16 字节二进制。"""
+    return _fibersocket.inet_pton(int(address_family), ip_string)
+
+
+def inet_ntop(address_family, packed_ip):
+    """4/16 字节二进制转文本 IP 地址。"""
+    return _fibersocket.inet_ntop(int(address_family), packed_ip)
+
+
+def inet_aton(ip_string):
+    """IPv4 文本转 4 字节。"""
+    return inet_pton(AF_INET, ip_string)
+
+
+def inet_ntoa(packed_ip):
+    """4 字节转 IPv4 文本。"""
+    return inet_ntop(AF_INET, packed_ip)
+
+
+def htons(x):
+    x = int(x) & 0xffff
+    return ((x & 0xff) << 8) | ((x >> 8) & 0xff)
+
+
+def ntohs(x):
+    return htons(x)
+
+
+def htonl(x):
+    x = int(x) & 0xffffffff
+    return (((x & 0xff) << 24) | ((x & 0xff00) << 8) |
+            ((x >> 8) & 0xff00) | ((x >> 24) & 0xff))
+
+
+def ntohl(x):
+    return htonl(x)
+
+
+def socketpair(family=AF_INET, type=SOCK_STREAM, proto=0):
+    """创建一对已连接的本地 TCP 套接字（原生环回实现），返回 (sock1, sock2)。"""
+    if family != AF_INET or (type & 0xff) != SOCK_STREAM:
+        raise ValueError('fibersocket.socketpair supports AF_INET/SOCK_STREAM only')
+    pair = _fibersocket.socketpair()
+    return (socket._from_native(pair[0]), socket._from_native(pair[1]))
+
+
+def create_connection(address, timeout=None, source_address=None):
+    """按地址解析结果依次连接，返回已连接 socket；全部失败时抛最后一个 OSError。"""
+    host, port = _addr(address)
+    infos = getaddrinfo(host, port, AF_UNSPEC, SOCK_STREAM)
+    last = None
+    for af, st, pr, cn, sa in infos:
+        s = socket(af, st, pr)
+        try:
+            if timeout is not None:
+                s.settimeout(timeout)
+            if source_address is not None:
+                s.bind(source_address)
+            s.connect(sa)
+            return s
+        except OSError as ex:
+            last = ex
+            s.close()
+    if last is not None:
+        raise last
+    raise OSError('getaddrinfo returns an empty list')
+
+
+def create_server(address, family=AF_INET, backlog=128, reuse_port=False):
+    """创建监听 socket（绑定并 listen），返回 socket。"""
+    host, port = _addr(address)
+    s = socket(family, SOCK_STREAM)
+    try:
+        s.setsockopt(SOL_SOCKET, SO_REUSEADDR, 1)
+        s.bind((host, port))
+        s.listen(backlog)
+        return s
+    except BaseException:
+        s.close()
+        raise
+
+
+def listen(port=0, host='127.0.0.1', backlog=128):
+    """便捷创建环回/本地监听 socket，返回 (sock, 实际端口)。"""
+    s = socket(AF_INET, SOCK_STREAM)
+    try:
+        s.setsockopt(SOL_SOCKET, SO_REUSEADDR, 1)
+        s.bind((host, port))
+        s.listen(backlog)
+        addr = s.getsockname()
+        return (s, addr[1])
+    except BaseException:
+        s.close()
+        raise

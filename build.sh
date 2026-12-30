@@ -56,7 +56,7 @@ fi
 # 重编译——手册式构建（改解释器、跑 suite）只编 C++ 内核。PIL=all 全量强制；PIL=a,b
 # 只强制点名目标（未点名且缺失的仍会生成）；未知名字 fail-fast 防拼写错误静默跳过。
 PIL="${PIL:-}"
-PIL_KNOWN="_base64 _csv _socket _ctypes _complex _hashlib _ssl _sqlite3 _mariadb _mysqlclient _psycopg pyexpat _aes_gcm_siv _redis testext testcxx badlayout"
+PIL_KNOWN="_base64 _csv _socket _fibersocket _ctypes _complex _hashlib _ssl _sqlite3 _mariadb _mysqlclient _psycopg pyexpat _aes_gcm_siv _redis testext testcxx badlayout"
 if [ -n "$PIL" ] && [ "$PIL" != "all" ] && [ "$PIL" != "1" ]; then
   pil_old_ifs="$IFS"; IFS=','
   for pil_name in $PIL; do
@@ -308,6 +308,15 @@ OBJS=$(find build/obj -name '*.o' | sort)
 if pil_want build/Lib/_socket.pil; then
   "$CXX" $PIL_CXXFLAGS -shared src/ext/socket/socket_core.cpp $NET_LIBS \
     -o build/Lib/_socket.pil
+fi
+
+# ---- Fiber 协作非阻塞 socket 原生核插件 _fibersocket.pil（ABI v13）----
+# 脚本前端 stdlib/fibersocket.pyl：GreenThread 内经 fiber._io_wait 协作等待；
+# 原生 Socket 对象提供缓冲区零拷贝（buffer_info/shared_data/new_bytes_uninit）、
+# 容器直通（new_list_n/dict_next/seq_get）与对象协议全套钩子。产物落 build/Lib。
+if pil_want build/Lib/_fibersocket.pil; then
+  "$CXX" $PIL_CXXFLAGS -shared src/ext/fibersocket/fibersocket_core.cpp $NET_LIBS \
+    -o build/Lib/_fibersocket.pil
 fi
 
 # ---- 三可执行（链接同一组对象；mimalloc 仅按需追加，不进 libpylua.a）----
@@ -703,4 +712,4 @@ fi
 if pil_want build/badlayout.pil; then
   "$CC_" $OPT -shared -fPIC -Isrc tests/ext/badlayout.c -o build/badlayout.pil
 fi
-echo "== OK: pylua/pyluac/tests/testext.pil + build/testcxx.pil + build/badlayout.pil + Lib/_base64.pil + Lib/_csv.pil + Lib/_ctypes.pil + Lib/_complex.pil + Lib/_hashlib.pil + Lib/_aes_gcm_siv.pil + Lib/_socket.pil + Lib/_ssl.pil + Lib/pyexpat.pil + Lib/_sqlite3.pil + Lib/_mariadb.pil + Lib/_mysqlclient.pil + Lib/_psycopg.pil + Lib/_redis.pil + libpylua.a + $DYLIB + embed-kit =="
+echo "== OK: pylua/pyluac/tests/testext.pil + build/testcxx.pil + build/badlayout.pil + Lib/_base64.pil + Lib/_csv.pil + Lib/_ctypes.pil + Lib/_complex.pil + Lib/_hashlib.pil + Lib/_aes_gcm_siv.pil + Lib/_socket.pil + Lib/_fibersocket.pil + Lib/_ssl.pil + Lib/pyexpat.pil + Lib/_sqlite3.pil + Lib/_mariadb.pil + Lib/_mysqlclient.pil + Lib/_psycopg.pil + Lib/_redis.pil + libpylua.a + $DYLIB + embed-kit =="
