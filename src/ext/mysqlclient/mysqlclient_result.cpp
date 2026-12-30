@@ -96,17 +96,17 @@ MCL_METHOD(res_fetch_raw) {
     } guard{r->conn};
     if (nargs >= 1)
         maxrows = mcl_arg_int(api, vm, api->arg(vm, 0), "fetch_raw() argument 1", 1);
-    list = api->new_list(vm);
-    if (api->pending(vm))
-        return PYL_UNDEF;
     if (!r->res)
-        return list;
+        return api->new_list_n(vm, 0);
     if (maxrows == 0) {
         madb_u64 nr = g_mcl.num_rows(r->res.get());
         maxrows = r->unbuffered ? (int64_t)INT_MAX : (nr == (madb_u64)-1 ? 0 : (int64_t)nr);
     }
     if (maxrows < 0)
         maxrows = 0;
+    list = api->new_list_n(vm, (size_t)(maxrows < 4096 ? maxrows : 4096));
+    if (api->pending(vm))
+        return PYL_UNDEF;
     uint32_t mk = api->temp_mark(vm); // 每行结束释放该行的临时句柄（list 在水位之前）
     std::vector<pyl_value> items(r->nfields);
     int64_t count = 0;
@@ -155,7 +155,7 @@ MCL_METHOD(res_fields) {
     pyl_value list;
     (void)ab;
     MCL_UNUSED(ab, nargs, kw);
-    list = api->new_list(vm);
+    list = api->new_list_n(vm, (size_t)r->nfields);
     uint32_t mk = api->temp_mark(vm);
     for (unsigned int i = 0; i < r->nfields; i++) {
         const MclField &f = r->fields[i];

@@ -555,7 +555,7 @@ static pyl_value list_at(const pyl_ApiV1 *api, pyl_vm *vm, pyl_value list, int64
     pyl_value v;
     if (list == PYL_UNDEF)
         return PYL_UNDEF;
-    v = api->getitem(vm, list, api->new_int(vm, i), &err);
+    v = api->seq_get(vm, list, i, &err);
     return err ? PYL_UNDEF : v;
 }
 
