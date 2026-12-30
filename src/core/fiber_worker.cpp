@@ -10,7 +10,7 @@ FiberWorkerPool::FiberWorkerPool(size_t max_workers, size_t max_queue)
 FiberWorkerPool::~FiberWorkerPool() { shutdown(); }
 
 bool FiberWorkerPool::start() {
-    std::lock_guard<std::mutex> lk(mu_);
+    std::unique_lock<std::mutex> lk(mu_);
     if (running_)
         return true;
     stopping_ = false;
@@ -21,12 +21,14 @@ bool FiberWorkerPool::start() {
     } catch (...) {
         stopping_ = true;
         running_ = false;
+        std::vector<std::thread> to_join;
+        to_join.swap(workers_);
+        lk.unlock();
         cv_.notify_all();
-        for (auto &t : workers_) {
+        for (auto &t : to_join) {
             if (t.joinable())
                 t.join();
         }
-        workers_.clear();
         throw;
     }
     return true;

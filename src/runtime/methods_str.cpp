@@ -1777,11 +1777,11 @@ static Str* str_format_core(VM& vm, Str* s, uint32_t args_base, int nargs, Handl
       i = j + 1;
       continue;
     }
-    if (s->data[i] == '}') {
-      if (i + 1 < s->len && s->data[i + 1] == '}') { sb.putc1(vm, '}'); i += 2; continue; }
+    if (ps->data[i] == '}') {
+      if (i + 1 < ps->len && ps->data[i + 1] == '}') { sb.putc1(vm, '}'); i += 2; continue; }
       pyl_error(vm, EXC_VALUE, "Single '}' encountered in format string");
     }
-    sb.putc1(vm, s->data[i]);
+    sb.putc1(vm, ps->data[i]);
     i++;
   }
   return sb.finish(vm, false);

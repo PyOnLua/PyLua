@@ -336,16 +336,22 @@ int pyl_blocking_run_sync(VM &vm, int (*fn)(void *), void *ud, int *err) {
     owner.release(); // worker 持一份 ref；调用方持另一份
     int rc = -1;
     if (green) {
-        int werr = 0;
-        int wr = pyl_fiber_external_wait(vm, -1.0, &werr);
-        if (wr >= 0) {
-            // 正常事件唤醒：worker 已在投递 WAKE 前完成 fn 并写入 rc。
-            std::lock_guard<std::mutex> lk(req->mu);
-            rc = req->rc;
-            sync_req_release(req);
-            if (err)
-                *err = 0;
-            return rc;
+        for (;;) {
+            int werr = 0;
+            int wr = pyl_fiber_external_wait(vm, -1.0, &werr);
+            if (wr >= 0) {
+                std::lock_guard<std::mutex> lk(req->mu);
+                if (req->done) {
+                    rc = req->rc;
+                    sync_req_release(req);
+                    if (err)
+                        *err = 0;
+                    return rc;
+                }
+                // 虚假或无关 WAKE：worker 尚未写完 rc，继续等待直至 req->done。
+                continue;
+            }
+            break;
         }
         // 取消/异常唤醒或不可挂起兜底：必须等 worker 完成后再返回，保证调用方栈上的
         // fn/ud（ABI blocking_call 同步契约）在 worker 运行期始终有效。

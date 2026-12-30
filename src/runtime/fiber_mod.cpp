@@ -21,7 +21,7 @@ struct VMEventDispatcher {
         uint32_t generation = 0;
         Coroutine *co = nullptr;
     };
-    ExternalEventQueue queue;
+    std::shared_ptr<ExternalEventQueue> queue = std::make_shared<ExternalEventQueue>();
     std::unordered_map<uint64_t, Entry> registry;
     uint64_t next_fiber_id = 1;
     uint32_t next_generation = 1;
@@ -1083,7 +1083,7 @@ static Value nf_sched_run(VM &vm, uint32_t, int, Handle<Dict>) {
                     if (green_has_active_external_wait(rt)) {
                         // 跨线程事件驱动的等待：有在途工作时无 timer 也保持阻塞到事件入队。
                         if (vm.event_disp)
-                            vm.event_disp->queue.wait_for_event_indefinite();
+                            vm.event_disp->queue->wait_for_event_indefinite();
                         else
                             std::this_thread::sleep_for(std::chrono::milliseconds(1));
                         continue;
@@ -1109,7 +1109,7 @@ static Value nf_sched_run(VM &vm, uint32_t, int, Handle<Dict>) {
                 if (wait_ns == 0)
                     continue;
                 if (vm.event_disp) {
-                    vm.event_disp->queue.wait_for_event(wait_ns);
+                    vm.event_disp->queue->wait_for_event(wait_ns);
                 } else {
                     std::this_thread::sleep_for(std::chrono::nanoseconds(wait_ns));
                 }
@@ -2402,7 +2402,7 @@ void pyl_event_register(VM &vm, Coroutine *co) {
     if (!vm.event_disp) {
         vm.event_disp = new VMEventDispatcher();
         if (vm.fiber_limits.max_pending_events)
-            vm.event_disp->queue.set_capacity(vm.fiber_limits.max_pending_events);
+            vm.event_disp->queue->set_capacity(vm.fiber_limits.max_pending_events);
     }
     VMEventDispatcher &d = *vm.event_disp;
     if (co->fiber_id == 0) {
@@ -2434,13 +2434,15 @@ void pyl_event_unregister(VM &vm, Coroutine *co) {
 
 void pyl_event_destroy(VM &vm) {
     if (vm.event_disp) {
+        if (vm.event_disp->queue)
+            vm.event_disp->queue->close();
         delete vm.event_disp;
         vm.event_disp = nullptr;
     }
 }
 
 bool pyl_event_has_pending(VM &vm) {
-    return vm.event_disp && vm.event_disp->queue.size() != 0;
+    return vm.event_disp && vm.event_disp->queue->size() != 0;
 }
 
 int pyl_event_dispatch(VM &vm) {
@@ -2451,7 +2453,7 @@ int pyl_event_dispatch(VM &vm) {
         return 0;
     FiberEvent tmp;
     std::vector<FiberEvent> batch;
-    while (d.queue.pop(tmp)) {
+    while (d.queue->pop(tmp)) {
         tmp.sequence = ++d.sequence;
         batch.push_back(std::move(tmp)); // 所有权移交 batch
     }
@@ -2487,16 +2489,20 @@ bool pyl_event_post_raw(VM &vm, uint64_t target_id, uint32_t target_gen, uint8_t
     ev.payload.a = a;
     ev.payload.b = b;
     ev.wait_token = wait_token;
-    return vm.event_disp->queue.push(std::move(ev));
+    return vm.event_disp->queue->push(std::move(ev));
 }
 
-ExternalEventQueue *pyl_event_queue_handle(VM &vm) {
+std::shared_ptr<ExternalEventQueue> pyl_event_queue_shared(VM &vm) {
     if (!vm.event_disp) {
         vm.event_disp = new VMEventDispatcher();
         if (vm.fiber_limits.max_pending_events)
-            vm.event_disp->queue.set_capacity(vm.fiber_limits.max_pending_events);
+            vm.event_disp->queue->set_capacity(vm.fiber_limits.max_pending_events);
     }
-    return &vm.event_disp->queue;
+    return vm.event_disp->queue;
+}
+
+ExternalEventQueue *pyl_event_queue_handle(VM &vm) {
+    return pyl_event_queue_shared(vm).get();
 }
 
 bool pyl_event_queue_post(ExternalEventQueue &queue, uint64_t target_id, uint32_t target_gen, uint8_t type,
@@ -2553,7 +2559,7 @@ static Value nf_event_post(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) 
     ev.payload.a = arg_u64(vm, args_base, nargs, 3);
     ev.payload.b = arg_u64(vm, args_base, nargs, 4);
     ev.wait_token = arg_u64(vm, args_base, nargs, 5);
-    bool ok = vm.event_disp->queue.push(std::move(ev));
+    bool ok = vm.event_disp->queue->push(std::move(ev));
     return ok ? VAL_TRUE : VAL_FALSE;
 }
 
@@ -2605,7 +2611,7 @@ static Value nf_set_limit(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
         pyl_error(vm, EXC_VALUE, "unknown fiber limit: %s", name);
     *f = (uint32_t)val;
     if (!strcmp(name, "max_pending_events") && vm.event_disp)
-        vm.event_disp->queue.set_capacity((size_t)val);
+        vm.event_disp->queue->set_capacity((size_t)val);
     if (!strcmp(name, "max_native_queue"))
         pyl_blocking_set_queue_limit(vm, (uint64_t)val);
     return VAL_NONE;

@@ -57,6 +57,7 @@ inline int stdlib_ec_errno(const std::error_code &ec) {
 // 句柄是队列的非拥有观察指针（ExternalEventQueue 不可拷贝，故不按引用传递生命周期）；调用方保存时
 // 用 ExternalEventQueue * 记录，post 时以引用传入。
 ExternalEventQueue *pyl_event_queue_handle(VM &vm);
+std::shared_ptr<ExternalEventQueue> pyl_event_queue_shared(VM &vm);
 bool pyl_event_queue_post(ExternalEventQueue &queue, uint64_t target_id, uint32_t target_gen, uint8_t type,
                           uint64_t a, uint64_t b, uint64_t wait_token);
 

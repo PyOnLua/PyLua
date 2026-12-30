@@ -183,6 +183,7 @@ public:
     size_t size() const;
     uint64_t dropped() const;
     void clear();
+    void close();
     void set_capacity(size_t cap);
     // 调度器空闲等待：队列已有事件立即 true；否则最多等待 timeout_ns，被外部 push 唤醒。
     bool wait_for_event(uint64_t timeout_ns);
@@ -195,6 +196,7 @@ private:
     std::deque<FiberEvent> q_;
     size_t capacity_ = 0;
     uint64_t dropped_ = 0;
+    bool closed_ = false;
 };
 
 // 简单 TimerService：单调时钟 Min-Heap；单次/周期；取消；无每 Timer OS 线程。

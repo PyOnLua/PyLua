@@ -66,7 +66,7 @@ struct MsgBuf {
     }
 };
 struct FiberWakeTarget {
-    ExternalEventQueue *q = nullptr;
+    std::shared_ptr<ExternalEventQueue> q;
     uint64_t fiber_id = 0;
     uint32_t fiber_gen = 0;
     void *aio_wake = nullptr;
@@ -230,12 +230,12 @@ static void wake_take(std::vector<void *> &v, std::vector<void *> &out) {
         out.push_back(h);
     v.clear();
 }
-static void fiber_wake_add(std::vector<FiberWakeTarget> &v, ExternalEventQueue *q, uint64_t fid, uint32_t fgen,
-                           void *aio_wake) {
+static void fiber_wake_add(std::vector<FiberWakeTarget> &v, const std::shared_ptr<ExternalEventQueue> &q, uint64_t fid,
+                           uint32_t fgen, void *aio_wake) {
     if (!q || !fid)
         return;
     for (const FiberWakeTarget &fw : v) {
-        if (fw.q == q && fw.fiber_id == fid && fw.fiber_gen == fgen)
+        if (fw.q.get() == q.get() && fw.fiber_id == fid && fw.fiber_gen == fgen)
             return;
     }
     if (aio_wake)
@@ -1363,13 +1363,13 @@ static Value n_watch_ser(VM &vm, uint32_t ab, int nargs, Handle<Dict>) {
     if (!(v_is_ptr(obj) && (v_ptr(obj)->tt == T_CHANNEL || v_ptr(obj)->tt == T_THREAD)))
         pyl_error(vm, EXC_TYPE, "watch expects a channel or thread");
     void *wake = pyl_aio_warm(vm);
-    ExternalEventQueue *eq = nullptr;
+    std::shared_ptr<ExternalEventQueue> eq;
     uint64_t fid = 0;
     uint32_t fgen = 0;
     if (vm.co && vm.co != &vm.main_co && vm.co->green_mode && !vm.co->stackless && vm.co->prev && vm.co->fiber_ctx) {
         if (vm.co->fiber_id == 0)
             pyl_event_register(vm, vm.co);
-        eq = pyl_event_queue_handle(vm);
+        eq = pyl_event_queue_shared(vm);
         fid = vm.co->fiber_id;
         fgen = vm.co->fiber_generation;
     }
@@ -1551,7 +1551,7 @@ void pyl_threads_note_vm_destroy(VM &vm) {
         }
         auto &fv = kv.second->fiber_wakes;
         for (size_t i = 0; i < fv.size();) {
-            if ((eq && fv[i].q == eq) || (h && fv[i].aio_wake == h)) {
+            if ((eq && fv[i].q.get() == eq) || (h && fv[i].aio_wake == h)) {
                 if (fv[i].aio_wake)
                     pyl_aio_wake_unref(fv[i].aio_wake);
                 fv.erase(fv.begin() + (ptrdiff_t)i);
@@ -1572,7 +1572,7 @@ void pyl_threads_note_vm_destroy(VM &vm) {
         }
         auto &fv = kv.second->fiber_wakes;
         for (size_t i = 0; i < fv.size();) {
-            if ((eq && fv[i].q == eq) || (h && fv[i].aio_wake == h)) {
+            if ((eq && fv[i].q.get() == eq) || (h && fv[i].aio_wake == h)) {
                 if (fv[i].aio_wake)
                     pyl_aio_wake_unref(fv[i].aio_wake);
                 fv.erase(fv.begin() + (ptrdiff_t)i);

@@ -32,9 +32,15 @@ static Value jit_try_alloc_tuple(VM &vm, const Value *elems, uint32_t len) {
         return v_ptrv(vm.empty_tuple);
     if (!vm.gc.heap)
         return VAL_UNDEF;
-    GCObject *o = vm.gc.heap->try_allocate_nozero((mm::TypeTag)T_TUPLE, sizeof(Tuple) + (size_t)len * sizeof(Value));
-    if (!o)
-        return VAL_UNDEF;
+    const size_t sz = sizeof(Tuple) + (size_t)len * sizeof(Value);
+    GCObject *o = vm.gc.heap->try_allocate_nozero((mm::TypeTag)T_TUPLE, sz);
+    if (!o) {
+        // 年轻代 bump line 满属于正常状态而非 OOM：回落非移动老年代并提示 safepoint 触发 GC。
+        o = vm.gc.heap->try_allocate_old((mm::TypeTag)T_TUPLE, sz);
+        if (!o)
+            return VAL_UNDEF;
+        vm.gc.eval_breaker = 1;
+    }
     Tuple *t = (Tuple *)o;
     t->len = len;
     t->hash_ok = 0;

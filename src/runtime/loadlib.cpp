@@ -1558,6 +1558,8 @@ struct PcallNativeCtx {
 static void x_pcall_native_adapter(VM &vm, void *ud) {
     PcallNativeCtx *c = (PcallNativeCtx *)ud;
     c->fn((pyl_vm *)(void *)&vm, c->ud);
+    if (vm.err_pending)
+        throw PylThrown{};
 }
 } // namespace
 static int x_pcall_native(pyl_vm *v, int (*fn)(pyl_vm *, void *), void *ud, pyl_value *err) {

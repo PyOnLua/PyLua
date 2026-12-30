@@ -350,9 +350,13 @@ struct Arm64Emitter {
 
     void emit_wb_call(int holder_reg, int chunk_reg, int val_reg, int l_skip) {
         a.lsr_ri(X9, val_reg, 48);
-        a.mov_i64(X10, 0x7FFCu);
-        a.cmp_rr(X9, X10);
+        a.mov_i64(X13, 0x7FFCu);
+        a.cmp_rr(X9, X13);
         a.bcond_label(AC_NE, l_skip);
+        a.ldr16z(X9, holder_reg, (int32_t)offsetof(GCObject, marked));
+        a.mov_i64(X13, (uint64_t)(mm::OBJ_OLD | 2u));
+        a.tst_rr(X9, X13);
+        a.bcond_label(AC_EQ, l_skip);
         a.lsr_ri(X2, chunk_reg, 6);
         a.mov_rr(X1, holder_reg);
         a.mov_rr(X3, val_reg);

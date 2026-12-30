@@ -6,11 +6,13 @@
 
 namespace pyl {
 
-ExternalEventQueue::~ExternalEventQueue() { clear(); }
+ExternalEventQueue::~ExternalEventQueue() { close(); }
 
-// push 即移交事件所有权：容量满时形参析构释放 payload。
+// push 即移交事件所有权：容量满或已关闭时形参析构释放 payload。
 bool ExternalEventQueue::push(FiberEvent ev) {
     std::lock_guard<std::mutex> lk(mu_);
+    if (closed_)
+        return false;
     if (capacity_ && q_.size() >= capacity_) {
         dropped_++;
         return false;
@@ -60,6 +62,12 @@ uint64_t ExternalEventQueue::dropped() const {
 void ExternalEventQueue::clear() {
     std::lock_guard<std::mutex> lk(mu_);
     q_.clear(); // 元素析构释放各自 payload
+}
+void ExternalEventQueue::close() {
+    std::lock_guard<std::mutex> lk(mu_);
+    closed_ = true;
+    q_.clear();
+    cv_.notify_all();
 }
 
 uint64_t TimerService::now_ns() {

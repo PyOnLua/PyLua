@@ -360,14 +360,17 @@ Value dec_construct(VM &vm, Value arg, DecCtx *use_ctx) {
             if (t->len != 3)
                 pyl_error(vm, EXC_VALUE, "Invalid tuple for Decimal construction");
             Value sv = t->items[0], dv = t->items[1], ev = t->items[2];
+            Root<Value> rdv(RootLocalTag{}, vm, dv), rev(RootLocalTag{}, vm, ev);
             int64_t sign = 0;
             if (!v_as_int64(vm, sv, &sign) || sign < 0 || sign > 1)
                 pyl_error(vm, EXC_VALUE, "Invalid sign for Decimal construction");
+            dv = rdv.get();
             if (!(v_is_ptr(dv) && v_ptr(dv)->tt == T_TUPLE))
                 pyl_error(vm, EXC_VALUE, "Invalid digits for Decimal construction");
-            Tuple *dg = (Tuple *)v_ptr(dv);
+            uint32_t dlen = ((Tuple *)v_ptr(dv))->len;
             std::string ds;
-            for (uint32_t i = 0; i < dg->len; i++) {
+            for (uint32_t i = 0; i < dlen; i++) {
+                Tuple *dg = (Tuple *)v_ptr(rdv.get());
                 int64_t d;
                 if (!v_as_int64(vm, dg->items[i], &d) || d < 0 || d > 9)
                     pyl_error(vm, EXC_VALUE, "Invalid digit for Decimal construction");
@@ -375,6 +378,7 @@ Value dec_construct(VM &vm, Value arg, DecCtx *use_ctx) {
             }
             if (ds.empty())
                 ds = "0";
+            ev = rev.get();
             if (v_is_ptr(ev) && v_ptr(ev)->tt == T_STR) { // 'F'/'n'/'N' 特值形态（CPython 精确匹配）
                 Str *es = (Str *)v_ptr(ev);
                 const char kind = es->len == 1 ? es->data[0] : 0;

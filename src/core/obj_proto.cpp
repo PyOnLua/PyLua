@@ -2826,9 +2826,11 @@ void pyl_setitem(VM &vm, Value obj, Value key, Value v) {
         int64_t idx;
         if (o->tt == T_LIST) {
             Root<Value> po(vm, obj);
+            Root<Value> lpv(RootLocalTag{}, vm, v);
             List *l = (List *)v_ptr(po.get());
             if (v_as_int64(vm, key, &idx)) {
                 l = (List *)v_ptr(po.get()); // __index__ 回调可能搬迁
+                v = lpv.get();
                 if (idx < 0)
                     idx += l->size;
                 if (idx < 0 || idx >= (int64_t)l->size)
@@ -2839,13 +2841,14 @@ void pyl_setitem(VM &vm, Value obj, Value key, Value v) {
                 return;
             }
             if (v_is_ptr(key) && v_ptr(key)->tt == T_SLICE) {
-                list_assign_slice(vm, (List *)v_ptr(po.get()), (Slice *)v_ptr(key), v);
+                list_assign_slice(vm, (List *)v_ptr(po.get()), (Slice *)v_ptr(key), lpv.get());
                 return;
             }
             pyl_error(vm, EXC_TYPE, "list indices must be integers, not %s", pyl_type_name(vm, key));
         }
         if (o->tt == T_ARRAY) {
             Root<Value> po(vm, obj);
+            Root<Value> lpv(RootLocalTag{}, vm, v);
             auto A = [&]() -> Array * { return (Array *)v_ptr(po.get()); };
             if (v_as_int64(vm, key, &idx)) {
                 Array *a = A(); // __index__ 回调可能搬迁
@@ -2853,11 +2856,11 @@ void pyl_setitem(VM &vm, Value obj, Value key, Value v) {
                     idx += a->size;
                 if (idx < 0 || idx >= (int64_t)a->size)
                     pyl_error(vm, EXC_INDEX, "array assignment index out of range");
-                arr_set_elem(vm, A(), (uint32_t)idx, v);
+                arr_set_elem(vm, A(), (uint32_t)idx, lpv.get());
                 return;
             }
             if (v_is_ptr(key) && v_ptr(key)->tt == T_SLICE) {
-                arr_assign_slice_impl(vm, obj, (Slice *)v_ptr(key), v);
+                arr_assign_slice_impl(vm, po.get(), (Slice *)v_ptr(key), lpv.get());
                 return;
             }
             pyl_error(vm, EXC_TYPE, "array indices must be integers, not %s", pyl_type_name(vm, key));
@@ -2928,12 +2931,13 @@ void pyl_setitem(VM &vm, Value obj, Value key, Value v) {
         }
         if (o->tt == T_BYTEARRAY) {
             Root<Value> po(vm, obj);
+            Root<Value> lpv(RootLocalTag{}, vm, v);
             if (v_is_ptr(key) && v_ptr(key)->tt == T_SLICE) {
-                bytearray_assign_slice(vm, obj, ::pyl::root_arg(vm, (Slice *)v_ptr(key)), v);
+                bytearray_assign_slice(vm, po.get(), ::pyl::root_arg(vm, (Slice *)v_ptr(key)), lpv.get());
                 return;
             }
             int64_t idx, val; // int 下标写：值须 0..255（CPython 语义）
-            if (v_as_int64(vm, key, &idx) && v_as_int64(vm, v, &val)) {
+            if (v_as_int64(vm, key, &idx) && v_as_int64(vm, lpv.get(), &val)) {
                 ByteArray *bn = (ByteArray *)v_ptr(po.get()); // 两次 __index__ 都可能搬迁
                 if (idx < 0)
                     idx += bn->size;
