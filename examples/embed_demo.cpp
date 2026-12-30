@@ -65,9 +65,10 @@ int main() {
   int64_t h = eng.hold(d);
   eng.run_source("import gc; gc.collect()");  // 全量回收——无 hold 时 d 悬空
   Value back = eng.held(h);
-  Dict* dd = (Dict*)v_ptr(back);
+  ::pyl::Root<Dict> rd(eng.raw(), (Dict*)v_ptr(back));
+  ::pyl::Root<Str> rk(eng.raw(), pyl_str_c(eng.raw(), "n"));
   Value n;
-  dict_get(eng.raw(), ::pyl::root_arg(eng.raw(), dd), v_ptrv(pyl_str_c(eng.raw(), "n")), &n);
+  dict_get(eng.raw(), rd, rk.value(), &n);
   int64_t nv = 0;
   v_as_int64(eng.raw(), n, &nv);
   printf("held dict n = %lld\n", (long long)nv);

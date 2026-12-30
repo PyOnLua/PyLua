@@ -1,11 +1,11 @@
-# loadlib_demo — 二进制扩展库最小示例（v0.12）
+# loadlib_demo — 二进制扩展库最小示例（ABI v13）
 
 三步：
 
 ```bash
-# 1. 编译插件（零宿主链接——只含公共 ABI 头）
-gcc -shared -fPIC -Isrc examples/loadlib_demo/counter.c -o counter.pil
-# Windows/mingw 同命令；MSVC：cl /LD /Isrc counter.c /Fe:counter.pil
+# 1. 编译插件（零宿主链接——只含公共 ABI 头，须导出 pyl_abi_version() 返回 PYL_ABI_VERSION=13）
+clang -shared -fPIC -Isrc examples/loadlib_demo/counter.c -o counter.pil
+# gcc 同命令；MSVC：cl /LD /Isrc counter.c /Fe:counter.pil
 
 # 2. 运行脚本（低层原语：显式路径 + 入口名）
 ./build/pylua examples/loadlib_demo/demo.pyl
