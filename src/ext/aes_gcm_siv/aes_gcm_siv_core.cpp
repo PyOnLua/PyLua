@@ -76,31 +76,6 @@ static void secure_zero(void *p, size_t n) {
         *vp++ = 0;
 }
 
-// 加解密输出缓冲属主：小包走内联栈缓冲（免堆分配），超出才堆分配（MallocPtr 唯一持有）。
-// 析构先清零再释放堆块——正常返回、EXT_FAIL 展开与 api 失败都经同一路径收口。
-class OutBuf {
-public:
-    explicit OutBuf(size_t n) : n_(n), heap_(n > sizeof small_) {
-        if (heap_)
-            heap_buf_.reset(static_cast<unsigned char *>(malloc(n_ ? n_ : 1)));
-    }
-    ~OutBuf() {
-        if (unsigned char *p = get())
-            secure_zero(p, n_);
-    } // 先于 heap_buf_ 析构（成员后析构）
-    OutBuf(const OutBuf &) = delete;
-    OutBuf &operator=(const OutBuf &) = delete;
-    bool ok() const { return !heap_ || heap_buf_.get() != nullptr; }
-    unsigned char *get() { return heap_ ? heap_buf_.get() : small_; }
-    size_t size() const { return n_; }
-
-private:
-    size_t n_;
-    bool heap_;
-    MallocPtr<unsigned char> heap_buf_;
-    alignas(16) unsigned char small_[4096];
-};
-
 [[noreturn]] static void fail_status(const pyl_ApiV1 *api, pyl_vm *vm, aes_gcmsiv_status_t st) {
     api->raise(vm, "_aes_gcm_siv: %s", aes_gcmsiv_get_status_code_msg(st));
     throw ExtFail{};
@@ -108,7 +83,6 @@ private:
 
 static pyl_value f_encrypt(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int nargs, pyl_kw *kw, void *user) try {
     (void)ab;
-    (void)nargs;
     (void)kw;
     AesSivObj &o = *static_cast<AesSivObj *>(user);
     unsigned char nonce[AES_GCMSIV_NONCE_SIZE];
@@ -123,32 +97,43 @@ static pyl_value f_encrypt(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int na
     if ((uint64_t)data.n > AES_GCMSIV_MAX_PLAINTEXT_SIZE) {
         EXT_FAIL(api, vm, "_aes_gcm_siv: plaintext too large");
     }
+    const size_t data_n = data.n;
 
-    BytesView aad;
+    size_t aad_n = 0;
     if (nargs > 2) {
-        aad = get_bytes(api, vm, api->arg(vm, 2), "aad");
+        BytesView aad = get_bytes(api, vm, api->arg(vm, 2), "aad");
         if ((uint64_t)aad.n > AES_GCMSIV_MAX_AAD_SIZE) {
             EXT_FAIL(api, vm, "_aes_gcm_siv: aad too large");
         }
+        aad_n = aad.n;
     }
 
-    OutBuf out(data.n + AES_GCMSIV_TAG_SIZE);
-    if (!out.ok()) {
-        EXT_FAIL(api, vm, "_aes_gcm_siv: out of memory");
-    }
+    const size_t out_n = data_n + AES_GCMSIV_TAG_SIZE;
+    void *out_p = nullptr;
+    pyl_value res = api->new_bytes_uninit(vm, out_n, &out_p);
+    if (res == PYL_UNDEF || api->pending(vm))
+        throw ExtFail{};
+
+    // new_bytes_uninit 之后重取借用指针，严格遵守指针有效期契约
+    data = get_bytes(api, vm, api->arg(vm, 1), "data");
+    BytesView aad;
+    if (nargs > 2)
+        aad = get_bytes(api, vm, api->arg(vm, 2), "aad");
+
     size_t written = 0;
     aes_gcmsiv_status_t st = aes_gcmsiv_encrypt_with_tag(
-        &o.ctx, nonce, AES_GCMSIV_NONCE_SIZE, (const uint8_t *)(data.n ? data.p : nullptr), data.n,
-        (const uint8_t *)(aad.n ? aad.p : nullptr), aad.n, out.get(), out.size(), &written);
+        &o.ctx, nonce, AES_GCMSIV_NONCE_SIZE, (const uint8_t *)(data_n ? data.p : nullptr), data_n,
+        (const uint8_t *)(aad_n ? aad.p : nullptr), aad_n, static_cast<uint8_t *>(out_p), out_n, &written);
     if (st != AES_GCMSIV_SUCCESS) {
-        fail_status(api, vm, st); // 抛出 ExtFail；out 析构清零并释放
+        if (out_p && out_n)
+            secure_zero(out_p, out_n);
+        fail_status(api, vm, st);
     }
-    if (written != out.size()) { // 仅防御：尺寸契约固定为 plain_sz + 16
+    if (written != out_n) { // 仅防御：尺寸契约固定为 plain_sz + 16
+        if (out_p && out_n)
+            secure_zero(out_p, out_n);
         EXT_FAIL(api, vm, "_aes_gcm_siv: unexpected output size");
     }
-    pyl_value res = api->new_bytes(vm, out.get(), written); // 宿主拷贝；v9 槽不抛
-    if (api->pending(vm))
-        throw ExtFail{}; // OOM 已登记；out 析构清零并释放
     return res;
 } catch (const ExtFail &) {
     return PYL_UNDEF;
@@ -160,7 +145,6 @@ static pyl_value f_encrypt(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int na
 
 static pyl_value f_decrypt(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int nargs, pyl_kw *kw, void *user) try {
     (void)ab;
-    (void)nargs;
     (void)kw;
     AesSivObj &o = *static_cast<AesSivObj *>(user);
     unsigned char nonce[AES_GCMSIV_NONCE_SIZE];
@@ -175,36 +159,48 @@ static pyl_value f_decrypt(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int na
     if (ct.n < AES_GCMSIV_TAG_SIZE) {
         EXT_FAIL(api, vm, "_aes_gcm_siv: ciphertext shorter than tag");
     }
-    const size_t plain_n = ct.n - AES_GCMSIV_TAG_SIZE;
+    const size_t ct_n = ct.n;
+    const size_t plain_n = ct_n - AES_GCMSIV_TAG_SIZE;
 
-    BytesView aad;
+    size_t aad_n = 0;
     if (nargs > 2) {
-        aad = get_bytes(api, vm, api->arg(vm, 2), "aad");
+        BytesView aad = get_bytes(api, vm, api->arg(vm, 2), "aad");
         if ((uint64_t)aad.n > AES_GCMSIV_MAX_AAD_SIZE) {
             EXT_FAIL(api, vm, "_aes_gcm_siv: aad too large");
         }
+        aad_n = aad.n;
     }
 
-    OutBuf plain(plain_n);
-    if (!plain.ok()) {
-        EXT_FAIL(api, vm, "_aes_gcm_siv: out of memory");
-    }
+    void *out_p = nullptr;
+    pyl_value res = api->new_bytes_uninit(vm, plain_n, &out_p);
+    if (res == PYL_UNDEF || api->pending(vm))
+        throw ExtFail{};
+
+    ct = get_bytes(api, vm, api->arg(vm, 1), "ciphertext");
+    BytesView aad;
+    if (nargs > 2)
+        aad = get_bytes(api, vm, api->arg(vm, 2), "aad");
+
     size_t written = 0;
     aes_gcmsiv_status_t st = aes_gcmsiv_decrypt_and_check(
-        &o.ctx, nonce, AES_GCMSIV_NONCE_SIZE, (const uint8_t *)(ct.n ? ct.p : nullptr), ct.n,
-        (const uint8_t *)(aad.n ? aad.p : nullptr), aad.n, plain.get(), plain_n, &written);
+        &o.ctx, nonce, AES_GCMSIV_NONCE_SIZE, (const uint8_t *)(ct_n ? ct.p : nullptr), ct_n,
+        (const uint8_t *)(aad_n ? aad.p : nullptr), aad_n,
+        plain_n ? static_cast<uint8_t *>(out_p) : nullptr, plain_n, &written);
     if (st == AES_GCMSIV_INVALID_TAG) {
-        return PYL_NONE; // 前端转成 InvalidTag；plain 析构清零并释放
+        if (out_p && plain_n)
+            secure_zero(out_p, plain_n);
+        return PYL_NONE; // 前端转成 InvalidTag
     }
     if (st != AES_GCMSIV_SUCCESS) {
-        fail_status(api, vm, st); // 抛出 ExtFail；plain 析构清零并释放
+        if (out_p && plain_n)
+            secure_zero(out_p, plain_n);
+        fail_status(api, vm, st);
     }
     if (written != plain_n) { // 仅防御
+        if (out_p && plain_n)
+            secure_zero(out_p, plain_n);
         EXT_FAIL(api, vm, "_aes_gcm_siv: unexpected output size");
     }
-    pyl_value res = api->new_bytes(vm, plain.get(), written); // 宿主拷贝；v9 槽不抛
-    if (api->pending(vm))
-        throw ExtFail{}; // OOM 已登记；plain 析构清零并释放
     return res;
 } catch (const ExtFail &) {
     return PYL_UNDEF;
