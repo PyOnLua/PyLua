@@ -371,14 +371,14 @@ struct SslObj {
 };
 
 static pyl_value pair(const pyl_ApiV1 *api, pyl_vm *vm, pyl_value v, int status) {
-    pyl_value l = api->new_list(vm);
+    pyl_value l = api->new_list_n(vm, 2);
     api->list_push(vm, l, v);
     api->list_push(vm, l, api->new_int(vm, status));
     return l;
 }
 
 static pyl_value pair_msg(const pyl_ApiV1 *api, pyl_vm *vm, int ok) {
-    pyl_value l = api->new_list(vm);
+    pyl_value l = api->new_list_n(vm, 2);
     const char *msg = g.ok ? "" : g.err;
     api->list_push(vm, l, api->new_int(vm, ok));
     api->list_push(vm, l, api->new_str(vm, msg, strlen(msg)));
@@ -407,7 +407,7 @@ static int contains_ci(const char *hay, const char *needle) {
 }
 
 static pyl_value io_result(const pyl_ApiV1 *api, pyl_vm *vm, pyl_value v, int status, int err) {
-    pyl_value l = api->new_list(vm);
+    pyl_value l = api->new_list_n(vm, 4);
     char msg[256];
     // 先取再做错误字符串：ERR_clear_error 在前会把本次操作的错误队列清零（全部丢失）。
     unsigned long e = g.ERR_get_error();
@@ -684,16 +684,19 @@ static pyl_value ssl_get_peer_cert(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab
     if (binary) {
         int len = g.i2d_X509(x.get(), NULL);
         if (len > 0) {
-            MallocPtr<unsigned char> der(static_cast<unsigned char *>(malloc((size_t)len)));
-            if (der) {
-                unsigned char *p = der.get();
+            void *out_p = NULL;
+            pyl_value b = api->new_bytes_uninit(vm, (size_t)len, &out_p);
+            if (api->pending(vm))
+                return PYL_UNDEF;
+            if (b != PYL_UNDEF && out_p) {
+                unsigned char *p = static_cast<unsigned char *>(out_p);
                 int n2 = g.i2d_X509(x.get(), &p);
                 if (n2 != len) { // 第二次编码失败/长度变化：不得返回未初始化堆内存（M22）
+                    volatile unsigned char *vp = static_cast<unsigned char *>(out_p);
+                    for (int zi = 0; zi < len; zi++)
+                        vp[zi] = 0;
                     return pair(api, vm, PYL_NONE, 1);
                 }
-                pyl_value b = api->new_bytes(vm, der.get(), (size_t)len); // 宿主拷贝
-                if (api->pending(vm))
-                    return PYL_UNDEF;
                 return pair(api, vm, b, 0);
             }
         }
@@ -727,7 +730,7 @@ static pyl_value ssl_cipher(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int n
     if (!c)
         return pair(api, vm, PYL_NONE, 0);
     bits = g.SSL_CIPHER_get_bits(c, NULL);
-    l = api->new_list(vm);
+    l = api->new_list_n(vm, 3);
     api->list_push(vm, l, api->new_str(vm, g.SSL_CIPHER_get_name(c), strlen(g.SSL_CIPHER_get_name(c))));
     api->list_push(vm, l, api->new_str(vm, g.SSL_CIPHER_get_version(c), strlen(g.SSL_CIPHER_get_version(c))));
     api->list_push(vm, l, api->new_int(vm, bits));
@@ -1108,7 +1111,7 @@ static pyl_value ctx_wrap_socket(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, 
     (void)ab;
     (void)kw;
     if (!g.ok) {
-        pyl_value l = api->new_list(vm);
+        pyl_value l = api->new_list_n(vm, 3);
         api->list_push(vm, l, PYL_NONE);
         api->list_push(vm, l, api->new_int(vm, 1));
         api->list_push(vm, l, api->new_str(vm, g.err, strlen(g.err)));
@@ -1151,7 +1154,7 @@ static pyl_value ctx_wrap_socket(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, 
     // SSL 句柄由属主持有：移交 SslObj 之前的每个失败出口都自动 SSL_free。
     SslPtr ssl(g.SSL_new(co.ctx.get()));
     if (!ssl) {
-        pyl_value l = api->new_list(vm);
+        pyl_value l = api->new_list_n(vm, 3);
         api->list_push(vm, l, PYL_NONE);
         api->list_push(vm, l, api->new_int(vm, 1));
         api->list_push(vm, l, api->new_str(vm, "SSL_new failed", 14));
@@ -1201,7 +1204,7 @@ static pyl_value ctx_wrap_socket(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, 
     pyl_value obj;
     if (pylua::new_object_protected(api, vm, &SSL_HOOKS, so, &obj))
         return PYL_UNDEF;
-    pyl_value l = api->new_list(vm);
+    pyl_value l = api->new_list_n(vm, 3);
     api->list_push(vm, l, obj);
     api->list_push(vm, l, api->new_int(vm, 0));
     api->list_push(vm, l, api->new_str(vm, "", 0));
@@ -1306,26 +1309,25 @@ static pyl_value f_rand_bytes(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int
             api->raise(vm, "_ssl: OpenSSL not available");
         return PYL_UNDEF;
     }
-    // malloc(0) 可能返回 NULL：空产出不误报 OOM。buf 由属主持有：所有出口自动释放。
-    MallocPtr<unsigned char> buf(static_cast<unsigned char *>(malloc(n ? (size_t)n : 1)));
-    if (!buf) {
+    void *out_p = NULL;
+    pyl_value b = api->new_bytes_uninit(vm, (size_t)n, &out_p);
+    if (api->pending(vm))
+        return PYL_UNDEF;
+    if (b == PYL_UNDEF || (n > 0 && !out_p)) {
         api->raise(vm, "_ssl: out of memory");
         return PYL_UNDEF;
     }
-    if (g.RAND_bytes(buf.get(), (int)n) != 1) {
+    unsigned char dummy = 0;
+    if (g.RAND_bytes(out_p ? static_cast<unsigned char *>(out_p) : &dummy, (int)n) != 1) {
+        if (out_p && n > 0) {
+            volatile unsigned char *vp = static_cast<unsigned char *>(out_p);
+            for (int64_t zi = 0; zi < n; zi++)
+                vp[zi] = 0;
+        }
         api->raise(vm, "_ssl: RAND_bytes failed");
         return PYL_UNDEF;
     }
-    // 先造 bytes（宿主拷贝）；成功后再建列表（句柄本身是根），不泄漏也不悬垂
-    pyl_value b = api->new_bytes(vm, buf.get(), (size_t)n);
-    if (buf && n > 0) {
-        volatile unsigned char *vp = buf.get();
-        for (int64_t zi = 0; zi < n; zi++)
-            vp[zi] = 0;
-    }
-    if (api->pending(vm))
-        return PYL_UNDEF;
-    l = api->new_list(vm);
+    l = api->new_list_n(vm, 2);
     api->list_push(vm, l, b);
     api->list_push(vm, l, api->new_int(vm, 1));
     return l;
