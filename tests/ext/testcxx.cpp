@@ -236,7 +236,8 @@ static void box_free(void* self) { BoxOwner owner(static_cast<BoxObj*>(self)); }
 
 static const pyl_obj_hooks k_box_hooks = {
     sizeof(pyl_obj_hooks), "testcxx.box", box_getattr, nullptr, box_free,
-    0, 0, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr};
+    0, 0, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+    nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr};
 
 // → [盒, 1 = 属主已移交宿主 / 0 = 仍持有]；失败 → pending
 pyl_value f_box_make(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int nargs,
@@ -306,7 +307,8 @@ static pyl_value share_getattr(const pyl_ApiV1* api, pyl_vm* vm, void* self, con
 }
 static const pyl_obj_hooks k_share_hooks = {
     sizeof(pyl_obj_hooks), "testcxx.share", share_getattr, nullptr, share_free,
-    0, 0, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr};
+    0, 0, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+    nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr};
 
 // → [盒 A, 盒 B]：两盒共享同一 SharedObj（uses 均为 2）
 pyl_value f_share_make(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int nargs,
@@ -346,6 +348,104 @@ pyl_value f_abi(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int nargs, pyl_kw
   return api->new_int(vm, PYL_ABI_VERSION);
 }
 
+// ---- v13 pylua_ext.hpp RAII 助手测试 ----
+pyl_value f_v13_hpp_helpers(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int nargs,
+                            pyl_kw* kw, void* user) {
+  (void)ab; (void)kw; (void)user;
+  return pylua::ext_entry(api, vm, [&]() -> Value {
+    if (nargs != 3) {
+      api->raise(vm, "v13_hpp_helpers expects (dict, bytearray, shared_buf)");
+      return PYL_UNDEF;
+    }
+    Value d = api->arg(vm, 0);
+    Value ba = api->arg(vm, 1);
+    Value sb = api->arg(vm, 2);
+
+    // 1. PermHandle: retain + move + clone + release
+    pylua::PermHandle p1 = pylua::PermHandle::retain(api, vm, d);
+    pylua::PermHandle p2 = std::move(p1);
+    pylua::PermHandle p3 = p2.clone();
+    if (p1.valid() || !p2.valid() || !p3.valid())
+      throw std::runtime_error("PermHandle state invalid");
+
+    // 2. TempScope: loop reset
+    {
+      pylua::TempScope ts(api, vm);
+      for (int i = 0; i < 10; i++) {
+        (void)api->new_int(vm, i);
+        ts.reset();
+      }
+    }
+
+    // 3. DictCursor: sum dict int values
+    long long dsum = 0;
+    {
+      pylua::DictCursor cur(api, vm, p2.get());
+      Value dk = PYL_NONE, dv = PYL_NONE;
+      while (cur.next(&dk, &dv)) {
+        int ok = 0;
+        dsum += api->as_int(vm, dv, &ok);
+      }
+      if (cur.error())
+        throw std::runtime_error("DictCursor error");
+    }
+
+    // 4. BufferView: read + mutable write on bytearray
+    size_t ba_len = 0;
+    {
+      pylua::BufferView bv(api, vm, ba);
+      if (!bv.ok() || !bv.writable() || bv.len() < 1)
+        throw std::runtime_error("BufferView invalid");
+      ba_len = bv.len();
+      bv.mutable_bytes()[0] ^= 0x0F;
+    }
+
+    // 5. SharedView: read + mutable write on thread_shared buffer
+    size_t sb_len = 0;
+    {
+      pylua::SharedView sv(api, vm, sb);
+      if (!sv.ok() || !sv.writable() || sv.len() < 1)
+        throw std::runtime_error("SharedView invalid");
+      sb_len = sv.len();
+      sv.mutable_bytes()[0] ^= 0x22;
+    }
+
+    // 6. blocking_call with C++ lambda
+    long long bsum = 0;
+    int berr = 0;
+    int brc = pylua::blocking_call(api, vm, [&]() -> int {
+      long long s = 0;
+      for (int i = 1; i <= 50; i++) s += i;
+      bsum = s;
+      return 0;
+    }, &berr);
+    if (berr || brc != 0)
+      throw std::runtime_error("blocking_call failed");
+
+    // 7. take_pending
+    api->raise(vm, "temp err");
+    Value pe = pylua::take_pending(api, vm);
+    if (pe == PYL_NONE || api->pending(vm))
+      throw std::runtime_error("take_pending failed");
+
+    Value out[4] = {
+      api->new_int(vm, dsum),
+      api->new_int(vm, (int64_t)ba_len),
+      api->new_int(vm, (int64_t)sb_len),
+      api->new_int(vm, bsum),
+    };
+    return api->new_tuple(vm, out, 4);
+  });
+}
+
+pyl_value f_v13_hpp_exc_guard(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int nargs,
+                              pyl_kw* kw, void* user) {
+  (void)ab; (void)nargs; (void)kw; (void)user;
+  return pylua::ext_entry(api, vm, [&]() -> Value {
+    throw std::runtime_error("caught by ext_entry");
+  });
+}
+
 }  // namespace
 
 extern "C" pyl_value pyl_module_testcxx(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
@@ -368,5 +468,7 @@ extern "C" pyl_value pyl_module_testcxx(const pyl_ApiV1* api, pyl_vm* vm, uint32
   api->module_set(vm, m, "box_bad_hooks_result", api->new_function(vm, f_box_bad_hooks_result, nullptr));
   api->module_set(vm, m, "share_make", api->new_function(vm, f_share_make, nullptr));
   api->module_set(vm, m, "share_dtor_count", api->new_function(vm, f_share_dtor_count, nullptr));
+  api->module_set(vm, m, "v13_hpp_helpers", api->new_function(vm, f_v13_hpp_helpers, nullptr));
+  api->module_set(vm, m, "v13_hpp_exc_guard", api->new_function(vm, f_v13_hpp_exc_guard, nullptr));
   return m;
 }

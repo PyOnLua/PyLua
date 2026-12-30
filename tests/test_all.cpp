@@ -8354,6 +8354,39 @@ static void test_abi_v13_fiber_shared() {
   mark("[abi13-fiber] done\n");
 }
 
+// ABI v13：pylua_ext.hpp C++20 RAII 助手（TempScope/PermHandle/DictCursor/BufferView/SharedView/blocking_call/ext_entry/take_pending）
+static void test_abi_v13_ext_hpp() {
+  mark("[abi13-hpp] enter\n");
+  if (!ck_file_exists("build/testcxx.pil")) {
+    printf("SKIP abi_v13_ext_hpp: build/testcxx.pil missing\n");
+    return;
+  }
+  static const char* kSrc =
+      "m = loadlib('build/testcxx.pil', 'pyl_module_testcxx')()\n"
+      "assert m.abi_version() == 13\n"
+      "d = {'a': 10, 'b': 32}\n"
+      "ba = bytearray(b'\\x01\\x02')\n"
+      "import thread_shared as ts\n"
+      "sb = ts.buffer(8)\n"
+      "sb[0] = 0x40\n"
+      "dsum, ba_len, sb_len, bsum = m.v13_hpp_helpers(d, ba, sb)\n"
+      "assert dsum == 42 and ba_len == 2 and sb_len == 8 and bsum == 1275\n"
+      "assert ba[0] == (0x01 ^ 0x0F) and sb[0] == (0x40 ^ 0x22)\n"
+      "got = None\n"
+      "try:\n"
+      "    m.v13_hpp_exc_guard()\n"
+      "except RuntimeError as e:\n"
+      "    got = str(e)\n"
+      "assert got == 'caught by ext_entry'\n";
+  VM* v = vm_create();
+  CHECK(v != nullptr);
+  if (v) {
+    CHECK(run_src_in(*v, kSrc) == 0);
+    vm_destroy(v);
+  }
+  mark("[abi13-hpp] done\n");
+}
+
 // new_object 失败窗口（2026-12-09 审核 P1）：宿主在“self/hooks 已挂、句柄尚未交付”
 // 的窗口 OOM 后必须清空 hooks/self，GC 不得再跑插件 free——否则与插件 on_fail 二次释放。
 // 真实 OOM 的 type 懒建/句柄表增长窗不可控，用宿主测试接缝精确注入一次失败。
@@ -10531,6 +10564,7 @@ int main(int argc, char** argv) {
     {"abi_v13_core", test_abi_v13_core},
     {"abi_v13_hooks", test_abi_v13_hooks},
     {"abi_v13_fiber_shared", test_abi_v13_fiber_shared},
+    {"abi_v13_ext_hpp", test_abi_v13_ext_hpp},
     {"new_object_fail_cleanup", test_new_object_fail_cleanup},
     {"new_object_protected_fail", test_new_object_protected_fail},
     {"sys_exit", test_sys_exit},

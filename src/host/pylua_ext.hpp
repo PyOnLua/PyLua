@@ -1,9 +1,10 @@
 // pylua_ext.hpp — PyOnLua 二进制扩展库（.pil）插件的可选 C++ 薄封装
 // ============================================================================
 // 纯头文件：只依赖同目录 pylua_ext.h（公共 C ABI），不链接宿主符号、不依赖 pyl.h。
-// 提供：IterGuard / RawBufOwner / CxxGuard / MallocPtr / new_object_protected，以及便捷值别名。
-// 全部实现只走公共 ABI（api->temp_mark/temp_release/getiter/iternext/raise_value/pcall_native），
-// 与宿主侧同名 RAII 工具语义对齐（独立于宿主异常通道，按 C ABI pending 协议收口）。
+// 提供：IterGuard / TempScope / PermHandle / DictCursor / BufferView / SharedView /
+//       RawBufOwner / CxxGuard / MallocPtr / new_object_protected / blocking_call /
+//       ext_entry / take_pending，以及便捷值别名。
+// 全部实现只走公共 ABI，与宿主侧同名 RAII 工具语义对齐（独立于宿主异常通道，按 C ABI pending 协议收口）。
 //
 // 编译（与 C 插件同一套 ABI，仅语言不同）：
 //   g++ -std=c++20 -fexceptions -fno-rtti -shared -fPIC -Isrc mylib.cpp -o mylib.pil
@@ -11,10 +12,15 @@
 // ============================================================================
 #pragma once
 
+#include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <exception>
 #include <memory>
 #include <new>
+#include <stdexcept>
+#include <type_traits>
+#include <utility>
 
 #include "pylua_ext.h"
 
@@ -257,6 +263,270 @@ template <class T> std::shared_ptr<T> share_nothrow(T *obj) noexcept {
     }
 #else
     return std::shared_ptr<T>(obj);
+#endif
+}
+
+// ============================================================================
+// TempScope — 帧内临时句柄水位守卫（RAII temp_mark / temp_release）
+// ============================================================================
+// 长循环或批量构造中间临时对象时，作用域退出自动截回水位；也可在循环体内调 reset() 逐轮释放。
+// 调用 dismiss() 可取消析构释放（例如需要把本作用域产生的临时句柄直接作为返回值返回）。
+class TempScope {
+  public:
+    TempScope(const pyl_ApiV1 *api, pyl_vm *vm)
+        : api_(api), vm_(vm), mark_(api && vm ? api->temp_mark(vm) : 0), armed_(api && vm) {}
+    ~TempScope() {
+        if (armed_ && api_ && vm_)
+            api_->temp_release(vm_, mark_);
+    }
+
+    TempScope(const TempScope &) = delete;
+    TempScope &operator=(const TempScope &) = delete;
+
+    void reset() {
+        if (armed_ && api_ && vm_)
+            api_->temp_release(vm_, mark_);
+    }
+    void dismiss() { armed_ = false; }
+
+  private:
+    const pyl_ApiV1 *api_;
+    pyl_vm *vm_;
+    uint32_t mark_;
+    bool armed_;
+};
+
+// ============================================================================
+// PermHandle — 持久句柄唯一/共享所有权守卫（RAII handle_retain / handle_release）
+// ============================================================================
+// 仅移动语义；析构自动配对 handle_release。适用于跨调用/异步回调/C++ 容器长期保活脚本值。
+class PermHandle {
+  public:
+    PermHandle() noexcept = default;
+    ~PermHandle() { reset(); }
+
+    PermHandle(const PermHandle &) = delete;
+    PermHandle &operator=(const PermHandle &) = delete;
+
+    PermHandle(PermHandle &&o) noexcept : api_(o.api_), vm_(o.vm_), val_(o.val_) {
+        o.api_ = nullptr;
+        o.vm_ = nullptr;
+        o.val_ = PYL_NONE;
+    }
+    PermHandle &operator=(PermHandle &&o) noexcept {
+        if (this != &o) {
+            reset();
+            api_ = o.api_;
+            vm_ = o.vm_;
+            val_ = o.val_;
+            o.api_ = nullptr;
+            o.vm_ = nullptr;
+            o.val_ = PYL_NONE;
+        }
+        return *this;
+    }
+
+    // 取得一份持久所有权（立即数原样持有，不入句柄表）
+    static PermHandle retain(const pyl_ApiV1 *api, pyl_vm *vm, Value v) {
+        PermHandle h;
+        if (!api || !vm)
+            return h;
+        Value r = api->handle_retain(vm, v);
+        if (r != PYL_UNDEF) {
+            h.api_ = api;
+            h.vm_ = vm;
+            h.val_ = r;
+        }
+        return h;
+    }
+    // 接管调用方已 retain 过的持久句柄（不再额外增加 refs）
+    static PermHandle adopt(const pyl_ApiV1 *api, pyl_vm *vm, Value perm_v) noexcept {
+        PermHandle h;
+        if (api && vm && perm_v != PYL_UNDEF) {
+            h.api_ = api;
+            h.vm_ = vm;
+            h.val_ = perm_v;
+        }
+        return h;
+    }
+
+    PermHandle clone() const { return valid() ? retain(api_, vm_, val_) : PermHandle(); }
+
+    bool valid() const noexcept { return val_ != PYL_NONE && val_ != PYL_UNDEF; }
+    explicit operator bool() const noexcept { return valid(); }
+    Value get() const noexcept { return val_; }
+
+    Value release() noexcept {
+        Value r = val_;
+        api_ = nullptr;
+        vm_ = nullptr;
+        val_ = PYL_NONE;
+        return r;
+    }
+    void reset() noexcept {
+        if (api_ && vm_ && val_ != PYL_NONE && val_ != PYL_UNDEF)
+            api_->handle_release(vm_, val_);
+        api_ = nullptr;
+        vm_ = nullptr;
+        val_ = PYL_NONE;
+    }
+
+  private:
+    const pyl_ApiV1 *api_ = nullptr;
+    pyl_vm *vm_ = nullptr;
+    Value val_ = PYL_NONE;
+};
+
+// ============================================================================
+// DictCursor — 零分配字典步进遍历器（ABI v13 dict_next + temp_mark/temp_release）
+// ============================================================================
+// 每轮 next() 自动截回进入本游标时的临时水位，避免大字典遍历累积临时句柄。
+class DictCursor {
+  public:
+    DictCursor(const pyl_ApiV1 *api, pyl_vm *vm, Value dict)
+        : api_(api), vm_(vm), dict_(dict), cursor_(0), tmark_(api && vm ? api->temp_mark(vm) : 0), err_(false) {}
+    ~DictCursor() {
+        if (api_ && vm_)
+            api_->temp_release(vm_, tmark_);
+    }
+
+    DictCursor(const DictCursor &) = delete;
+    DictCursor &operator=(const DictCursor &) = delete;
+
+    bool next(Value *key, Value *val) {
+        if (!api_ || !vm_ || err_)
+            return false;
+        api_->temp_release(vm_, tmark_);
+        int r = api_->dict_next(vm_, dict_, &cursor_, key, val);
+        if (r < 0) {
+            err_ = true;
+            return false;
+        }
+        return r > 0;
+    }
+    bool error() const noexcept { return err_; }
+
+  private:
+    const pyl_ApiV1 *api_;
+    pyl_vm *vm_;
+    Value dict_;
+    size_t cursor_;
+    uint32_t tmark_;
+    bool err_;
+};
+
+// ============================================================================
+// BufferView — 零拷贝缓冲区只读/可写视图（ABI v13 buffer_info）
+// ============================================================================
+class BufferView {
+  public:
+    BufferView(const pyl_ApiV1 *api, pyl_vm *vm, Value obj) : ok_(false), err_(0) {
+        std::memset(&info_, 0, sizeof(info_));
+        if (api && vm)
+            ok_ = api->buffer_info(vm, obj, &info_, &err_) != 0;
+    }
+
+    bool ok() const noexcept { return ok_; }
+    bool error() const noexcept { return err_ != 0; }
+    const pyl_buffer_info &info() const noexcept { return info_; }
+    void *data() const noexcept { return info_.data; }
+    const uint8_t *bytes() const noexcept { return static_cast<const uint8_t *>(info_.data); }
+    uint8_t *mutable_bytes() const noexcept {
+        return (ok_ && !info_.readonly) ? static_cast<uint8_t *>(info_.data) : nullptr;
+    }
+    size_t len() const noexcept { return info_.len; }
+    size_t itemsize() const noexcept { return info_.itemsize; }
+    bool readonly() const noexcept { return info_.readonly != 0; }
+    bool writable() const noexcept { return ok_ && info_.readonly == 0; }
+    int kind() const noexcept { return info_.kind; }
+
+  private:
+    pyl_buffer_info info_{};
+    bool ok_;
+    int err_;
+};
+
+// ============================================================================
+// SharedView — thread_shared 零拷贝共享区视图（ABI v13 shared_data）
+// ============================================================================
+class SharedView {
+  public:
+    SharedView(const pyl_ApiV1 *api, pyl_vm *vm, Value obj) : ok_(false) {
+        if (api && vm)
+            ok_ = api->shared_data(vm, obj, &data_, &len_, &writable_) != 0;
+    }
+
+    bool ok() const noexcept { return ok_; }
+    void *data() const noexcept { return data_; }
+    const uint8_t *bytes() const noexcept { return static_cast<const uint8_t *>(data_); }
+    uint8_t *mutable_bytes() const noexcept {
+        return (ok_ && writable_) ? static_cast<uint8_t *>(data_) : nullptr;
+    }
+    size_t len() const noexcept { return len_; }
+    bool writable() const noexcept { return ok_ && writable_ != 0; }
+
+  private:
+    void *data_ = nullptr;
+    size_t len_ = 0;
+    int writable_ = 0;
+    bool ok_;
+};
+
+// ============================================================================
+// blocking_call — 卸载纯 C++ 阻塞工作到 VM FiberWorkerPool（ABI v13）
+// ============================================================================
+// fn 在后台 Worker 线程运行，严禁触碰 vm 或 api。
+template <class Fn>
+inline int blocking_call(const pyl_ApiV1 *api, pyl_vm *vm, Fn &&fn, int *err = nullptr) {
+    if (!api || !vm) {
+        if (err)
+            *err = 1;
+        return -1;
+    }
+    using F = std::remove_reference_t<Fn>;
+    auto trampoline = +[](void *ud) -> int { return (*static_cast<F *>(ud))(); };
+    int local_err = 0;
+    int rc = api->blocking_call(vm, trampoline, &fn, &local_err);
+    if (err)
+        *err = local_err;
+    return rc;
+}
+
+// ============================================================================
+// take_pending — 原子取出并清除当前 pending 异常（ABI v13）
+// ============================================================================
+inline Value take_pending(const pyl_ApiV1 *api, pyl_vm *vm) {
+    if (!api || !vm || !api->pending(vm))
+        return PYL_NONE;
+    Value e = api->get_pending(vm);
+    api->clear_pending(vm);
+    return e;
+}
+
+// ============================================================================
+// ext_entry — extern "C" 插件入口标准异常兜底（禁止 C++ 异常穿透 C ABI 边界）
+// ============================================================================
+template <class Fn> inline Value ext_entry(const pyl_ApiV1 *api, pyl_vm *vm, Fn &&fn) {
+#if defined(__cpp_exceptions) || defined(__EXCEPTIONS)
+    try {
+        return fn();
+    } catch (const std::bad_alloc &) {
+        if (api && vm && !api->pending(vm))
+            api->raise_exception(vm, "builtins", "MemoryError", "out of memory");
+        return PYL_UNDEF;
+    } catch (const std::exception &e) {
+        if (api && vm && !api->pending(vm))
+            api->raise(vm, "%s", e.what());
+        return PYL_UNDEF;
+    } catch (...) {
+        if (api && vm && !api->pending(vm))
+            api->raise(vm, "unknown C++ exception");
+        return PYL_UNDEF;
+    }
+#else
+    (void)api;
+    (void)vm;
+    return fn();
 #endif
 }
 
