@@ -158,6 +158,20 @@ uint64_t pyl_hash(VM &vm, Value v) {
         }
         return (uint32_t)(h ^ (h >> 32));
     }
+    case T_PLUGIN: {
+        PluginObj *po = (PluginObj *)o;
+        const pyl_obj_hooks *hk = po->hooks;
+        if (hk && PYL_OBJ_HAS(hk, hash) && hk->hash) {
+            int err = 0;
+            uint64_t h = pyl_ext_hook_hash(vm, po, &err);
+            if (err)
+                pyl_error(vm, EXC_TYPE, "unhashable type: '%s'", pyl_type_name(vm, v));
+            return h;
+        }
+        if (hk && PYL_OBJ_HAS(hk, equal) && hk->equal)
+            pyl_error(vm, EXC_TYPE, "unhashable type: '%s'", pyl_type_name(vm, v));
+        return hash_plain(vm, v);
+    }
     default:
         return hash_plain(vm, v); // str/int64/bigint/range/bytes + identity 族
     }
@@ -925,7 +939,38 @@ bool pyl_eq(VM &vm, Value a, Value b) {
         return false;
     }
     GCObject *oa = v_ptr(a), *ob = v_ptr(b);
+    auto try_plugin_eq = [&](Value lhs, Value rhs, bool *handled) -> bool {
+        *handled = false;
+        if (!v_is_ptr(lhs) || v_ptr(lhs)->tt != T_PLUGIN)
+            return false;
+        PluginObj *po = (PluginObj *)v_ptr(lhs);
+        const pyl_obj_hooks *hk = po->hooks;
+        if (!hk || !PYL_OBJ_HAS(hk, equal) || !hk->equal)
+            return false;
+        int err = 0;
+        int rc = pyl_ext_hook_equal(vm, po, rhs, &err);
+        if (err)
+            pyl_error(vm, EXC_TYPE, "equality check failed for '%s'", pyl_type_name(vm, lhs));
+        if (rc < 0)
+            return false; // NotImplemented → 回落反射/身份比较
+        *handled = true;
+        return rc != 0;
+    };
     if (oa->tt != ob->tt) {
+        Root<Value> lpa(RootLocalTag{}, vm, a), lpb(RootLocalTag{}, vm, b);
+        if (oa->tt == T_PLUGIN || ob->tt == T_PLUGIN) {
+            bool handled = false;
+            bool res = try_plugin_eq(a, b, &handled);
+            if (handled)
+                return res;
+            res = try_plugin_eq(lpb.get(), lpa.get(), &handled);
+            if (handled)
+                return res;
+            a = lpa.get();
+            b = lpb.get();
+            oa = v_ptr(a);
+            ob = v_ptr(b);
+        }
         // 左侧实例 __eq__ 优先，失败后右侧实例反射（Python 反射协议近似）
         auto try_eq_one = [&](Value &lhs, Value &rhs) -> bool {
             if (v_is_ptr(lhs) && v_ptr(lhs)->tt == T_INSTANCE) {
@@ -940,7 +985,6 @@ bool pyl_eq(VM &vm, Value a, Value b) {
             }
             return false;
         };
-        Root<Value> lpa(RootLocalTag{}, vm, a), lpb(RootLocalTag{}, vm, b);
         if (try_eq_one(a, b))
             return true;
         oa = v_ptr(a);
@@ -1181,6 +1225,17 @@ bool pyl_eq(VM &vm, Value a, Value b) {
             sb = pyl_dictview_as_set(vm, ::pyl::root_arg(vm, (DictView *)v_ptr(b)));
         b = v_ptrv(sb);
         return pyl_eq(vm, a, b);
+    }
+    case T_PLUGIN: {
+        Root<Value> pa(RootLocalTag{}, vm, a), pb(RootLocalTag{}, vm, b);
+        bool handled = false;
+        bool res = try_plugin_eq(a, b, &handled);
+        if (handled)
+            return res;
+        res = try_plugin_eq(pb.get(), pa.get(), &handled);
+        if (handled)
+            return res;
+        return false; // a == b 已在函数顶部处理
     }
     default:
         return false; // 其余按 identity（a==b 已处理）
@@ -3008,6 +3063,15 @@ void pyl_setitem(VM &vm, Value obj, Value key, Value v) {
                 pyl_error(vm, EXC_NOT_IMPL, "memoryview slice assignments are currently restricted to ndim = 1");
             pyl_error(vm, EXC_TYPE, "memoryview: invalid slice key");
         }
+        if (o->tt == T_PLUGIN) {
+            PluginObj *po = (PluginObj *)o;
+            const pyl_obj_hooks *hk = po->hooks;
+            if (hk && PYL_OBJ_HAS(hk, setitem) && hk->setitem) {
+                if (pyl_ext_hook_setitem(vm, po, key, v) != 0)
+                    pyl_error(vm, EXC_TYPE, "'%s' object does not support item assignment", pyl_type_name(vm, obj));
+                return;
+            }
+        }
         if (o->tt == T_INSTANCE) {
             Root<Value> po(RootLocalTag{}, vm, obj), pk(RootLocalTag{}, vm, key), pv(RootLocalTag{}, vm, v);
             Instance *in = (Instance *)v_ptr(obj);
@@ -3127,6 +3191,17 @@ void pyl_delitem(VM &vm, Value obj, Value key) {
             pyl_deque_delitem(vm, obj, key);
             return;
         }
+        if (o->tt == T_PLUGIN) {
+            PluginObj *po = (PluginObj *)o;
+            const pyl_obj_hooks *hk = po->hooks;
+            if (hk && PYL_OBJ_HAS(hk, delitem) && hk->delitem) {
+                if (pyl_ext_hook_delitem(vm, po, key) != 0) {
+                    Str *r = pyl_repr(vm, key);
+                    pyl_error(vm, EXC_KEY, "%s", r->data);
+                }
+                return;
+            }
+        }
         if (o->tt == T_INSTANCE) {
             Root<Value> po(RootLocalTag{}, vm, obj), pk(RootLocalTag{}, vm, key);
             Instance *in = (Instance *)v_ptr(obj);
@@ -3170,9 +3245,16 @@ bool pyl_truthy(VM &vm, Value v) {
         return dec_truthy((Decimal *)o);
     case T_TIMEDELTA:
         return ((TimeDelta *)o)->us != 0;
-    case T_PLUGIN: { // v5：有 len 钩子 → len != 0；无钩子 → 恒真（v4 行为）
+    case T_PLUGIN: { // v13：bool_val 优先于 len；无钩子 → 恒真（v4 行为）
         PluginObj *po = (PluginObj *)o;
         const pyl_obj_hooks *hk = po->hooks;
+        if (hk && PYL_OBJ_HAS(hk, bool_val) && hk->bool_val) {
+            int err = 0;
+            int b = pyl_ext_hook_bool(vm, po, &err);
+            if (err)
+                pyl_error(vm, EXC_TYPE, "__bool__() failed for '%s'", pyl_type_name(vm, v));
+            return b != 0;
+        }
         if (hk && PYL_OBJ_HAS(hk, len) && hk->len) {
             int err = 0;
             int64_t n = pyl_ext_hook_len(vm, po, &err);

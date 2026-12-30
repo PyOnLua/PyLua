@@ -8285,6 +8285,49 @@ static void test_abi_v13_core() {
   mark("[abi13] done\n");
 }
 
+// ABI v13：pyl_obj_hooks 对象协议钩子（setitem/delitem/delattr/str/bool/eq/hash/with/buffer）
+static void test_abi_v13_hooks() {
+  mark("[abi13-hooks] enter\n");
+  if (!ck_file_exists("build/testext.pil")) {
+    printf("SKIP abi_v13_hooks: build/testext.pil missing\n");
+    return;
+  }
+  static const char* kSrc =
+      "m = loadlib('build/testext.pil', 'pyl_module_testext')()\n"
+      "o = m.v13_obj(7)\n"
+      "o[0] = 42\n"
+      "assert o[0] == 42\n"
+      "del o[0]\n"
+      "del o.tag\n"
+      "assert o.tag_deleted == 1\n"
+      "assert str(o) == 'str:7' and repr(o) == 'V13Obj(7)'\n"
+      "assert bool(m.v13_obj(0)) is False and bool(o) is True\n"
+      "assert m.v13_obj(7) == o and m.v13_obj(8) != o\n"
+      "d = {o: 'ok'}\n"
+      "assert d[m.v13_obj(7)] == 'ok'\n"
+      "with o as x:\n"
+      "    assert x is o\n"
+      "assert o.entered == 1 and o.exited == 1\n"
+      "o.suppress = True\n"
+      "with o:\n"
+      "    raise RuntimeError('suppressed')\n"
+      "assert o.entered == 2 and o.exited == 2\n"
+      "mv = memoryview(o)\n"
+      "assert len(mv) == 4 and mv[0] == 0x11\n"
+      "mv[0] = 0x7A\n"
+      "assert o.buf0 == 0x7A\n"
+      "bi = m.v13_buf_test(o)\n"
+      "assert bi == (4, 1, 0, 6)\n"
+      "assert o.buf0 == (0x7A ^ 0x55)\n";
+  VM* v = vm_create();
+  CHECK(v != nullptr);
+  if (v) {
+    CHECK(run_src_in(*v, kSrc) == 0);
+    vm_destroy(v);
+  }
+  mark("[abi13-hooks] done\n");
+}
+
 // new_object 失败窗口（2026-12-09 审核 P1）：宿主在“self/hooks 已挂、句柄尚未交付”
 // 的窗口 OOM 后必须清空 hooks/self，GC 不得再跑插件 free——否则与插件 on_fail 二次释放。
 // 真实 OOM 的 type 懒建/句柄表增长窗不可控，用宿主测试接缝精确注入一次失败。
@@ -10460,6 +10503,7 @@ int main(int argc, char** argv) {
     {"loadlib_vm_cycle", test_loadlib_vm_cycle},
     {"plugin_type_vm_cycle", test_plugin_type_vm_cycle},
     {"abi_v13_core", test_abi_v13_core},
+    {"abi_v13_hooks", test_abi_v13_hooks},
     {"new_object_fail_cleanup", test_new_object_fail_cleanup},
     {"new_object_protected_fail", test_new_object_protected_fail},
     {"sys_exit", test_sys_exit},

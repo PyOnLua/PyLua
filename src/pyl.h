@@ -3128,6 +3128,15 @@ int pyl_ext_hook_iter(VM &vm, PluginObj *po, Value *out);
 int pyl_ext_hook_next(VM &vm, PluginObj *po, Value *out);
 int64_t pyl_ext_hook_len(VM &vm, PluginObj *po, int *err);
 Value pyl_ext_hook_repr(VM &vm, PluginObj *po, int *err);
+int pyl_ext_hook_setitem(VM &vm, PluginObj *po, Value key, Value val);
+int pyl_ext_hook_delitem(VM &vm, PluginObj *po, Value key);
+int pyl_ext_hook_delattr(VM &vm, PluginObj *po, Str *name);
+Value pyl_ext_hook_str(VM &vm, PluginObj *po, int *err);
+int pyl_ext_hook_bool(VM &vm, PluginObj *po, int *err);
+int pyl_ext_hook_equal(VM &vm, PluginObj *po, Value other, int *err);
+uint64_t pyl_ext_hook_hash(VM &vm, PluginObj *po, int *err);
+int pyl_ext_hook_buffer(VM &vm, PluginObj *po, pyl_buffer_info *out);
+Value pyl_ext_make_ctx_method(VM &vm, PluginObj *po, bool is_exit);
 char *pyl_zip_read_entry(VM &vm, const char *zip_path, const char *entry, uint32_t *out_len);
 bool pyl_zip_locate(VM &vm, const char *zip_path, const char *entry);
 char *pyl_zip_extract(VM &vm, const char *zip_path, const char *entry); // 返回真实路径（malloc）

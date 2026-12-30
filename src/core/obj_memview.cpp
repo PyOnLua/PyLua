@@ -44,6 +44,18 @@ MemView *pyl_new_memview(VM &vm, Value owner) {
             itemsize = mv_itemsize_of(s->tc);
             fmt = s->tc;
         }
+    } else if (o->tt == T_PLUGIN) {
+        PluginObj *po = (PluginObj *)o;
+        const pyl_obj_hooks *hk = po->hooks;
+        if (!hk || !PYL_OBJ_HAS(hk, buffer) || !hk->buffer)
+            pyl_error(vm, EXC_TYPE, "memoryview: plugin object does not export a buffer");
+        pyl_buffer_info bi;
+        if (!pyl_ext_hook_buffer(vm, po, &bi))
+            pyl_error(vm, EXC_TYPE, "memoryview: plugin object does not export a buffer");
+        itemsize = bi.itemsize ? (uint32_t)bi.itemsize : 1;
+        d = (const uint8_t *)bi.data;
+        n = (uint32_t)(bi.len / itemsize);
+        ro = bi.readonly ? 1 : 0;
     } else {
         ByteArray *b = (ByteArray *)o;
         if (b->data == b->inline_data) {

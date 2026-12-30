@@ -349,9 +349,28 @@ static int x_truth(pyl_vm *v, pyl_value val, int *err) {
         return 0;
     } // M36
     if (v_is_ptr(x) && v_ptr(x)->tt == T_PLUGIN) {
-        // v5：插件对象有 len 钩子 → __len__ 语义；无钩子 → 恒真（v4 行为）
+        // v13：bool_val 优先于 len；无 bool_val/len 钩子 → 恒真（v4 行为）
         PluginObj *po = (PluginObj *)v_ptr(x);
         const pyl_obj_hooks *hk = po->hooks;
+        if (hk && PYL_OBJ_HAS(hk, bool_val) && hk->bool_val) {
+            int berr = 0;
+            int bv = 0;
+            try {
+                bv = pyl_ext_hook_bool(vm, po, &berr);
+            } catch (...) {
+                if (!vm.err_pending)
+                    abi_oom_pending(vm);
+                if (err)
+                    *err = 1;
+                return 0;
+            }
+            if (berr) {
+                if (err)
+                    *err = 1;
+                return 0;
+            }
+            return bv != 0;
+        }
         if (!hk || !PYL_OBJ_HAS(hk, len) || !hk->len)
             return 1;
         int lerr = 0;
@@ -1814,13 +1833,160 @@ int64_t pyl_ext_hook_len(VM &vm, PluginObj *po, int *err) {
         throw PylThrown{}; // 错误码版 raise：C 帧已正常返回
     return n;
 }
-Value pyl_ext_hook_repr(VM &vm, PluginObj *po, int *err) {
+    Value pyl_ext_hook_repr(VM &vm, PluginObj *po, int *err) {
     const pyl_obj_hooks *hk = po->hooks;
     HookFrame hf(vm, po);
     pyl_value rh = hk->repr(&pyl_ext_api_v1, (pyl_vm *)(void *)&vm, po->self, err);
     if (vm.err_pending)
         throw PylThrown{}; // 错误码版 raise：C 帧已正常返回
     return abi_handle_get(vm, rh);
+}
+
+int pyl_ext_hook_setitem(VM &vm, PluginObj *po, Value key, Value val) {
+    const pyl_obj_hooks *hk = po->hooks;
+    Root<Value> pk(vm, key), pv(vm, val);
+    HookFrame hf(vm, po);
+    pyl_value kh = abi_handle_temp(vm, pk.get());
+    pyl_value vh = abi_handle_temp(vm, pv.get());
+    int rc = hk->setitem(&pyl_ext_api_v1, (pyl_vm *)(void *)&vm, po->self, kh, vh);
+    if (vm.err_pending)
+        throw PylThrown{};
+    return rc;
+}
+
+int pyl_ext_hook_delitem(VM &vm, PluginObj *po, Value key) {
+    const pyl_obj_hooks *hk = po->hooks;
+    Root<Value> pk(vm, key);
+    HookFrame hf(vm, po);
+    pyl_value kh = abi_handle_temp(vm, pk.get());
+    int rc = hk->delitem(&pyl_ext_api_v1, (pyl_vm *)(void *)&vm, po->self, kh);
+    if (vm.err_pending)
+        throw PylThrown{};
+    return rc;
+}
+
+int pyl_ext_hook_delattr(VM &vm, PluginObj *po, Str *name) {
+    const pyl_obj_hooks *hk = po->hooks;
+    HookFrame hf(vm, po);
+    int rc = hk->delattr(&pyl_ext_api_v1, (pyl_vm *)(void *)&vm, po->self, name ? name->data : "");
+    if (vm.err_pending)
+        throw PylThrown{};
+    return rc;
+}
+
+Value pyl_ext_hook_str(VM &vm, PluginObj *po, int *err) {
+    const pyl_obj_hooks *hk = po->hooks;
+    HookFrame hf(vm, po);
+    pyl_value sh = hk->str(&pyl_ext_api_v1, (pyl_vm *)(void *)&vm, po->self, err);
+    if (vm.err_pending)
+        throw PylThrown{};
+    return abi_handle_get(vm, sh);
+}
+
+int pyl_ext_hook_bool(VM &vm, PluginObj *po, int *err) {
+    const pyl_obj_hooks *hk = po->hooks;
+    HookFrame hf(vm, po);
+    int b = hk->bool_val(&pyl_ext_api_v1, (pyl_vm *)(void *)&vm, po->self, err);
+    if (vm.err_pending)
+        throw PylThrown{};
+    return b;
+}
+
+int pyl_ext_hook_equal(VM &vm, PluginObj *po, Value other, int *err) {
+    const pyl_obj_hooks *hk = po->hooks;
+    Root<Value> po2(vm, other);
+    HookFrame hf(vm, po);
+    pyl_value oh = abi_handle_temp(vm, po2.get());
+    int rc = hk->equal(&pyl_ext_api_v1, (pyl_vm *)(void *)&vm, po->self, oh, err);
+    if (vm.err_pending)
+        throw PylThrown{};
+    return rc;
+}
+
+uint64_t pyl_ext_hook_hash(VM &vm, PluginObj *po, int *err) {
+    const pyl_obj_hooks *hk = po->hooks;
+    HookFrame hf(vm, po);
+    uint64_t h = hk->hash(&pyl_ext_api_v1, (pyl_vm *)(void *)&vm, po->self, err);
+    if (vm.err_pending)
+        throw PylThrown{};
+    return h;
+}
+
+int pyl_ext_hook_buffer(VM &vm, PluginObj *po, pyl_buffer_info *out) {
+    const pyl_obj_hooks *hk = po->hooks;
+    if (!out)
+        return 0;
+    memset(out, 0, sizeof(*out));
+    HookFrame hf(vm, po);
+    int ok = hk->buffer(&pyl_ext_api_v1, (pyl_vm *)(void *)&vm, po->self, out);
+    if (vm.err_pending)
+        throw PylThrown{};
+    if (ok) {
+        if (out->kind == 0)
+            out->kind = PYL_BUF_PLUGIN;
+        if (out->itemsize == 0)
+            out->itemsize = 1;
+    }
+    return ok;
+}
+
+static Value plugin_enter_trampoline(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
+    if (nargs != 0 || (kw && kw->elive))
+        pyl_error(vm, EXC_TYPE, "__enter__() takes no arguments");
+    Native *self_n = (Native *)v_ptr(vm.co->vs.slots[args_base - 1]);
+    if (!v_is_ptr(self_n->owner) || v_ptr(self_n->owner)->tt != T_PLUGIN)
+        pyl_error(vm, EXC_RUNTIME, "__enter__: invalid plugin owner");
+    PluginObj *po = (PluginObj *)v_ptr(self_n->owner);
+    const pyl_obj_hooks *hk = po->hooks;
+    if (!hk || !PYL_OBJ_HAS(hk, enter) || !hk->enter)
+        pyl_error(vm, EXC_ATTRIBUTE, "__enter__");
+    int err = 0;
+    HookFrame hf(vm, po);
+    pyl_value rh = hk->enter(&pyl_ext_api_v1, (pyl_vm *)(void *)&vm, po->self, &err);
+    if (vm.err_pending)
+        throw PylThrown{};
+    if (err)
+        pyl_error(vm, EXC_RUNTIME, "__enter__ failed");
+    return abi_handle_get(vm, rh);
+}
+
+static Value plugin_exit_trampoline(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
+    if (nargs != 3 || (kw && kw->elive))
+        pyl_error(vm, EXC_TYPE, "__exit__() takes 3 arguments");
+    Native *self_n = (Native *)v_ptr(vm.co->vs.slots[args_base - 1]);
+    if (!v_is_ptr(self_n->owner) || v_ptr(self_n->owner)->tt != T_PLUGIN)
+        pyl_error(vm, EXC_RUNTIME, "__exit__: invalid plugin owner");
+    PluginObj *po = (PluginObj *)v_ptr(self_n->owner);
+    const pyl_obj_hooks *hk = po->hooks;
+    if (!hk || !PYL_OBJ_HAS(hk, exit) || !hk->exit)
+        pyl_error(vm, EXC_ATTRIBUTE, "__exit__");
+    Value et = vm.co->vs.slots[args_base];
+    Value ev = vm.co->vs.slots[args_base + 1];
+    Value eb = vm.co->vs.slots[args_base + 2];
+    int err = 0;
+    HookFrame hf(vm, po);
+    pyl_value ht = abi_handle_temp(vm, et);
+    pyl_value hv = abi_handle_temp(vm, ev);
+    pyl_value hb = abi_handle_temp(vm, eb);
+    int rc = hk->exit(&pyl_ext_api_v1, (pyl_vm *)(void *)&vm, po->self, ht, hv, hb, &err);
+    if (vm.err_pending)
+        throw PylThrown{};
+    if (err)
+        pyl_error(vm, EXC_RUNTIME, "__exit__ failed");
+    return rc ? VAL_TRUE : VAL_FALSE;
+}
+
+Value pyl_ext_make_ctx_method(VM &vm, PluginObj *po, bool is_exit) {
+    Root<PluginObj> rpo(vm, po);
+    Native *n = (Native *)gc_alloc(vm, T_NATIVE, sizeof(Native));
+    n->owner = VAL_NONE;
+    n->fn = is_exit ? plugin_exit_trampoline : plugin_enter_trampoline;
+    Root<Native> rn(vm, n);
+    rn->owner = rpo.value();
+    gc_barrier(vm, (GCObject *)v_ptr(rn.value()), rn->owner);
+    rn->name = pyl_str_c(vm, is_exit ? "__exit__" : "__enter__");
+    gc_barrier(vm, (GCObject *)v_ptr(rn.value()), v_ptrv(rn->name));
+    return rn.value();
 }
 
 static uint32_t x_temp_mark(pyl_vm *v) { return abi_frame_mark(as_vm(v)); }
@@ -1897,6 +2063,23 @@ static int x_buffer_info(pyl_vm *v, pyl_value val, pyl_buffer_info *out, int *er
         out->readonly = 0;
         out->kind = PYL_BUF_SHARED;
         return 1;
+    }
+    case T_PLUGIN: {
+        PluginObj *po = (PluginObj *)v_ptr(x);
+        const pyl_obj_hooks *hk = po->hooks;
+        if (!hk || !PYL_OBJ_HAS(hk, buffer) || !hk->buffer)
+            return 0;
+        AbiSlotGuard guard(vm);
+        try {
+            return pyl_ext_hook_buffer(vm, po, out) ? 1 : 0;
+        } catch (...) {
+            guard.land();
+            if (!vm.err_pending)
+                abi_oom_pending(vm);
+            if (err)
+                *err = 1;
+            return 0;
+        }
     }
     default:
         return 0;

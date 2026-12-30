@@ -88,6 +88,16 @@ enum {
     PYL_T_OTHER, // file/regex/channel/迭代器等其余句柄类
 };
 
+// 比较算子（v13）
+enum {
+    PYL_CMP_LT = 0,
+    PYL_CMP_LE = 1,
+    PYL_CMP_EQ = 2,
+    PYL_CMP_NE = 3,
+    PYL_CMP_GT = 4,
+    PYL_CMP_GE = 5,
+};
+
 // buffer_info 视图种类（v13）
 enum {
     PYL_BUF_BYTES = 1,
@@ -95,6 +105,7 @@ enum {
     PYL_BUF_MEMORYVIEW = 3,
     PYL_BUF_ARRAY = 4,
     PYL_BUF_SHARED = 5,
+    PYL_BUF_PLUGIN = 6,
 };
 
 // 零拷贝缓冲区视图（v13）：data 指针有效期至下次可能触发分配/GC/容器扩容的 api 调用
@@ -106,15 +117,7 @@ typedef struct pyl_buffer_info {
     int kind;        // PYL_BUF_*
 } pyl_buffer_info;
 
-// compare 比较算子（v13）
-enum {
-    PYL_CMP_LT = 0,
-    PYL_CMP_LE = 1,
-    PYL_CMP_EQ = 2,
-    PYL_CMP_NE = 3,
-    PYL_CMP_GT = 4,
-    PYL_CMP_GE = 5,
-};
+// buffer_info / compare 枚举已在 pyl_obj_hooks 之前定义（v13）
 
 // 插件函数形状（api 表每调用首参传入——无插件全局态要求；user 为
 // new_function时登记的指针，原样回传做自识别载荷；入口调用时 user 恒 NULL）
@@ -165,6 +168,29 @@ typedef struct pyl_obj_hooks {
     pyl_value (*repr)(const pyl_ApiV1 *api, pyl_vm *vm, void *self, int *err);
     // ---- v7 表尾追加：历史保留槽（v8+ 宿主不再调用；跨调用保活请用 handle_retain / handle_retain_slot） ----
     void (*mark_slots)(pyl_vm *vm, void *self, pyl_mark_slots_fn cb, void *ud);
+
+    // ---- v13 表尾追加：对象协议钩子（struct_size 探测） ----
+    // setitem：obj[key] = val；0 = 成功，非 0 = 失败（未设 pending 时宿主抛 TypeError）
+    int (*setitem)(const pyl_ApiV1 *api, pyl_vm *vm, void *self, pyl_value key, pyl_value val);
+    // delitem：del obj[key]；0 = 成功，非 0 = 失败（未设 pending 时宿主抛 KeyError）
+    int (*delitem)(const pyl_ApiV1 *api, pyl_vm *vm, void *self, pyl_value key);
+    // delattr：del obj.name；0 = 已处理，-1 = 回落脚本属性字典（仅 PYL_OBJ_ALLOW_ATTRS），其它 = AttributeError
+    int (*delattr)(const pyl_ApiV1 *api, pyl_vm *vm, void *self, const char *name);
+    // str(self)：返回 str；*err=1 或返回非 str → 回落 repr
+    pyl_value (*str)(const pyl_ApiV1 *api, pyl_vm *vm, void *self, int *err);
+    // bool(self)：1 = True，0 = False；*err=1 抛错。优先于 len 钩子
+    int (*bool_val)(const pyl_ApiV1 *api, pyl_vm *vm, void *self, int *err);
+    // self == other：1 = 相等，0 = 不等，-1 = NotImplemented（回落反射/身份比较）；*err=1 抛错
+    int (*equal)(const pyl_ApiV1 *api, pyl_vm *vm, void *self, pyl_value other, int *err);
+    // hash(self)：*err=1 → TypeError（不可哈希）
+    uint64_t (*hash)(const pyl_ApiV1 *api, pyl_vm *vm, void *self, int *err);
+    // with self as x：__enter__，返回值即 as 目标
+    pyl_value (*enter)(const pyl_ApiV1 *api, pyl_vm *vm, void *self, int *err);
+    // with 退出：__exit__(exc_type, exc_val, exc_tb)；返回 1 = 吞掉异常，0 = 继续传播
+    int (*exit)(const pyl_ApiV1 *api, pyl_vm *vm, void *self, pyl_value exc_type, pyl_value exc_val, pyl_value exc_tb,
+                int *err);
+    // 缓冲协议导出：1 = 已填充 *out（供 memoryview / buffer_info 使用），0 = 不支持缓冲
+    int (*buffer)(const pyl_ApiV1 *api, pyl_vm *vm, void *self, pyl_buffer_info *out);
 } pyl_obj_hooks;
 
 // 显式启用宿主托管的脚本属性字典（未置位 = 旧 v4 只读语义）

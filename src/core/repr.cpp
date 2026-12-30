@@ -731,6 +731,17 @@ Str *pyl_strvalue(VM &vm, Value v) {
             return dunder_text(vm, r, which); // 收口前后无 GC 安全点（类型检查/可选转码）
         }
     }
+    if (v_is_ptr(v) && v_ptr(v)->tt == T_PLUGIN) {
+        PluginObj *po = (PluginObj *)v_ptr(v);
+        const pyl_obj_hooks *hk = po->hooks;
+        if (hk && PYL_OBJ_HAS(hk, str) && hk->str) {
+            Root<Value> ppo(vm, v);
+            int err = 0;
+            Value r = pyl_ext_hook_str(vm, po, &err);
+            if (!err && v_is_ptr(r) && v_ptr(r)->tt == T_STR)
+                return (Str *)v_ptr(r);
+        }
+    }
     ReprActiveScope scope; // 异常展开经过 repr 时由守卫恢复活跃路径水位（审计-11 H10）
     return repr_impl(vm, v, 0);
 }

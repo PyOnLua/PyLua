@@ -563,7 +563,10 @@ static Value mv_ctor(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
         // released 检查直接共享底层 owner），否则父视图释放后子视图仍可读写已复用槽位。
         return mv_derive(vm, src, src->data, src->len, src->readonly, mv_shape(src), mv_strides(src));
     }
-    if (v_is_byteslike(a0) || (v_is_ptr(a0) && (v_ptr(a0)->tt == T_ARRAY || v_ptr(a0)->tt == T_SHARED)))
+    if (v_is_byteslike(a0) || (v_is_ptr(a0) && (v_ptr(a0)->tt == T_ARRAY || v_ptr(a0)->tt == T_SHARED ||
+                                                (v_ptr(a0)->tt == T_PLUGIN && ((PluginObj *)v_ptr(a0))->hooks &&
+                                                 PYL_OBJ_HAS(((PluginObj *)v_ptr(a0))->hooks, buffer) &&
+                                                 ((PluginObj *)v_ptr(a0))->hooks->buffer))))
         return v_ptrv(pyl_new_memview(vm, a0));
     pyl_error(vm, EXC_TYPE, "memoryview: a bytes-like object is required, not '%s'", pyl_type_name(vm, a0));
 }

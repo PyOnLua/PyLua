@@ -1413,6 +1413,174 @@ static pyl_value f_v13_raise_from(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
   return api->raise_from(vm, outer, cause);
 }
 
+// ---------------- v13 对象协议钩子测试 (V13Obj) ----------------
+typedef struct V13Obj {
+  int64_t val;
+  int64_t slot0;
+  int has_slot0;
+  int tag_deleted;
+  int entered;
+  int exited;
+  int suppress;
+  unsigned char buf[4];
+} V13Obj;
+
+static pyl_value v13_getattr(const pyl_ApiV1* api, pyl_vm* vm, void* self, const char* name, int* err) {
+  V13Obj* o = (V13Obj*)self;
+  if (strcmp(name, "entered") == 0) return api->new_int(vm, o->entered);
+  if (strcmp(name, "exited") == 0) return api->new_int(vm, o->exited);
+  if (strcmp(name, "tag_deleted") == 0) return api->new_int(vm, o->tag_deleted);
+  if (strcmp(name, "buf0") == 0) return api->new_int(vm, o->buf[0]);
+  *err = 1;
+  return PYL_NONE;
+}
+static int v13_setattr(const pyl_ApiV1* api, pyl_vm* vm, void* self, const char* name, pyl_value v) {
+  V13Obj* o = (V13Obj*)self;
+  if (strcmp(name, "suppress") == 0) {
+    int err = 0;
+    o->suppress = api->truth(vm, v, &err);
+    return err ? 1 : 0;
+  }
+  return -1;
+}
+static void v13_free(void* self) { free(self); }
+static pyl_value v13_getitem(const pyl_ApiV1* api, pyl_vm* vm, void* self, pyl_value key, int* err) {
+  V13Obj* o = (V13Obj*)self;
+  int ok = 0;
+  int64_t k = api->as_int(vm, key, &ok);
+  if (!ok || k != 0 || !o->has_slot0) { *err = 1; return PYL_NONE; }
+  return api->new_int(vm, o->slot0);
+}
+static pyl_value v13_repr(const pyl_ApiV1* api, pyl_vm* vm, void* self, int* err) {
+  (void)err;
+  V13Obj* o = (V13Obj*)self;
+  char b[64];
+  int n = snprintf(b, sizeof b, "V13Obj(%lld)", (long long)o->val);
+  return api->new_str(vm, b, (size_t)n);
+}
+static int v13_setitem(const pyl_ApiV1* api, pyl_vm* vm, void* self, pyl_value key, pyl_value val) {
+  V13Obj* o = (V13Obj*)self;
+  int ok1 = 0, ok2 = 0;
+  int64_t k = api->as_int(vm, key, &ok1);
+  int64_t v = api->as_int(vm, val, &ok2);
+  if (!ok1 || !ok2 || k != 0) return -1;
+  o->slot0 = v;
+  o->has_slot0 = 1;
+  return 0;
+}
+static int v13_delitem(const pyl_ApiV1* api, pyl_vm* vm, void* self, pyl_value key) {
+  V13Obj* o = (V13Obj*)self;
+  int ok = 0;
+  int64_t k = api->as_int(vm, key, &ok);
+  if (!ok || k != 0 || !o->has_slot0) return -1;
+  o->has_slot0 = 0;
+  return 0;
+}
+static int v13_delattr(const pyl_ApiV1* api, pyl_vm* vm, void* self, const char* name) {
+  (void)api; (void)vm;
+  V13Obj* o = (V13Obj*)self;
+  if (strcmp(name, "tag") == 0) { o->tag_deleted = 1; return 0; }
+  return -1;
+}
+static pyl_value v13_str(const pyl_ApiV1* api, pyl_vm* vm, void* self, int* err) {
+  (void)err;
+  V13Obj* o = (V13Obj*)self;
+  char b[64];
+  int n = snprintf(b, sizeof b, "str:%lld", (long long)o->val);
+  return api->new_str(vm, b, (size_t)n);
+}
+static int v13_bool(const pyl_ApiV1* api, pyl_vm* vm, void* self, int* err) {
+  (void)api; (void)vm; (void)err;
+  return ((V13Obj*)self)->val != 0 ? 1 : 0;
+}
+static const pyl_obj_hooks V13_OBJ_HOOKS;
+static int v13_equal(const pyl_ApiV1* api, pyl_vm* vm, void* self, pyl_value other, int* err) {
+  (void)err;
+  void* op = NULL;
+  if (!api->plugin_self(vm, other, &V13_OBJ_HOOKS, &op)) return -1;
+  return ((V13Obj*)self)->val == ((V13Obj*)op)->val ? 1 : 0;
+}
+static uint64_t v13_hash(const pyl_ApiV1* api, pyl_vm* vm, void* self, int* err) {
+  (void)api; (void)vm; (void)err;
+  return (uint64_t)(((V13Obj*)self)->val * 2654435761ull);
+}
+static pyl_value v13_enter(const pyl_ApiV1* api, pyl_vm* vm, void* self, int* err) {
+  (void)err;
+  V13Obj* o = (V13Obj*)self;
+  o->entered++;
+  return api->self_value(vm);
+}
+static int v13_exit(const pyl_ApiV1* api, pyl_vm* vm, void* self,
+                    pyl_value et, pyl_value ev, pyl_value eb, int* err) {
+  (void)api; (void)vm; (void)ev; (void)eb; (void)err;
+  V13Obj* o = (V13Obj*)self;
+  o->exited++;
+  return (et != PYL_NONE && o->suppress) ? 1 : 0;
+}
+static int v13_buffer(const pyl_ApiV1* api, pyl_vm* vm, void* self, pyl_buffer_info* out) {
+  (void)api; (void)vm;
+  V13Obj* o = (V13Obj*)self;
+  out->data = o->buf;
+  out->len = sizeof(o->buf);
+  out->itemsize = 1;
+  out->readonly = 0;
+  out->kind = PYL_BUF_PLUGIN;
+  return 1;
+}
+
+static const pyl_obj_hooks V13_OBJ_HOOKS = {
+  sizeof(pyl_obj_hooks),
+  "testext.V13Obj",
+  v13_getattr,
+  v13_setattr,
+  v13_free,
+  PYL_OBJ_ALLOW_ATTRS,
+  0,
+  NULL, /* mark */
+  NULL, /* iter */
+  NULL, /* next */
+  NULL, /* len */
+  v13_getitem,
+  NULL, /* contains */
+  NULL, /* call */
+  v13_repr,
+  NULL, /* mark_slots */
+  v13_setitem,
+  v13_delitem,
+  v13_delattr,
+  v13_str,
+  v13_bool,
+  v13_equal,
+  v13_hash,
+  v13_enter,
+  v13_exit,
+  v13_buffer,
+};
+
+static pyl_value f_v13_obj(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
+                           int nargs, pyl_kw* kw, void* user) {
+  (void)ab; (void)kw; (void)user;
+  int ok = 0;
+  int64_t val = nargs >= 1 ? api->as_int(vm, api->arg(vm, 0), &ok) : 0;
+  if (nargs >= 1 && !ok) {
+    api->raise(vm, "v13_obj expects int");
+    return PYL_UNDEF;
+  }
+  V13Obj* o = (V13Obj*)calloc(1, sizeof(V13Obj));
+  if (!o) {
+    api->raise(vm, "out of memory");
+    return PYL_UNDEF;
+  }
+  o->val = val;
+  o->buf[0] = 0x11; o->buf[1] = 0x22; o->buf[2] = 0x33; o->buf[3] = 0x44;
+  pyl_value box = api->new_object(vm, &V13_OBJ_HOOKS, o);
+  if (box == PYL_UNDEF) {
+    free(o);
+    return PYL_UNDEF;
+  }
+  return box;
+}
+
 // ---------------- 模块入口 ----------------
 pyl_value pyl_module_testext(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
                              int nargs, pyl_kw* kw, void* user) {
@@ -1480,5 +1648,6 @@ pyl_value pyl_module_testext(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
   api->module_set(vm, m, "v13_containers", api->new_function(vm, f_v13_containers, NULL));
   api->module_set(vm, m, "v13_protocols", api->new_function(vm, f_v13_protocols, NULL));
   api->module_set(vm, m, "v13_raise_from", api->new_function(vm, f_v13_raise_from, NULL));
+  api->module_set(vm, m, "v13_obj", api->new_function(vm, f_v13_obj, NULL));
   return m;
 }

@@ -1436,6 +1436,17 @@ bool pyl_trygetattr(VM &vm, Value obj, Str *name, Value *out) {
                     *out = av;
                     return true;
                 }
+                name = NAME();
+            }
+            if (hk && PYL_OBJ_HAS(hk, enter) && hk->enter && dunder_name(name, 9) &&
+                strcmp(name->data, "__enter__") == 0) {
+                *out = pyl_ext_make_ctx_method(vm, po, false);
+                return true;
+            }
+            if (hk && PYL_OBJ_HAS(hk, exit) && hk->exit && dunder_name(name, 8) &&
+                strcmp(name->data, "__exit__") == 0) {
+                *out = pyl_ext_make_ctx_method(vm, po, true);
+                return true;
             }
             return false;
         }
@@ -2896,6 +2907,13 @@ static Value pyl_getattr_impl(VM &vm, Value obj, Str *name, bool use_getattr, bo
                     return out;
                 name = NAME();
             }
+            // ④ v13 上下文管理器协议（__enter__ / __exit__）
+            if (hk && PYL_OBJ_HAS(hk, enter) && hk->enter && dunder_name(name, 9) &&
+                strcmp(name->data, "__enter__") == 0)
+                return pyl_ext_make_ctx_method(vm, po, false);
+            if (hk && PYL_OBJ_HAS(hk, exit) && hk->exit && dunder_name(name, 8) &&
+                strcmp(name->data, "__exit__") == 0)
+                return pyl_ext_make_ctx_method(vm, po, true);
             pyl_error(vm, EXC_ATTRIBUTE, "'%s' object has no attribute '%s'", tn, name->data);
         }
         if (o->tt == T_SLICE) { // slice 的 start / stop / step（槽位原样存——3.12+ 不收窄）；
@@ -3528,9 +3546,24 @@ void pyl_delattr(VM &vm, Value obj, Str *name) {
                 pyl_error(vm, EXC_ATTRIBUTE, "'module' object has no attribute '%s'", NAME()->data);
             return;
         }
-        if (o->tt == T_PLUGIN) { // v5：仅 ALLOW_ATTRS 时脚本属性可删；其余保持 v4 语义
+        if (o->tt == T_PLUGIN) { // v13：delattr 钩子优先；-1 回落脚本属性字典（ALLOW_ATTRS）
+            Root<Value> pobj(vm, obj);
             PluginObj *po = (PluginObj *)o;
             const pyl_obj_hooks *hk = po->hooks;
+            if (hk && PYL_OBJ_HAS(hk, delattr) && hk->delattr) {
+                int rc = pyl_ext_hook_delattr(vm, po, NAME());
+                if (rc == 0)
+                    return;
+                if (rc != -1) {
+                    po = (PluginObj *)v_ptr(pobj.get());
+                    hk = po->hooks;
+                    const char *tn = hk && hk->type_name ? hk->type_name
+                                                         : (po->type && po->type->name ? po->type->name->data : "plugin");
+                    pyl_error(vm, EXC_ATTRIBUTE, "'%s' object has no attribute '%s'", tn, NAME()->data);
+                }
+                po = (PluginObj *)v_ptr(pobj.get());
+                hk = po->hooks;
+            }
             if (plugin_allows_attrs(hk)) {
                 if (po->attrs && dict_del_str(vm, ::pyl::root_arg(vm, po->attrs), NAME()))
                     return;
