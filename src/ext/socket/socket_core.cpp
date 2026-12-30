@@ -177,7 +177,7 @@ static int copy_text(const pyl_ApiV1 *api, pyl_vm *vm, int i, char *out, size_t 
 }
 
 static pyl_value pair2(const pyl_ApiV1 *api, pyl_vm *vm, pyl_value v, int err) {
-    pyl_value l = api->new_list(vm);
+    pyl_value l = api->new_list_n(vm, 2);
     api->list_push(vm, l, v);
     api->list_push(vm, l, api->new_int(vm, err));
     return l;
@@ -654,7 +654,7 @@ static pyl_value f_recvfrom(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int n
     pyl_value b = api->new_bytes(vm, buf, (size_t)got);
     if (SOCK_PENDING())
         return PYL_UNDEF;
-    l = api->new_list(vm);
+    l = api->new_list_n(vm, 4);
     api->list_push(vm, l, b);
     api->list_push(vm, l, api->new_str(vm, host, strlen(host)));
     api->list_push(vm, l, api->new_int(vm, port));
@@ -807,7 +807,7 @@ static pyl_value name_of(const pyl_ApiV1 *api, pyl_vm *vm, sock_t s, int peer) {
 #endif
         return pair2(api, vm, PYL_NONE, e);
     }
-    l = api->new_list(vm);
+    l = api->new_list_n(vm, 3);
     api->list_push(vm, l, api->new_str(vm, host, strlen(host)));
     api->list_push(vm, l, api->new_int(vm, port));
     api->list_push(vm, l, api->new_int(vm, 0));
@@ -859,7 +859,7 @@ static int gai_build_cb(pyl_vm *vm, void *ud) {
             api->gc_poll(vm); // 句柄本身是根；大 addrinfo 链表周期性回收
         char h[256], svc[32];
         int prt = 0;
-        pyl_value e = api->new_list(vm);
+        pyl_value e = api->new_list_n(vm, 6);
         if (getnameinfo(p->ai_addr, p->ai_addrlen, h, (PYL_GNI_LEN_T)sizeof h, svc, (PYL_GNI_LEN_T)sizeof svc,
                         NI_NUMERICHOST | NI_NUMERICSERV) == 0)
             prt = atoi(svc);
@@ -997,11 +997,11 @@ static pyl_value f_gethostbyaddr(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, 
     int grc = getnameinfo(res->ai_addr, res->ai_addrlen, name, (PYL_GNI_LEN_T)sizeof name, NULL, 0, NI_NAMEREQD);
     if (grc != 0)
         return pair2(api, vm, PYL_NONE, grc); // getnameinfo 自身 EAI_* 返回码，非 last_err()
-    l = api->new_list(vm);
+    l = api->new_list_n(vm, 3);
     api->list_push(vm, l, api->new_str(vm, name, strlen(name)));
     api->list_push(vm, l, api->new_list(vm));
     {
-        pyl_value al = api->new_list(vm);
+        pyl_value al = api->new_list_n(vm, 1);
         api->list_push(vm, al, api->new_str(vm, addr, strlen(addr)));
         api->list_push(vm, l, al); // al 立即入 l：l 已挂根
     }
@@ -1111,7 +1111,7 @@ static int sel_fill(const pyl_ApiV1 *api, pyl_vm *vm, pyl_value seq, int64_t n, 
     int64_t i;
     for (i = 0; i < n; i++) {
         int ok = 0, err = 0;
-        pyl_value item = api->getitem(vm, seq, api->new_int(vm, i), &err);
+        pyl_value item = api->seq_get(vm, seq, i, &err);
         if (err || api->pending(vm)) {
             if (!api->pending(vm))
                 api->raise(vm, "_socket.select: failed to read fd list");
@@ -1145,7 +1145,7 @@ static void sel_collect(const pyl_ApiV1 *api, pyl_vm *vm, pyl_value seq, int64_t
     int64_t i;
     for (i = 0; i < n; i++) {
         int ok = 0, err = 0;
-        pyl_value item = api->getitem(vm, seq, api->new_int(vm, i), &err);
+        pyl_value item = api->seq_get(vm, seq, i, &err);
         if (err || api->pending(vm))
             return;
         int64_t fd = api->as_int(vm, item, &ok);
@@ -1227,7 +1227,7 @@ static pyl_value f_select(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int nar
 #endif
     if (rc < 0)
         return pair2(api, vm, PYL_NONE, last_err());
-    out = api->new_list(vm);
+    out = api->new_list_n(vm, 4);
     rl = api->new_list(vm);
     api->list_push(vm, out, rl);
     wl = api->new_list(vm);
