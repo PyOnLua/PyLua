@@ -234,7 +234,7 @@ _FIBER_WATCHER = [None]
 
 
 def _fiber_watcher_loop():
-    import greenthread as gt
+    import fiber
     while _FIBER_WATCH:
         for obj in list(_FIBER_WATCH.keys()):
             q = _FIBER_WATCH.get(obj)
@@ -294,7 +294,7 @@ def _fiber_watcher_loop():
                                     f.set_result(fut_res)
                     break
         if _FIBER_WATCH:
-            gt.sleep(0.001)
+            fiber._external_wait(0.05)
     _FIBER_WATCHER[0] = None
 
 
@@ -303,6 +303,14 @@ def _ensure_fiber_watcher():
     w = _FIBER_WATCHER[0]
     if w is None or w.done:
         _FIBER_WATCHER[0] = gt.spawn(_fiber_watcher_loop)
+    else:
+        try:
+            import fiber
+            h = fiber._event_handle(w._ft)
+            if h and h[0] and h[1]:
+                fiber._event_post(h[0], h[1], 0, 0)
+        except BaseException:
+            pass
 
 
 def frecv(ch):

@@ -146,7 +146,7 @@ static lib_t load_lib(const char *const *names, int n) {
     return NULL;
 #else
     for (int i = 0; i < n; i++) {
-        void *h = dlopen(names[i], RTLD_NOW | RTLD_GLOBAL);
+        void *h = dlopen(names[i], RTLD_NOW | RTLD_LOCAL);
         if (h)
             return h;
     }

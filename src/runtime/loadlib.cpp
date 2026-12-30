@@ -569,8 +569,8 @@ static pyl_value x_new_function(pyl_vm *v, pyl_cfun_t fn, void *user) {
     VM &vm = as_vm(v);
     try {
         Native *n = make_ext_native(vm, (void *)fn, user, nullptr);
-        api_ret(vm, v_ptrv(n));
         if (vm.ext_self && user && vm.ext_self->self == user) {
+            NoGCGuard ng(vm);
             n->owner = v_ptrv(vm.ext_self);
             gc_barrier(vm, (GCObject *)n, n->owner);
         }

@@ -1,5 +1,5 @@
 empty ('blob', 0, 'blob', 0)
 nul 1
-reentry ProgrammingError You did not supply a value for binding parameter :x.
+reentry ProgrammingError Recursive use of cursors not allowed (close).
 after [42]
 DONE

@@ -1,6 +1,8 @@
 // channel.cpp — threads 模块底座：Lua 式单线程多 universe 并发。
 
 #include "../pyl.h"
+#include "../runtime/stdlib_internal.h"
+#include "fiber_event.h"
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -63,6 +65,34 @@ struct MsgBuf {
         n = 0;
     }
 };
+struct FiberWakeTarget {
+    ExternalEventQueue *q = nullptr;
+    uint64_t fiber_id = 0;
+    uint32_t fiber_gen = 0;
+    void *aio_wake = nullptr;
+};
+
+struct WakeBatch {
+    std::vector<void *> aio;
+    std::vector<FiberWakeTarget> fiber;
+    void fire() {
+        for (const FiberWakeTarget &fw : fiber) {
+            if (fw.q && fw.fiber_id)
+                pyl_event_queue_post(*fw.q, fw.fiber_id, fw.fiber_gen, (uint8_t)FiberEventType::WAKE, 0, 0, 0);
+            if (fw.aio_wake) {
+                pyl_aio_wake(fw.aio_wake);
+                pyl_aio_wake_unref(fw.aio_wake);
+            }
+        }
+        fiber.clear();
+        for (void *w : aio) {
+            pyl_aio_wake(w);
+            pyl_aio_wake_unref(w);
+        }
+        aio.clear();
+    }
+};
+
 struct ChanImpl {
     // 通道自身锁/条件变量：发送/接收只在本通道上等待，不再共用全局 g_m + g_chan_cv.notify_all
     // （多通道互不阻塞；单通道唤醒只触发本通道等待者）。状态字段受 mu 保护。
@@ -77,12 +107,16 @@ struct ChanImpl {
     int ops = 0;                    // 在途收发/等待操作数（g_m 保护；dead 后等 ops 归零才 delete）
     bool dead = false;              // 已从 g_chans 摘链（g_m 保护）
     std::vector<void *> wait_wakes; // 多个等待 VM 的唤醒句柄（旧版单槽互相覆盖 → 挂死；mu 保护）
+    std::vector<FiberWakeTarget> fiber_wakes;
     // 写端生命周期绑定（Rust-mpsc 型，防写端死亡挂死读者）：spawn 绑定 +1 / 线程结束 -1
     int writers = 0;
     bool ever_bound = false;
     ~ChanImpl() {
         for (void *h : wait_wakes)
             pyl_aio_wake_unref(h);
+        for (const FiberWakeTarget &fw : fiber_wakes)
+            if (fw.aio_wake)
+                pyl_aio_wake_unref(fw.aio_wake);
     }
 };
 
@@ -108,12 +142,16 @@ struct ThreadImpl {
     ~ThreadImpl() {
         for (void *h : wait_wakes)
             pyl_aio_wake_unref(h);
+        for (const FiberWakeTarget &fw : fiber_wakes)
+            if (fw.aio_wake)
+                pyl_aio_wake_unref(fw.aio_wake);
         free(buf);
         buf = nullptr;
         thread_detach_impl(this);
     }
     int refs = 0;
     std::vector<void *> wait_wakes; // 多个 ajoin 等待 VM 的唤醒句柄
+    std::vector<FiberWakeTarget> fiber_wakes;
 };
 static bool thread_joinable_impl(ThreadImpl *t);
 static void thread_join_impl(ThreadImpl *t);
@@ -190,6 +228,23 @@ static void wake_add(std::vector<void *> &v, void *h) {
 static void wake_take(std::vector<void *> &v, std::vector<void *> &out) {
     for (void *h : v) // nogc: 所有权从 wait_wakes 移交至 out
         out.push_back(h);
+    v.clear();
+}
+static void fiber_wake_add(std::vector<FiberWakeTarget> &v, ExternalEventQueue *q, uint64_t fid, uint32_t fgen,
+                           void *aio_wake) {
+    if (!q || !fid)
+        return;
+    for (const FiberWakeTarget &fw : v) {
+        if (fw.q == q && fw.fiber_id == fid && fw.fiber_gen == fgen)
+            return;
+    }
+    if (aio_wake)
+        pyl_aio_wake_ref(aio_wake);
+    v.push_back(FiberWakeTarget{q, fid, fgen, aio_wake});
+}
+static void fiber_wake_take(std::vector<FiberWakeTarget> &v, std::vector<FiberWakeTarget> &out) {
+    for (const FiberWakeTarget &fw : v)
+        out.push_back(fw);
     v.clear();
 }
 
@@ -344,8 +399,9 @@ static void run_task_on_vm(VM *vm, ThreadStart *a) {
         store_text();
     }
     // 完成：登记结果 → 解绑写端（排空后 EOF 语义）→ 唤醒等待方 → 句柄已弃则自清
-    std::vector<void *> wakes;        // 唤醒句柄（pyl_aio_warm 返回）；出锁后逐个唤醒
-    wakes.reserve(a->cids.size() + 1); // 锁外预留：锁内 push_back 不再分配
+    WakeBatch wakes;
+    wakes.aio.reserve(a->cids.size() + 1);
+    wakes.fiber.reserve(a->cids.size() + 1);
     {
         std::lock_guard<std::mutex> g(g_m);
         if (!ti->seized) {
@@ -355,7 +411,8 @@ static void run_task_on_vm(VM *vm, ThreadStart *a) {
             ti->ok = local_ok;
             local_buf = nullptr;
             ti->done = true;
-            wake_take(ti->wait_wakes, wakes);
+            wake_take(ti->wait_wakes, wakes.aio);
+            fiber_wake_take(ti->fiber_wakes, wakes.fiber);
             // 写端生命周期解绑：曾绑定且归零 → 排空存量后读者得 EOF
             for (int cid : a->cids) { // nogc: 锁内纯 C++ 向量操作与原子引用计数，无 VM/GC
                 if (ChanImpl *ch = chan_find(cid)) {
@@ -366,8 +423,10 @@ static void run_task_on_vm(VM *vm, ThreadStart *a) {
                             ch->writers--;
                         if (ch->writers == 0 && ch->ever_bound) {
                             notify_eof = true;
-                            if (ch->q.empty())
-                                wake_take(ch->wait_wakes, wakes);
+                            if (ch->q.empty()) {
+                                wake_take(ch->wait_wakes, wakes.aio);
+                                fiber_wake_take(ch->fiber_wakes, wakes.fiber);
+                            }
                         }
                         ch->seq.fetch_add(1, std::memory_order_release);
                     }
@@ -412,10 +471,7 @@ static void run_task_on_vm(VM *vm, ThreadStart *a) {
         local_buf = nullptr;
     }
     g_thread_cv.notify_all();
-    for (void *wk : wakes) {
-        pyl_aio_wake(wk);
-        pyl_aio_wake_unref(wk);
-    } // nogc: 纯 OS 唤醒与原子释放，无 VM/GC
+    wakes.fire(); // nogc: 纯 OS/ExternalEventQueue 唤醒与原子释放，无 VM/GC
 }
 
 static void thread_body(ThreadStart *a) {
@@ -821,7 +877,7 @@ static bool chan_wait_ready(ChanImpl *c, std::unique_lock<std::mutex> &lk, std::
 }
 
 // 通道发送核心（n_send / n_send_ser 共用）：0=入队 1=已关闭 2=超时
-static int chan_send_buf(int cid, MsgBuf &&payload, int64_t tms, std::vector<void *> &wakes) {
+static int chan_send_buf(int cid, MsgBuf &&payload, int64_t tms, WakeBatch &wakes) {
     ChanImpl *c = chan_acquire(cid);
     if (!c)
         return 1;
@@ -837,7 +893,8 @@ static int chan_send_buf(int cid, MsgBuf &&payload, int64_t tms, std::vector<voi
                 rc = 2;
             else {
                 c->q.push_back(std::move(payload));
-                wake_take(c->wait_wakes, wakes);
+                wake_take(c->wait_wakes, wakes.aio);
+                fiber_wake_take(c->fiber_wakes, wakes.fiber);
                 c->seq.fetch_add(1, std::memory_order_release);
                 pushed = true;
                 rc = 0;
@@ -906,13 +963,10 @@ static Value n_send(VM &vm, uint32_t ab, int nargs, Handle<Dict>) {
         memcpy(pp, s->data, pn);
     MsgBuf payload(pp, pn);
     int cid = ((Channel *)v_ptr(chv))->cid;
-    std::vector<void *> wakes;
+    WakeBatch wakes;
     int rc = chan_send_buf(cid, std::move(payload), tms, wakes); // 0 ok / 1 closed / 2 timeout
     if (rc == 0) {
-        for (void *w : wakes) {
-            pyl_aio_wake(w);
-            pyl_aio_wake_unref(w);
-        } // nogc: 纯 OS 唤醒与原子释放，无 VM/GC
+        wakes.fire(); // nogc: 纯 OS/ExternalEventQueue 唤醒与原子释放，无 VM/GC
         return VAL_TRUE;
     }
     if (rc == 2) {
@@ -950,23 +1004,21 @@ static Value n_close(VM &vm, uint32_t ab, int nargs, Handle<Dict>) {
     if (!(v_is_ptr(chv) && v_ptr(chv)->tt == T_CHANNEL))
         pyl_error(vm, EXC_TYPE, "close expects a channel");
     int cid = ((Channel *)v_ptr(chv))->cid;
-    std::vector<void *> wakes;
+    WakeBatch wakes;
     ChanImpl *c = chan_acquire(cid);
     if (c) {
         {
             std::lock_guard<std::mutex> lk(c->mu);
             c->closed = true;
             c->seq.fetch_add(1, std::memory_order_release);
-            wake_take(c->wait_wakes, wakes);
+            wake_take(c->wait_wakes, wakes.aio);
+            fiber_wake_take(c->fiber_wakes, wakes.fiber);
         }
         c->cv_not_empty.notify_all();
         c->cv_not_full.notify_all();
         chan_release(c);
     }
-    for (void *w : wakes) {
-        pyl_aio_wake(w);
-        pyl_aio_wake_unref(w);
-    } // nogc: 纯 OS 唤醒与原子释放，无 VM/GC
+    wakes.fire(); // nogc: 纯 OS/ExternalEventQueue 唤醒与原子释放，无 VM/GC
     return VAL_NONE;
 }
 
@@ -1231,13 +1283,10 @@ static Value n_send_ser(VM &vm, uint32_t ab, int nargs, Handle<Dict>) {
     if (!(v_is_ptr(chv) && v_ptr(chv)->tt == T_CHANNEL))
         pyl_error(vm, EXC_TYPE, "send expects a channel");
     int cid = ((Channel *)v_ptr(chv))->cid;
-    std::vector<void *> wakes;
+    WakeBatch wakes;
     int rc = chan_send_buf(cid, std::move(payload), tms, wakes); // 0 ok / 1 closed / 2 timeout
     if (rc == 0) {
-        for (void *w : wakes) {
-            pyl_aio_wake(w);
-            pyl_aio_wake_unref(w);
-        } // nogc: 纯 OS 唤醒与原子释放
+        wakes.fire(); // nogc: 纯 OS/ExternalEventQueue 唤醒与原子释放
         return VAL_TRUE;
     }
     if (rc == 2)
@@ -1314,6 +1363,16 @@ static Value n_watch_ser(VM &vm, uint32_t ab, int nargs, Handle<Dict>) {
     if (!(v_is_ptr(obj) && (v_ptr(obj)->tt == T_CHANNEL || v_ptr(obj)->tt == T_THREAD)))
         pyl_error(vm, EXC_TYPE, "watch expects a channel or thread");
     void *wake = pyl_aio_warm(vm);
+    ExternalEventQueue *eq = nullptr;
+    uint64_t fid = 0;
+    uint32_t fgen = 0;
+    if (vm.co && vm.co != &vm.main_co && vm.co->green_mode && !vm.co->stackless && vm.co->prev && vm.co->fiber_ctx) {
+        if (vm.co->fiber_id == 0)
+            pyl_event_register(vm, vm.co);
+        eq = pyl_event_queue_handle(vm);
+        fid = vm.co->fiber_id;
+        fgen = vm.co->fiber_generation;
+    }
     if (v_ptr(obj)->tt == T_CHANNEL) {
         int cid = ((Channel *)v_ptr(obj))->cid;
         int rc;
@@ -1335,6 +1394,7 @@ static Value n_watch_ser(VM &vm, uint32_t ab, int nargs, Handle<Dict>) {
                     rc = 1;
                 else {
                     wake_add(c->wait_wakes, wake);
+                    fiber_wake_add(c->fiber_wakes, eq, fid, fgen, wake);
                     rc = 3;
                 }
             }
@@ -1362,8 +1422,10 @@ static Value n_watch_ser(VM &vm, uint32_t ab, int nargs, Handle<Dict>) {
             ok = t->ok;
             payload.assign(t->text, t->len);
             have = true;
-        } else if (t)
+        } else if (t) {
             wake_add(t->wait_wakes, wake);
+            fiber_wake_add(t->fiber_wakes, eq, fid, fgen, wake);
+        }
     }
     if (!have) {
         Value items[2] = {pyl_int(vm, 2), VAL_NONE};
@@ -1472,16 +1534,27 @@ void pyl_thread_unref(int tid) {
 
 void pyl_threads_note_vm_destroy(VM &vm) {
     void *h = pyl_aio_wake_handle(vm); // 未 warm 过的 VM 不可能有登记
-    if (!h)
+    ExternalEventQueue *eq = pyl_event_queue_handle(vm);
+    if (!h && !eq)
         return;
     std::lock_guard<std::mutex> g(g_m);
     for (auto &kv : g_chans) {
         std::lock_guard<std::mutex> cl(kv.second->mu);
         auto &v = kv.second->wait_wakes;
         for (size_t i = 0; i < v.size();) {
-            if (v[i] == h) {
+            if (h && v[i] == h) {
                 pyl_aio_wake_unref(v[i]);
                 v.erase(v.begin() + (ptrdiff_t)i);
+            } else {
+                i++;
+            }
+        }
+        auto &fv = kv.second->fiber_wakes;
+        for (size_t i = 0; i < fv.size();) {
+            if ((eq && fv[i].q == eq) || (h && fv[i].aio_wake == h)) {
+                if (fv[i].aio_wake)
+                    pyl_aio_wake_unref(fv[i].aio_wake);
+                fv.erase(fv.begin() + (ptrdiff_t)i);
             } else {
                 i++;
             }
@@ -1490,9 +1563,19 @@ void pyl_threads_note_vm_destroy(VM &vm) {
     for (auto &kv : g_threads) {
         auto &v = kv.second->wait_wakes;
         for (size_t i = 0; i < v.size();) {
-            if (v[i] == h) {
+            if (h && v[i] == h) {
                 pyl_aio_wake_unref(v[i]);
                 v.erase(v.begin() + (ptrdiff_t)i);
+            } else {
+                i++;
+            }
+        }
+        auto &fv = kv.second->fiber_wakes;
+        for (size_t i = 0; i < fv.size();) {
+            if ((eq && fv[i].q == eq) || (h && fv[i].aio_wake == h)) {
+                if (fv[i].aio_wake)
+                    pyl_aio_wake_unref(fv[i].aio_wake);
+                fv.erase(fv.begin() + (ptrdiff_t)i);
             } else {
                 i++;
             }

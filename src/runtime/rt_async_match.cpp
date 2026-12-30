@@ -194,23 +194,29 @@ static Value n_unquote_ascii(VM &vm, uint32_t args_base, int nargs, Handle<Dict>
         i++;
     }
     Str *out = pyl_str_alloc(vm, outn, false);
-    char *d = out->data;
-    for (uint32_t i = 0; i < n;) {
-        if (p[i] != '%') {
-            *d++ = p[i++];
-            continue;
-        }
-        if (i + 2 < n) {
-            int hi = url_hexv((unsigned char)p[i + 1]);
-            int lo = url_hexv((unsigned char)p[i + 2]);
-            if (hi >= 0 && lo >= 0) {
-                *d++ = (char)((hi << 4) | lo);
-                i += 3;
+    {
+        NoGCGuard ng(vm);
+        s = (Str *)v_ptr(ARG(0));
+        p = s->data;
+        n = s->len;
+        char *d = out->data;
+        for (uint32_t i = 0; i < n;) {
+            if (p[i] != '%') {
+                *d++ = p[i++];
                 continue;
             }
+            if (i + 2 < n) {
+                int hi = url_hexv((unsigned char)p[i + 1]);
+                int lo = url_hexv((unsigned char)p[i + 2]);
+                if (hi >= 0 && lo >= 0) {
+                    *d++ = (char)((hi << 4) | lo);
+                    i += 3;
+                    continue;
+                }
+            }
+            *d++ = '%';
+            i++;
         }
-        *d++ = '%';
-        i++;
     }
     return v_ptrv(pyl_str_finalize(vm, out, outn, true));
 }
@@ -248,16 +254,20 @@ static Value n_url_quote_ascii(VM &vm, uint32_t args_base, int nargs, Handle<Dic
     if (outn > 0x7FFFFFFFu)
         return VAL_NONE;
     Str *out = pyl_str_alloc(vm, (uint32_t)outn, false);
-    char *d = out->data;
-    static const char hx[] = "0123456789ABCDEF";
-    for (uint32_t i = 0; i < s->len; i++) {
-        unsigned char c = (unsigned char)s->data[i];
-        if (tbl[c]) {
-            *d++ = (char)c;
-        } else {
-            *d++ = '%';
-            *d++ = hx[c >> 4];
-            *d++ = hx[c & 15];
+    {
+        NoGCGuard ng(vm);
+        s = (Str *)v_ptr(ARG(0));
+        char *d = out->data;
+        static const char hx[] = "0123456789ABCDEF";
+        for (uint32_t i = 0; i < s->len; i++) {
+            unsigned char c = (unsigned char)s->data[i];
+            if (tbl[c]) {
+                *d++ = (char)c;
+            } else {
+                *d++ = '%';
+                *d++ = hx[c >> 4];
+                *d++ = hx[c & 15];
+            }
         }
     }
     return v_ptrv(pyl_str_finalize(vm, out, (uint32_t)outn, true));
@@ -346,17 +356,23 @@ static Value n_html_unescape_ascii(VM &vm, uint32_t args_base, int nargs, Handle
         return VAL_NONE;
     }
     Str *out = pyl_str_alloc(vm, outn, false);
-    char *d = out->data;
-    for (uint32_t i = 0; i < n;) {
-        if (p[i] != '&') {
-            *d++ = p[i++];
-            continue;
+    {
+        NoGCGuard ng(vm);
+        s = (Str *)v_ptr(ARG(0));
+        p = s->data;
+        n = s->len;
+        char *d = out->data;
+        for (uint32_t i = 0; i < n;) {
+            if (p[i] != '&') {
+                *d++ = p[i++];
+                continue;
+            }
+            if (memcmp(p + i, "&amp;", 5) == 0) { *d++ = '&'; i += 5; continue; }
+            if (memcmp(p + i, "&lt;", 4) == 0) { *d++ = '<'; i += 4; continue; }
+            if (memcmp(p + i, "&gt;", 4) == 0) { *d++ = '>'; i += 4; continue; }
+            if (memcmp(p + i, "&quot;", 6) == 0) { *d++ = '"'; i += 6; continue; }
+            *d++ = '\''; i += 6; // &#x27;
         }
-        if (memcmp(p + i, "&amp;", 5) == 0) { *d++ = '&'; i += 5; continue; }
-        if (memcmp(p + i, "&lt;", 4) == 0) { *d++ = '<'; i += 4; continue; }
-        if (memcmp(p + i, "&gt;", 4) == 0) { *d++ = '>'; i += 4; continue; }
-        if (memcmp(p + i, "&quot;", 6) == 0) { *d++ = '"'; i += 6; continue; }
-        *d++ = '\''; i += 6; // &#x27;
     }
     return v_ptrv(pyl_str_finalize(vm, out, outn, true));
 }

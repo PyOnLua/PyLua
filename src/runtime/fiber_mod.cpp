@@ -2669,6 +2669,33 @@ void rt_fiber_green_mark_roots(VM &vm) {
             mark(co);
 }
 
+static Value nf_external_wait(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
+    double timeout_s = -1.0;
+    if (nargs >= 1) {
+        Value tv = vm.co->vs.slots[args_base];
+        if (tv != VAL_NONE) {
+            if (v_is_double(tv))
+                timeout_s = v_dbl(tv);
+            else if (v_is_int(tv))
+                timeout_s = (double)v_int(tv);
+            else
+                pyl_error(vm, EXC_TYPE, "_external_wait(timeout): number or None expected");
+            if (timeout_s < 0.0 || timeout_s != timeout_s)
+                pyl_error(vm, EXC_VALUE, "_external_wait(timeout): timeout must be >= 0");
+        }
+    }
+    int err = 0;
+    int rc = fiber_external_wait_impl(vm, timeout_s, &err);
+    if (rc < 0) {
+        if (vm.err_pending)
+            throw PylThrown{};
+        if (err == PYL_FIBER_WAIT_ERR_NOT_GREEN || err == PYL_FIBER_WAIT_ERR_CANNOT_SUSPEND)
+            pyl_error(vm, EXC_RUNTIME, "_external_wait outside GreenThread");
+        pyl_error(vm, EXC_RUNTIME, "_external_wait failed");
+    }
+    return pyl_int(vm, rc);
+}
+
 void rt_register_fiber(VM &vm) {
     Module *m = stdlib_new_module(vm, "fiber");
     stdlib_mod_fn(vm, m, "Fiber", nf_fiber);
@@ -2703,6 +2730,7 @@ void rt_register_fiber(VM &vm) {
     stdlib_mod_fn(vm, m, "_wq_waiting", nf_wq_waiting);
     stdlib_mod_fn(vm, m, "_wq_count", nf_wq_count);
     stdlib_mod_fn(vm, m, "_io_wait", nf_io_wait);
+    stdlib_mod_fn(vm, m, "_external_wait", nf_external_wait);
     stdlib_mod_fn(vm, m, "_sched_timer_add", nf_sched_timer_add);
     stdlib_mod_fn(vm, m, "_sched_timer_cancel", nf_sched_timer_cancel);
     stdlib_mod_fn(vm, m, "_sched_set_aging", nf_sched_set_aging);
