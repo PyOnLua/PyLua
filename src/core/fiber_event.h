@@ -114,7 +114,7 @@ enum class FiberWaitType : uint8_t {
     WAIT_TIMER,
     WAIT_EVENT,
     WAIT_JOIN,
-    WAIT_ANY,
+    WAIT_ANY_OF,
     WAIT_ALL,
     WAIT_SELECT,
     WAIT_QUEUE,

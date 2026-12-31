@@ -1065,7 +1065,7 @@ Value nf_sched_wait(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
     w.node.token = w.token;
     w.node.status = WaitStatus::PENDING;
     w.state.type = (mode == 0) ? FiberWaitType::WAIT_JOIN
-                              : (mode == 1) ? FiberWaitType::WAIT_ANY
+                              : (mode == 1) ? FiberWaitType::WAIT_ANY_OF
                                             : (mode == 2) ? FiberWaitType::WAIT_ALL
                                                           : (mode == 4) ? FiberWaitType::WAIT_SELECT
                                                                         : FiberWaitType::WAIT_NONE;

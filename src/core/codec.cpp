@@ -89,6 +89,7 @@ struct CpEnt {
     const char *name;
     uint32_t cp;
 };
+#ifdef _WIN32
 const CpEnt WIN_CPS[] = {
     {"cp1250", 1250},       {"cp1251", 1251},       {"cp1252", 1252},
     {"cp1253", 1253},       {"cp1254", 1254},       {"cp1255", 1255},
@@ -100,6 +101,7 @@ const CpEnt WIN_CPS[] = {
     {"iso-2022-jp", 50220}, {"iso2022-jp", 50220},  {"iso2022jp", 50220}, // CPython 同名别名（归一名把 _ 换成 -）
     {"cp950", 950},         {"cp949", 949},         {"cp932", 932},
 };
+#endif
 
 static void norm_name(Str *raw, char *buf, uint32_t cap) {
     uint32_t n = raw->len < cap - 1 ? raw->len : cap - 1;

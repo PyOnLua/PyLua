@@ -139,7 +139,7 @@ static void test_env() {
   //（gc.collect() 在本实现返回 None——按 Value 取，不经 Conv）
   eng.call_of<pyl::Value>("gc", "collect");
   eng.run_source("marker2 = marker + 1\n");               // 写已释放的字典（修复前）
-  expect(eng.call<long long>("getmark") == 7, "env call after collect", "-");
+  expect(eng.call<int64_t>("getmark") == 7, "env call after collect", "-");
   expect(eng.global("marker2") != pyl::VAL_NONE, "env global after collect", "-");
   expect(eng.global_of("__main__", "marker") != pyl::VAL_NONE, "env __main__ module", "-");
   printf("[apiguard] env: done\n");

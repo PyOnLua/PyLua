@@ -351,7 +351,15 @@ if pil_want build/Lib/_ctypes.pil; then
     x86_64*mingw*|x86_64*windows*)
       FFI_SRC="$FFI/src/prep_cif.c $FFI/src/types.c $FFI/src/closures.c $FFI/src/tramp.c $FFI/src/x86/ffiw64.c $FFI/src/x86/win64.S" ;;
     x86_64*)
-      FFI_SRC="$FFI/src/prep_cif.c $FFI/src/types.c $FFI/src/closures.c $FFI/src/tramp.c $FFI/src/x86/ffi64.c $FFI/src/x86/unix64.S" ;;
+      FFI_SRC="$FFI/src/prep_cif.c $FFI/src/types.c $FFI/src/closures.c $FFI/src/tramp.c $FFI/src/x86/ffi64.c $FFI/src/x86/unix64.S $FFI/src/x86/ffiw64.c $FFI/src/x86/win64.S"
+      # vendored include/ffi.h、fficonfig.h 是 mingw 本机 configure 产物（写死 X86_WIN64）：
+      # 不改动 third_party（MANIFEST 锁定），在构建目录生成 Linux x86-64 版头并优先 include。
+      FFI_GEN="build/obj_ffi/gen_include"
+      mkdir -p "$FFI_GEN"
+      sed -e 's/^#define X86_WIN64$/#define X86_64 1/' "$FFI/include/ffi.h" > "$FFI_GEN/ffi.h"
+      sed -e 's|^/\* #undef \(HAVE_ALLOCA_H\|HAVE_DLFCN_H\|HAVE_HIDDEN_VISIBILITY_ATTRIBUTE\|HAVE_AS_X86_64_UNWIND_SECTION_TYPE\|HAVE_MEMFD_CREATE\) \*/$|#define \1 1|' \
+        "$FFI/include/fficonfig.h" > "$FFI_GEN/fficonfig.h"
+      FFI_INC="-I$FFI_GEN $FFI_INC" ;;
     *)
       echo "FATAL: vendored third_party/libffi only includes x86_64 backend (got $("$CC_" -dumpmachine))" >&2; exit 1 ;;
   esac

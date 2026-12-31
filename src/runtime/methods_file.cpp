@@ -409,7 +409,11 @@ Value m_file_fileno(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
     FILE *s = file_stream(vm, f);
     if (!s)
         pyl_error(vm, EXC_IO, "fileno: no underlying stream");
+#ifdef _WIN32
     return pyl_int(vm, (int64_t)_fileno(s));
+#else
+    return pyl_int(vm, (int64_t)fileno(s));
+#endif
 }
 Value m_file_readable(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
     (void)nargs;
@@ -434,7 +438,12 @@ Value m_file_isatty(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
     File *f = as_file(vm, MSELF);
     file_check_open(vm, f);
     FILE *s = file_stream(vm, f);
+#ifdef _WIN32
     return (s && _isatty(_fileno(s))) ? VAL_TRUE : VAL_FALSE;
+#else
+    return (s && isatty(fileno(s))) ? VAL_TRUE : VAL_FALSE;
+#endif
+
 }
 Value m_file_truncate(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
     File *f = as_file(vm, MSELF);

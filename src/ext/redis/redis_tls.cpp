@@ -36,7 +36,9 @@ typedef HMODULE tls_lib_t;
 #else
 #include <dlfcn.h>
 #include <fcntl.h>
+#include <netinet/in.h>
 #include <poll.h>
+#include <sys/socket.h>
 #include <unistd.h>
 typedef void *tls_lib_t;
 #endif

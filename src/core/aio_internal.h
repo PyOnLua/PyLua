@@ -222,6 +222,10 @@ bool win_poll_ready(AioState &st, int timeout_ms);
 bool wake_init(AioState &st);
 void wake_drain(AioState &st);
 bool fd_rearm(AioState &st, int fd);
+void watch_attach(AioState &st, Watcher *w);
+void watch_detach(AioState &st, Watcher *w);
+void posix_dispatch_ready(AioState &st, Watcher *w);
+void posix_ready_emit(AioState &st, const std::vector<std::pair<int, bool>> &ready);
 void fd_flush_ready(AioState &st, int fd, short revents);
 void posix_poll_step(AioState &st, int timeout_ms);
 #endif
