@@ -93,7 +93,15 @@ def cpu_name():
         k = winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r'HARDWARE\DESCRIPTION\System\CentralProcessor\0')
         return winreg.QueryValueEx(k, 'ProcessorNameString')[0].strip()
     except Exception:
-        return platform.processor() or platform.machine() or 'unknown'
+        pass
+    try:
+        with open('/proc/cpuinfo', encoding='utf-8', errors='replace') as f:
+            for line in f:
+                if line.startswith('model name'):
+                    return line.split(':', 1)[1].strip()
+    except Exception:
+        pass
+    return platform.processor() or platform.machine() or 'unknown'
 
 
 def cpython_info():
@@ -264,8 +272,9 @@ def build_report(a, names, res, info, base_res=None, base_path=''):
     L.append('| 操作系统 | %s |' % info['os'])
     L.append('| CPython | %s（GIL 版=%s；JIT 可用=%s、启用=%s；解释器=`%s`） |' % (
         cp.get('version'), cp.get('gil'), cp.get('jit_available'), cp.get('jit_enabled'), sys.executable))
-    L.append('| PyLua | %s（VM %s / ABI %s）；构建档位 %s；`build/pylua.exe` |' % (
-        pl.get('version'), pl.get('vm_version'), pl.get('abi_version'), a.build))
+    L.append('| PyLua | %s（VM %s / ABI %s）；构建档位 %s；`%s` |' % (
+        pl.get('version'), pl.get('vm_version'), pl.get('abi_version'), a.build,
+        os.path.relpath(PYLUA, ROOT).replace(os.sep, '/')))
     L.append('| 计时 | `%s`；每用例两侧各起独立进程；进程内校准到约 %d ms 一轮、每轮计 %d 次取最小；'
              '两侧交错共 %d 轮，再取最小 |' % (a.clock, int(a.target * 1000), a.reps, a.rounds))
     L.append('| 用例数 | %d（与 CPython 可比的 %d 个；线程用例 %d 个只做 PyLua 纵向比较，见 §5） |\n' % (
@@ -388,13 +397,15 @@ def build_report(a, names, res, info, base_res=None, base_path=''):
             L.append('| `%s` | 不可比 | %s |' % (r['name'], '；'.join(why)))
     L.append('')
     L.append('## 7. 复现\n')
-    L.append('```bat')
-    L.append('C:\\Python\\Python315\\python.exe -B benchmarks\\vs_cpython\\run_compare.py --rounds 2 --reps 3 --target 0.04   :: 全量测量（%d 个用例，约 20 分钟），出报告' % len(rows))
-    L.append('C:\\Python\\Python315\\python.exe -B benchmarks\\vs_cpython\\run_compare.py --smoke                                :: 冒烟：快速跑一遍，只报失败')
-    L.append('C:\\Python\\Python315\\python.exe -B benchmarks\\vs_cpython\\run_compare.py --filter str --rounds 1 --no-report     :: 只跑一部分')
-    L.append('C:\\Python\\Python315\\python.exe -B benchmarks\\vs_cpython\\run_compare.py --baseline none                        :: 线程用例不与基线比较（--baseline <json> 指定基线，缺省取 build/tmp 最新）')
-    L.append('C:\\Python\\Python315\\python.exe -B benchmarks\\vs_cpython\\run_compare.py --from-json build\\tmp\\compare_2026-12-21.json   :: 不重测，用已落盘的结果 JSON 重建 §1–§7（JSON 默认落在 build/tmp，未入库）')
-    L.append('build\\pylua.exe benchmarks\\vs_cpython\\bench_suite.py list.append.10k                                          :: 单独跑一个用例')
+    py = sys.executable
+    pl = os.path.relpath(PYLUA, ROOT).replace(os.sep, '/')
+    L.append('```bash')
+    L.append('%s -B benchmarks/vs_cpython/run_compare.py --rounds 2 --reps 3 --target 0.04   # 全量测量（%d 个用例），出报告' % (py, len(rows)))
+    L.append('%s -B benchmarks/vs_cpython/run_compare.py --smoke                               # 冒烟：快速跑一遍，只报失败' % py)
+    L.append('%s -B benchmarks/vs_cpython/run_compare.py --filter str --rounds 1 --no-report    # 只跑一部分' % py)
+    L.append('%s -B benchmarks/vs_cpython/run_compare.py --baseline none                       # 线程用例不与基线比较（--baseline <json> 指定基线，缺省取 build/tmp 最新）' % py)
+    L.append('%s -B benchmarks/vs_cpython/run_compare.py --from-json build/tmp/compare_2026-12-21.json   # 不重测，用已落盘的结果 JSON 重建 §1–§7（JSON 默认落在 build/tmp，未入库）' % py)
+    L.append('%s benchmarks/vs_cpython/bench_suite.py list.append.10k                         # 单独跑一个用例' % pl)
     L.append('```')
     L.append('')
     L.append('套件在 `benchmarks/vs_cpython/`：`bench_cases_core.py`（内置类型与语言特性）、`bench_cases_lib.py`'
@@ -459,7 +470,7 @@ def main():
     if not names:
         print('no cases matched', file=sys.stderr)
         return 2
-    tmpdir = os.path.join(os.environ.get('TEMP') or os.environ.get('TMP') or '.', 'pylua_bench')
+    tmpdir = os.path.abspath(os.path.join(os.environ.get('TEMP') or os.environ.get('TMP') or '/tmp', 'pylua_bench'))
     shutil.rmtree(tmpdir, ignore_errors=True)
     os.makedirs(tmpdir, exist_ok=True)
     env = env_for(a, tmpdir)
