@@ -1072,7 +1072,7 @@ except RuntimeError as e:
 
 ## 12.5 快捷语法糖 `spawn fn(...)` 与高阶结构化并发
 
-PyOnLua 提供编译器软关键字 `spawn call_expr`（即时求值实参）以及 `greenthread` 高阶原语（`TaskGroup`、`pmap`、`gather`、`race`、`@gt.main`、`with gt.timeout(...)`），详见 [纤程语法糖设计与使用文档](纤程_语法糖_设计及使用文档.md)：
+PyOnLua 提供编译器软关键字 `spawn call_expr`（即时求值实参，简单易用）以及 `greenthread` 高阶原语（`TaskGroup`、`pmap`、`gather`、`race`、`@gt.main`、`with gt.timeout(...)`），详见 [纤程语法糖设计与使用文档](纤程_语法糖_设计及使用文档.md)：
 
 ```python
 import greenthread as gt
@@ -1091,7 +1091,7 @@ with gt.TaskGroup(limit=10, timeout=5.0) as g:
 ```
 
 > [!WARNING]
-> **`spawn` 没有严格的生命周期管理**：`spawn fn(...)` 派生的是脱离 `TaskGroup` 的裸纤程，在请求级高并发业务中用多了容易导致**孤儿任务泄漏、超时/失败漏取消、未观测异常**。高并发业务应使用 `with gt.TaskGroup(...)` / `gt.pmap` / `gt.gather` / `gt.race` 管住生命周期。
+> **`spawn` 没有严格的生命周期管理**：`spawn fn(...)` 派生的是脱离 `TaskGroup` 的裸纤程，数量较小时问题不大。在请求级高并发业务中用多了容易导致**孤儿任务泄漏、超时/失败漏取消、未观测异常**，不严谨。高并发业务应使用 `with gt.TaskGroup(...)` / `gt.pmap` / `gt.gather` / `gt.race` 管住生命周期。
 
 ---
 
