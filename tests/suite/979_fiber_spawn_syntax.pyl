@@ -1,0 +1,125 @@
+# 979_fiber_spawn_syntax — 软关键字 `spawn call_expr` 即时求值语法糖回归测试
+import greenthread as gt
+
+
+def kw_fn(a, b=10, *, scale=1):
+    gt.sleep(0.005)
+    return (a + b) * scale
+
+
+def echo(x):
+    gt.sleep(0.005)
+    return x
+
+
+bg_log = []
+
+
+def record(tag):
+    gt.sleep(0.005)
+    bg_log.append(tag)
+    return tag
+
+
+# 1. 基础赋值与独立语句形态
+t1 = spawn kw_fn(3, b=4, scale=2)
+t2 = spawn record('bg')
+print('basic', gt.join(t1), gt.join(t2), bg_log)
+
+# 2. 循环与列表推导即时求值（无晚绑定陷阱）
+loop_tasks = []
+for i in range(5):
+    loop_tasks.append(spawn echo(i))
+print('loop-eager', [gt.join(t) for t in loop_tasks])
+
+comp_tasks = [spawn echo(i) for i in range(5)]
+print('comp-eager', [gt.join(t) for t in comp_tasks])
+
+
+# 3. 绑定方法 / 可调用对象 / 下标调用 / 链式调用
+class Box:
+    def __init__(self, base):
+        self.base = base
+
+    def compute(self, x, mul=2):
+        return self.base + x * mul
+
+    def __call__(self, x, offset=1):
+        return self.base + x + offset
+
+
+def make_adder(a):
+    def _add(b):
+        return a + b
+    return _add
+
+
+box = Box(100)
+fns = [lambda x: x * 3]
+
+tm = spawn box.compute(5, mul=3)
+tc = spawn box(9, offset=2)
+ti = spawn fns[0](10)
+tl = spawn make_adder(10)(5)
+print('targets', gt.join(tm), gt.join(tc), gt.join(ti), gt.join(tl))
+
+# 4. *args / **kwargs 展开，以及 fn / __fn / priority 关键字参数零冲突
+def conflict_kw(a, fn=0, __fn=0, priority='user'):
+    return (a, fn, __fn, priority)
+
+
+extra_args = (7,)
+extra_kw = {'__fn': 22, 'priority': 'high'}
+tkw = spawn conflict_kw(*extra_args, fn=11, **extra_kw)
+print('kw-conflict', gt.join(tkw))
+
+# 5. 与 gt.gather / return 表达式组合
+print('gather-spawn', gt.gather(spawn echo(10), spawn echo(20)))
+
+
+def ret_spawn():
+    return spawn echo(99)
+
+
+t_ret = ret_spawn()
+print('ret-spawn', gt.join(t_ret))
+
+# 6. 软关键字 100% 向后兼容
+spawn = 10
+print('var-compat', spawn, spawn + 5)
+
+
+def take_kw(spawn=0):
+    return spawn + 1
+
+
+print('kw-compat', take_kw(spawn=41))
+print('comp-compat', [spawn for spawn in [1, 2, 3]])
+
+
+def spawn(x):
+    return x * 2
+
+
+print('def-compat', spawn(7))
+t_gt = gt.spawn(echo, 123)
+print('attr-compat', gt.join(t_gt))
+
+# 7. 非调用表达式必须报 SyntaxError
+import os
+import subprocess
+import sys
+
+def _check_bad(name, src):
+    p = 'build/_e979_' + name + '.pyl'
+    with open(p, 'w') as f:
+        f.write(src)
+    r = subprocess.run('"' + sys.executable + '" ' + p, capture_output=True)
+    os.remove(p)
+    return r.returncode != 0 and 'SyntaxError' in r.stderr
+
+bad1 = _check_bad('binop', 'x = spawn a + 1\n')
+bad2 = _check_bad('attr', 'y = spawn obj.attr\n')
+
+print('syntax-err', bad1, bad2)
+print('979 ok')

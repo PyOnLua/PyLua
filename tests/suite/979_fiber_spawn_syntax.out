@@ -1,0 +1,14 @@
+basic 14 bg ['bg']
+loop-eager [0, 1, 2, 3, 4]
+comp-eager [0, 1, 2, 3, 4]
+targets 115 111 30 15
+kw-conflict (7, 11, 22, 'high')
+gather-spawn [10, 20]
+ret-spawn 99
+var-compat 10 15
+kw-compat 42
+comp-compat [1, 2, 3]
+def-compat 14
+attr-compat 123
+syntax-err True True
+979 ok

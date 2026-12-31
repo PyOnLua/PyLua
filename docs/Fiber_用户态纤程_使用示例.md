@@ -1070,6 +1070,31 @@ except RuntimeError as e:
 
 ---
 
+## 12.5 快捷语法糖 `spawn fn(...)` 与高阶结构化并发
+
+PyOnLua 提供编译器软关键字 `spawn call_expr`（即时求值实参）以及 `greenthread` 高阶原语（`TaskGroup`、`pmap`、`gather`、`race`、`@gt.main`、`with gt.timeout(...)`），详见 [纤程语法糖设计与使用文档](纤程_语法糖_设计及使用文档.md)：
+
+```python
+import greenthread as gt
+
+def fetch(x, scale=1):
+    gt.sleep(0.01)
+    return x * scale
+
+# 1) 快捷 spawn 语法糖（即时求值实参，适合简短脚本或紧跟 gather/join）
+tasks = [spawn fetch(i, scale=10) for i in range(4)]
+print([gt.join(t) for t in tasks])
+
+# 2) 高并发业务推荐：使用 TaskGroup / pmap / gather 管住生命周期
+with gt.TaskGroup(limit=10, timeout=5.0) as g:
+    res = gt.pmap(lambda i: fetch(i, scale=2), range(20), concurrency=5)
+```
+
+> [!WARNING]
+> **`spawn` 没有严格的生命周期管理**：`spawn fn(...)` 派生的是脱离 `TaskGroup` 的裸纤程，在请求级高并发业务中用多了容易导致**孤儿任务泄漏、超时/失败漏取消、未观测异常**。高并发业务应使用 `with gt.TaskGroup(...)` / `gt.pmap` / `gt.gather` / `gt.race` 管住生命周期。
+
+---
+
 ## 13. 场景速查
 
 | 场景 | 推荐写法 |
@@ -1077,7 +1102,8 @@ except RuntimeError as e:
 | 把一个回调/递归/状态机写成顺序代码 | `fiber.Fiber` + `resume/yield_`（注意脚本回调边界） |
 | 流式产出/委托 | 生成器 `yield`/`yield from` |
 | 异步网络/事件循环 | `asyncio` + `await`（可桥接 `Future`/`executor`/`blocking`） |
-| 并发任务、定时、超时 | `gt.spawn` + `gt.sleep`/`gt.delay`/`WaitSet` |
+| 并发任务、定时、超时 | `gt.spawn` / `spawn fn(...)` + `gt.sleep`/`gt.delay`/`WaitSet` |
+| 高并发批量任务/生命周期管理 | `with gt.TaskGroup(limit=..., timeout=...)`、`gt.pmap`、`gt.gather`、`gt.race`（参见 [纤程语法糖文档](纤程_语法糖_设计及使用文档.md)） |
 | 生产者-消费者 | `gt.Channel` |
 | 纤程间互斥/限流/通知 | `FiberMutex`/`FiberSemaphore`/`FiberEvent`/`FiberCondition`/`FiberBarrier` |
 | 任务组失败收口 | `FiberGroup`/`TaskGroup`、`CancellationToken` |
