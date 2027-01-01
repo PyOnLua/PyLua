@@ -1,0 +1,19 @@
+platform-absence: ok
+imports: ok
+error-class: ok
+tty-reexports: ok
+constants: ok
+openpty-stdlib: ok
+attr-shape: ok
+setraw: ok
+restore: ok
+setcbreak: ok
+cfmake: ok
+cc-int-bytes: ok
+winsize: ok
+terminal-controls: ok
+fd-object: ok
+error-paths: ok
+os-isatty-ttyname: ok
+failures: 0
+984 tty/termios done

@@ -1,0 +1,227 @@
+# 984_tty_termios — termios 原生模块与 tty 脚本模块接口/行为（POSIX-only）。
+# 跨平台归一：Windows 上 CPython/PyLua 均无 termios/tty，本用例校验模块缺失后
+# 以相同标签输出（POSIX 侧执行完整断言），保证共享 .out 双平台一致。
+import os
+
+CHECKS = [
+    'platform-absence',
+    'imports',
+    'error-class',
+    'tty-reexports',
+    'constants',
+    'openpty-stdlib',
+    'attr-shape',
+    'setraw',
+    'restore',
+    'setcbreak',
+    'cfmake',
+    'cc-int-bytes',
+    'winsize',
+    'terminal-controls',
+    'fd-object',
+    'error-paths',
+    'os-isatty-ttyname',
+]
+res = {}
+for _n in CHECKS:
+    res[_n] = True
+fails = []
+
+
+def check(name, ok):
+    res[name] = bool(ok)
+    if not ok:
+        fails.append(name)
+
+
+if os.name == 'nt':
+    ok = True
+    for mod in ('termios', 'tty'):
+        try:
+            __import__(mod)
+            ok = False
+        except ImportError:
+            pass
+    check('platform-absence', ok)
+else:
+    import termios
+    import tty
+
+    check('platform-absence', os.name != 'nt')
+    check('imports', hasattr(termios, 'tcgetattr') and hasattr(termios, 'tcsetattr') and
+          hasattr(termios, 'tcgetwinsize') and hasattr(termios, 'tcsetwinsize') and
+          hasattr(termios, 'tcflush') and hasattr(termios, 'tcflow') and
+          hasattr(termios, 'tcdrain') and hasattr(termios, 'tcsendbreak') and
+          hasattr(tty, 'setraw') and hasattr(tty, 'setcbreak') and
+          hasattr(tty, 'cfmakeraw') and hasattr(tty, 'cfmakecbreak'))
+    check('error-class', termios.error is not OSError and
+          issubclass(termios.error, Exception) and
+          not issubclass(termios.error, OSError))
+    check('tty-reexports', tty.error is termios.error and
+          tty.tcgetattr is termios.tcgetattr and
+          tty.tcsetattr is termios.tcsetattr and
+          tty.TCSAFLUSH == termios.TCSAFLUSH and
+          tty.IFLAG == 0 and tty.OFLAG == 1 and tty.CFLAG == 2 and
+          tty.LFLAG == 3 and tty.ISPEED == 4 and tty.OSPEED == 5 and tty.CC == 6 and
+          tty.__all__ == ['cfmakeraw', 'cfmakecbreak', 'setraw', 'setcbreak'])
+
+    need_consts = ['B0', 'B9600', 'B38400', 'BRKINT', 'ICRNL', 'IGNBRK', 'IXON',
+                   'OPOST', 'ECHO', 'ECHOE', 'ICANON', 'IEXTEN', 'ISIG',
+                   'NOFLSH', 'TOSTOP', 'PARENB', 'CSIZE', 'CS8', 'VMIN', 'VTIME',
+                   'NCCS', 'TCSANOW', 'TCSADRAIN', 'TCSAFLUSH', 'TCIFLUSH',
+                   'TCOFLUSH', 'TCIOFLUSH', 'TCOOFF', 'TCOON', 'TCIOFF', 'TCION']
+    ok = True
+    for k in need_consts:
+        if not hasattr(termios, k):
+            ok = False
+    ok = ok and termios.VMIN >= 0 and termios.VMIN < termios.NCCS
+    ok = ok and termios.VTIME >= 0 and termios.VTIME < termios.NCCS
+    check('constants', ok)
+
+    master, slave = os.openpty()
+    tname = os.ttyname(slave)
+    check('openpty-stdlib', isinstance(master, int) and isinstance(slave, int) and
+          os.isatty(master) and os.isatty(slave) and
+          isinstance(tname, str) and tname.startswith('/dev/'))
+
+    a = termios.tcgetattr(slave)
+    cc_ok = isinstance(a, list) and len(a) == 7 and isinstance(a[6], list) and \
+        len(a[6]) == termios.NCCS
+    if cc_ok and (a[3] & termios.ICANON) != 0:
+        for it in a[6]:
+            if not isinstance(it, bytes) or len(it) != 1:
+                cc_ok = False
+    check('attr-shape', cc_ok)
+
+    old = tty.setraw(slave)
+    raw = termios.tcgetattr(slave)
+    raw_ok = isinstance(old, list) and len(old) == 7 and \
+        (raw[0] & (termios.IGNBRK | termios.BRKINT | termios.IGNPAR | termios.PARMRK |
+                   termios.INPCK | termios.ISTRIP | termios.INLCR | termios.IGNCR |
+                   termios.ICRNL | termios.IXON | termios.IXANY | termios.IXOFF)) == 0 and \
+        (raw[1] & termios.OPOST) == 0 and \
+        (raw[2] & (termios.PARENB | termios.CSIZE)) == termios.CS8 and \
+        (raw[3] & (termios.ECHO | termios.ECHOE | termios.ECHOK | termios.ECHONL |
+                   termios.ICANON | termios.IEXTEN | termios.ISIG |
+                   termios.NOFLSH | termios.TOSTOP)) == 0 and \
+        raw[6][termios.VMIN] == 1 and raw[6][termios.VTIME] == 0 and \
+        isinstance(raw[6][termios.VMIN], int) and isinstance(raw[6][termios.VTIME], int)
+    check('setraw', raw_ok)
+
+    termios.tcsetattr(slave, termios.TCSAFLUSH, old)
+    restored = termios.tcgetattr(slave)
+    check('restore', (restored[3] & termios.ICANON) != 0 and
+          (restored[3] & termios.ECHO) != 0)
+
+    old_cb = tty.setcbreak(slave)
+    cb = termios.tcgetattr(slave)
+    cb_ok = isinstance(old_cb, list) and (cb[3] & (termios.ECHO | termios.ICANON)) == 0 and \
+        (cb[3] & termios.ISIG) != 0 and \
+        cb[6][termios.VMIN] == 1 and cb[6][termios.VTIME] == 0
+    termios.tcsetattr(slave, termios.TCSAFLUSH, old_cb)
+    check('setcbreak', cb_ok)
+
+    mode = termios.tcgetattr(slave)
+    mraw = list(mode)
+    r1 = tty.cfmakeraw(mraw)
+    mcb = list(mode)
+    r2 = tty.cfmakecbreak(mcb)
+    check('cfmake', r1 is None and r2 is None and
+          (mraw[3] & (termios.ECHO | termios.ICANON | termios.ISIG)) == 0 and
+          (mcb[3] & (termios.ECHO | termios.ICANON)) == 0 and
+          (mcb[3] & termios.ISIG) != 0 and
+          mraw[6][termios.VMIN] == 1 and mraw[6][termios.VTIME] == 0 and
+          mraw[6] is not mode[6])
+
+    m = list(termios.tcgetattr(slave))
+    m[3] = m[3] & ~termios.ICANON
+    m[6] = list(m[6])
+    m[6][termios.VMIN] = 5
+    m[6][termios.VTIME] = 0
+    termios.tcsetattr(slave, termios.TCSANOW, m)
+    r = termios.tcgetattr(slave)
+    cc_ok = (r[6][termios.VMIN] == 5 and r[6][termios.VTIME] == 0 and
+             isinstance(r[6][termios.VMIN], int) and isinstance(r[6][termios.VTIME], int))
+    termios.tcsetattr(slave, termios.TCSAFLUSH, old)
+    check('cc-int-bytes', cc_ok)
+
+    termios.tcsetwinsize(slave, (33, 101))
+    ws = termios.tcgetwinsize(slave)
+    ws_ok = ws == (33, 101)
+    try:
+        termios.tcsetwinsize(slave, (-1, 10))
+        ws_ok = False
+    except OverflowError:
+        pass
+    try:
+        termios.tcsetwinsize(slave, (10,))
+        ws_ok = False
+    except TypeError:
+        pass
+    check('winsize', ws_ok)
+
+    tc_ok = True
+    try:
+        termios.tcflush(slave, termios.TCIOFLUSH)
+        termios.tcdrain(slave)
+        termios.tcflow(slave, termios.TCOOFF)
+        termios.tcflow(slave, termios.TCOON)
+        termios.tcsendbreak(slave, 0)
+    except Exception:
+        tc_ok = False
+    check('terminal-controls', tc_ok)
+
+    class _F:
+        def __init__(self, fd):
+            self.fd = fd
+
+        def fileno(self):
+            return self.fd
+
+    b = termios.tcgetattr(_F(slave))
+    check('fd-object', isinstance(b, list) and len(b) == 7)
+
+    ep_ok = True
+    try:
+        termios.tcgetattr(-1)
+        ep_ok = False
+    except ValueError:
+        pass
+    try:
+        termios.tcgetattr(999999)
+        ep_ok = False
+    except termios.error as e:
+        ep_ok = ep_ok and len(e.args) == 2 and isinstance(e.args[0], int) and \
+            isinstance(e.args[1], str)
+    try:
+        termios.tcsetattr(slave, termios.TCSANOW, [1, 2, 3])
+        ep_ok = False
+    except TypeError:
+        pass
+    try:
+        termios.tcsetattr(slave, termios.TCSANOW, [0, 0, 0, 0, 0, 0, []])
+        ep_ok = False
+    except TypeError:
+        pass
+    try:
+        termios.tcgetwinsize(999999)
+        ep_ok = False
+    except termios.error:
+        pass
+    check('error-paths', ep_ok)
+
+    is_ok = os.isatty(slave) and not os.isatty(999999) and tname.startswith('/dev/')
+    try:
+        os.ttyname(999999)
+        is_ok = False
+    except OSError:
+        pass
+    check('os-isatty-ttyname', is_ok)
+
+    os.close(master)
+    os.close(slave)
+
+for name in CHECKS:
+    print(name + ':', 'ok' if res[name] else 'FAIL')
+print('failures:', len(fails))
+print('984 tty/termios done')

@@ -1,0 +1,188 @@
+# 985_pty_fork_spawn — pty 模块与 _os 终端/进程原语（POSIX-only）。
+# 覆盖 openpty 双向读写、pty.fork（forkpty 主路径与 pipe+login_tty 回退路径）、
+# pty.spawn、os.fork/login_tty、pipe/blocking/execlp/waitpid 错误路径。
+# 跨平台归一：Windows 上校验 termios/tty/pty 与 POSIX os 原语缺失，按相同标签输出。
+import os
+
+CHECKS = [
+    'platform-absence',
+    'imports',
+    'openpty-io',
+    'pty-fork',
+    'pty-fork-fallback',
+    'pty-spawn',
+    'os-fork-login-tty',
+    'blocking',
+    'pipe',
+    'execlp-errors',
+]
+res = {}
+for _n in CHECKS:
+    res[_n] = True
+fails = []
+
+
+def check(name, ok):
+    res[name] = bool(ok)
+    if not ok:
+        fails.append(name)
+
+
+if os.name == 'nt':
+    ok = True
+    for mod in ('termios', 'tty', 'pty'):
+        try:
+            __import__(mod)
+            ok = False
+        except ImportError:
+            pass
+    for attr in ('openpty', 'forkpty', 'fork', 'login_tty', 'setsid',
+                 'waitpid', 'execlp'):
+        if hasattr(os, attr):
+            ok = False
+    check('platform-absence', ok)
+else:
+    import select
+    import pty
+    import termios
+    import tty
+
+    def read_exact(fd, want, timeout=2.0):
+        out = b''
+        while len(out) < len(want):
+            r, w, x = select.select([fd], [], [], timeout)
+            if not r:
+                break
+            chunk = os.read(fd, 1024)
+            if not chunk:
+                break
+            out += chunk
+        return out
+
+    def eof_read(fd):
+        return b''
+
+    check('platform-absence', os.name != 'nt')
+    check('imports', hasattr(pty, 'openpty') and hasattr(pty, 'fork') and
+          hasattr(pty, 'spawn') and hasattr(pty, '_copy') and hasattr(pty, '_read') and
+          pty.__all__ == ['openpty', 'fork', 'spawn'] and
+          pty.STDIN_FILENO == 0 and pty.STDOUT_FILENO == 1 and
+          pty.STDERR_FILENO == 2 and pty.CHILD == 0)
+
+    m, s = pty.openpty()
+    io_ok = isinstance(m, int) and isinstance(s, int) and os.isatty(s)
+    old = tty.setraw(s)
+    os.write(m, b'ping')
+    got_s = read_exact(s, b'ping')
+    os.write(s, b'pong')
+    got_m = read_exact(m, b'pong')
+    io_ok = io_ok and got_s == b'ping' and got_m == b'pong'
+    termios.tcsetattr(s, termios.TCSAFLUSH, old)
+    os.close(m)
+    os.close(s)
+    check('openpty-io', io_ok)
+
+    pid, fd = pty.fork()
+    if pid == 0:
+        try:
+            os.write(1, b'fork-ok\n')
+        finally:
+            os._exit(7)
+    else:
+        data = read_exact(fd, b'fork-ok', 2.0)
+        os.close(fd)
+        rpid, status = os.waitpid(pid, 0)
+        check('pty-fork', pid == rpid and (status >> 8) == 7 and b'fork-ok' in data)
+
+    # 回退路径：模拟 os.forkpty 不可用，走 openpty+pipe+fork+login_tty。
+    saved_forkpty = os.forkpty
+
+    def _no_forkpty():
+        raise AttributeError('simulated missing forkpty')
+
+    os.forkpty = _no_forkpty
+    try:
+        pid, fd = pty.fork()
+    finally:
+        os.forkpty = saved_forkpty
+    if pid == 0:
+        try:
+            os.write(1, b'fallback-ok\n')
+        finally:
+            os._exit(9)
+    else:
+        data = read_exact(fd, b'fallback-ok', 2.0)
+        os.close(fd)
+        rpid, status = os.waitpid(pid, 0)
+        check('pty-fork-fallback', pid == rpid and (status >> 8) == 9 and
+              b'fallback-ok' in data)
+
+    st = pty.spawn(['sh', '-c', 'exit 0'], pty._read, eof_read)
+    check('pty-spawn', st == 0)
+
+    m, s = os.openpty()
+    r, w = os.pipe()
+    pid = os.fork()
+    if pid == 0:
+        try:
+            os.close(w)
+            os.read(r, 1)
+            os.close(r)
+            os.close(m)
+            os.login_tty(s)
+            os.write(1, b'login-ok\n')
+        finally:
+            os._exit(11)
+    else:
+        os.close(r)
+        os.close(s)
+        os.close(w)
+        data = read_exact(m, b'login-ok', 2.0)
+        os.close(m)
+        rpid, status = os.waitpid(pid, 0)
+        check('os-fork-login-tty', pid == rpid and (status >> 8) == 11 and
+              b'login-ok' in data)
+
+    m, s = pty.openpty()
+    b0 = os.get_blocking(m)
+    os.set_blocking(m, False)
+    b1 = os.get_blocking(m)
+    os.set_blocking(m, True)
+    b2 = os.get_blocking(m)
+    os.close(m)
+    os.close(s)
+    check('blocking', b0 is True and b1 is False and b2 is True)
+
+    r, w = os.pipe()
+    os.write(w, b'xy')
+    got = os.read(r, 2)
+    os.close(r)
+    os.close(w)
+    check('pipe', got == b'xy')
+
+    ex_ok = True
+    try:
+        os.execlp('/no/such/executable-xyz', 'x')
+        ex_ok = False
+    except OSError:
+        pass
+    try:
+        os.execlp('/bin/true')
+        ex_ok = False
+    except ValueError:
+        pass
+    pid = os.fork()
+    if pid == 0:
+        try:
+            os.execlp('sh', 'sh', '-c', 'exit 0')
+        finally:
+            os._exit(127)
+    else:
+        rpid, status = os.waitpid(pid, 0)
+        ex_ok = ex_ok and rpid == pid and (status >> 8) == 0
+    check('execlp-errors', ex_ok)
+
+for name in CHECKS:
+    print(name + ':', 'ok' if res[name] else 'FAIL')
+print('failures:', len(fails))
+print('985 pty done')

@@ -821,6 +821,9 @@ void rt_register_perf_kernels(VM &vm); // perf_kernels.cpp：_bisect/_heapq/_str
 void rt_register_itertools_kernels(VM &vm); // itertools_mod.cpp：_itertools 原生内核
 void rt_register_datetime_kernel(VM &vm);   // datetime_core.cpp：_datetime 原生热路径
 void stdlib_reg_os(VM &vm);
+#ifndef _WIN32
+void stdlib_reg_termios(VM &vm);
+#endif
 void stdlib_reg_json(VM &vm);
 void stdlib_reg_time(VM &vm);
 void stdlib_reg_math_random(VM &vm);
@@ -855,6 +858,9 @@ bool rt_lazy_register_native_module(VM &vm, Str *name) {
         {"_os", stdlib_reg_os},                       {"_json", stdlib_reg_json},
         {"_time", stdlib_reg_time},                   {"math", stdlib_reg_math_random},
         {"_random", stdlib_reg_math_random},
+#ifndef _WIN32
+        {"termios", stdlib_reg_termios},
+#endif
     };
     for (const LazyNativeModEnt &e : TABLE)
         if (lazy_name_eq(name, e.mod)) {

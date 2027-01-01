@@ -1,0 +1,12 @@
+platform-absence: ok
+imports: ok
+openpty-io: ok
+pty-fork: ok
+pty-fork-fallback: ok
+pty-spawn: ok
+os-fork-login-tty: ok
+blocking: ok
+pipe: ok
+execlp-errors: ok
+failures: 0
+985 pty done

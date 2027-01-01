@@ -99,6 +99,7 @@
 | [typing类型化系统设计及使用说明](typing类型化系统设计及使用说明.md) | `typing` | 类型对象/泛型/Annotated/PEP 649 注解、`@typed` 与兼容边界 |
 | [unittest单元测试模块设计及使用说明](unittest单元测试模块设计及使用说明.md) | `unittest` | TestCase/Suite/Loader/Runner、mock/patch/mock_open 与限制 |
 | [venv虚拟环境模块设计及使用说明](venv虚拟环境模块设计及使用说明.md) | `venv` / `sysconfig`（运行期消费端 `sys._init_venv`/`PYLUAVENV`） | 虚拟环境创建（`EnvBuilder`/`create`/`main`、`pylua -m venv`）、目录布局与启动激活流程、激活脚本、`.gitignore`/`CACHEDIR.TAG`、最小 `sysconfig` 与无 pip 边界 |
+| [tty/pty 终端与伪终端模块设计及使用说明](tty_pty终端与伪终端模块设计及使用说明.md) | `termios` / `tty` / `pty`（POSIX-only） | 终端属性（原生 `termios`）、raw/cbreak 模式（`tty`）、伪终端 `openpty`/`fork`/`spawn`（`pty`）与 `_os` POSIX 原语；含分层设计、接口、示例与 fork/阻塞限制 |
 | [MariaDB数据库驱动使用说明及示例](MariaDB数据库驱动使用说明及示例.md) | `mariadb` | MariaDB Connector/Python 1.1.16+2.0 兼容驱动、连接池/XA/异步门面 |
 | [mysqlclient数据库驱动使用说明及示例](mysqlclient数据库驱动使用说明及示例.md) | `MySQLdb` | mysqlclient 2.3.2 / MySQLdb 兼容驱动、libmariadb 动态加载与游标/类型映射 |
 | [PostgreSQL数据库驱动_psycopg3兼容使用说明及示例](PostgreSQL数据库驱动_psycopg3兼容使用说明及示例.md) | `psycopg` | psycopg 3.3.9 兼容驱动、同步/异步、Pipeline/COPY/类型适配与事件桥 |
@@ -125,7 +126,7 @@ rt_run_script_modules      → 预留钩子（当前为空）
 ```
 _bisect / _heapq / _struct / _itertools / _datetime / _re / zlib / _decimal / _binascii /
 _cachestore / array / fiber / _blocking / _fiber_executor / _thread_shared /
-_os / _json / _time / math / _random
+_os / _json / _time / math / _random / termios（POSIX-only）
 ```
 
 `_base64`、`_csv` 由 `stdlib/base64.pyl`、`stdlib/csv.pyl` 在导入时加载构建产物 `build/Lib/_base64.pil`、`build/Lib/_csv.pil`（C ABI 插件），不编译进宿主。

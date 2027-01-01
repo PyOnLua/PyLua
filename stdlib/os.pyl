@@ -15,6 +15,23 @@ from _os import (getenv, sep, system, remove, getcwd, listdir, mkdir, rmdir,
                  O_RDONLY, O_WRONLY, O_RDWR, O_APPEND, O_CREAT, O_TRUNC,
                  O_EXCL, O_BINARY, O_TEXT)
 
+if name != 'nt':
+    # POSIX 终端/伪终端与进程原语（tty/pty 底座；与 CPython os 同名转出）
+    from _os import (openpty, forkpty, fork, login_tty, setsid, pipe, _exit,
+                     waitpid, execlp, get_blocking, set_blocking, isatty, ttyname)
+    if hasattr(_os, 'O_NOCTTY'):
+        O_NOCTTY = _os.O_NOCTTY
+    if hasattr(_os, 'O_NONBLOCK'):
+        O_NONBLOCK = _os.O_NONBLOCK
+    if hasattr(_os, 'O_CLOEXEC'):
+        O_CLOEXEC = _os.O_CLOEXEC
+    if hasattr(_os, 'WNOHANG'):
+        WNOHANG = _os.WNOHANG
+    if hasattr(_os, 'WUNTRACED'):
+        WUNTRACED = _os.WUNTRACED
+    if hasattr(_os, 'WCONTINUED'):
+        WCONTINUED = _os.WCONTINUED
+
 class _LazyTyping:
     """按需加载 typing 模块的代理，避免导入本模块时立即加载 typing 与 collections。"""
     def __getattr__(self, name: str) -> object:

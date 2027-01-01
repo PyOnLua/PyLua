@@ -164,6 +164,7 @@
 - **以后做**：`dbm/shelve`（需 C，单独立项；`sqlite3` 已于 Phase F 落地）、`bz2/lzma`（需 C）。
 - **明确不做**：`threading/_thread/queue/multiprocessing/concurrent.futures` 兼容层（保留现有 `threads` 多 VM 模型）、GUI（`tkinter/turtle/curses`）、`pip/ensurepip` 安装链、CPython `.pyd` 扩展 ABI。
 - **已完成（2027-01-02）**：`venv` 基础能力与最小 `sysconfig`（`EnvBuilder`/`create`/`main`、`pylua -m venv ENV`、全套激活脚本、启动期 `pyvenv.cfg` 父目录探测与 `<home>/Lib` 注入；无 pip/ensurepip、`symlinks` 回退复制；偏差见 `已知问题.md` §3.3）。
+- **已完成（2027-01-02）**：POSIX 终端与伪终端 `termios`（POSIX 原生内置模块，平台条件常量 + `error` 异常类）、`tty`（`cfmakeraw/cfmakecbreak/setraw/setcbreak`）、`pty`（`openpty/fork/spawn`）与 `_os` POSIX 原语（`openpty/forkpty/fork/login_tty/setsid/pipe/_exit/waitpid/execlp/get_blocking/set_blocking/isatty/ttyname`）；Windows 上不可用（与 CPython 一致）；用例 984/985；详见[tty/pty 终端与伪终端模块设计及使用说明](子模块/tty_pty终端与伪终端模块设计及使用说明.md)与 `已知问题.md` §3.3。
 - **只做接口桩**：`ast/dis/tokenize/symtable` 与自研字节码强绑定，提供接口存在性并在文档标注不可用细节。
 
 ---

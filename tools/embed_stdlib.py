@@ -86,6 +86,8 @@ LAZY = [  # 懒加载（首次 import 时；decimal/base64/csv=_decimal/_base64/
     "_markupbase",
     # venv 轮（2027-01-02）：虚拟环境创建 + 最小 sysconfig
     "sysconfig", "venv",
+    # 终端轮（2027-01-02）：tty/pty（原生 termios 为内置模块，不在此名单）
+    "tty", "pty",
 ]
 # 包目录（点分名递归登记）：包含 __init__.pyl 的目录按包条目内嵌，普通 .pyl 按模块。
 # 现有 CPython 镜像包（email/html/http/urllib/xml）暂不登记——保持既往“包不入内嵌表”

@@ -952,6 +952,10 @@ void stdlib_reg_os(VM &vm) {
 
     // subprocess 底座入 builtins
     pyl_reg_native(vm, ::pyl::root_arg<Dict>(vm, vm.builtins), "__sub_spawn", sub_spawn);
+#ifndef _WIN32
+    // POSIX 终端/伪终端与进程原语（tty/pty 底座；Windows 上不暴露，与 CPython 一致）
+    stdlib_reg_os_posix(vm, os);
+#endif
 }
 
 } // namespace pyl

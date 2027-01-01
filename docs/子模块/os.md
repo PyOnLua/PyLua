@@ -2,7 +2,7 @@
 
 > 原生内核：`_os`，源码 `src/runtime/stdlib_os.cpp`，惰性注册
 > 脚本前端：`stdlib/os.pyl`（平台路径模块 `ntpath`/`posixpath` 另见标准库）
-> 相关：[locale](locale.md)、[io](io.md)、`subprocess`（标准库）
+> 相关：[locale](locale.md)、[io](io.md)、[tty/pty 终端与伪终端](tty_pty终端与伪终端模块设计及使用说明.md)、`subprocess`（标准库）
 
 ## 1. 定位与设计
 
@@ -11,6 +11,10 @@
 - **`_os` 原生内核**：
   - 系统调用：`getenv/putenv/unsetenv/environ`、`system`、`remove`、`getcwd/chdir`、`listdir`、`mkdir/rmdir/makedirs`、`rename/replace`、`realpath`、`chmod/access`、`strerror`、`cpu_count`、`urandom`、`getpid`、`islink`、`utime`；
   - 低层 fd：`open/close/read/write/lseek/fdopen` 与 `O_*` 常量；
+  - POSIX 终端/伪终端与进程原语（仅 `_WIN32` 之外的 `stdlib_os_posix.cpp` 注册）：`openpty`、`forkpty`、`fork`、
+    `login_tty`、`setsid`、`pipe`、`_exit`、`waitpid`、`execlp`、`get_blocking`、`set_blocking`、`isatty`、`ttyname`，
+    及按平台定义的 `O_NOCTTY`/`O_NONBLOCK`/`O_CLOEXEC`/`WNOHANG`/`WUNTRACED`/`WCONTINUED` 常量；`os.pyl` 在
+    `name != 'nt'` 时条件转出，Windows 不暴露（详见[tty/pty 终端与伪终端](tty_pty终端与伪终端模块设计及使用说明.md)）；
   - 平台常量：`sep`、`pathsep`、`name`（`nt`/`posix`）、`curdir`、`pardir`、`SEEK_*`、`F_OK/X_OK/W_OK/R_OK`；
   - `_os.path` 子模块：`exists/isfile/isdir/join/basename/dirname/splitext/getsize/abspath` 热小函数；
   - `stat`/`stat_result`：原生直接实现（字段、序列下标与长度均为原生；`_os_stat` 保留原始 10 元组底座）；
@@ -35,8 +39,9 @@
 | 权限/属性 | `chmod` `access` `utime` `strerror` |
 | 进程/系统 | `system` `getpid` `cpu_count` `urandom` |
 | fd | `open` `close` `read` `write` `lseek` `fdopen` |
+| POSIX 终端/进程（仅 POSIX） | `openpty` `forkpty` `fork` `login_tty` `setsid` `pipe` `_exit` `waitpid` `execlp` `get_blocking` `set_blocking` `isatty` `ttyname` |
 | 路径 | `os.path.join/basename/dirname/splitext/abspath/exists/isfile/isdir/getsize`，`fspath` `fsencode` `fsdecode` |
-| 常量 | `sep` `pathsep` `name` `curdir` `pardir` `altsep` `extsep` `linesep` `devnull` `SEEK_*` `O_*` `F_OK/X_OK/W_OK/R_OK` |
+| 常量 | `sep` `pathsep` `name` `curdir` `pardir` `altsep` `extsep` `linesep` `devnull` `SEEK_*` `O_*` `F_OK/X_OK/W_OK/R_OK`；POSIX 另含 `O_NOCTTY` `O_NONBLOCK` `O_CLOEXEC` `WNOHANG` `WUNTRACED` `WCONTINUED` |
 
 ## 3. 使用示例
 
@@ -105,11 +110,13 @@ b'hello'
 - **路径**：Windows 分隔符为反斜杠；`_os.path` 热函数按平台路径规则；不要混用 POSIX 假设。
 - **fd 对象**：`os.open` 返回整数 fd；`os.fdopen` 包装为 `File` 对象；`os.close` 后继续读写抛 `OSError`。
 - **`system`/`remove` 等失败**：抛 `OSError` 子类（`FileNotFoundError` 等），errno 映射见标准库 `errno`。
+- **POSIX 终端/进程原语**：`openpty`/`forkpty`/`fork`/`login_tty`/`setsid`/`waitpid`/`execlp`/`get_blocking`/`set_blocking`/`isatty`/`ttyname` 与 `pipe`/`_exit` 仅在 POSIX 实现并由 `os.pyl` 条件转出，Windows 上不存在（`hasattr(os, 'fork')` 为 `False`）；`execlp` 只接受 `str` 参数；`waitpid` 返回原始 wait status。fork 的多 VM 线程限制见[tty/pty 终端与伪终端](tty_pty终端与伪终端模块设计及使用说明.md)。
 
 ## 5. 相关文档
 
 - [locale 模块](locale.md)
 - [io 模块](io.md)
+- [tty/pty 终端与伪终端模块设计及使用说明](tty_pty终端与伪终端模块设计及使用说明.md)
 - [标准库说明](../标准库说明.md)
 - [已知问题](../已知问题.md)
 - [多线程使用说明与示例](../多线程使用说明与示例.md)

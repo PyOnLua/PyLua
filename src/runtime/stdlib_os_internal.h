@@ -16,6 +16,7 @@ std::string wide_result_u8(const std::wstring &w);
 #else
 std::string path_narrow(Str *p);
 std::string narrow_result_u8(const std::string &s);
+void stdlib_reg_os_posix(VM &vm, Module *os);
 #endif
 
 } // namespace pyl

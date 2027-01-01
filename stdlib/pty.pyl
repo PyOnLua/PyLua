@@ -1,0 +1,203 @@
+# pty — 伪终端工具（CPython 3.15 Lib/pty.py 移植）
+# 依赖 os.openpty/forkpty/fork/login_tty/setsid/pipe/_exit/waitpid/execlp/
+# get_blocking/set_blocking 与 tty/termios（均 POSIX-only）。
+# Bugs（与 CPython 同）：无信号处理；不设置从端 termios 和窗口大小。
+from typing import Callable
+
+from select import select
+import os
+import sys
+import tty
+
+# names imported directly for test mocking purposes
+from os import close, waitpid
+from tty import setraw, tcgetattr, tcsetattr
+
+__all__ = ["openpty", "fork", "spawn"]
+
+STDIN_FILENO = 0
+STDOUT_FILENO = 1
+STDERR_FILENO = 2
+
+CHILD = 0
+
+
+def openpty() -> tuple[int, int]:
+    """打开一对伪终端主/从端，优先用 os.openpty()，失败时回退旧式 /dev/ptyXX 设备。"""
+    try:
+        return os.openpty()
+    except (AttributeError, OSError):
+        pass
+    master_fd, slave_name = _open_terminal()
+
+    slave_fd = os.open(slave_name, os.O_RDWR)
+    try:
+        from fcntl import ioctl, I_PUSH
+    except ImportError:
+        return master_fd, slave_fd
+    try:
+        ioctl(slave_fd, I_PUSH, "ptem")
+        ioctl(slave_fd, I_PUSH, "ldterm")
+    except OSError:
+        pass
+    return master_fd, slave_fd
+
+
+def _open_terminal() -> tuple[int, str]:
+    """打开旧式 /dev/ptyXY 主端并返回 (master_fd, 对应 /dev/ttyXY 从端路径)。"""
+    for x in 'pqrstuvwxyzPQRST':
+        for y in '0123456789abcdef':
+            pty_name = '/dev/pty' + x + y
+            try:
+                fd = os.open(pty_name, os.O_RDWR)
+            except OSError:
+                continue
+            return (fd, '/dev/tty' + x + y)
+    raise OSError('out of pty devices')
+
+
+def fork() -> tuple[int, int]:
+    """fork 子进程并使其成为带控制终端的会话首进程，返回 (pid, master_fd)。"""
+    try:
+        pid, fd = os.forkpty()
+    except (AttributeError, OSError):
+        pass
+    else:
+        if pid == CHILD:
+            try:
+                os.setsid()
+            except OSError:
+                # os.forkpty() already set us session leader
+                pass
+        return pid, fd
+
+    # Resolve login_tty before forking: it is not available on all systems.
+    login_tty = os.login_tty
+    master_fd, slave_fd = openpty()
+    # On some systems, closing the slave can block until its output is
+    # drained. Make the child wait until the parent closes its copy.
+    r = None
+    try:
+        r, w = os.pipe()
+        pid = os.fork()
+    except BaseException:
+        os.close(master_fd)
+        os.close(slave_fd)
+        if r is not None:
+            os.close(r)
+            os.close(w)
+        raise
+
+    if pid == CHILD:
+        try:
+            os.close(w)
+            os.read(r, 1)
+            os.close(r)
+            os.close(master_fd)
+            login_tty(slave_fd)
+        except BaseException:
+            # A failed child must not continue running the caller.
+            os._exit(1)
+    else:
+        try:
+            os.close(r)
+            os.close(slave_fd)
+        except BaseException:
+            os.close(master_fd)
+            raise
+        finally:
+            os.close(w)  # Let the child continue on EOF.
+    return pid, master_fd
+
+
+def _read(fd: int) -> bytes:
+    """默认读取函数：从 fd 读取最多 1024 字节。"""
+    return os.read(fd, 1024)
+
+
+def _copy(master_fd: int, master_read: Callable[[int], bytes] = _read,
+          stdin_read: Callable[[int], bytes] = _read) -> None:
+    """父进程复制循环：把伪终端主端输出写到标准输出，把标准输入写到主端。"""
+    if os.get_blocking(master_fd):
+        # 终端线路规程写缓冲有限，阻塞写可能永久挂起；复制期间临时切非阻塞。
+        os.set_blocking(master_fd, False)
+        try:
+            _copy(master_fd, master_read=master_read, stdin_read=stdin_read)
+        finally:
+            # 恢复阻塞模式以保持向后兼容。
+            os.set_blocking(master_fd, True)
+        return
+    high_waterlevel = 4096
+    stdin_avail = master_fd != STDIN_FILENO
+    stdout_avail = master_fd != STDOUT_FILENO
+    i_buf = b''
+    o_buf = b''
+    while 1:
+        rfds = []
+        wfds = []
+        if stdin_avail and len(i_buf) < high_waterlevel:
+            rfds.append(STDIN_FILENO)
+        if stdout_avail and len(o_buf) < high_waterlevel:
+            rfds.append(master_fd)
+        if stdout_avail and len(o_buf) > 0:
+            wfds.append(STDOUT_FILENO)
+        if len(i_buf) > 0:
+            wfds.append(master_fd)
+
+        rfds, wfds, _xfds = select(rfds, wfds, [])
+
+        if STDOUT_FILENO in wfds:
+            try:
+                n = os.write(STDOUT_FILENO, o_buf)
+                o_buf = o_buf[n:]
+            except OSError:
+                stdout_avail = False
+
+        if master_fd in rfds:
+            # 部分系统以空字节串表示 EOF，部分系统抛 OSError。
+            try:
+                data = master_read(master_fd)
+            except OSError:
+                data = b""
+            if not data:  # 到达 EOF：假定子进程已退出且不可达，直接清理返回。
+                return
+            o_buf += data
+
+        if master_fd in wfds:
+            n = os.write(master_fd, i_buf)
+            i_buf = i_buf[n:]
+
+        if stdin_avail and STDIN_FILENO in rfds:
+            data = stdin_read(STDIN_FILENO)
+            if not data:
+                stdin_avail = False
+            else:
+                i_buf += data
+
+
+def spawn(argv: str | tuple[str, ...], master_read: Callable[[int], bytes] = _read,
+          stdin_read: Callable[[int], bytes] = _read) -> int:
+    """创建并运行子进程（在伪终端中执行 argv），返回 waitpid 的原始状态码。"""
+    if isinstance(argv, str):
+        argv = (argv,)
+    sys.audit('pty.spawn', argv)
+
+    pid, master_fd = fork()
+    if pid == CHILD:
+        os.execlp(argv[0], *argv)
+
+    try:
+        mode = tcgetattr(STDIN_FILENO)
+        setraw(STDIN_FILENO)
+        restore = True
+    except tty.error:    # 与 termios.error 相同
+        restore = False
+
+    try:
+        _copy(master_fd, master_read, stdin_read)
+    finally:
+        if restore:
+            tcsetattr(STDIN_FILENO, tty.TCSAFLUSH, mode)
+
+    close(master_fd)
+    return waitpid(pid, 0)[1]

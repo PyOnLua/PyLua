@@ -1,0 +1,69 @@
+# tty — 终端控制工具（CPython 3.15 Lib/tty.py 移植）
+# 依赖原生 termios 模块（POSIX-only；Windows 上 import termios 失败，与 CPython 同型）。
+# from termios import * 将 termios 公开名（error/TCSAFLUSH/tcgetattr 等）再转出到 tty。
+from typing import Any
+
+from termios import *
+
+__all__ = ["cfmakeraw", "cfmakecbreak", "setraw", "setcbreak"]
+
+# termios 属性列表下标。
+IFLAG = 0
+OFLAG = 1
+CFLAG = 2
+LFLAG = 3
+ISPEED = 4
+OSPEED = 5
+CC = 6
+
+
+def cfmakeraw(mode: list[Any]) -> None:
+    """原地把 termios 属性列表 mode 改为 raw 模式（清输入/输出/本地标志并固定 VMIN/VTIME）。"""
+    # 清除所有 POSIX.1-2017 输入模式标志（见 POSIX.1-2017 Base Definitions 11 章通用终端接口）。
+    mode[IFLAG] &= ~(IGNBRK | BRKINT | IGNPAR | PARMRK | INPCK | ISTRIP |
+                     INLCR | IGNCR | ICRNL | IXON | IXANY | IXOFF)
+
+    # 不做输出后处理。
+    mode[OFLAG] &= ~OPOST
+
+    # 关闭奇偶校验；清字符长度掩码并设为 8 位。
+    mode[CFLAG] &= ~(PARENB | CSIZE)
+    mode[CFLAG] |= CS8
+
+    # 清除所有 POSIX.1-2017 本地模式标志。
+    mode[LFLAG] &= ~(ECHO | ECHOE | ECHOK | ECHONL | ICANON |
+                     IEXTEN | ISIG | NOFLSH | TOSTOP)
+
+    # POSIX.1-2017 11.1.7 非规范输入处理 Case B：MIN>0、TIME=0，读到 1 字节或收到信号才返回。
+    mode[CC] = list(mode[CC])
+    mode[CC][VMIN] = 1
+    mode[CC][VTIME] = 0
+
+
+def cfmakecbreak(mode: list[Any]) -> None:
+    """原地把 termios 属性列表 mode 改为 cbreak 模式（关闭回显与规范输入，固定 VMIN/VTIME）。"""
+    # 不回显字符；关闭规范输入。
+    mode[LFLAG] &= ~(ECHO | ICANON)
+
+    # POSIX.1-2017 11.1.7 非规范输入处理 Case B：MIN>0、TIME=0。
+    mode[CC] = list(mode[CC])
+    mode[CC][VMIN] = 1
+    mode[CC][VTIME] = 0
+
+
+def setraw(fd: int, when: int = TCSAFLUSH) -> list[Any]:
+    """将文件描述符 fd 的终端切到 raw 模式，返回切换前的属性列表（供恢复）。"""
+    mode = tcgetattr(fd)
+    new = list(mode)
+    cfmakeraw(new)
+    tcsetattr(fd, when, new)
+    return mode
+
+
+def setcbreak(fd: int, when: int = TCSAFLUSH) -> list[Any]:
+    """将文件描述符 fd 的终端切到 cbreak 模式，返回切换前的属性列表（供恢复）。"""
+    mode = tcgetattr(fd)
+    new = list(mode)
+    cfmakecbreak(new)
+    tcsetattr(fd, when, new)
+    return mode

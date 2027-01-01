@@ -101,6 +101,10 @@ double stdlib_now_sec();
 void stdlib_reg_math_random(VM &vm);
 void stdlib_reg_time(VM &vm);
 void stdlib_reg_os(VM &vm);
+#ifndef _WIN32
+void stdlib_reg_os_posix(VM &vm, Module *os);
+void stdlib_reg_termios(VM &vm);
+#endif
 void stdlib_reg_json(VM &vm);
 
 } // namespace pyl
