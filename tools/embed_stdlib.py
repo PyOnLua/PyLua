@@ -46,8 +46,8 @@ EAGER = []                                            # bootstrap 急载序（�
 LAZY = [  # 懒加载（首次 import 时；decimal/base64/csv=_decimal/_base64/_csv 原生前端）
     "redis_pubsub_worker",
     "threads", "thread_shared", "_thread_shared_slot", "_thread_shared_map", "_thread_shared_sync", "threading", "executor", "ctypes", "locale", "setuptools", "decimal", "base64", "cache", "csv",
-    # Fiber 轮新增脚本模块（2026-12-20）：greenthread/green/fiber_local/blocking/contextvars
-    "greenthread", "green", "fiber_local", "blocking", "contextvars",
+    # Fiber 轮新增脚本模块（2026-12-20）：greenthread/fiber_local/blocking/contextvars
+    "greenthread", "fiber_local", "blocking", "contextvars",
     "complex", "cmath", "hashlib", "aes_gcm_siv", "hmac", "secrets", "uuid", "struct", "binascii", "quopri", "string", "textwrap", "pprint", "fnmatch", "glob", "shutil", "tempfile", "filecmp", "calendar", "platform", "mimetypes", "numbers", "fractions", "statistics", "reprlib", "difflib", "tomllib", "configparser", "getopt", "optparse", "shlex", "colorsys", "getpass", "sched", "graphlib", "zipapp", "importlib", "pkgutil", "unittest", "doctest",  # 2026-12-03 迁移轮
     "cProfile", "pstats", "re", "os", "ntpath", "posixpath", "random", "time", "json",
     "errno", "stat", "linecache", "traceback", "copy", "copyreg",

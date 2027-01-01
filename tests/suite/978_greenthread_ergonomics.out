@@ -13,5 +13,4 @@ as_completed (['fast', 'slow'], True)
 race fast True
 timeout (True, True, True, True, 'RuntimeError')
 channel ([0, 2, 4, 6], True, 'after-timeout')
-green-alias True
 978 ok

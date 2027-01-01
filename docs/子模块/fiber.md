@@ -2,7 +2,7 @@
 
 > 模块名：`fiber`（原生模块，惰性注册）
 > 源码：`src/runtime/fiber_mod.cpp`、`src/core/fiber_event.h`
-> 上层前端：`stdlib/greenthread.pyl`、`stdlib/green.pyl`、`stdlib/fiber_local.pyl`
+> 上层前端：`stdlib/greenthread.pyl`、`stdlib/fiber_local.pyl`
 > 使用文档：[Fiber 用户态纤程使用示例](../Fiber_用户态纤程_使用示例.md)、[executor 使用说明](executor使用说明与示例.md)、[asyncio 使用说明](asyncio使用说明与示例.md)
 
 ## 1. 定位与设计

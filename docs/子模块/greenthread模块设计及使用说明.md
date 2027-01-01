@@ -1,8 +1,8 @@
 # greenthread 模块设计及使用说明
 
-> 范围：PyOnLua 单线程协作式绿色线程调度器 `greenthread`（兼容短别名 `green`）——架构分层、调度生命周期、`Future`/`WaitSet`、定时器与 I/O 等待、协作式同步原语、`Channel` 通道、`FiberGroup`/`TaskGroup`/`CancellationToken`/`Supervisor` 结构化并发以及诊断观测接口。
-> 口径：**纯脚本前端 + 原生 `fiber` 内核**；全部调度、等待队列（`WaitQueue`）、定时器、事件与 I/O 轮询由底层原生模块 `fiber` 提供，上层语义与接口封装在 `stdlib/greenthread.pyl`（`stdlib/green.pyl` 通过 `from greenthread import *` 提供兼容别名）。
-> 主要源码：`stdlib/greenthread.pyl`、`stdlib/green.pyl`、`src/runtime/fiber_mod.cpp`、`src/core/fiber_event.h`。
+> 范围：PyOnLua 单线程协作式绿色线程调度器 `greenthread`——架构分层、调度生命周期、`Future`/`WaitSet`、定时器与 I/O 等待、协作式同步原语、`Channel` 通道、`FiberGroup`/`TaskGroup`/`CancellationToken`/`Supervisor` 结构化并发以及诊断观测接口。
+> 口径：**纯脚本前端 + 原生 `fiber` 内核**；全部调度、等待队列（`WaitQueue`）、定时器、事件与 I/O 轮询由底层原生模块 `fiber` 提供，上层语义与接口封装在 `stdlib/greenthread.pyl`。
+> 主要源码：`stdlib/greenthread.pyl`、`src/runtime/fiber_mod.cpp`、`src/core/fiber_event.h`。
 > 回归用例：`tests/suite/828_greenthread_smoke.pyl`、`829_greenthread_preempt_smoke.pyl`、`830_greenthread_sync_smoke.pyl`、`832_greenthread_wait_smoke.pyl`、`833_greenthread_timer_smoke.pyl`、`834_greenthread_error_smoke.pyl`、`835_greenthread_contextvar_smoke.pyl`、`856_greenthread_future.pyl`、`864_greenthread_registry.pyl`。
 > 相关：[fiber 模块](fiber.md)、[fibersocket 模块](fibersocket.md)、[blocking 模块](blocking.md)、[executor 使用说明](executor使用说明与示例.md)、[asyncio 使用说明](asyncio使用说明与示例.md)、[Fiber 用户态纤程使用示例](../Fiber_用户态纤程_使用示例.md)、[标准库说明](../标准库说明.md)。
 
@@ -22,7 +22,7 @@
   ├─ 结构化并发：FiberGroup (TaskGroup) / CancellationToken / Supervisor
   └─ 配置与诊断：configure / limits / stats / trace / diagnose_deadlock / wait_graph / dump_stacks
         ▼
-stdlib/greenthread.pyl（纯脚本前端；stdlib/green.pyl 为 from greenthread import *）
+stdlib/greenthread.pyl（纯脚本前端）
   ├─ 线程注册表（_ALL / _BY_ID）、未受监督错误捕获（_FIRST_ERROR）、容量配额（_LIMITS）
   ├─ contextvars.copy_context() 每线程上下文隔离
   └─ asyncio 桥接钩子（Future.__await__ + register_future_source）

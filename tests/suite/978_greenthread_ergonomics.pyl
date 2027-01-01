@@ -1,6 +1,5 @@
 # 978_greenthread_ergonomics — Fiber/GreenThread 高阶语法糖与结构化并发回归测试
 import greenthread as gt
-import green
 
 
 # 1. spawn **kwargs / 绑定方法 / 可调用对象 / 自有 priority 参数 / spawn_opt
@@ -322,9 +321,4 @@ def channel_suite():
 
 
 print('channel', gt.run_until_complete(channel_suite))
-
-# 12. green 别名可用全部新接口
-print('green-alias', all(hasattr(green, k) for k in (
-    'spawn_opt', 'gather', 'pmap', 'as_completed', 'race', 'timeout', 'timeout_at', 'main'
-)))
 print('978 ok')
