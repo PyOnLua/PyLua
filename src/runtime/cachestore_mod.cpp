@@ -172,8 +172,8 @@ static int cs_map_del_node(VM &vm, RootScope &rs, RootScope::Slot s_store, RootS
     return 0;
 }
 
-static int64_t cs_int_field(VM &vm, Handle<List> hl, int idx) {
-    Root<List> l(vm, hl.value());
+// non-reentrant: 仅 List 字段读取/整数检查，无用户代码/GC 点。
+static int64_t cs_int_field(VM &vm, List *l, int idx) {
     int64_t iv = 0;
     if (!v_as_int64(vm, l->items[idx], &iv))
         pyl_error(vm, EXC_RUNTIME, "cachestore: corrupt store field");
@@ -208,7 +208,7 @@ static Value cs_miss(VM &vm) { return v_ptrv(pyl_rstr(vm, RID_CS_MISS)); }
 
 static void cs_inc(VM &vm, RootScope &rs, RootScope::Slot s_store, int field) {
     List *st = cs_as_store(vm, rs.get(s_store), "cachestore");
-    int64_t n = cs_int_field(vm, ::pyl::root_arg<List>(vm, st), field);
+    int64_t n = cs_int_field(vm, st, field);
     Value nv = pyl_int(vm, n == INT64_MAX ? n : n + 1); // 饱和，避免 n+1 有符号溢出 UB
     st = cs_as_store(vm, rs.get(s_store), "cachestore"); // 重取并重新校验 store 结构（H27）
     cs_set(vm, st, (uint32_t)field, nv);
@@ -300,6 +300,7 @@ static void cs_clear_entries(VM &vm, List *st) {
     cs_set(vm, st, CS_SCAN, pyl_int(vm, 0));
 }
 
+// non-reentrant: 仅参数检查/List/Dict/整数与字符串分配，无用户代码/GC 点。
 static Value cs_new(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
     cs_no_kw(vm, kw, "new");
     if (nargs > 2)
@@ -321,27 +322,23 @@ static Value cs_new(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
             pyl_error(vm, EXC_VALUE, "cachestore: ttl must be a non-negative finite number");
         has_ttl = true;
     }
-    RootScope rs(vm);
     List *st = pyl_new_list_tmp(vm);
-    auto s_st = rs.slot(v_ptrv(st));
     Dict *map = pyl_new_dict_tmp(vm);
-    auto s_map = rs.slot(v_ptrv(map));
-    auto s_magic = rs.slot(v_ptrv(pyl_str_c(vm, CS_MAGIC)));
-    auto s_ttl = rs.slot(has_ttl ? pyl_float(vm, ttl) : VAL_NONE);
-    auto s_max = rs.slot(pyl_int(vm, maxsize));
-    auto s_zero = rs.slot(pyl_int(vm, 0));
-    st = (List *)v_ptr(rs.get(s_st));
-    list_push(vm, st, rs.get(s_map));
-    list_push(vm, (List *)v_ptr(rs.get(s_st)), VAL_NONE);       // head
-    list_push(vm, (List *)v_ptr(rs.get(s_st)), VAL_NONE);       // tail
-    list_push(vm, (List *)v_ptr(rs.get(s_st)), rs.get(s_zero)); // hits
-    list_push(vm, (List *)v_ptr(rs.get(s_st)), rs.get(s_zero)); // misses
-    list_push(vm, (List *)v_ptr(rs.get(s_st)), rs.get(s_max));
-    list_push(vm, (List *)v_ptr(rs.get(s_st)), rs.get(s_ttl));
-    list_push(vm, (List *)v_ptr(rs.get(s_st)), rs.get(s_magic));
-    list_push(vm, (List *)v_ptr(rs.get(s_st)), rs.get(s_zero)); // scan_pos
-    list_push(vm, (List *)v_ptr(rs.get(s_st)), VAL_FALSE);      // busy
-    return rs.get(s_st);
+    Value v_magic = v_ptrv(pyl_str_c(vm, CS_MAGIC));
+    Value v_ttl = has_ttl ? pyl_float(vm, ttl) : VAL_NONE;
+    Value v_max = pyl_int(vm, maxsize);
+    Value v_zero = pyl_int(vm, 0);
+    list_push(vm, st, v_ptrv(map));
+    list_push(vm, st, VAL_NONE); // head
+    list_push(vm, st, VAL_NONE); // tail
+    list_push(vm, st, v_zero);   // hits
+    list_push(vm, st, v_zero);   // misses
+    list_push(vm, st, v_max);
+    list_push(vm, st, v_ttl);
+    list_push(vm, st, v_magic);
+    list_push(vm, st, v_zero);    // scan_pos
+    list_push(vm, st, VAL_FALSE); // busy
+    return v_ptrv(st);
 }
 
 static Value cs_get(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
@@ -422,7 +419,7 @@ static Value cs_put(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
     cs_check_idle(vm, st, "put");
     CsBusyGuard busy(vm, rs, s_store);
     st = cs_as_store(vm, rs.get(s_store), "put");
-    int64_t maxsize = cs_int_field(vm, ::pyl::root_arg<List>(vm, st), CS_MAXSIZE);
+    int64_t maxsize = cs_int_field(vm, st, CS_MAXSIZE);
     if (maxsize == 0)
         return VAL_NONE;
     double ttl = 0.0;
@@ -548,30 +545,24 @@ static Value cs_evict(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
     return deleted == 1 ? VAL_TRUE : VAL_FALSE;
 }
 
+// non-reentrant: 仅 store/list/dict 清理与立即数写入，无用户代码/GC 点。
 static Value cs_evict_all(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
     cs_no_kw(vm, kw, "evict_all");
     if (nargs != 1)
         pyl_error(vm, EXC_TYPE, "cachestore: evict_all() takes 1 argument");
-    RootScope rs(vm);
-    auto s_store = rs.slot(ARG(0));
-    List *st = cs_as_store(vm, rs.get(s_store), "evict_all");
+    List *st = cs_as_store(vm, ARG(0), "evict_all");
     cs_check_idle(vm, st, "evict_all");
-    CsBusyGuard busy(vm, rs, s_store);
-    st = cs_as_store(vm, rs.get(s_store), "evict_all");
     cs_clear_entries(vm, st);
     return VAL_NONE;
 }
 
+// non-reentrant: 仅 store/list/dict 清理与立即数写入，无用户代码/GC 点。
 static Value cs_clear(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
     cs_no_kw(vm, kw, "clear");
     if (nargs != 1)
         pyl_error(vm, EXC_TYPE, "cachestore: clear() takes 1 argument");
-    RootScope rs(vm);
-    auto s_store = rs.slot(ARG(0));
-    List *st = cs_as_store(vm, rs.get(s_store), "clear");
+    List *st = cs_as_store(vm, ARG(0), "clear");
     cs_check_idle(vm, st, "clear");
-    CsBusyGuard busy(vm, rs, s_store);
-    st = cs_as_store(vm, rs.get(s_store), "clear");
     cs_clear_entries(vm, st);
     cs_set(vm, st, CS_HITS, pyl_int(vm, 0));
     cs_set(vm, st, CS_MISSES, pyl_int(vm, 0));
@@ -589,18 +580,15 @@ static Value cs_purge_expired(VM &vm, uint32_t args_base, int nargs, Handle<Dict
         if (!v_as_int64(vm, ARG(1), &limit))
             pyl_error(vm, EXC_TYPE, "cachestore: purge_expired limit must be an int");
     }
-    RootScope rs(vm);
-    auto s_store = rs.slot(ARG(0));
-    List *st = cs_as_store(vm, rs.get(s_store), "purge_expired");
+    // non-reentrant: 仅 store/list/dict 遍历与 dict_del_at 立即数删除，无用户代码/GC 点。
+    List *st = cs_as_store(vm, ARG(0), "purge_expired");
     cs_check_idle(vm, st, "purge_expired");
     if (limit <= 0)
         return pyl_int(vm, 0);
-    CsBusyGuard busy(vm, rs, s_store);
-    st = cs_as_store(vm, rs.get(s_store), "purge_expired");
     Value mapv = st->items[CS_MAP];
     if (!v_is_ptr(mapv) || v_ptr(mapv)->tt != T_DICT)
         pyl_error(vm, EXC_RUNTIME, "cachestore: corrupt store");
-    int64_t pos = cs_int_field(vm, ::pyl::root_arg<List>(vm, st), CS_SCAN);
+    int64_t pos = cs_int_field(vm, st, CS_SCAN);
     if (pos < 0)
         pos = 0;
     Value *entries0 = (Value *)((Dict *)v_ptr(mapv))->entries;
@@ -609,7 +597,6 @@ static Value cs_purge_expired(VM &vm, uint32_t args_base, int nargs, Handle<Dict
     int64_t checked = 0;
     double now = cs_now();
     while (checked < limit) { // L20：limit 保持 64 位比较，不截断为 uint32_t
-        st = cs_as_store(vm, rs.get(s_store), "purge_expired");
         mapv = st->items[CS_MAP];
         if (!v_is_ptr(mapv) || v_ptr(mapv)->tt != T_DICT)
             break;
@@ -625,11 +612,10 @@ static Value cs_purge_expired(VM &vm, uint32_t args_base, int nargs, Handle<Dict
                 double exp = cs_expire_of(vm, node);
                 if (exp >= 0.0 && now >= exp) {
                     // 先按条目下标删 map（不回调），再摘链；dict_del_at 只改 map，st/node 仍有效。
-                    dict_del_at(vm, ::pyl::root_arg(vm, map), (uint32_t)pos);
+                    dict_del_at(vm, ::pyl::root_arg<Dict>(vm, map), (uint32_t)pos);
                     if (cs_node_in_store(st, node))
                         cs_unlink(vm, st, node);
                     removed++;
-                    st = cs_as_store(vm, rs.get(s_store), "purge_expired");
                     mapv = st->items[CS_MAP];
                     if (!v_is_ptr(mapv) || v_ptr(mapv)->tt != T_DICT)
                         break;
@@ -644,7 +630,6 @@ static Value cs_purge_expired(VM &vm, uint32_t args_base, int nargs, Handle<Dict
         pos++;
         checked++;
     }
-    st = cs_as_store(vm, rs.get(s_store), "purge_expired");
     mapv = st->items[CS_MAP];
     if (v_is_ptr(mapv) && v_ptr(mapv)->tt == T_DICT) {
         Dict *map = (Dict *)v_ptr(mapv);
@@ -657,24 +642,20 @@ static Value cs_purge_expired(VM &vm, uint32_t args_base, int nargs, Handle<Dict
     return pyl_int(vm, (int64_t)removed);
 }
 
+// non-reentrant: 仅 List/Dict 字段读取与整数/元组分配，无用户代码/GC 点。
 static Value cs_info(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
     cs_no_kw(vm, kw, "info");
     if (nargs != 1)
         pyl_error(vm, EXC_TYPE, "cachestore: info() takes 1 argument");
     List *st = cs_as_store(vm, ARG(0), "info");
-    int64_t hits = cs_int_field(vm, ::pyl::root_arg<List>(vm, st), CS_HITS);
-    int64_t misses = cs_int_field(vm, ::pyl::root_arg<List>(vm, st), CS_MISSES);
-    int64_t maxsize = cs_int_field(vm, ::pyl::root_arg<List>(vm, st), CS_MAXSIZE);
+    int64_t hits = cs_int_field(vm, st, CS_HITS);
+    int64_t misses = cs_int_field(vm, st, CS_MISSES);
+    int64_t maxsize = cs_int_field(vm, st, CS_MAXSIZE);
     int64_t currsize = 0;
     Value mapv = st->items[CS_MAP];
     if (v_is_ptr(mapv) && v_ptr(mapv)->tt == T_DICT)
         currsize = (int64_t)((Dict *)v_ptr(mapv))->elive;
-    RootScope rs(vm);
-    auto s0 = rs.slot(pyl_int(vm, hits));
-    auto s1 = rs.slot(pyl_int(vm, misses));
-    auto s2 = rs.slot(pyl_int(vm, maxsize));
-    auto s3 = rs.slot(pyl_int(vm, currsize));
-    Value arr[4] = {rs.get(s0), rs.get(s1), rs.get(s2), rs.get(s3)};
+    Value arr[4] = {pyl_int(vm, hits), pyl_int(vm, misses), pyl_int(vm, maxsize), pyl_int(vm, currsize)};
     return v_ptrv(pyl_new_tuple(vm, arr, 4));
 }
 

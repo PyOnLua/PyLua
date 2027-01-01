@@ -104,11 +104,8 @@ static Value json_from_yy(VM &vm, yyjson_val *node) {
             if (tp == YYJSON_TYPE_ARR) {
                 size_t an = yyjson_arr_size(n);
                 List *l = pyl_new_list(vm);
-                if (an > 4 && an <= 0x3FFFFFFFu) {
-                    Root<List> lr(vm, l);
-                    list_reserve(vm, lr, (uint32_t)an);
-                    l = (List *)v_ptr(lr.value());
-                }
+                if (an > 4 && an <= 0x3FFFFFFFu)
+                    list_reserve(vm, l, (uint32_t)an);
                 st.pop_back();
                 FromYYFrame nf;
                 nf.kind = 1;
@@ -121,11 +118,8 @@ static Value json_from_yy(VM &vm, yyjson_val *node) {
             if (tp == YYJSON_TYPE_OBJ) {
                 size_t on = yyjson_obj_size(n);
                 Dict *d = pyl_new_dict(vm);
-                if (on > DICT_INLINE_ECAP && on <= 0x3FFFFFFFu) {
-                    Root<Dict> dr(vm, d);
-                    dict_reserve(vm, dr.handle(), (uint32_t)on);
-                    d = (Dict *)v_ptr(dr.value());
-                }
+                if (on > DICT_INLINE_ECAP && on <= 0x3FFFFFFFu)
+                    dict_reserve(vm, ::pyl::root_arg<Dict>(vm, d), (uint32_t)on);
                 st.pop_back();
                 FromYYFrame nf;
                 nf.kind = 2;
@@ -794,11 +788,11 @@ static void jf_esc_str(VM &vm, StrBuf &sb, Str *s, bool escape_unicode) {
 
 // 顶层单个 str 的直建快路径：无转义时直接分配定长 Str（引号+原文+引号），
 // 跳过 StrBuf 临时块与 finish 二次拷贝。有转义/非 ASCII 编码时返回 false 交回通用路径。
+// non-reentrant: 仅扫描/分配/拷贝字符串，无用户代码/GC 点。
 static bool jf_try_dump_str_direct(VM &vm, Value v, bool escape_unicode, Value *out) {
     if (!v_is_ptr(v) || v_ptr(v)->tt != T_STR)
         return false;
-    Root<Value> rv(vm, v);
-    Str *s = (Str *)v_ptr(rv.get());
+    Str *s = (Str *)v_ptr(v);
     bool has_nonascii = false;
     if (jf_scan_escape(s->data, s->len, escape_unicode, &has_nonascii))
         return false;
@@ -807,7 +801,6 @@ static bool jf_try_dump_str_direct(VM &vm, Value v, bool escape_unicode, Value *
     if (total > 0x7FFFFFFFu)
         pyl_error(vm, EXC_MEMORY, "json: output too large");
     Str *r = pyl_str_alloc(vm, static_cast<uint32_t>(total), !ascii_out);
-    s = (Str *)v_ptr(rv.get());
     char *d = r->data;
     d[0] = '"';
     if (s->len)

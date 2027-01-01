@@ -176,14 +176,14 @@ static uint64_t st_read_uint(const uint8_t *src, uint32_t size, bool big) {
     }
     return v;
 }
+// non-reentrant: 纯数值打包，无用户代码/GC 点。
 static void st_pack_int(VM &vm, Value v, char code, uint32_t size, bool big, uint8_t *dst) {
     bool is_signed = (code == 'b' || code == 'h' || code == 'i' || code == 'l' || code == 'q' || code == 'n');
-    Root<Value> pv(vm, v);
     bool neg = false;
     unsigned __int128 mag = 0;
     bool is_int = false;
     int64_t iv = 0;
-    if (v_as_int64(vm, pv.get(), &iv)) {
+    if (v_as_int64(vm, v, &iv)) {
         is_int = true;
         if (iv < 0) {
             neg = true;
@@ -191,8 +191,8 @@ static void st_pack_int(VM &vm, Value v, char code, uint32_t size, bool big, uin
         } else {
             mag = (unsigned __int128)(uint64_t)iv;
         }
-    } else if (v_is_bigint(pv.get())) {
-        BigInt *b = (BigInt *)v_ptr(pv.get());
+    } else if (v_is_bigint(v)) {
+        BigInt *b = (BigInt *)v_ptr(v);
         is_int = true;
         neg = b->neg != 0;
         if (b->len > 3)
@@ -442,13 +442,13 @@ static Value n_st_pack(VM &vm, uint32_t ab, int nargs, Handle<Dict>) {
     }
     return v_ptrv(pyl_new_bytes(vm, out, fm.size));
 }
+// non-reentrant: 仅字节解包/数值包装/元组分配，无用户代码/GC 点。
 static Value st_unpack_common(VM &vm, uint32_t ab, int nargs, bool from, bool exact) {
     if (nargs < 2)
         pyl_error(vm, EXC_TYPE, "unpack() missing argument");
     std::shared_ptr<const StFmt> fm_ptr = st_parse_cached(vm, PARG(0));
     const StFmt &fm = *fm_ptr;
-    Root<Value> pb(vm, PARG(1));
-    Value bv = pb.get();
+    Value bv = PARG(1);
     if (!(v_is_ptr(bv) && (v_ptr(bv)->tt == T_BYTES || v_ptr(bv)->tt == T_BYTEARRAY)))
         pyl_error(vm, EXC_TYPE, "a bytes-like object is required");
     int64_t offset = 0;
@@ -458,33 +458,21 @@ static Value st_unpack_common(VM &vm, uint32_t ab, int nargs, bool from, bool ex
     }
     if (offset < 0)
         pyl_error(vm, EXC_VALUE, "offset must be non-negative");
-    uint32_t blen = v_bl_len(pb.get());
+    uint32_t blen = v_bl_len(bv);
     if (exact) {
         if ((uint64_t)blen != fm.size)
             pyl_error(vm, EXC_VALUE, "unpack requires a buffer of %u bytes", fm.size);
     } else if ((uint64_t)offset + fm.size > blen) {
         pyl_error(vm, EXC_VALUE, "unpack requires a buffer of %u bytes", fm.size);
     }
-    RootScope scope(vm);
-    uint32_t small_slots[16];
-    std::vector<uint32_t> slots;
-    uint32_t nslots = 0;
-    auto slot_push = [&](uint32_t idx) {
-        if (slots.empty() && nslots < 16) {
-            small_slots[nslots] = idx;
-        } else {
-            if (slots.empty())
-                slots.assign(small_slots, small_slots + nslots);
-            slots.push_back(idx);
-        }
-        nslots++;
-    };
+    std::vector<Value> outvals;
+    outvals.reserve(fm.items.size());
     for (const StItem &it : fm.items) {
         if (it.code == 'x')
             continue;
         uint32_t pos = (uint32_t)offset + it.off;
-        const uint8_t *bp = v_bl_data(pb.get());
-        uint32_t bsize = v_bl_len(pb.get());
+        const uint8_t *bp = v_bl_data(bv);
+        uint32_t bsize = blen;
         Value v = VAL_NONE;
         switch (it.code) {
         case 's': {
@@ -569,26 +557,11 @@ static Value st_unpack_common(VM &vm, uint32_t ab, int nargs, bool from, bool ex
             break;
         }
         }
-        slot_push(scope.slot(v).idx);
+        outvals.push_back(v);
     }
-    uint32_t n = nslots;
-    if (n == 0)
+    if (outvals.empty())
         return v_ptrv(pyl_new_tuple(vm, nullptr, 0));
-    const uint32_t *sl = slots.empty() ? small_slots : slots.data();
-    Tuple *tp = pyl_new_tuple_n(vm, n);
-    Root<Tuple> rt(vm, tp);
-    NoGCGuard ng(vm);
-    Tuple *t = rt.raw(ng);
-    for (uint32_t i = 0; i < n; i++) {
-        Value v = vm.co->roots[sl[i]];
-        t->items[i] = v;
-        if (v_is_ptr(v))
-            gc_barrier(vm, (GCObject *)t, v);
-    }
-    t->len = n;
-    t->hash_ok = 0;
-    t->hash = 0;
-    return v_ptrv(t);
+    return v_ptrv(pyl_new_tuple(vm, outvals.data(), (uint32_t)outvals.size()));
 }
 static Value n_st_unpack(VM &vm, uint32_t ab, int nargs, Handle<Dict>) {
     return st_unpack_common(vm, ab, nargs, false, true);

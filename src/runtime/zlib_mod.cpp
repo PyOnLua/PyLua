@@ -518,26 +518,24 @@ static uint32_t crc32_hw(uint32_t crc, const uint8_t *p, size_t n) {
 }
 
 // crc32(data, value=0) / adler32(data, value=1)——数值与 CPython 恒等
+// non-reentrant: 仅参数解析/字节视图访问/校验和计算与整数分配，无用户代码/GC 点。
 static Value zn_crc32(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
     if (nargs < 1)
         pyl_error(vm, EXC_TYPE, "zlib.crc32(data, value=0)");
-    Root<Value> pkw(vm, kw.value());
-    auto KW = [&]() -> Handle<Dict> { return kw; };
     int64_t v = 0;
-    z_opt_int(vm, KW(), &v, nargs, 1, args_base, "value", 0);
+    z_opt_int(vm, kw, &v, nargs, 1, args_base, "value", 0);
     const uint8_t *d = nullptr; // R12：规范 §8 创建即 nullptr
     uint32_t dn;
     z_arg_bytes(vm, ARG(0), &d, &dn, "zlib.crc32");
     return pyl_int(vm, (int64_t)crc32_hw((uint32_t)v, d, dn));
 }
 
+// non-reentrant: 仅参数解析/字节视图访问/校验和计算与整数分配，无用户代码/GC 点。
 static Value zn_adler32(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
     if (nargs < 1)
         pyl_error(vm, EXC_TYPE, "zlib.adler32(data, value=1)");
-    Root<Value> pkw(vm, kw.value());
-    auto KW = [&]() -> Handle<Dict> { return kw; };
     int64_t v = 1;
-    z_opt_int(vm, KW(), &v, nargs, 1, args_base, "value", 1);
+    z_opt_int(vm, kw, &v, nargs, 1, args_base, "value", 1);
     const uint8_t *d = nullptr; // R12：规范 §8 创建即 nullptr
     uint32_t dn;
     z_arg_bytes(vm, ARG(0), &d, &dn, "zlib.adler32");

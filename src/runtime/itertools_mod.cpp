@@ -83,82 +83,7 @@ static RootScope::Slot materialize(VM &vm, RootScope &s, Value iterable) {
 }
 
 // 单个池 + 下标数组 → 元组（permutations / combinations）
-static Value tuple_from_pool(VM &vm, RootScope &s, RootScope::Slot pit, const int64_t *idx, int64_t r) {
-    if (r < 0 || r > INT32_MAX)
-        pyl_error(vm, EXC_OVERFLOW, "itertools result tuple length overflow");
-    if (r == 0)
-        return v_ptrv(pyl_new_tuple(vm, nullptr, 0));
-    Tuple *tp = pyl_new_tuple_n(vm, (uint32_t)r);
-    Root<Tuple> rt(vm, tp);
-    NatIter *it = (NatIter *)v_ptr(s.get(pit));
-    Value poolv = ni_its(it)[0];
-    if (!(v_is_ptr(poolv) && v_ptr(poolv)->tt == T_LIST))
-        pyl_error(vm, EXC_RUNTIME, "itertools pool corrupted");
-    List *pl = (List *)v_ptr(poolv);
-    bool oob = false;
-    {
-        NoGCGuard ng(vm);
-        Tuple *t = rt.raw(ng);
-        for (int64_t i = 0; i < r; i++) {
-            int64_t k = idx[i];
-            if (k < 0 || (uint64_t)k >= pl->size) {
-                oob = true;
-                break;
-            }
-            Value v = pl->items[k];
-            t->items[i] = v;
-            if (v_is_ptr(v))
-                gc_barrier(vm, (GCObject *)t, v);
-        }
-        t->len = (uint32_t)r;
-        t->hash_ok = 0;
-        t->hash = 0;
-    }
-    if (oob)
-        pyl_error(vm, EXC_RUNTIME, "itertools index out of range");
-    return rt.value();
-}
-
-// 多个池 + 每池一个下标 → 元组（product）
-static Value tuple_from_pools(VM &vm, RootScope &s, RootScope::Slot pit, const int64_t *idx, int32_t n) {
-    if (n == 0)
-        return v_ptrv(pyl_new_tuple(vm, nullptr, 0));
-    Tuple *tp = pyl_new_tuple_n(vm, (uint32_t)n);
-    Root<Tuple> rt(vm, tp);
-    NatIter *it = (NatIter *)v_ptr(s.get(pit));
-    Value *its = ni_its(it);
-    int bad_err = 0;
-    {
-        NoGCGuard ng(vm);
-        Tuple *t = rt.raw(ng);
-        for (int32_t i = 0; i < n; i++) {
-            Value poolv = its[i];
-            if (!(v_is_ptr(poolv) && v_ptr(poolv)->tt == T_LIST)) {
-                bad_err = 1;
-                break;
-            }
-            List *pl = (List *)v_ptr(poolv);
-            int64_t k = idx[i];
-            if (k < 0 || (uint64_t)k >= pl->size) {
-                bad_err = 2;
-                break;
-            }
-            Value v = pl->items[k];
-            t->items[i] = v;
-            if (v_is_ptr(v))
-                gc_barrier(vm, (GCObject *)t, v);
-        }
-        t->len = (uint32_t)n;
-        t->hash_ok = 0;
-        t->hash = 0;
-    }
-    if (bad_err == 1)
-        pyl_error(vm, EXC_RUNTIME, "itertools pool corrupted");
-    if (bad_err == 2)
-        pyl_error(vm, EXC_RUNTIME, "itertools index out of range");
-    return rt.value();
-}
-
+// non-reentrant: 仅池元素读取/元组分配，无用户代码/GC 点。
 static Value tuple_from_pool_raw(VM &vm, NatIter *it, const int64_t *idx, int64_t r) {
     if (r < 0 || r > INT32_MAX)
         pyl_error(vm, EXC_OVERFLOW, "itertools result tuple length overflow");
@@ -184,6 +109,8 @@ static Value tuple_from_pool_raw(VM &vm, NatIter *it, const int64_t *idx, int64_
     return v_ptrv(t);
 }
 
+// 多个池 + 每池一个下标 → 元组（product）
+// non-reentrant: 仅池元素读取/元组分配，无用户代码/GC 点。
 static Value tuple_from_pools_raw(VM &vm, NatIter *it, const int64_t *idx, int32_t n) {
     if (n == 0)
         return v_ptrv(pyl_new_tuple(vm, nullptr, 0));
@@ -480,7 +407,7 @@ bool itertools_natiter_next(VM &vm, Value self, Value *out) {
     }
     if (it0->kind == IT_PERMUTATIONS || it0->kind == IT_COMBINATIONS || it0->kind == IT_COMBINATIONS_R ||
         it0->kind == IT_PRODUCT) {
-        // 组合类迭代器：池为 List、无用户代码可重入——省 RootScope + tuple_from_pool 的 Root/NoGC 包装
+        // 组合类迭代器：池为 List、无用户代码可重入——直接走 raw 辅助，省 RootScope 包装
         NatIter *it = it0;
         if (it->kind == IT_PERMUTATIONS) {
             int64_t r = it->aux, n = it->aux2;
@@ -753,7 +680,7 @@ bool itertools_natiter_next(VM &vm, Value self, Value *out) {
         int64_t *st = (int64_t *)it->state;
         if (it->strict == 1) {
             it->strict = 0;
-            *out = tuple_from_pool(vm, s, pit, st, r);
+            *out = tuple_from_pool_raw(vm, (NatIter *)v_ptr(s.get(pit)), st, r);
             return true;
         }
         if (n <= 0)
@@ -773,7 +700,7 @@ bool itertools_natiter_next(VM &vm, Value self, Value *out) {
                     int64_t tmp = st[i];
                     st[i] = st[other];
                     st[other] = tmp;
-                    *out = tuple_from_pool(vm, s, pit, st, r);
+                    *out = tuple_from_pool_raw(vm, (NatIter *)v_ptr(s.get(pit)), st, r);
                     return true;
                 }
             }
@@ -788,7 +715,7 @@ bool itertools_natiter_next(VM &vm, Value self, Value *out) {
         int64_t *st = (int64_t *)it->state;
         if (it->strict == 1) {
             it->strict = 0;
-            *out = tuple_from_pool(vm, s, pit, st, r);
+            *out = tuple_from_pool_raw(vm, (NatIter *)v_ptr(s.get(pit)), st, r);
             return true;
         }
         for (;;) {
@@ -801,7 +728,7 @@ bool itertools_natiter_next(VM &vm, Value self, Value *out) {
             st[i]++;
             for (int64_t j = i + 1; j < r; j++)
                 st[j] = st[j - 1] + 1;
-            *out = tuple_from_pool(vm, s, pit, st, r);
+            *out = tuple_from_pool_raw(vm, (NatIter *)v_ptr(s.get(pit)), st, r);
             return true;
         }
     }
@@ -812,7 +739,7 @@ bool itertools_natiter_next(VM &vm, Value self, Value *out) {
         int64_t *st = (int64_t *)it->state;
         if (it->strict == 1) {
             it->strict = 0;
-            *out = tuple_from_pool(vm, s, pit, st, r);
+            *out = tuple_from_pool_raw(vm, (NatIter *)v_ptr(s.get(pit)), st, r);
             return true;
         }
         for (;;) {
@@ -825,7 +752,7 @@ bool itertools_natiter_next(VM &vm, Value self, Value *out) {
             int64_t nv = st[i] + 1;
             for (int64_t j = i; j < r; j++)
                 st[j] = nv;
-            *out = tuple_from_pool(vm, s, pit, st, r);
+            *out = tuple_from_pool_raw(vm, (NatIter *)v_ptr(s.get(pit)), st, r);
             return true;
         }
     }
@@ -844,7 +771,7 @@ bool itertools_natiter_next(VM &vm, Value self, Value *out) {
         }
         if (it->strict == 1) {
             it->strict = 0;
-            *out = tuple_from_pools(vm, s, pit, st, n);
+            *out = tuple_from_pools_raw(vm, (NatIter *)v_ptr(s.get(pit)), st, n);
             return true;
         }
         it = IT();
@@ -862,7 +789,7 @@ bool itertools_natiter_next(VM &vm, Value self, Value *out) {
         }
         if (i < 0)
             return false;
-        *out = tuple_from_pools(vm, s, pit, st, n);
+        *out = tuple_from_pools_raw(vm, (NatIter *)v_ptr(s.get(pit)), st, n);
         return true;
     }
     case IT_PAIRWISE: {
@@ -945,41 +872,41 @@ bool itertools_natiter_next(VM &vm, Value self, Value *out) {
 namespace {
 
 // ---------------- 构造函数（native 模块入口） ----------------
+// non-reentrant: 仅参数解析/整数分配/NatIter 分配，无用户代码/GC 点。
 static Value n_count(VM &vm, uint32_t ab, int nargs, Handle<Dict> kw) {
     if (nargs > 2)
         pyl_error(vm, EXC_TYPE, "count() takes at most 2 arguments");
-    RootScope s(vm);
-    RootScope::Slot sstart = s.slot(VAL_NONE), sstep = s.slot(VAL_NONE);
+    Value start = VAL_NONE, step = VAL_NONE;
     bool has_start = false, has_step = false;
     if (nargs >= 1) {
-        s.set(sstart, PARG(0));
+        start = PARG(0);
         has_start = true;
     }
     if (nargs >= 2) {
-        s.set(sstep, PARG(1));
+        step = PARG(1);
         has_step = true;
     }
     Value tmp;
     if (!has_start && kw_get(vm, kw, "start", &tmp)) {
-        s.set(sstart, tmp);
+        start = tmp;
         has_start = true;
     }
     if (!has_step && kw_get(vm, kw, "step", &tmp)) {
-        s.set(sstep, tmp);
+        step = tmp;
         has_step = true;
     }
     if (!has_start)
-        s.set(sstart, pyl_int(vm, 0));
+        start = pyl_int(vm, 0);
     if (!has_step)
-        s.set(sstep, pyl_int(vm, 1));
-    return pyl_natiter_new(vm, IT_COUNT, 0, s.get(sstart), s.get(sstep), 0, nullptr, 0);
+        step = pyl_int(vm, 1);
+    return pyl_natiter_new(vm, IT_COUNT, 0, start, step, 0, nullptr, 0);
 }
 
+// non-reentrant: 仅参数解析/整数检查/NatIter 分配，无用户代码/GC 点。
 static Value n_repeat(VM &vm, uint32_t ab, int nargs, Handle<Dict> kw) {
     if (nargs < 1)
         pyl_error(vm, EXC_TYPE, "repeat() missing argument");
-    RootScope s(vm);
-    RootScope::Slot sobj = s.slot(PARG(0));
+    Value objv = PARG(0);
     int64_t times = -1;
     bool infinite = true;
     if (nargs >= 2) {
@@ -1003,31 +930,26 @@ static Value n_repeat(VM &vm, uint32_t ab, int nargs, Handle<Dict> kw) {
     }
     if (!infinite && times < 0)
         times = 0;
-    return pyl_natiter_new(vm, IT_REPEAT, 0, s.get(sobj), VAL_NONE, 0, nullptr, times);
+    return pyl_natiter_new(vm, IT_REPEAT, 0, objv, VAL_NONE, 0, nullptr, times);
 }
 
+// non-reentrant: 仅读取 tuple/list/NatIter 分配，无用户代码/GC 点。
 static Value n_chain_new(VM &vm, uint32_t ab, int nargs, Handle<Dict>) {
     if (nargs < 1)
         pyl_error(vm, EXC_TYPE, "chain_new() missing iterables");
-    RootScope s(vm);
     Value src = PARG(0);
-    RootScope::Slot ssrc = s.slot(src);
-    uint32_t n = 0;
-    std::vector<RootScope::Slot> slots;
-    Value sv = s.get(ssrc);
-    if (v_is_ptr(sv) && (v_ptr(sv)->tt == T_TUPLE || v_ptr(sv)->tt == T_LIST)) {
-        GCObject *o = v_ptr(sv);
-        n = o->tt == T_TUPLE ? ((Tuple *)o)->len : ((List *)o)->size;
-        slots.reserve(n);
-        for (uint32_t i = 0; i < n; i++) {
-            GCObject *cur = v_ptr(s.get(ssrc));
-            Value e = cur->tt == T_TUPLE ? ((Tuple *)cur)->items[i] : ((List *)cur)->items[i];
-            slots.push_back(s.slot(e));
-        }
-    } else {
+    if (!(v_is_ptr(src) && (v_ptr(src)->tt == T_TUPLE || v_ptr(src)->tt == T_LIST)))
         pyl_error(vm, EXC_TYPE, "chain_new expects tuple or list");
+    GCObject *o = v_ptr(src);
+    uint32_t n = o->tt == T_TUPLE ? ((Tuple *)o)->len : ((List *)o)->size;
+    std::vector<Value> vals;
+    vals.reserve(n);
+    for (uint32_t i = 0; i < n; i++) {
+        GCObject *cur = v_ptr(src);
+        vals.push_back(cur->tt == T_TUPLE ? ((Tuple *)cur)->items[i] : ((List *)cur)->items[i]);
     }
-    return make_natiter(vm, s, slots, IT_CHAIN, 0, VAL_NONE, VAL_NONE, 0);
+    return pyl_natiter_new(vm, IT_CHAIN, 0, VAL_NONE, VAL_NONE, (int32_t)vals.size(),
+                           vals.empty() ? nullptr : vals.data(), 0);
 }
 
 static Value n_chain_from_iterable(VM &vm, uint32_t ab, int nargs, Handle<Dict>) {

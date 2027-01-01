@@ -408,17 +408,15 @@ static Value plugin_exit_trampoline(VM &vm, uint32_t args_base, int nargs, Handl
     return rc ? VAL_TRUE : VAL_FALSE;
 }
 
+// non-reentrant: 仅分配 Native/名字串并写屏障，无用户代码/GC 点。
 Value pyl_ext_make_ctx_method(VM &vm, PluginObj *po, bool is_exit) {
-    Root<PluginObj> rpo(vm, po);
     Native *n = (Native *)gc_alloc(vm, T_NATIVE, sizeof(Native));
-    n->owner = VAL_NONE;
+    n->owner = po ? v_ptrv(po) : VAL_NONE;
     n->fn = is_exit ? plugin_exit_trampoline : plugin_enter_trampoline;
-    Root<Native> rn(vm, n);
-    rn->owner = rpo.value();
-    gc_barrier(vm, (GCObject *)v_ptr(rn.value()), rn->owner);
-    rn->name = pyl_str_c(vm, is_exit ? "__exit__" : "__enter__");
-    gc_barrier(vm, (GCObject *)v_ptr(rn.value()), v_ptrv(rn->name));
-    return rn.value();
+    gc_barrier(vm, (GCObject *)n, n->owner);
+    n->name = pyl_str_c(vm, is_exit ? "__exit__" : "__enter__");
+    gc_barrier(vm, (GCObject *)n, v_ptrv(n->name));
+    return v_ptrv(n);
 }
 
 

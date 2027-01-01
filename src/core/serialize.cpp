@@ -787,14 +787,15 @@ struct SerDec {
         fail("unknown class %.*s.%.*s", cap_len(ml), mod, cap_len(ql), qn);
     }
     // 类解析缓存：同一载荷里同类实例只做一次线性查找（字节全等校验，槽位按 hash 选）
+    // non-reentrant: 类字典查找与缓存读写均不跑用户代码，无 GC 点。
     Value class_at(Handle<Dict> classes, uint32_t mat, uint32_t ml, uint32_t qat, uint32_t ql) {
-        Root<Dict> cr(vm, classes.value());
+        Dict *cd = (Dict *)v_ptr(classes.value());
         uint64_t h = fnv1a(s + qat, ql, fnv1a(s + mat, ml, 1469598103934665603ull));
-        uint32_t ver = cr ? cr->version : 0;
+        uint32_t ver = cd ? cd->version : 0;
         ClsEnt &e = cls_cache[h & 7];
         // classes 字典可在构造器/__setstate__ 重入中被改写：版本变化即失效重查（L11）
         // 缓存键按字节内容匹配（不同实例的模块/限定名偏移不同也应命中；M13）
-        if (e.cls != VAL_UNDEF && e.dict == (Dict *)v_ptr(cr.value()) && e.ver == ver && e.mlen == ml && e.qlen == ql &&
+        if (e.cls != VAL_UNDEF && e.dict == cd && e.ver == ver && e.mlen == ml && e.qlen == ql &&
             memcmp(s + e.mat, s + mat, ml) == 0 && memcmp(s + e.qat, s + qat, ql) == 0)
             return e.cls;
         Value cls = find_class(classes, s + mat, ml, s + qat, ql);
@@ -803,7 +804,7 @@ struct SerDec {
         e.qat = qat;
         e.qlen = ql;
         e.cls = cls;
-        e.dict = (Dict *)v_ptr(cr.value());
+        e.dict = cd;
         e.ver = ver;
         return cls;
     }

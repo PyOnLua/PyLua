@@ -1479,15 +1479,15 @@ static Value n_mod_classes(VM &vm, uint32_t ab, int nargs, Handle<Dict>) {
 }
 
 // __th_wrap_list(cids) → [Channel 句柄...]（__th_main 的接线展开 native 化——同上，压缩 bootstrap 末模块编译足迹）
+// non-reentrant: 仅整数校验/通道句柄分配/list_push，无用户代码/GC 点。
 static Value n_wrap_list(VM &vm, uint32_t ab, int nargs, Handle<Dict>) {
     TNARG(1);
     Value lv = TARG(0);
     if (!(v_is_ptr(lv) && v_ptr(lv)->tt == T_LIST))
         pyl_error(vm, EXC_TYPE, "__th_wrap_list expects a list");
-    Root<List> src_r(vm, lv);
-    Root<List> out(vm, pyl_new_list(vm));
+    List *src = (List *)v_ptr(lv);
+    List *out = pyl_new_list(vm);
     for (uint32_t i = 0;; i++) {
-        List *src = (List *)v_ptr(src_r.value());
         if (i >= src->size)
             break;
         int64_t cid;

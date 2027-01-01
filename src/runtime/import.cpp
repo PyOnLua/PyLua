@@ -898,15 +898,12 @@ static void frame_module(VM &vm, std::string &mod, bool &is_pkg) {
 }
 
 // 相对导入解析：name 以 '.' 开头 → 按当前帧所属模块定基包（CPython importlib._resolve_name 同型）。
+// non-reentrant: frame_module 只做内部字典查找，无用户代码/GC 点。
 Str *pyl_resolve_import(VM &vm, Str *name) {
     if (!name->len || name->data[0] != '.')
         return name;
-    // name 可搬：frame_module 里的查表可能经 generic 键重入搬迁，按地址锚根重取
-    Value name_v = v_ptrv(name);
-    Root<Value> ln(RootLocalTag{}, vm, name_v);
-    auto NAME = [&]() -> Str * { return (Str *)v_ptr(name_v); };
     int level = 0;
-    while (level < (int)NAME()->len && NAME()->data[level] == '.')
+    while (level < (int)name->len && name->data[level] == '.')
         level++;
     std::string m, base, rest, full;
     bool is_pkg = false;
@@ -933,8 +930,7 @@ Str *pyl_resolve_import(VM &vm, Str *name) {
             pyl_error(vm, EXC_IMPORT, "attempted relative import beyond top-level package");
         base.resize(l2);
     }
-    Str *nm = NAME();
-    rest.assign(nm->data + level, nm->len - level);
+    rest.assign(name->data + level, name->len - level);
     full = rest.empty() ? base : base + "." + rest;
     return pyl_str_new(vm, full.data(), (uint32_t)full.size(), false);
 }

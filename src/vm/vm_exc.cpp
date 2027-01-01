@@ -471,17 +471,14 @@ bool tb_attach_frames(VM &vm, const TbFrame *frames, uint32_t n) {
             gc_barrier(vm, (GCObject *)in, v_ptrv(arr[i].proto));
     return true;
 }
+// non-reentrant: 仅 traceback 文本构造/实例物化/字典写入，无用户代码/GC 点。
 void pyl_materialize_lazy_traceback(VM &vm, Value exc) {
     if (!v_is_ptr(exc) || v_ptr(exc)->tt != T_INSTANCE)
         return;
-    Instance *in0 = (Instance *)v_ptr(exc);
-    if (!pyl_has_lazy_traceback(in0))
+    Instance *in = (Instance *)v_ptr(exc);
+    if (!pyl_has_lazy_traceback(in))
         return;
-    RootScope scope(vm);
-    auto es = scope.slot(exc);
-    Value ev = scope.get(es);
-    Instance *in = (Instance *)v_ptr(ev);
-    InstanceExt *ex = (in && inst_has_ext(in)) ? in->ext : nullptr;
+    InstanceExt *ex = inst_has_ext(in) ? in->ext : nullptr;
     if (!ex || !ex->tb_lazy)
         return;
     StrBuf sb;
@@ -495,20 +492,13 @@ void pyl_materialize_lazy_traceback(VM &vm, Value exc) {
     tb_format_frames(vm, ex->tb_frames, ex->tb_n, sb);
     Str *text = sb.finish(vm, false);
     Value tv = v_ptrv(text);
-    scope.pin(tv);
-    ev = scope.get(es);
-    pyl_inst_materialize(vm, ev);
-    ev = scope.get(es);
-    in = (Instance *)v_ptr(ev);
+    pyl_inst_materialize(vm, exc);
+    in = (Instance *)v_ptr(exc);
     if (!in->attrs) {
         in->attrs = pyl_new_dict(vm);
         gc_barrier(vm, (GCObject *)in, v_ptrv(in->attrs));
     }
-    ev = scope.get(es);
-    in = (Instance *)v_ptr(ev);
-    dict_set_str_internal(vm, ::pyl::root_arg(vm, in->attrs), pyl_rstr(vm, RID_TRACEBACK), tv);
-    ev = scope.get(es);
-    in = (Instance *)v_ptr(ev);
+    dict_set_str_internal(vm, ::pyl::root_arg<Dict>(vm, in->attrs), pyl_rstr(vm, RID_TRACEBACK), tv);
     pyl_discard_lazy_traceback(vm, in);
 }
 

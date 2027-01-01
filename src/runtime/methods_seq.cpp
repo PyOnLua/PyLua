@@ -423,12 +423,12 @@ static Value m_list_sort(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw)
         Root<List> *r_snap = nullptr;
         uint32_t sz = 0;
         bool committed = false;
+        // non-reentrant: 仅按根槽现址恢复借用缓冲，不回调/不分配。
         ~SortRestoreGuard() {
             if (committed || !vm || !r_self || !r_snap)
                 return;
-            NoGCGuard ng(*vm);
-            List *sp = r_self->raw(ng);
-            List *snap_p = r_snap->raw(ng);
+            List *sp = (List *)v_ptr(r_self->value());
+            List *snap_p = (List *)v_ptr(r_snap->value());
             if (sp && snap_p && sp->size == 0 && sp->cap >= sz && snap_p->size == sz) {
                 memcpy(sp->items, snap_p->items, (size_t)sz * sizeof(Value));
                 sp->size = sz;

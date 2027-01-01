@@ -246,12 +246,9 @@ static void dict_rehash(VM &vm, Dict *d, uint32_t new_ecap) {
 
 // 预置容量（P0-4：dict/set 字面量已知元素数）：一次分配 entries+index，后续插入不再触发 rehash。
 // n 只做上界提示；实际容量按倍增对齐。不跑用户代码（空表/既有条目哈希要么走备注区要么纯哈希）。
+// non-reentrant: 仅表扩容/rehash 分配，无用户代码/GC 点。
 void dict_reserve(VM &vm, Handle<Dict> hd, uint32_t n) {
-    Dict *d = nullptr;
-    {
-        NoGCGuard ng(vm);
-        d = hd.raw(ng);
-    }
+    Dict *d = (Dict *)v_ptr(hd.value());
     if (n <= d->ecap)
         return;
     if (n > DICT_MAX_ECAP)
@@ -264,9 +261,9 @@ void dict_reserve(VM &vm, Handle<Dict> hd, uint32_t n) {
     dict_rehash(vm, d, cap);
 }
 
+// non-reentrant: 仅释放/清空表存储，无用户代码/GC 点。
 void dict_clear(VM &vm, Handle<Dict> hd) {
-    NoGCGuard ng(vm);
-    Dict *d = hd.raw(ng);
+    Dict *d = (Dict *)v_ptr(hd.value());
     const bool e_inline = d->entries && dict_entries_inline(d);
     const bool i_inline = d->index && dict_index_inline(d);
     const size_t eb = (d->entries && !e_inline) ? dict_entries_bytes(d->ecap, d->generic != 0) : 0;
@@ -356,10 +353,9 @@ static inline void dict_guard_tombs(VM &vm, Dict *d) {
 }
 
 // 按条目下标删除。dict.pop / set.pop 原先"先 dict_get 定位、再 dict_del 重新查找"
+// non-reentrant: 直接读写字典槽位，无用户代码/GC 点。
 void dict_del_at(VM &vm, Handle<Dict> hd, uint32_t ei) {
-    Root<Dict> d(vm, hd.value());
-    NoGCGuard ng(vm);
-    Dict *dp = d.raw(ng);
+    Dict *dp = (Dict *)v_ptr(hd.value());
     if (ei >= dp->esize || dp->entries[ei].k == VAL_UNDEF)
         return;
     dict_tomb_slot(vm, dp, ei);
@@ -710,9 +706,9 @@ static inline bool dict_key_plain(Value k) {
     return (kTypeHashTable.f[v_ptr(k)->tt] & THF_NON_PLAIN) == 0;
 }
 
+// non-reentrant: 仅调用方保证 plain 键/非 generic 表的纯哈希探测，无用户代码/GC 点。
 static bool dict_get_plain(VM &vm, Handle<Dict> hd, Value k, Value *out, bool *applied) {
-    NoGCGuard ng(vm);
-    Dict *d = hd.raw(ng);
+    Dict *d = (Dict *)v_ptr(hd.value());
     if (d->elive == 0 || d->icap == 0) {
         *applied = true;
         return false;
@@ -747,10 +743,10 @@ static bool dict_get_plain(VM &vm, Handle<Dict> hd, Value k, Value *out, bool *a
 
 // 插入或覆盖；overwrite=false 时命中不动值（dict_add_if_absent 语义）。返回 true=新插入。
 // out_val：命中/插入后的实际值（供 setdefault 单次探测用）。
+// non-reentrant: 仅 plain 键/非 generic 表的纯哈希写入，无用户代码/GC 点。
 static bool dict_upsert_plain(VM &vm, Handle<Dict> hd, Value k, Value v, bool overwrite, bool *applied,
                               Value *out_val = nullptr) {
-    NoGCGuard ng(vm);
-    Dict *d = hd.raw(ng);
+    Dict *d = (Dict *)v_ptr(hd.value());
     if (d->ecap == 0) {
         if (!d->generic)
             dict_init_inline(d);
@@ -822,9 +818,9 @@ static bool dict_upsert_plain(VM &vm, Handle<Dict> hd, Value k, Value v, bool ov
     return true;
 }
 
+// non-reentrant: 仅 plain 键/非 generic 表的纯哈希探测，无用户代码/GC 点。
 static int32_t dict_find_index_plain(VM &vm, Handle<Dict> hd, Value k, bool *applied) {
-    NoGCGuard ng(vm);
-    Dict *d = hd.raw(ng);
+    Dict *d = (Dict *)v_ptr(hd.value());
     if (d->elive == 0 || d->icap == 0) {
         *applied = true;
         return -1;
@@ -856,9 +852,9 @@ static int32_t dict_find_index_plain(VM &vm, Handle<Dict> hd, Value k, bool *app
     return -1;
 }
 
+// non-reentrant: 仅 plain 键/非 generic 表的纯哈希删除，无用户代码/GC 点。
 static bool dict_del_plain(VM &vm, Handle<Dict> hd, Value k, bool *applied) {
-    NoGCGuard ng(vm);
-    Dict *d = hd.raw(ng);
+    Dict *d = (Dict *)v_ptr(hd.value());
     if (d->elive == 0 || d->icap == 0) {
         *applied = true;
         return false;
@@ -1205,13 +1201,13 @@ bool dict_setdefault_plain_fast(VM &vm, Handle<Dict> hd, Value k, Value v, Value
 }
 // 键弹出快路径：int48/str 键单次探测定位 index 槽并直接删除（不再二次查找/tomb 扫描）。
 // *applied=false 表示异型/重入键，交回原路径；true 时返回是否命中（未命中不改表）。
+// non-reentrant: 仅 int48/str 键的单次探测/删除，无用户代码/GC 点。
 bool dict_pop_fast(VM &vm, Handle<Dict> hd, Value k, Value *out, bool *applied) {
     *applied = false;
     int kind = dict_fast_key_kind(k);
     if (!kind)
         return false;
-    NoGCGuard ng(vm);
-    Dict *d = hd.raw(ng);
+    Dict *d = (Dict *)v_ptr(hd.value());
     if (d->generic)
         return false;
     *applied = true;
@@ -1269,27 +1265,20 @@ bool dict_fill_keys_plain(VM &vm, Value dst, Value src, Value fill) {
     Dict *d0 = (Dict *)v_ptr(dst);
     if (d0->generic || d0->esize != 0 || d0->elive != 0 || d0->dead != 0)
         return false;
-    Root<Value> pd(vm, dst), ps(vm, src), pf(vm, fill);
-    uint32_t n = 0;
-    {
-        GCObject *so = v_ptr(ps.get());
-        n = so->tt == T_LIST ? ((List *)so)->size : ((Tuple *)so)->len;
-        const Value *items = so->tt == T_LIST ? ((List *)so)->items : ((Tuple *)so)->items;
-        for (uint32_t i = 0; i < n; i++)
-            if (!dict_fast_key_kind(items[i]))
-                return false; // 仅支持 int48/str 键，异型交回通用循环（未改表）
-    }
+    Dict *d = d0;
+    GCObject *so = v_ptr(src);
+    uint32_t n = so->tt == T_LIST ? ((List *)so)->size : ((Tuple *)so)->len;
+    const Value *items = so->tt == T_LIST ? ((List *)so)->items : ((Tuple *)so)->items;
+    for (uint32_t i = 0; i < n; i++)
+        if (!dict_fast_key_kind(items[i]))
+            return false; // 仅支持 int48/str 键，异型交回通用循环（未改表）
     if (n == 0)
         return true;
-    dict_reserve(vm, ::pyl::root_arg<Dict>(vm, (Dict *)v_ptr(pd.get())), n);
-    NoGCGuard ng(vm);
-    Dict *d = (Dict *)v_ptr(pd.get());
+    dict_reserve(vm, ::pyl::root_arg<Dict>(vm, d), n);
     if (d->ecap == 0 || d->icap == 0)
         return false;
-    GCObject *so = v_ptr(ps.get());
-    const Value *items = so->tt == T_LIST ? ((List *)so)->items : ((Tuple *)so)->items;
     const uint32_t mask = d->icap - 1;
-    const Value fillv = pf.get();
+    const Value fillv = fill;
     uint64_t kb = 0;
     for (uint32_t i = 0; i < n; i++) {
         Value k = items[i];
@@ -1468,8 +1457,7 @@ bool dict_get_str(VM &vm, Handle<Dict> hd, Str *k, Value *out) {
 // 非 str 键而置 generic，也只按 str 键探测，不走 dict_get_slow 的 __hash__/__eq__（开放寻址不变式
 // 保证 str 键必在其哈希链上，只比对 T_STR 键即可命中）。异常 __context__/__traceback__ 等路径必须用它。
 bool dict_get_str_internal(VM &vm, Handle<Dict> hd, Str *k, Value *out) {
-    NoGCGuard ng(vm);
-    Dict *d = hd.raw(ng);
+    Dict *d = (Dict *)v_ptr(hd.value());
     uint32_t slot;
     int32_t ei = dict_probe_str(vm, d, k, &slot);
     if (ei < 0)
@@ -1550,18 +1538,18 @@ static bool dict_probe_str_parts(Dict *d, const char *a, uint32_t an, bool has_s
     }
     return false;
 }
+// non-reentrant: 仅字符串键字节流探测，无用户代码/GC 点。
 bool dict_get_str_join_view(VM &vm, Handle<Dict> hd, const char *a, uint32_t an, char sep, const char *b, uint32_t bn,
                             Value *out) {
-    NoGCGuard ng(vm);
-    return dict_probe_str_parts(hd.raw(ng), a, an, true, sep, b, bn, out);
+    return dict_probe_str_parts((Dict *)v_ptr(hd.value()), a, an, true, sep, b, bn, out);
 }
+// non-reentrant: 仅字符串键字节流探测，无用户代码/GC 点。
 bool dict_get_str_view(VM &vm, Handle<Dict> hd, const char *p, uint32_t n, Value *out) {
-    NoGCGuard ng(vm);
-    return dict_probe_str_parts(hd.raw(ng), p, n, false, 0, nullptr, 0, out);
+    return dict_probe_str_parts((Dict *)v_ptr(hd.value()), p, n, false, 0, nullptr, 0, out);
 }
+// non-reentrant: 仅字符串键探测，无用户代码/GC 点。
 static int32_t dict_find_index_str_impl(VM &vm, Handle<Dict> hd, Str *k) {
-    NoGCGuard ng(vm);
-    Dict *d = hd.raw(ng);
+    Dict *d = (Dict *)v_ptr(hd.value());
     uint32_t slot;
     return dict_probe_str(vm, d, k, &slot);
 }
@@ -1575,9 +1563,9 @@ int32_t dict_find_index_str(VM &vm, Handle<Dict> hd, Str *k) {
 // 不重入：内部 str 键定位（VM 内部按名访问，口径同 dict_get_str_internal）：generic 表也只走字符串探测，
 // 不调用用户 __hash__/__eq__。不带 _internal 的 dict_find_index_str 在 generic 表上回退通用路径。
 int32_t dict_find_index_str_internal(VM &vm, Handle<Dict> hd, Str *k) { return dict_find_index_str_impl(vm, hd, k); }
+// non-reentrant: 仅字符串键探测/落位与扩容分配，无用户代码/GC 点。
 static void dict_set_str_impl(VM &vm, Handle<Dict> hd, Str *k, Value v) {
-    NoGCGuard ng(vm);
-    Dict *d = hd.raw(ng);
+    Dict *d = (Dict *)v_ptr(hd.value());
     if (d->ecap == 0)
         dict_rehash(vm, d, DICT_INLINE_ECAP);
     dict_guard_tombs(vm, d); // 本路径落位可复用墓碑、不靠条目数组满来重建——守护尤须在探测之前
@@ -1626,9 +1614,9 @@ void dict_set_str(VM &vm, Handle<Dict> hd, Str *k, Value v) {
 // 不调用用户 __hash__/__eq__；触发的 rehash 只用备注哈希与 hash_plain。不带 _internal 的 dict_set_str 在
 // generic 表上回退通用路径。
 void dict_set_str_internal(VM &vm, Handle<Dict> hd, Str *k, Value v) { dict_set_str_impl(vm, hd, k, v); }
+// non-reentrant: 仅字符串键探测/删除与删除后整理，无用户代码/GC 点。
 static bool dict_del_str_impl(VM &vm, Handle<Dict> hd, Str *k) {
-    NoGCGuard ng(vm);
-    Dict *d = hd.raw(ng);
+    Dict *d = (Dict *)v_ptr(hd.value());
     uint32_t slot = 0;
     int32_t ei = dict_probe_str(vm, d, k, &slot);
     if (ei < 0)
@@ -1712,12 +1700,12 @@ static inline bool dict_key_copyable(Value k) {
         return false;
     }
 }
+// non-reentrant: 仅 plain 键拷贝/分配，无用户代码/GC 点。
 bool dict_clone_plain(VM &vm, Value dst, Value src) {
     if (!v_is_ptr(dst) || !v_is_ptr(src) || v_ptr(dst)->tt != T_DICT || v_ptr(src)->tt != T_DICT)
         return false;
-    Root<Value> pd(vm, dst), ps(vm, src);
-    Dict *dp = (Dict *)v_ptr(pd.get());
-    Dict *sp = (Dict *)v_ptr(ps.get());
+    Dict *dp = (Dict *)v_ptr(dst);
+    Dict *sp = (Dict *)v_ptr(src);
     if (dp == sp || dp->generic || sp->generic || dp->elive != 0 || dp->esize != 0 || dp->dead != 0)
         return false;
     if (sp->elive == 0)
@@ -1747,8 +1735,6 @@ bool dict_clone_plain(VM &vm, Value dst, Value src) {
                 return false; // 交回逐项路径（其 dict_reserve 负责 OOM/扩容）
             }
         }
-        dp = (Dict *)v_ptr(pd.get());
-        sp = (Dict *)v_ptr(ps.get());
         memcpy(ne, sp->entries, eb);
         memcpy(ni, sp->index, ib);
         dp->entries = ne;
@@ -1782,9 +1768,6 @@ bool dict_clone_plain(VM &vm, Value dst, Value src) {
     }
     uint32_t live = sp->elive;
     dict_reserve(vm, ::pyl::root_arg<Dict>(vm, dp), live);
-    NoGCGuard ng(vm);
-    dp = (Dict *)v_ptr(pd.get());
-    sp = (Dict *)v_ptr(ps.get());
     if (dp->ecap == 0 || dp->icap == 0 || dp->icap < live * 2u)
         return false;
     const uint32_t mask = dp->icap - 1;

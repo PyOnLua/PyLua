@@ -1082,42 +1082,38 @@ Value pyl_make_module_fn(VM &vm, Proto *p, Handle<Dict> henv) {
     return v_ptrv(fn);
 }
 
+// non-reentrant: 仅主模块环境查表/Module 分配与登记，无用户代码/GC 点。
 static void register_main_module(VM &vm, Handle<Dict> henv) {
-    RootScope scope(vm);
-    auto es = scope.slot(henv.value());
-    auto ENV = [&]() -> Dict * { return (Dict *)v_ptr(scope.get(es)); };
-    auto ks = scope.slot(v_ptrv(pyl_str_c(vm, "__main__")));
-    auto KMAIN = [&]() -> Str * { return (Str *)v_ptr(scope.get(ks)); };
+    Dict *env = (Dict *)v_ptr(henv.value());
+    Str *main_name = pyl_str_c(vm, "__main__");
     Value nm = VAL_UNDEF;
-    if (!dict_get_str_internal(vm, ::pyl::root_arg(vm, ENV()), pyl_str_c(vm, "__name__"), &nm) || nm != scope.get(ks))
+    if (!dict_get_str_internal(vm, ::pyl::root_arg<Dict>(vm, env), pyl_str_c(vm, "__name__"), &nm) ||
+        nm != v_ptrv(main_name))
         return; // 不是主脚本环境（宿主自带的 env 另有模块名）
     Value cur = VAL_UNDEF;
-    if (dict_get_str_internal(vm, ::pyl::root_arg(vm, vm.modules), KMAIN(), &cur) && v_is_ptr(cur) && v_ptr(cur)->tt == T_MODULE &&
-        ((Module *)v_ptr(cur))->globals == ENV())
+    if (dict_get_str_internal(vm, ::pyl::root_arg<Dict>(vm, vm.modules), main_name, &cur) && v_is_ptr(cur) &&
+        v_ptr(cur)->tt == T_MODULE && ((Module *)v_ptr(cur))->globals == env)
         return;
-    // 构造到登记之间只有分配——不是 GC 点；字段先清（gc_alloc 已清零，半建对象被回收扫到时不读垃圾）
     Module *m = (Module *)gc_alloc(vm, T_MODULE, sizeof(Module));
-    Dict *e = ENV();
     m->name = nullptr;
     m->globals = nullptr;
-    m->name = KMAIN();
-    m->globals = e;
-    gc_barrier(vm, (GCObject *)m, v_ptrv(m->name));                      // 清扫期 Module 出生即 OLD、name 可为幼年 Str
-    gc_barrier(vm, (GCObject *)m, v_ptrv(ENV()));                        // 清扫期 Module 出生即 OLD、env 可为幼年
-    dict_set_str_internal(vm, ::pyl::root_arg(vm, vm.modules), KMAIN(), v_ptrv(m)); // 登记（m 转 modules 生根）
+    m->name = main_name;
+    m->globals = env;
+    gc_barrier(vm, (GCObject *)m, v_ptrv(m->name));                   // 清扫期 Module 出生即 OLD、name 可为幼年 Str
+    gc_barrier(vm, (GCObject *)m, v_ptrv(env));                       // 清扫期 Module 出生即 OLD、env 可为幼年
+    dict_set_str_internal(vm, ::pyl::root_arg<Dict>(vm, vm.modules), main_name, v_ptrv(m)); // 登记（m 转 modules 生根）
 }
 
 // 脚本文件入口的 __file__ 注入：file 非空 → 绝对路径写入 env（每次调用按 file 覆写；file 为空不设）
+// non-reentrant: 仅路径字符串分配与模块环境写入，无用户代码/GC 点。
 static void set_main_file(VM &vm, Handle<Dict> henv, const char *file) {
     if (!file || !*file)
         return;
-    RootScope scope(vm);
-    auto es = scope.slot(henv.value());
-    Str *f = pyl_str_abs_path(vm, file); // 可分配/重入：env 从根槽重取，结果串先成根再写
+    Str *f = pyl_str_abs_path(vm, file);
     if (!f)
         return;
-    auto fs = scope.slot(v_ptrv(f));
-    dict_set_str_internal(vm, ::pyl::root_arg(vm, (Dict *)v_ptr(scope.get(es))), pyl_str_c(vm, "__file__"), scope.get(fs));
+    dict_set_str_internal(vm, ::pyl::root_arg<Dict>(vm, (Dict *)v_ptr(henv.value())), pyl_str_c(vm, "__file__"),
+                          v_ptrv(f));
 }
 
 // 执行已编译 Proto（.plc 加载路径；env 为空时新建模块环境）

@@ -118,10 +118,10 @@ static const char *opnames[OP_COUNT] = {
 };
 const char *op_name(Op op) { return op < OP_COUNT ? opnames[op] : "?"; }
 
+// non-reentrant: 仅类字典查找与 dunder 缓存槽写入，无用户代码/GC 点。
 PYL_MM_NOINLINE Value type_dunder_fill(VM &vm, Type *t, Value Type::*field, uint16_t bit, Rid rid) {
-    Root<Value> pt(vm, v_ptrv(t));
     Value v = type_find_attr(vm, t, pyl_rstr(vm, rid));
-    Type *tnow = (Type *)v_ptr(pt.get());
+    Type *tnow = t;
     uint32_t ep = vm.type_dict_epoch;
     if (ep != 0) {
         if (tnow->dunder_epoch != ep) {

@@ -315,12 +315,12 @@ static Value m_arr_fromlist(VM &vm, uint32_t args_base, int nargs, Handle<Dict>)
     return VAL_NONE;
 }
 
+// non-reentrant: arr_get_elem/list_push 仅分配/装箱，无用户代码/GC 点。
 static Value m_arr_tolist(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
     Array *a = (Array *)v_ptr(MSELF);
-    Root<List> l(vm, pyl_new_list(vm)); // 精确根：结果列表跨逐元素装箱存活
-    for (uint32_t i = 0; i < a->size; i++) {
+    List *l = pyl_new_list(vm);
+    for (uint32_t i = 0; i < a->size; i++)
         list_push(vm, l, arr_get_elem(vm, a, i));
-    }
     return v_ptrv(l);
 }
 

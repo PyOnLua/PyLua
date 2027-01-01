@@ -86,12 +86,12 @@ Value m_str_encode(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
             b->h.marked |= GC_ASCII;
         return v_ptrv(b);
     }
-    Value encv, errsv;
+    // non-reentrant: codec_args/pyl_codec_encode 无用户代码/GC 点。
+    Value encv = VAL_NONE, errsv = VAL_NONE;
     codec_args(vm, args_base, nargs, kw, pyl_str_c(vm, "encode"), &encv, &errsv);
-    Root<Value> penc(vm, encv), perrs(vm, errsv);
     Value self = MSELF;
     return v_ptrv(
-        pyl_codec_encode(vm, methods_as_str(vm, self, "encode"), (Str *)v_ptr(penc.get()), (Str *)v_ptr(perrs.get())));
+        pyl_codec_encode(vm, methods_as_str(vm, self, "encode"), (Str *)v_ptr(encv), (Str *)v_ptr(errsv)));
 }
 static Value m_bl_decode(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
     const bool utf8_arg = nargs == 2 && v_is_ptr(MARG(1)) && v_ptr(MARG(1))->tt == T_STR &&
@@ -118,12 +118,12 @@ static Value m_bl_decode(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw)
         }
         return v_ptrv(pyl_codec_decode(vm, p, n, pyl_str_c(vm, "utf-8"), pyl_str_c(vm, "strict")));
     }
-    Value encv, errsv;
+    // non-reentrant: codec_args/pyl_codec_decode 无用户代码/GC 点。
+    Value encv = VAL_NONE, errsv = VAL_NONE;
     codec_args(vm, args_base, nargs, kw, pyl_str_c(vm, "decode"), &encv, &errsv);
-    Root<Value> penc(vm, encv), perrs(vm, errsv);
     Value self = MSELF; // bytes|bytearray（方法表分发已保证）
     return v_ptrv(
-        pyl_codec_decode(vm, v_bl_data(self), v_bl_len(self), (Str *)v_ptr(penc.get()), (Str *)v_ptr(perrs.get())));
+        pyl_codec_decode(vm, v_bl_data(self), v_bl_len(self), (Str *)v_ptr(encv), (Str *)v_ptr(errsv)));
 }
 static Value m_bl_hex(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
     (void)args_base;

@@ -74,6 +74,7 @@ bool event_wake_waiting(VM &vm, Coroutine *co, FiberEvent &ev) {
     return false;
 }
 
+// non-reentrant: 仅事件分发/等待队列/邮箱写入与异常对象分配，无用户代码/GC 点。
 void event_deliver_one(VM &vm, VMEventDispatcher &d, FiberEvent &ev) {
     auto it = d.registry.find(ev.target.id);
     if (it == d.registry.end() || it->second.generation != ev.target.generation ||
@@ -82,8 +83,6 @@ void event_deliver_one(VM &vm, VMEventDispatcher &d, FiberEvent &ev) {
         return;
     }
     Coroutine *co = it->second.co;
-    RootScope scope(vm);
-    co = scope.keep_nonmoving(co);
     if (ev.type == FiberEventType::CONFIG_CHANGED)
         d.config_version = ev.payload.a;
     if (co->green_state == 3) {
@@ -344,6 +343,7 @@ Value nf_limits_all(VM &vm, uint32_t, int, Handle<Dict>) {
     return v_ptrv(pyl_new_tuple(vm, vals, 9));
 }
 
+// non-reentrant: 仅取事件/整数分配/元组分配，无用户代码/GC 点。
 Value nf_mailbox_pop(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
     if (nargs < 1)
         pyl_error(vm, EXC_TYPE, "_mailbox_pop(fiber)");
@@ -353,11 +353,9 @@ Value nf_mailbox_pop(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
     FiberEvent ev;
     if (!co->event_mailbox->pop(ev))
         return VAL_NONE;
-    Value vmval = ev.vm_value;
-    Root<Value> rv(vm, vmval);
     Value vals[6] = {pyl_int(vm, (int64_t)(uint8_t)ev.type), pyl_int(vm, (int64_t)ev.sequence),
                      pyl_int(vm, (int64_t)ev.wait_token), pyl_int(vm, (int64_t)ev.payload.a),
-                     pyl_int(vm, (int64_t)ev.payload.b), rv.get()};
+                     pyl_int(vm, (int64_t)ev.payload.b), ev.vm_value};
     ev.payload.clear();
     return green_new_value_tuple(vm, vals, 6);
 }

@@ -8,25 +8,21 @@ void ensure_event_registered(VM &vm, Coroutine *co) {
         pyl_event_register(vm, co);
 }
 
+// non-reentrant: 仅 Fiber/List/Coroutine 分配、事件登记与栈初始化，无用户代码/GC 点。
 Value nf_fiber(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
     if (nargs < 1)
         pyl_error(vm, EXC_TYPE, "Fiber() missing target callable");
     Value fv = vm.co->vs.slots[args_base];
     if (!(v_is_ptr(fv) && v_ptr(fv)->tt == T_FUNCTION))
         pyl_error(vm, EXC_TYPE, "Fiber target must be a Python function");
-    // Function 可搬：目标标志位在取指针的同一 GC 自由窗口内读完，此后不再保存裸 Function*。
     bool is_asyncgen = (((Function *)v_ptr(fv))->p->flags & PF_ASYNCGEN) != 0;
-    RootScope scope(vm);
-    RootScope::Slot fslot = scope.slot(fv);
-    Root<List> rla(vm, pyl_new_list_tmp(vm));
+    List *la = pyl_new_list_tmp(vm);
     for (int i = 1; i < nargs; ++i)
-        list_push(vm, rla, vm.co->vs.slots[args_base + i]);
-    Coroutine *g = pyl_new_coroutine_tmp(vm, scope.get(fslot), rla.handle());
+        list_push(vm, la, vm.co->vs.slots[args_base + i]);
+    Coroutine *g = pyl_new_coroutine_tmp(vm, fv, ::pyl::root_arg<List>(vm, la));
     ensure_event_registered(vm, g); // 用户 fiber/GreenThread 需稳定 fiber_id（事件/诊断/等待登记）
     g->asyncgen = is_asyncgen ? 1 : 0;
     if (kw) {
-        NoGCGuard ng(vm); // 扩栈/写槽不产生 GC 点：窗口内从根槽重取参数列表现地址
-        List *la = rla.raw(ng);
         uint32_t n = la->size;
         stack_ensure(vm, g, n + 3);
         g->vs.slots[1 + n] = kw.value();
@@ -132,23 +128,20 @@ Value nf_enable_preempt(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
     return VAL_NONE;
 }
 
+// non-reentrant: 仅 List 分配/写屏障与 list_push，无用户代码/GC 点。
 Value nf_defer(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
     if (nargs < 1)
         pyl_error(vm, EXC_TYPE, "fiber.defer(callback) requires callback");
     Coroutine *co = vm.co;
     if (!co)
         pyl_error(vm, EXC_RUNTIME, "fiber.defer: no current fiber");
-    Root<Value> rcb(vm, vm.co->vs.slots[args_base]);
+    Value cbv = vm.co->vs.slots[args_base];
     if (!co->fiber_cleanup) {
         List *l = pyl_new_list(vm);
         co->fiber_cleanup = l;
         gc_barrier(vm, (GCObject *)co, v_ptrv(l));
     }
-    Root<List> rl(vm, co->fiber_cleanup);
-    {
-        NoGCGuard ng(vm);
-        list_push(vm, rl.raw(ng), rcb.get());
-    }
+    list_push(vm, co->fiber_cleanup, cbv);
     return VAL_NONE;
 }
 

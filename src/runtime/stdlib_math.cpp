@@ -386,9 +386,9 @@ static Value mm_ulp(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
     double ax = std::fabs(x);
     return v_dblv(std::nextafter(ax, HUGE_VAL) - ax);
 }
+// non-reentrant: 数值转换/kwargs 查键均无用户代码/GC 点。
 static Value mm_isclose(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
     NA2();
-    Root<Value> pkw(vm, kw.value());
     auto KW = [&]() -> Handle<Dict> { return kw; };
     double x = argd(vm, args_base, 0), y = argd(vm, args_base, 1);
     double rel = 1e-09, abst = 0.0;
@@ -399,13 +399,9 @@ static Value mm_isclose(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw) 
     if (KW()) {
         mm_kw_double(vm, KW(), "rel_tol", &rel);
         mm_kw_double(vm, KW(), "abs_tol", &abst);
+        Dict *kwc = (Dict *)v_ptr(KW().value());
         for (uint32_t i = 0; i < KW()->esize; i++) {
-            Value kk;
-            {
-                NoGCGuard ng(vm);
-                Dict *kwc = KW().raw(ng);
-                kk = kwc->entries[i].k;
-            }
+            Value kk = kwc->entries[i].k;
             if (kk == VAL_UNDEF)
                 continue;
             if (!(v_is_ptr(kk) && v_ptr(kk)->tt == T_STR))

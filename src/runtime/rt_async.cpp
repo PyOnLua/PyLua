@@ -42,10 +42,10 @@ Value n_co_alive(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
 }
 // yield from 普通可迭代对象适配器：包一个迭代器（T_NATITER kind 20），send 时直接 iternext，
 // 避免为 range/list 等无 send 对象包 __yf_wrap 生成器（每项多一次生成器 resume）。
+// non-reentrant: 仅分配 NatIter 适配器，无用户代码/GC 点。
 Value n_yf_adapter(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
     NARGC(nargs, 1);
-    Root<Value> p(vm, ARG(0));
-    Value iv = p.get();
+    Value iv = ARG(0);
     return pyl_natiter_new(vm, 20, 0, VAL_NONE, VAL_NONE, 1, &iv, 0);
 }
 // __yf_send(it, v)：yield from 委托步进。子迭代器是 Coroutine 时直接 pyl_resume（免每次
@@ -162,6 +162,7 @@ static inline int url_hexv(unsigned char c) {
 }
 // __unquote_ascii(s)：ASCII 源 + 解码结果全 ASCII 的百分号解码快路（urllib.parse.unquote 用）；
 // 含非 ASCII 输入/解码字节或非 str 返回 None，由脚本层走完整 UTF-8/编码错误处理路径。
+// non-reentrant: 仅 ASCII 字符串扫描/分配与字节写入，无用户代码/GC 点。
 Value n_unquote_ascii(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
     NARGC(nargs, 1);
     Value v = ARG(0);
@@ -195,35 +196,30 @@ Value n_unquote_ascii(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
         i++;
     }
     Str *out = pyl_str_alloc(vm, outn, false);
-    {
-        NoGCGuard ng(vm);
-        s = (Str *)v_ptr(ARG(0));
-        p = s->data;
-        n = s->len;
-        char *d = out->data;
-        for (uint32_t i = 0; i < n;) {
-            if (p[i] != '%') {
-                *d++ = p[i++];
+    char *d = out->data;
+    for (uint32_t i = 0; i < n;) {
+        if (p[i] != '%') {
+            *d++ = p[i++];
+            continue;
+        }
+        if (i + 2 < n) {
+            int hi = url_hexv((unsigned char)p[i + 1]);
+            int lo = url_hexv((unsigned char)p[i + 2]);
+            if (hi >= 0 && lo >= 0) {
+                *d++ = (char)((hi << 4) | lo);
+                i += 3;
                 continue;
             }
-            if (i + 2 < n) {
-                int hi = url_hexv((unsigned char)p[i + 1]);
-                int lo = url_hexv((unsigned char)p[i + 2]);
-                if (hi >= 0 && lo >= 0) {
-                    *d++ = (char)((hi << 4) | lo);
-                    i += 3;
-                    continue;
-                }
-            }
-            *d++ = '%';
-            i++;
         }
+        *d++ = '%';
+        i++;
     }
     return v_ptrv(pyl_str_finalize(vm, out, outn, true));
 }
 
 // __url_quote_ascii(s, safe)：ASCII 源/安全集的 percent-quote 快路（urllib.parse.quote 用）；
 // 非 ASCII/非 str 返回 None 交回脚本层完整 encode/errors 路径。
+// non-reentrant: 仅 ASCII 字符串扫描/分配与字节写入，无用户代码/GC 点。
 Value n_url_quote_ascii(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
     NARGC(nargs, 2);
     Value sv = ARG(0), safev = ARG(1);
@@ -255,20 +251,16 @@ Value n_url_quote_ascii(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
     if (outn > 0x7FFFFFFFu)
         return VAL_NONE;
     Str *out = pyl_str_alloc(vm, (uint32_t)outn, false);
-    {
-        NoGCGuard ng(vm);
-        s = (Str *)v_ptr(ARG(0));
-        char *d = out->data;
-        static const char hx[] = "0123456789ABCDEF";
-        for (uint32_t i = 0; i < s->len; i++) {
-            unsigned char c = (unsigned char)s->data[i];
-            if (tbl[c]) {
-                *d++ = (char)c;
-            } else {
-                *d++ = '%';
-                *d++ = hx[c >> 4];
-                *d++ = hx[c & 15];
-            }
+    char *d = out->data;
+    static const char hx[] = "0123456789ABCDEF";
+    for (uint32_t i = 0; i < s->len; i++) {
+        unsigned char c = (unsigned char)s->data[i];
+        if (tbl[c]) {
+            *d++ = (char)c;
+        } else {
+            *d++ = '%';
+            *d++ = hx[c >> 4];
+            *d++ = hx[c & 15];
         }
     }
     return v_ptrv(pyl_str_finalize(vm, out, (uint32_t)outn, true));
@@ -332,6 +324,7 @@ Value n_ipv4_format_int(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
 
 // __html_unescape_ascii(s)：ASCII 源 + 仅常见命名实体（&amp; &lt; &gt; &quot; &#x27;）快路；
 // 其余情况返回 None 交回 html.unescape 的完整 HTML5 字符引用实现。
+// non-reentrant: 仅 ASCII 字符串扫描/分配与字节写入，无用户代码/GC 点。
 Value n_html_unescape_ascii(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
     NARGC(nargs, 1);
     Value v = ARG(0);
@@ -357,23 +350,17 @@ Value n_html_unescape_ascii(VM &vm, uint32_t args_base, int nargs, Handle<Dict>)
         return VAL_NONE;
     }
     Str *out = pyl_str_alloc(vm, outn, false);
-    {
-        NoGCGuard ng(vm);
-        s = (Str *)v_ptr(ARG(0));
-        p = s->data;
-        n = s->len;
-        char *d = out->data;
-        for (uint32_t i = 0; i < n;) {
-            if (p[i] != '&') {
-                *d++ = p[i++];
-                continue;
-            }
-            if (memcmp(p + i, "&amp;", 5) == 0) { *d++ = '&'; i += 5; continue; }
-            if (memcmp(p + i, "&lt;", 4) == 0) { *d++ = '<'; i += 4; continue; }
-            if (memcmp(p + i, "&gt;", 4) == 0) { *d++ = '>'; i += 4; continue; }
-            if (memcmp(p + i, "&quot;", 6) == 0) { *d++ = '"'; i += 6; continue; }
-            *d++ = '\''; i += 6; // &#x27;
+    char *d = out->data;
+    for (uint32_t i = 0; i < n;) {
+        if (p[i] != '&') {
+            *d++ = p[i++];
+            continue;
         }
+        if (memcmp(p + i, "&amp;", 5) == 0) { *d++ = '&'; i += 5; continue; }
+        if (memcmp(p + i, "&lt;", 4) == 0) { *d++ = '<'; i += 4; continue; }
+        if (memcmp(p + i, "&gt;", 4) == 0) { *d++ = '>'; i += 4; continue; }
+        if (memcmp(p + i, "&quot;", 6) == 0) { *d++ = '"'; i += 6; continue; }
+        *d++ = '\''; i += 6; // &#x27;
     }
     return v_ptrv(pyl_str_finalize(vm, out, outn, true));
 }

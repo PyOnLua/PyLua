@@ -136,15 +136,12 @@ static pyl_value x_new_bytearray(pyl_vm *v, const void *data, size_t len) {
             return api_ret(vm, v_ptrv(pyl_new_bytearray(vm, nullptr, 0)));
         if (data)
             return api_ret(vm, v_ptrv(pyl_new_bytearray(vm, data, (uint32_t)len)));
-        Root<ByteArray> rb(vm, pyl_new_bytearray(vm, nullptr, 0));
-        {
-            NoGCGuard ng(vm);
-            ByteArray *b = rb.raw(ng);
-            bytearray_reserve(vm, b, (uint32_t)len);
-            memset(b->data, 0, len);
-            b->size = (uint32_t)len;
-        }
-        return api_ret(vm, rb.value());
+        // non-reentrant: 仅分配/清零 bytearray，无用户代码/GC 点。
+        ByteArray *b = pyl_new_bytearray(vm, nullptr, 0);
+        bytearray_reserve(vm, b, (uint32_t)len);
+        memset(b->data, 0, len);
+        b->size = (uint32_t)len;
+        return api_ret(vm, v_ptrv(b));
     } catch (...) {
         if (!vm.err_pending)
             abi_oom_pending(vm);

@@ -292,8 +292,8 @@ static Value mk_timedelta(VM &vm, __int128 us) {
     return v_ptrv(td);
 }
 
+// non-reentrant: 仅分配并初始化 DateTime，无用户代码/GC 点。
 static Value mk_datetime(VM &vm, int y, int mo, int d, int h, int mi, int s, int us, Value tz, int fold) {
-    Root<Value> ptz(vm, tz);
     DateTime *dt = (DateTime *)gc_alloc(vm, T_DATETIME, sizeof(DateTime));
     dt->year = y;
     dt->month = (uint8_t)mo;
@@ -303,7 +303,7 @@ static Value mk_datetime(VM &vm, int y, int mo, int d, int h, int mi, int s, int
     dt->second = (uint8_t)s;
     dt->fold = (uint8_t)fold;
     dt->microsecond = (uint32_t)us;
-    dt->tzinfo = ptz.get();
+    dt->tzinfo = tz;
     if (dt->tzinfo != VAL_NONE && dt->tzinfo != VAL_UNDEF)
         gc_barrier(vm, (GCObject *)dt, dt->tzinfo);
     return v_ptrv(dt);
@@ -485,12 +485,13 @@ Value pyl_datetime_new(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
         pyl_error(vm, EXC_TYPE, "datetime() takes at most 8 arguments");
     int64_t iv[7] = {0, 0, 0, 0, 0, 0, 0};
     bool have[7] = {false, false, false, false, false, false, false};
-    Root<Value> ptz(vm, VAL_NONE);
+    // non-reentrant: kw_get/parse_int_arg/tz_is_valid 均无用户代码/GC 点。
+    Value ptz = VAL_NONE;
     int64_t fold = 0;
     for (int i = 0; i < nargs; i++) {
         Value v = vm.co->vs.slots[args_base + (uint32_t)i];
         if (i == 7) {
-            ptz.set(v);
+            ptz = v;
         } else {
             iv[i] = parse_int_arg(vm, v, NAMES[i]);
             have[i] = true;
@@ -504,7 +505,7 @@ Value pyl_datetime_new(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
                 if (dup)
                     pyl_error(vm, EXC_TYPE, "datetime() got multiple values for argument '%s'", NAMES[i]);
                 if (i == 7)
-                    ptz.set(v);
+                    ptz = v;
                 else {
                     iv[i] = parse_int_arg(vm, v, NAMES[i]);
                     have[i] = true;
@@ -523,10 +524,10 @@ Value pyl_datetime_new(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
     check_time_v(vm, iv[3], iv[4], iv[5], iv[6]);
     if (fold != 0 && fold != 1)
         pyl_error(vm, EXC_VALUE, "fold must be either 0 or 1");
-    if (!tz_is_valid(vm, ptz.get()))
+    if (!tz_is_valid(vm, ptz))
         pyl_error(vm, EXC_TYPE, "tzinfo argument must be None or of a tzinfo subclass");
-    return mk_datetime(vm, (int)iv[0], (int)iv[1], (int)iv[2], (int)iv[3], (int)iv[4], (int)iv[5], (int)iv[6],
-                       ptz.get(), (int)fold);
+    return mk_datetime(vm, (int)iv[0], (int)iv[1], (int)iv[2], (int)iv[3], (int)iv[4], (int)iv[5], (int)iv[6], ptz,
+                       (int)fold);
 }
 
 static __int128 dt_wall_us(const DateTime *d) {
@@ -760,14 +761,14 @@ bool pyl_datetime_truthy(VM &vm, Value v) {
     return true;
 }
 
+// non-reentrant: 仅分配整数与元组，无用户代码/GC 点。
 bool pyl_dt_mk_t(VM &vm, Value obj, Value *out) {
     if (!v_is_ptr(obj) || v_ptr(obj)->tt != T_DATETIME)
         return false;
     DateTime *d = (DateTime *)v_ptr(obj);
-    Root<Value> ptz(vm, d->tzinfo);
     Value vals[9] = {pyl_int(vm, d->year), pyl_int(vm, d->month), pyl_int(vm, d->day),
                      pyl_int(vm, d->hour), pyl_int(vm, d->minute), pyl_int(vm, d->second),
-                     pyl_int(vm, (int64_t)d->microsecond), ptz.get(), pyl_int(vm, d->fold)};
+                     pyl_int(vm, (int64_t)d->microsecond), d->tzinfo, pyl_int(vm, d->fold)};
     *out = v_ptrv(pyl_new_tuple(vm, vals, 9));
     return true;
 }

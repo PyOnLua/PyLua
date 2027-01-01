@@ -153,8 +153,8 @@ Value n_ts_create_queue(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw) 
 
 
 // ---------------- Queue 方法 ----------------
+// non-reentrant: 仅分配整数与元组，无用户代码/GC 点。
 static Value ts_make_slot_tuple(VM &vm, Value mv, uint64_t pos) {
-    Root<Value> pmv(vm, mv);
     Value items[2] = {mv, pyl_int(vm, (int64_t)pos)};
     return v_ptrv(pyl_new_tuple(vm, items, 2));
 }

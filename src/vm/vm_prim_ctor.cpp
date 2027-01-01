@@ -180,37 +180,34 @@ static inline int dict_ctor_key_kind(Value k) {
         return 2;
     return 0;
 }
+// non-reentrant: 仅 Range 读取/List 与整数分配，无用户代码/GC 点。
 static bool list_fill_range_fast(VM &vm, Value src, Value *out) {
     if (!v_is_ptr(src) || v_ptr(src)->tt != T_RANGE)
         return false;
-    Root<Value> ps(vm, src);
-    Range *r = (Range *)v_ptr(ps.get());
+    Range *r = (Range *)v_ptr(src);
     uint64_t cnt = range_count(r);
     if (cnt > 0x7FFFFFFFu) // 超大范围交回通用迭代（由分配失败按 OOM 报错）
         return false;
     const int64_t start = r->start, step = r->step;
-    List *nl = pyl_new_list_n(vm, (uint32_t)cnt);
-    Root<List> pl(vm, nl);
+    List *l = pyl_new_list_n(vm, (uint32_t)cnt);
     if (cnt) {
         for (uint32_t i = 0; i < (uint32_t)cnt; i++) {
             int64_t iv = (int64_t)((__int128)start + (__int128)i * (__int128)step);
             Value v = i_fits48(iv) ? v_int48(iv) : pyl_int(vm, iv);
-            List *l = (List *)v_ptr(pl.value());
             l->items[i] = v;
             gc_barrier_chunk(vm, (GCObject *)l, i >> 6, v);
         }
-        List *l = (List *)v_ptr(pl.value());
         l->size = (uint32_t)cnt;
     }
-    *out = pl.value();
+    *out = v_ptrv(l);
     return true;
 }
 // enumerate / zip(非 strict) 的 list(...) 构造：内层全为 list/tuple 的 T_ITER 时直接填列表+元组。
+// non-reentrant: 仅 NatIter/List/Tuple 访问与分配，无用户代码/GC 点。
 static bool list_fill_nat_fast(VM &vm, Value src, Value *out) {
     if (!v_is_ptr(src) || v_ptr(src)->tt != T_NATITER)
         return false;
-    Root<Value> ps(vm, src);
-    NatIter *ni = (NatIter *)v_ptr(ps.get());
+    NatIter *ni = (NatIter *)v_ptr(src);
     if (ni->kind == 5 && ni->n == 1) {
         Value iv = ni_its(ni)[0];
         if (!v_is_ptr(iv) || v_ptr(iv)->tt != T_ITER)
@@ -229,15 +226,11 @@ static bool list_fill_nat_fast(VM &vm, Value src, Value *out) {
         if (rem > 0x7FFFFFFFu || !i_fits48(ni->aux) ||
             (rem > 0 && (rem - 1 > (uint64_t)(INT64_MAX - ni->aux) || !i_fits48(ni->aux + (int64_t)(rem - 1)))))
             return false;
-        List *nl = pyl_new_list_n(vm, (uint32_t)rem);
-        Root<List> pl(vm, nl);
+        List *l = pyl_new_list_n(vm, (uint32_t)rem);
         int64_t idx = ni->aux;
+        const Value *items = so->tt == T_LIST ? ((List *)so)->items : ((Tuple *)so)->items;
         for (uint64_t k = 0; k < rem; k++) {
             Tuple *t = pyl_new_tuple_n(vm, 2);
-            ni = (NatIter *)v_ptr(ps.get());
-            it = (Iter *)v_ptr(ni_its(ni)[0]);
-            so = v_ptr(it->src);
-            const Value *items = so->tt == T_LIST ? ((List *)so)->items : ((Tuple *)so)->items;
             t->items[0] = v_int48(idx++);
             t->items[1] = items[pos + (int64_t)k];
             t->len = 2;
@@ -245,17 +238,13 @@ static bool list_fill_nat_fast(VM &vm, Value src, Value *out) {
                 gc_barrier_chunk(vm, (GCObject *)t, 0, t->items[0]);
                 gc_barrier_chunk(vm, (GCObject *)t, 0, t->items[1]);
             }
-            List *l = (List *)v_ptr(pl.value());
             l->items[k] = v_ptrv(t);
             gc_barrier_chunk(vm, (GCObject *)l, (uint32_t)k >> 6, l->items[k]);
         }
-        ni = (NatIter *)v_ptr(ps.get());
-        it = (Iter *)v_ptr(ni_its(ni)[0]);
         it->pos = (int64_t)n;
         ni->aux += (int64_t)rem;
-        List *l = (List *)v_ptr(pl.value());
         l->size = (uint32_t)rem;
-        *out = pl.value();
+        *out = v_ptrv(l);
         return true;
     }
     if (ni->kind == 3 && ni->strict == 0 && ni->n >= 1 && ni->n <= 8) {
@@ -304,12 +293,10 @@ static bool list_fill_nat_fast(VM &vm, Value src, Value *out) {
         }
         if (minrem > 0x7FFFFFFFu)
             return false;
-        List *nl = pyl_new_list_n(vm, (uint32_t)minrem);
-        Root<List> pl(vm, nl);
+        List *l = pyl_new_list_n(vm, (uint32_t)minrem);
         for (uint64_t k = 0; k < minrem; k++) {
             Tuple *t = pyl_new_tuple_n(vm, (uint32_t)n);
             for (int32_t j = 0; j < n; j++) {
-                ni = (NatIter *)v_ptr(ps.get());
                 Iter *it = (Iter *)v_ptr(ni_its(ni)[j]);
                 GCObject *so = v_ptr(it->src);
                 const Value *items = so->tt == T_LIST ? ((List *)so)->items : ((Tuple *)so)->items;
@@ -321,7 +308,6 @@ static bool list_fill_nat_fast(VM &vm, Value src, Value *out) {
                 for (int32_t j = 0; j < n; j++)
                     gc_barrier_chunk(vm, (GCObject *)t, 0, t->items[j]);
             }
-            List *l = (List *)v_ptr(pl.value());
             l->items[k] = v_ptrv(t);
             gc_barrier_chunk(vm, (GCObject *)l, (uint32_t)k >> 6, l->items[k]);
         }
@@ -331,14 +317,12 @@ static bool list_fill_nat_fast(VM &vm, Value src, Value *out) {
                 break;
             uppos[u]++;
         }
-        ni = (NatIter *)v_ptr(ps.get());
         for (uint32_t u = 0; u < ucnt; u++) {
             Iter *it = (Iter *)v_ptr(ni_its(ni)[firstj[u]]);
             it->pos = uppos[u];
         }
-        List *l = (List *)v_ptr(pl.value());
         l->size = (uint32_t)minrem;
-        *out = pl.value();
+        *out = v_ptrv(l);
         return true;
     }
     return false;

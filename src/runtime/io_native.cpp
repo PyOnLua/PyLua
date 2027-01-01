@@ -376,6 +376,7 @@ static Value m_sio_readline(VM &vm, uint32_t args_base, int nargs, Handle<Dict> 
     io_parse_size(vm, args_base, nargs, kw, &size, "readline");
     return sio_readline_value(vm, io, size);
 }
+// non-reentrant: 仅分配/读取内存缓冲，无用户代码/GC 点。
 static Value m_sio_readlines(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
     MNEED(0, "m_sio_readlines");
     StringIo *io = sio_self(vm, ARG(0), "readlines");
@@ -383,7 +384,7 @@ static Value m_sio_readlines(VM &vm, uint32_t args_base, int nargs, Handle<Dict>
     (void)args_base;
     (void)nargs;
     (void)kw;
-    Root<List> out(vm, pyl_new_list(vm));
+    List *out = pyl_new_list(vm);
     while (true) {
         Value line = sio_readline_value(vm, io, -1);
         if (!v_is_ptr(line) || v_ptr(line)->tt != T_STR || ((Str *)v_ptr(line))->len == 0)
@@ -599,6 +600,7 @@ static Value m_bio_readline(VM &vm, uint32_t args_base, int nargs, Handle<Dict> 
     io_parse_size(vm, args_base, nargs, kw, &size, "readline");
     return bio_readline_value(vm, io, size);
 }
+// non-reentrant: 仅分配/读取内存缓冲，无用户代码/GC 点。
 static Value m_bio_readlines(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
     MNEED(0, "m_bio_readlines");
     BytesIo *io = bio_self(vm, ARG(0), "readlines");
@@ -606,7 +608,7 @@ static Value m_bio_readlines(VM &vm, uint32_t args_base, int nargs, Handle<Dict>
     (void)args_base;
     (void)nargs;
     (void)kw;
-    Root<List> out(vm, pyl_new_list(vm));
+    List *out = pyl_new_list(vm);
     while (true) {
         Value line = bio_readline_value(vm, io, -1);
         if (!(v_is_ptr(line) && v_ptr(line)->tt == T_BYTES) || ((Bytes *)v_ptr(line))->len == 0)
@@ -733,7 +735,6 @@ Value pyl_stringio_new(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
     if (nargs > 2)
         pyl_error(vm, EXC_TYPE, "StringIO() takes at most 2 arguments");
     Value iv = nargs >= 1 ? vm.co->vs.slots[args_base] : VAL_NONE;
-    Root<Value> lp_iv(RootLocalTag{}, vm, iv);
     bool have_iv = nargs >= 1;
     Value nv;
     if (kw_get_io(vm, kw, "initial_value", &nv)) {

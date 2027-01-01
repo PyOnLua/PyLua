@@ -181,14 +181,12 @@ static void ex_stop_and_join(ExecutorCore &core, bool join) {
     }
 }
 
+// non-reentrant: 仅分配 bytes/int/元组，无用户代码/GC 点。
 static Value ex_make_result_tuple(VM &vm, bool ok, const std::string &payload) {
     if (payload.size() > 0xFFFFFFFFull)
         pyl_error(vm, EXC_MEMORY, "executor result too large");
-    Value b = v_ptrv(pyl_new_bytes(vm, (const uint8_t *)payload.data(), (uint32_t)payload.size()));
-    Root<Value> rb(vm, b);
-    Value vok = pyl_int(vm, ok ? 1 : 0);
-    Root<Value> rok(vm, vok);
-    Value vals[2] = {rok.get(), rb.get()};
+    Value vals[2] = {pyl_int(vm, ok ? 1 : 0),
+                     v_ptrv(pyl_new_bytes(vm, (const uint8_t *)payload.data(), (uint32_t)payload.size()))};
     return v_ptrv(pyl_new_tuple(vm, vals, 2));
 }
 
@@ -370,10 +368,8 @@ static Value ex_next_job(VM &vm, uint32_t ab, int nargs, Handle<Dict>) {
         }
     }
     Value b = v_ptrv(pyl_new_bytes(vm, (const uint8_t *)payload.data(), (uint32_t)payload.size()));
-    Root<Value> rb(vm, b);
     Value vt = pyl_int(vm, (int64_t)tid);
-    Root<Value> rt(vm, vt);
-    Value vals[2] = {rt.get(), rb.get()};
+    Value vals[2] = {vt, b};
     return v_ptrv(pyl_new_tuple(vm, vals, 2));
 }
 
@@ -448,12 +444,9 @@ static Value ex_take_one(VM &vm, uint32_t ab, int nargs, Handle<Dict>) {
     if (ent.payload.size() > 0xFFFFFFFFull)
         pyl_error(vm, EXC_MEMORY, "executor result too large");
     Value b = v_ptrv(pyl_new_bytes(vm, (const uint8_t *)ent.payload.data(), (uint32_t)ent.payload.size()));
-    Root<Value> rb(vm, b);
     Value vt = pyl_int(vm, (int64_t)ent.task_id);
-    Root<Value> rt(vm, vt);
     Value vok = pyl_int(vm, ent.ok ? 1 : 0);
-    Root<Value> rok(vm, vok);
-    Value vals[3] = {rt.get(), rok.get(), rb.get()};
+    Value vals[3] = {vt, vok, b};
     return v_ptrv(pyl_new_tuple(vm, vals, 3));
 }
 

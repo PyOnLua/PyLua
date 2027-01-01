@@ -201,6 +201,7 @@ static Value os_getcwd(VM &vm, uint32_t, int, Handle<Dict>) {
         pyl_os_error(vm, stdlib_ec_errno(ec));
     return v_ptrv(pyl_str_new(vm, s.data(), (uint32_t)s.size(), false));
 }
+// non-reentrant: 仅目录枚举/字符串分配/入表，无用户代码/GC 点。
 static Value os_listdir(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
     Str *dirarg = nargs >= 1 ? arg_str(vm, args_base, 0, "listdir") : nullptr;
     std::error_code ec;
@@ -211,7 +212,7 @@ static Value os_listdir(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
 #endif
     if (!fs::is_directory(fp, ec))
         pyl_os_error(vm, ec ? stdlib_ec_errno(ec) : ENOTDIR, dirarg);
-    Root<List> l(vm, pyl_new_list(vm));
+    List *l = pyl_new_list(vm);
     std::vector<std::string> names; // 目录句柄存活期间不产生 GC 对象 → 先收集再入表
     for (fs::directory_iterator it(fp, ec), end; !ec && it != end;
          it.increment(ec)) { // nogc: 只做路径转码并建串，建出的串随即入列表
@@ -301,6 +302,7 @@ static Value os_replace(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
     return os_rename_impl(vm, args_base, nargs, "replace");
 }
 // ---------------- os：Phase A 文件系统/熵源面 ----------------
+// non-reentrant: 仅参数解析/目录创建与路径字符串访问，无用户回调/GC 点。
 static Value os_makedirs(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
     NA1();
     auto KW = [&]() -> Handle<Dict> { return kw; };
@@ -327,12 +329,7 @@ static Value os_makedirs(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw)
             exist_ok = v_truthy_raw(kv);
         }
         for (uint32_t i = 0; i < KW()->esize; i++) {
-            Value kk;
-            {
-                NoGCGuard ng(vm);
-                Dict *kwc = KW().raw(ng);
-                kk = kwc->entries[i].k;
-            }
+            Value kk = ((Dict *)v_ptr(KW().value()))->entries[i].k;
             if (kk == VAL_UNDEF)
                 continue;
             if (!(v_is_ptr(kk) && v_ptr(kk)->tt == T_STR))

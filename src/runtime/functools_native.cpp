@@ -100,19 +100,16 @@ Str *pyl_partial_repr(VM &vm, Value v) {
 
 // cmp_to_key：原生可调用工厂返回 T_BOUND（flags=OBJ_FLAG_CMPKEY，self=obj, func=mycmp）；
 // 比较由 obj_proto.cpp 的 pyl_cmp/pyl_eq/pyl_ne 快路直接调用 mycmp，免每比较多帧 Python 包装。
+// non-reentrant: 仅 Bound/Native 访问与绑定对象分配，无用户代码/GC 点。
 static Value n_cmpkey_make(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
     if (nargs != 1)
         pyl_error(vm, EXC_TYPE, "KeyWrapper() takes exactly one argument");
-    Value callee0 = vm.co->vs.slots[args_base - 1];
-    if (!(v_is_ptr(callee0) && v_ptr(callee0)->tt == T_NATIVE))
-        pyl_error(vm, EXC_TYPE, "cmp_to_key key factory invalid");
-    Bound *b = (Bound *)gc_alloc(vm, T_BOUND, sizeof(Bound));
-    // gc_alloc 可能搬迁：分配后在 NoGCGuard 窗口内重取 callee 与 ARG(0)
-    NoGCGuard ng(vm);
     Value callee = vm.co->vs.slots[args_base - 1];
-    Native *n = (Native *)v_ptr(callee);
+    if (!(v_is_ptr(callee) && v_ptr(callee)->tt == T_NATIVE))
+        pyl_error(vm, EXC_TYPE, "cmp_to_key key factory invalid");
     Value obj = ARG(0);
-    Value fn = n->owner;
+    Value fn = ((Native *)v_ptr(callee))->owner;
+    Bound *b = (Bound *)gc_alloc(vm, T_BOUND, sizeof(Bound));
     b->self = obj;
     b->func = fn;
     b->h.flags |= mm::OBJ_FLAG_CMPKEY;
@@ -121,15 +118,13 @@ static Value n_cmpkey_make(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) 
     return v_ptrv(b);
 }
 
+// non-reentrant: 仅分配 Native/名字串并写屏障，无用户代码/GC 点。
 Value pyl_cmp_to_key_native(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
     if (nargs != 1)
         pyl_error(vm, EXC_TYPE, "cmp_to_key() takes exactly one argument");
-    // 先分配并入根名称串，再分配 Native，最后在 NoGCGuard 窗口内从栈重取 cmp
-    Root<Str> rname(vm, pyl_str_c(vm, "KeyWrapper"));
-    Native *n = (Native *)gc_alloc(vm, T_NATIVE, sizeof(Native));
-    NoGCGuard ng(vm);
     Value cmp = ARG(0);
-    Str *nm = rname.raw(ng);
+    Str *nm = pyl_str_c(vm, "KeyWrapper");
+    Native *n = (Native *)gc_alloc(vm, T_NATIVE, sizeof(Native));
     n->name = nm;
     n->owner = cmp;
     n->fn = n_cmpkey_make;

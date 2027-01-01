@@ -246,6 +246,7 @@ static inline int vm_foriter_try_fast(VM &vm, Instruction inst, Frame *&ci, Valu
     return 0;
 }
 
+// non-reentrant: 仅类型/方法查找与协程分配初始化，无用户代码/GC 点。
 static inline bool vm_getiter_inst_gen_fast(VM &vm, Value srcv, uint32_t dst_reg) {
     if (vm.mon_any != 0 || !v_is_ptr(srcv) || v_ptr(srcv)->tt != T_INSTANCE)
         return false;
@@ -257,17 +258,15 @@ static inline bool vm_getiter_inst_gen_fast(VM &vm, Value srcv, uint32_t dst_reg
     Proto *p = fn->p;
     if ((p->flags & PF_GENERATOR) && !(p->flags & (PF_ASYNCGEN | PF_ASYNC)) && p->numparams == 1 && !p->is_vararg &&
         !p->has_kwargs && p->nkwonly == 0) {
-        Root<Value> r_src(vm, srcv);
-        Root<Value> r_fn(vm, iterf);
-        Coroutine *g = pyl_new_coroutine_tmp(vm, r_fn.get(), Handle<List>());
+        Coroutine *g = pyl_new_coroutine_tmp(vm, iterf, Handle<List>());
         g->stackless = 1;
         g->gen_nargs = 1;
-        g->vs.slots[0] = r_fn.get();
-        g->vs.slots[1] = r_src.get();
+        g->vs.slots[0] = iterf;
+        g->vs.slots[1] = srcv;
         g->vs.top = 2;
         g->may_young = 1;
-        gc_barrier(vm, (GCObject *)g, r_fn.get());
-        gc_barrier(vm, (GCObject *)g, r_src.get());
+        gc_barrier(vm, (GCObject *)g, iterf);
+        gc_barrier(vm, (GCObject *)g, srcv);
         vm.co->ci->base[dst_reg] = v_ptrv(g);
         return true;
     }

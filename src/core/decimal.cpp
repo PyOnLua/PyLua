@@ -723,31 +723,25 @@ static BigInt *dec_bi_from_parsed(VM &vm, const DecParsed &p, bool keep_frac) {
 
 // digits × 10^exp10（exp10>=0）的 BigInt 值：平方-乘构造，不生成"补零十进制串"
 // （4M 位字符串的展开/解析是 CPU/内存 DoS；指数按二进制只需 ~log2(exp) 次乘法）。
+// non-reentrant: 仅大整数构造/乘加分配，无用户代码/GC 点。
 static Value dec_int_value_pow(VM &vm, const std::string &digits, int64_t exp10, bool neg) {
     bool ok = false;
     BigInt *c = bi_from_dec(vm, digits.c_str(), (uint32_t)digits.size(), &ok);
     if (!ok)
         pyl_error(vm, EXC_VALUE, "decimal: invalid coefficient");
-    Root<Value> pc(vm, v_ptrv(c));
-    Root<Value> pt(vm, v_ptrv(bi_from_i64(vm, 10)));
+    Value pc = v_ptrv(c);
+    Value pt = v_ptrv(bi_from_i64(vm, 10));
     int64_t e = exp10;
     while (e > 0) {
-        if (e & 1) {
-            Value r = big_arith(vm, OP_MUL, bi_of_value(vm, pc.get()), bi_of_value(vm, pt.get()));
-            pc.rebind(r);
-        }
+        if (e & 1)
+            pc = big_arith(vm, OP_MUL, bi_of_value(vm, pc), bi_of_value(vm, pt));
         e >>= 1;
-        if (e) {
-            Value b = pt.get();
-            Value r = big_arith(vm, OP_MUL, bi_of_value(vm, b), bi_of_value(vm, b));
-            pt.rebind(r);
-        }
+        if (e)
+            pt = big_arith(vm, OP_MUL, bi_of_value(vm, pt), bi_of_value(vm, pt));
     }
-    if (neg) {
-        Value r = big_arith(vm, OP_MUL, bi_of_value(vm, pc.get()), bi_from_i64(vm, -1));
-        pc.rebind(r);
-    }
-    return pc.get();
+    if (neg)
+        pc = big_arith(vm, OP_MUL, bi_of_value(vm, pc), bi_from_i64(vm, -1));
+    return pc;
 }
 
 // 超大整数指数（>4M 位）的退化哈希：规格化 (sign, digits, exp10) 的 FNV。同值 Decimal

@@ -107,12 +107,12 @@ static inline Value deque_at(const Deque *dq, uint32_t i) {
     return dq->items[(dq->head + i) & mask];
 }
 
+// non-reentrant: 仅索引检查/Deque 访问，无用户代码/GC 点。
 Value pyl_deque_getitem(VM &vm, Value self, Value key) {
-    Root<Value> pself(vm, self);
     int64_t idx;
     if (!v_as_int64(vm, key, &idx))
         pyl_error(vm, EXC_TYPE, "sequence index must be integer, not '%s'", pyl_type_name(vm, key));
-    Deque *dq = deque_of(vm, pself.get(), "__getitem__");
+    Deque *dq = deque_of(vm, self, "__getitem__");
     if (idx < 0)
         idx += (int64_t)dq->size;
     if (idx < 0 || idx >= (int64_t)dq->size)
@@ -120,29 +120,28 @@ Value pyl_deque_getitem(VM &vm, Value self, Value key) {
     return deque_at(dq, (uint32_t)idx);
 }
 
+// non-reentrant: 仅索引检查/Deque 写屏障，无用户代码/GC 点。
 void pyl_deque_setitem(VM &vm, Value self, Value key, Value val) {
-    Root<Value> pself(vm, self);
-    Root<Value> pval(vm, val);
     int64_t idx;
     if (!v_as_int64(vm, key, &idx))
         pyl_error(vm, EXC_TYPE, "sequence index must be integer, not '%s'", pyl_type_name(vm, key));
-    Deque *dq = deque_of(vm, pself.get(), "__setitem__");
+    Deque *dq = deque_of(vm, self, "__setitem__");
     if (idx < 0)
         idx += (int64_t)dq->size;
     if (idx < 0 || idx >= (int64_t)dq->size)
         pyl_error(vm, EXC_INDEX, "deque index out of range");
     uint32_t mask = dq->cap - 1;
     uint32_t pos = (dq->head + (uint32_t)idx) & mask;
-    dq->items[pos] = pval.get();
-    gc_barrier(vm, (GCObject *)dq, pval.get());
+    dq->items[pos] = val;
+    gc_barrier(vm, (GCObject *)dq, val);
 }
 
+// non-reentrant: 仅索引检查/Deque 元素移动，无用户代码/GC 点。
 void pyl_deque_delitem(VM &vm, Value self, Value key) {
-    Root<Value> pself(vm, self);
     int64_t idx;
     if (!v_as_int64(vm, key, &idx))
         pyl_error(vm, EXC_TYPE, "sequence index must be integer, not '%s'", pyl_type_name(vm, key));
-    Deque *dq = deque_of(vm, pself.get(), "__delitem__");
+    Deque *dq = deque_of(vm, self, "__delitem__");
     if (idx < 0)
         idx += (int64_t)dq->size;
     if (idx < 0 || idx >= (int64_t)dq->size)
@@ -488,6 +487,7 @@ static Value m_deque_remove(VM &vm, uint32_t args_base, int nargs, Handle<Dict>)
     return VAL_NONE;
 }
 
+// non-reentrant: 仅参数检查/Deque 扩容与元素移动，无用户代码/GC 点。
 static Value m_deque_insert(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
     if (nargs != 3)
         pyl_error(vm, EXC_TYPE, "deque.insert() takes exactly two arguments (%d given)", nargs > 0 ? nargs - 1 : 0);
@@ -495,8 +495,8 @@ static Value m_deque_insert(VM &vm, uint32_t args_base, int nargs, Handle<Dict>)
     Value iv = MARG(1);
     if (!v_as_int64(vm, iv, &idx))
         pyl_error(vm, EXC_TYPE, "'%s' object cannot be interpreted as an integer", pyl_type_name(vm, iv));
-    Root<Value> pself(vm, pyl_payload(vm, MSELF, PK_DEQUE));
-    Deque *dq = deque_of(vm, pself.get(), "insert");
+    Value self = pyl_payload(vm, MSELF, PK_DEQUE);
+    Deque *dq = deque_of(vm, self, "insert");
     if (dq->maxlen >= 0 && (int64_t)dq->size >= dq->maxlen)
         pyl_error(vm, EXC_INDEX, "deque already at its maximum size");
     if (dq->maxlen == 0)
@@ -522,26 +522,21 @@ static Value m_deque_insert(VM &vm, uint32_t args_base, int nargs, Handle<Dict>)
     return VAL_NONE;
 }
 
+// non-reentrant: 仅 Deque 分配与拷贝，无用户代码/GC 点。
 static Value m_deque_copy(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
     (void)args_base;
     (void)nargs;
-    Root<Value> pself(vm, pyl_payload(vm, MSELF, PK_DEQUE));
-    Deque *src = deque_of(vm, pself.get(), "copy");
+    Value self = pyl_payload(vm, MSELF, PK_DEQUE);
+    Deque *src = deque_of(vm, self, "copy");
     Deque *dst = (Deque *)gc_alloc(vm, T_DEQUE, sizeof(Deque));
     dst->items = nullptr;
     dst->cap = 0;
     dst->head = 0;
     dst->size = 0;
     dst->maxlen = src->maxlen;
-    Root<Value> pdst(vm, v_ptrv(dst));
-    for (uint32_t i = 0;; i++) {
-        Deque *s = (Deque *)v_ptr(pself.get());
-        if (i >= s->size)
-            break;
-        Value v = deque_at(s, i);
-        deque_push_back(vm, (Deque *)v_ptr(pdst.get()), v);
-    }
-    return pdst.get();
+    for (uint32_t i = 0; i < src->size; i++)
+        deque_push_back(vm, dst, deque_at(src, i));
+    return v_ptrv(dst);
 }
 
 Str *pyl_deque_repr(VM &vm, Value v) {
@@ -974,6 +969,7 @@ Str *pyl_defaultdict_repr(VM &vm, Value v) {
 }
 
 // _collections._most_common(d, n=None)：Counter.most_common 原生实现（按计数稳定降序）。
+// non-reentrant: 仅字典遍历/排序/容器与整数分配，无用户代码/GC 点。
 Value n_collections_most_common(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
     if (nargs < 1 || nargs > 2)
         pyl_error(vm, EXC_TYPE, "_most_common expects 1 or 2 arguments");
@@ -990,38 +986,32 @@ Value n_collections_most_common(VM &vm, uint32_t args_base, int nargs, Handle<Di
         if (limit <= 0)
             return v_ptrv(pyl_new_list(vm));
     }
-    Root<Dict> rd(vm, (Dict *)v_ptr(dv));
-    RootScope scope(vm);
+    Dict *d = (Dict *)v_ptr(dv);
     struct Item {
-        RootScope::Slot k_slot;
+        Value k;
         int64_t c;
     };
     std::vector<Item> items;
-    items.reserve(rd->elive);
-    for (uint32_t i = 0;; i++) {
-        Dict *d = (Dict *)v_ptr(rd.value());
-        if (!d->entries || i >= d->esize)
-            break;
+    items.reserve(d->elive);
+    for (uint32_t i = 0; d->entries && i < d->esize; i++) {
         Entry &e = d->entries[i];
         if (e.k == VAL_UNDEF)
             continue;
-        RootScope::Slot ks = scope.slot(e.k);
-        Value ev = e.v;
         int64_t c = 0;
-        if (!v_as_int64(vm, ev, &c))
+        if (!v_as_int64(vm, e.v, &c))
             c = 0;
-        items.push_back(Item{ks, c});
+        items.push_back(Item{e.k, c});
     }
     std::stable_sort(items.begin(), items.end(), [](const Item &a, const Item &b) { return a.c > b.c; });
     size_t outn = items.size();
     if (limit >= 0 && (uint64_t)limit < outn)
         outn = (size_t)limit;
-    Root<List> rout(vm, outn ? pyl_new_list_n(vm, (uint32_t)outn) : pyl_new_list(vm));
+    List *rl = outn ? pyl_new_list_n(vm, (uint32_t)outn) : pyl_new_list(vm);
     for (size_t i = 0; i < outn; i++) {
-        Value kv[2] = {scope.get(items[i].k_slot), pyl_int(vm, items[i].c)};
-        list_push(vm, (List *)v_ptr(rout.value()), v_ptrv(pyl_new_tuple(vm, kv, 2)));
+        Value kv[2] = {items[i].k, pyl_int(vm, items[i].c)};
+        list_push(vm, rl, v_ptrv(pyl_new_tuple(vm, kv, 2)));
     }
-    return rout.value();
+    return v_ptrv(rl);
 }
 
 void rt_register_collections_native(VM &vm) {

@@ -683,14 +683,13 @@ static void rsplit_ws(VM& vm, List* out, Str* s, int64_t maxsplit) {
   }
   for (int64_t k = (int64_t)toks->size - 1; k >= 0; k--) list_push(vm, out, toks->items[k]);
 }
+// non-reentrant: 参数解析/split_ws/split_by_sep 均仅分配与字符串扫描，无用户代码/GC 点。
 static Value m_str_split(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
   const char* who = "split";
   if (nargs > 3) pyl_error(vm, EXC_TYPE, "split() takes at most 2 arguments (%d given)", nargs - 1);
-  Root<Value> pkw(vm, kw.value());
   auto KW = [&]() -> Handle<Dict> { return kw; };
   Value sepv = MNARG(1) ? MARG(1) : VAL_UNDEF;
   Value maxv = MNARG(2) ? MARG(2) : VAL_UNDEF;
-  Root<Value> lpsep(RootLocalTag{}, vm, sepv), lpmax(RootLocalTag{}, vm, maxv);
   str_kw_reject_other(vm, KW(), "sep", "maxsplit", who);
   Value kv = str_kw_get(vm, KW(), "sep");
   if (kv != VAL_UNDEF) {
@@ -717,14 +716,13 @@ static Value m_str_split(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw)
   split_by_sep(vm, out, s, sep, maxsplit);
   return v_ptrv(out);
 }
+// non-reentrant: 参数解析与反向切分仅分配/字符串扫描，无用户代码/GC 点。
 static Value m_str_rsplit(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
   if (nargs > 3)
     pyl_error(vm, EXC_TYPE, "rsplit() takes at most 2 arguments (%d given)", nargs - 1);
-  Root<Value> pkw(vm, kw.value());
   auto KW = [&]() -> Handle<Dict> { return kw; };
   Value sepv = MNARG(1) ? MARG(1) : VAL_UNDEF;
   Value maxv = MNARG(2) ? MARG(2) : VAL_UNDEF;
-  Root<Value> lpsep(RootLocalTag{}, vm, sepv), lpmax(RootLocalTag{}, vm, maxv);
   str_kw_reject_other(vm, KW(), "sep", "maxsplit", "rsplit");
   Value kv = str_kw_get(vm, KW(), "sep");
   if (kv != VAL_UNDEF) {
@@ -1002,14 +1000,13 @@ static Value m_str_splitlines(VM& vm, uint32_t args_base, int nargs, Handle<Dict
     list_push(vm, out, v_ptrv(pyl_str_new(vm, ps->data + start, ps->len - start, false)));
   return out.value();
 }
+// non-reentrant: 参数解析/字符串替换仅分配与扫描，无用户代码/GC 点。
 static Value m_str_replace(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
   MNEED(2, "replace");
   if (nargs > 4) pyl_error(vm, EXC_TYPE, "replace() takes at most 3 arguments (%d given)", nargs - 1);
-  Root<Value> pkw(vm, kw.value());
   auto KW = [&]() -> Handle<Dict> { return kw; };
   str_kw_reject_other(vm, KW(), "count", nullptr, "replace");
   Value countv = MNARG(3) ? MARG(3) : VAL_UNDEF;
-  Root<Value> lpcount(RootLocalTag{}, vm, countv);
   Value kv = str_kw_get(vm, KW(), "count");
   if (kv != VAL_UNDEF) {
     if (countv != VAL_UNDEF)

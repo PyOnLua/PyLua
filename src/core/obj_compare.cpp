@@ -7,6 +7,7 @@ namespace pyl {
 // ---------------- 精确类型无重入快路径 ----------------
 // 运行时守卫：仅精确内建类型（T_* 本身，不是 T_INSTANCE 子类/实例）且满足下述不变量时命中。
 // 快路径内不调用用户钩子、不进入 safepoint/GC、不重分配共享容器内部缓冲；未命中一律回退通用路径。
+// non-reentrant: exact_*_fast 仅读取内建对象字段/纯数值运算，无用户代码/GC 点。
 // 前置声明：pyl_hash/pyl_ne 位于本文件前部，辅助实现集中在数值比较工具之后。
 static bool exact_hash_fast(VM &vm, Value v, uint64_t *out);
 static bool exact_eq_fast(VM &vm, Value a, Value b, bool *out);
@@ -424,7 +425,6 @@ static bool exact_numeric_eq(VM &vm, Value a, Value b) {
 }
 
 static bool exact_eq_fast(VM &vm, Value a, Value b, bool *out) {
-    NoGCGuard ng(vm);
     // 第一阶段：精确标量 / str / bytes 局部快路径（含跨数值域比较）。
     if (exact_leaf(a) && exact_leaf(b)) {
         if (exact_scalar_leaf(a) && exact_scalar_leaf(b)) {
@@ -513,7 +513,6 @@ static bool exact_eq_fast(VM &vm, Value a, Value b, bool *out) {
 }
 
 static bool exact_hash_fast(VM &vm, Value v, uint64_t *out) {
-    NoGCGuard ng(vm);
     if (exact_scalar_leaf(v)) {
         *out = hash_plain(vm, v);
         return true;
@@ -547,7 +546,6 @@ static bool exact_hash_fast(VM &vm, Value v, uint64_t *out) {
 }
 
 bool exact_truthy_fast(VM &vm, Value v, bool *out) {
-    NoGCGuard ng(vm);
     if (!v_is_ptr(v)) {
         if (!(v_is_int(v) || v_is_double(v) || v == VAL_TRUE || v == VAL_FALSE || v == VAL_NONE))
             return false;
@@ -609,7 +607,6 @@ bool exact_truthy_fast(VM &vm, Value v, bool *out) {
 }
 
 bool exact_len_fast(VM &vm, Value v, uint64_t *out) {
-    NoGCGuard ng(vm);
     if (!v_is_ptr(v))
         return false;
     GCObject *o = v_ptr(v);
@@ -719,7 +716,6 @@ bool exact_getitem_fast(VM &vm, Value obj, Value key, Value *out) {
     if (!exact_int_index(key, &idx))
         return false;
     GCObject *o = v_ptr(obj);
-    NoGCGuard ng(vm);
     switch (o->tt) {
     case T_LIST: {
         List *l = (List *)o;
@@ -784,7 +780,6 @@ bool exact_setitem_fast(VM &vm, Value obj, Value key, Value v) {
     if (!exact_int_index(key, &idx))
         return false;
     GCObject *o = v_ptr(obj);
-    NoGCGuard ng(vm);
     switch (o->tt) {
     case T_LIST: {
         List *l = (List *)o;
@@ -834,7 +829,6 @@ bool exact_delitem_fast(VM &vm, Value obj, Value key) {
     if (!exact_int_index(key, &idx))
         return false;
     GCObject *o = v_ptr(obj);
-    NoGCGuard ng(vm);
     switch (o->tt) {
     case T_LIST: {
         List *l = (List *)o;

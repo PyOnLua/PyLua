@@ -931,6 +931,7 @@ bool attrs_name_traceback(const Str *n) {
     return n && n->len == 13 && memcmp(n->data, "__traceback__", 13) == 0;
 }
 bool attrs_name_dict(const Str *n) { return n && n->len == 8 && memcmp(n->data, "__dict__", 8) == 0; }
+// non-reentrant: 实例字典/shape 读取与惰性 traceback 物化均为非重入路径，无用户代码/GC 点。
 bool inst_attr_get(VM &vm, Handle<Instance> hin, Str *name, Value *out) {
     // 延迟 traceback：首次读取 __traceback__ 才物化文本（避免展开期读盘/格式化）。
     if (attrs_name_traceback(name))
@@ -942,12 +943,8 @@ bool inst_attr_get(VM &vm, Handle<Instance> hin, Str *name, Value *out) {
     int32_t sl = shape_find_slot(hin->shape, name);
     if (sl < 0)
         return false;
-    Value v = VAL_UNDEF;
-    {
-        NoGCGuard ng(vm);
-        Instance *ip = hin.raw(ng);
-        v = (ip->slots && (uint32_t)sl < inst_cap(ip)) ? ip->slots[sl] : VAL_UNDEF;
-    }
+    Instance *ip = (Instance *)v_ptr(hin.value());
+    Value v = (ip->slots && (uint32_t)sl < inst_cap(ip)) ? ip->slots[sl] : VAL_UNDEF;
     if (v == VAL_UNDEF)
         return false;
     *out = v;

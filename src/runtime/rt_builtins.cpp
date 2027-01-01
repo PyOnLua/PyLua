@@ -561,6 +561,7 @@ Value n_breakpoint(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw);
 
 // ---------------- open / 文件构造 ----
 // open(path, mode='r')：mode 支持 r/w/a + 可选 b/+（'x' 暂不支持）
+// non-reentrant: 仅文件打开参数解析/路径与文件对象分配（宿主 I/O，无用户回调/GC 点）。
 static Value n_open(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
     NARGC(nargs, 1);
     auto KW = [&]() -> Handle<Dict> { return kw; };
@@ -695,12 +696,7 @@ static Value n_open(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
             pyl_error(vm, EXC_TYPE, "opener is not supported");
         // 未知关键字不得静默：CPython 对拼写错误报 TypeError。
         for (uint32_t i = 0; i < KW()->esize; i++) {
-            Value kk;
-            {
-                NoGCGuard ng(vm);
-                Dict *kwc = KW().raw(ng);
-                kk = kwc->entries[i].k;
-            }
+            Value kk = ((Dict *)v_ptr(KW().value()))->entries[i].k;
             if (kk == VAL_UNDEF)
                 continue;
             if (!(v_is_ptr(kk) && v_ptr(kk)->tt == T_STR))

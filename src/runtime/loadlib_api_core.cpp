@@ -306,12 +306,12 @@ pyl_value x_new_module(pyl_vm *v, const char *name) {
         return PYL_UNDEF;
     }
 }
+// non-reentrant: 仅 Native/字符串分配与写屏障，无用户代码/GC 点。
 pyl_value x_new_function(pyl_vm *v, pyl_cfun_t fn, void *user) {
     VM &vm = as_vm(v);
     try {
         Native *n = make_ext_native(vm, (void *)fn, user, nullptr);
         if (vm.ext_self && user && vm.ext_self->self == user) {
-            NoGCGuard ng(vm);
             n->owner = v_ptrv(vm.ext_self);
             gc_barrier(vm, (GCObject *)n, n->owner);
         }
@@ -347,6 +347,7 @@ static void new_object_init(VM &vm, void *ud) {
     w->out = api_ret(vm, v_ptrv(w->po));
 }
 
+// non-reentrant: 仅 PluginObj/Type 构造与临时句柄交付，无用户代码/GC 点。
 pyl_value x_new_object(pyl_vm *v, const pyl_obj_hooks *hooks, void *self) {
     VM &vm = as_vm(v);
     if (!hooks) {
@@ -364,8 +365,6 @@ pyl_value x_new_object(pyl_vm *v, const pyl_obj_hooks *hooks, void *self) {
         // 类型身份懒建与句柄交付都可能 OOM：整段走 pcall_native 落点。失败时对象从未交付给
         // 插件——清空 hooks/self，GC sweep 不得再调插件 free，否则与插件 on_fail 二次释放同一
         // self（2026-12-09 审核 P1）；self 的所有权仍在插件侧。
-        RootScope rs(vm);
-        rs.pin(v_ptrv(po));
         NewObjectInit w{po, hooks, PYL_NONE};
         Value err = VAL_NONE;
         if (pyl_pcall_native(vm, new_object_init, &w, &err)) {
@@ -381,7 +380,7 @@ pyl_value x_new_object(pyl_vm *v, const pyl_obj_hooks *hooks, void *self) {
         }
         return w.out;
     } catch (...) {
-        // 审计-15 H-20：RootScope::pin 等构造窗 OOM 时 po 已写好 hooks/self，必须清空字段，
+        // 审计-15 H-20：创建/保护调用窗口 OOM 时 po 已写好 hooks/self，必须清空字段，
         // 否则插件收到错误已 on_fail 释放 self，GC sweep 再经 hooks->free 二次释放。
         if (po) {
             po->hooks = nullptr;

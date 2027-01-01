@@ -553,8 +553,8 @@ static Value mm_group(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
         Value gv = match_group_val(vm, m, g);
         return gv == VAL_UNDEF ? VAL_NONE : gv;
     }
-    // 多索引 → tuple
-    Root<List> t(vm, pyl_new_list(vm));
+    // 多索引 → tuple（non-reentrant: 仅分组取值/分配）
+    List *t = pyl_new_list(vm);
     for (int i = 1; i < nargs; i++) {
         uint32_t gi;
         if (!match_group_index(vm, m, ARG(i), &gi))
