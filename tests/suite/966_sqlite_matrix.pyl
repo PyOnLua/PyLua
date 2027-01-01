@@ -46,7 +46,24 @@ check('threadsafety int', isinstance(sqlite3.threadsafety, int))
 check('version', isinstance(sqlite3.sqlite_version, str) and len(sqlite3.sqlite_version_info) >= 2)
 check('exceptions identity', sqlite3.Error is dbapi.Error and sqlite3.IntegrityError is dbapi.IntegrityError)
 print('uri', sqlite3.connect('file::memory:?cache=shared', uri=True).execute('select 1').fetchone())
-print('uri off', etype(lambda: sqlite3.connect('file::memory:?cache=shared', uri=False)))
+if os.name == 'nt':
+    # Windows 文件名不允许 ':'/'?'：uri=False 时该串不能作为普通路径打开
+    print('uri off', 'ok' if etype(lambda: sqlite3.connect('file::memory:?cache=shared', uri=False)) == 'OperationalError' else 'bad')
+else:
+    # POSIX 允许 ':'/'?' 作文件名：uri=False 应按普通路径打开并创建同名文件，退出时清理
+    uri_off_path = 'file::memory:?cache=shared'
+    ok = False
+    con_uri_off = None
+    try:
+        con_uri_off = sqlite3.connect(uri_off_path, uri=False)
+        ok = con_uri_off.execute('select 1').fetchone() == (1,)
+    except Exception:
+        ok = False
+    if con_uri_off is not None:
+        con_uri_off.close()
+    ok = ok and os.path.exists(uri_off_path)
+    rm_db(uri_off_path)
+    print('uri off', 'ok' if ok else 'bad')
 print('timeout', sqlite3.connect(':memory:', timeout=1.0).execute('select 1').fetchone())
 print('detect_types', sqlite3.connect(':memory:', detect_types=0).execute('select 1').fetchone())
 print('iso default', con.isolation_level)

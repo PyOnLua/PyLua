@@ -1,5 +1,5 @@
 6
-b'h\xc3\xa9llo\r\n'
+True
 'héllo\n' True utf-8
 True True
 ['a\n', 'b\n', 'c\n', 'd']

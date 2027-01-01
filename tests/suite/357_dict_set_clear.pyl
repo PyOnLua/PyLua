@@ -38,4 +38,13 @@ print("objs:", len(d2))
 x = [1, 2, 3]
 del x[:]
 print("list:", x)
+# 回归：删除后复用索引墓碑、entries 仍有 VAL_UNDEF 空洞时，视图遍历须跳过空洞
+d5 = {0: 'a', 1: 'b'}
+d5.pop(0)
+d5[2] = 'c'
+d5[3] = 'd'
+assert list(d5.keys()) == [1, 2, 3]
+assert list(d5.values()) == ['b', 'c', 'd']
+assert list(d5.items()) == [(1, 'b'), (2, 'c'), (3, 'd')]
+assert len(list(d5.keys())) == len(d5) == 3
 print('done')

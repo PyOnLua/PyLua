@@ -5,7 +5,7 @@ ok threadsafety int
 ok version
 ok exceptions identity
 uri (1,)
-uri off OperationalError
+uri off ok
 timeout (1,)
 detect_types (1,)
 iso default 

@@ -687,24 +687,16 @@ Value prim_type_call(VM &vm, Type *t, uint32_t args_base, int nargs, Handle<Dict
                 Entry *ents = d->entries;
                 Value *dst = nl->items;
                 uint32_t wrote = 0;
+                // 注意：d->dead 计的是索引表墓碑数（插入复用墓碑会归零），不代表 entries
+                // 无空洞——删除留下的 VAL_UNDEF 条目须逐项跳过。
                 if (dkind == 0) {
-                    if (d->dead == 0) {
-                        for (uint32_t i = 0; i < esz; i++)
+                    for (uint32_t i = 0; i < esz; i++)
+                        if (ents[i].k != VAL_UNDEF)
                             dst[wrote++] = ents[i].k;
-                    } else {
-                        for (uint32_t i = 0; i < esz; i++)
-                            if (ents[i].k != VAL_UNDEF)
-                                dst[wrote++] = ents[i].k;
-                    }
                 } else {
-                    if (d->dead == 0) {
-                        for (uint32_t i = 0; i < esz; i++)
+                    for (uint32_t i = 0; i < esz; i++)
+                        if (ents[i].k != VAL_UNDEF)
                             dst[wrote++] = ents[i].v;
-                    } else {
-                        for (uint32_t i = 0; i < esz; i++)
-                            if (ents[i].k != VAL_UNDEF)
-                                dst[wrote++] = ents[i].v;
-                    }
                 }
                 nl->size = wrote;
                 if (wrote && gc_fill_barrier_needed(vm, (GCObject *)nl))
@@ -719,13 +711,12 @@ Value prim_type_call(VM &vm, Type *t, uint32_t args_base, int nargs, Handle<Dict
                 uint32_t esz = d->esize;
                 Entry *ents = d->entries;
                 Value *dst = nl->items;
-                const bool dead = d->dead != 0;
                 const bool list_bar = gc_fill_barrier_needed(vm, (GCObject *)nl);
                 const bool marking = vm.gc.heap && vm.gc.heap->major_marking();
                 uint32_t wrote = 0;
                 for (uint32_t i = 0; i < esz; i++) {
                     Entry e = ents[i];
-                    if (dead && e.k == VAL_UNDEF)
+                    if (e.k == VAL_UNDEF)
                         continue;
                     Tuple *t = (Tuple *)gc_alloc_nozero(vm, T_TUPLE, sizeof(Tuple) + 2 * sizeof(Value));
                     t->len = 2;
