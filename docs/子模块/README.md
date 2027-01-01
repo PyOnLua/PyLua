@@ -91,6 +91,7 @@
 | [greenthread模块设计及使用说明](greenthread模块设计及使用说明.md) | `greenthread`（原生内核 `fiber`） | 单线程协作式 GreenThread 调度器、Future/WaitSet、定时器、同步原语、Channel、TaskGroup/Supervisor 与诊断观测 |
 | [logging日志模块设计及使用说明](logging日志模块设计及使用说明.md) | `logging` | 层级 Logger、Handler/Formatter/Filter、格式化与限制 |
 | [mimalloc使用说明](mimalloc使用说明.md) | 分配器覆盖库 | mimalloc 3.7.2 全进程覆盖、构建开关、同源覆盖/回落边界与验证 |
+| [pydoc模块设计及使用说明](pydoc模块设计及使用说明.md) | `pydoc`（纯脚本标准库工具） | 离线 Markdown 文档生成：类/模块/函数/属性文档、参数类型/默认值、返回类型、docstring、继承与 CLI 导出；不做在线服务 |
 | [serialize序列化协议设计](serialize序列化协议设计.md) | `serialize` | v4 二进制线格式、tag/encoding、容器/memo、校验与性能口径（与 §1.1 `serialize` 接口说明互补） |
 | [simd向量库性能优化使用说明与示例](simd向量库性能优化使用说明与示例.md) | `pyl::simd`（C++ 内部库） | 跨架构 SIMD 基础层、后端分发、性能优化与扩展示例 |
 | [socket网络基础库使用说明及示例](socket网络基础库使用说明及示例.md) | `socket` | 同步阻塞 TCP/UDP、地址解析、socket 选项、`select`/`selectors`、`socketserver` |

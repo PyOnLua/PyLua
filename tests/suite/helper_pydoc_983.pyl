@@ -1,0 +1,117 @@
+"""pydoc 用例辅助模块文档。
+
+包含字段、方法、property、嵌套类与前向引用等夹具。
+"""
+import abc
+import typing
+
+__all__ = ['Base', 'DocClass', 'describe_fn', 'weird_default', 'MODULE_CONST', 'AbstractShape']
+
+MODULE_CONST: int = 42
+MODULE_TEXT = 'hello'
+hidden_value = 'not exported'
+
+
+class Base:
+    """基础组件文档。"""
+
+    base_field: str = 'base'
+
+    def inherited(self, n: int = 1) -> str:
+        """继承方法文档。"""
+        return str(n)
+
+
+class DocClass(Base):
+    """演示用文档类首行。
+
+    类描述正文，含反引号 `code` 与竖线 a|b。
+
+    - 列表项一
+    - 列表项二
+    """
+
+    count: int
+    attr_only: typing.Dict[str, int]
+    label: str = 'demo|value'
+    flag: bool = False
+
+    def __init__(self, a: int, b: str = 'x', *args: int,
+                 flag: bool = False, **kwargs: object) -> None:
+        """构造 DocClass（含 `backtick` 与 a|b）。"""
+        self.a = a
+        self.b = b
+
+    def compute(self, x: int = 1) -> str:
+        """计算文本。
+
+        第二段说明。
+        """
+        return str(x)
+
+    def no_annotations(self, value):
+        """无注解方法文档。"""
+        return value
+
+    def forward(self, value: 'MissingType') -> 'DocClass':
+        """前向引用方法文档。"""
+        return self
+
+    @staticmethod
+    def helper(name: str) -> str:
+        """静态辅助方法文档。"""
+        return name.upper()
+
+    @classmethod
+    def build(cls, a: int) -> 'DocClass':
+        """类方法构建文档。"""
+        return cls(a)
+
+    @property
+    def size(self) -> int:
+        """大小属性文档。"""
+        return self.a
+
+    @size.setter
+    def size(self, value: int) -> None:
+        """大小 setter 文档。"""
+        self.a = value
+
+    @property
+    def readonly(self) -> str:
+        """只读属性文档。"""
+        return self.label
+
+    def _secret(self) -> str:
+        """私有方法文档。"""
+        return 'secret'
+
+    class Inner:
+        """嵌套类文档首行。"""
+
+        def inner_method(self) -> None:
+            """嵌套类方法文档。"""
+            pass
+
+
+class AbstractShape(abc.ABC):
+    """抽象形状文档。"""
+
+    @abc.abstractmethod
+    def area(self) -> float:
+        """计算面积。"""
+        raise NotImplementedError
+
+
+def describe_fn(a: int, b: str = 'x', /, *args: int, k: bool = False,
+                **kw: object) -> typing.List[str]:
+    """函数文档首行。
+
+    函数描述第二段，含 `ticks` 与 a|b。
+    """
+    return []
+
+
+def weird_default(value: str = 'a`b') -> str:
+    """带反引号默认值的函数。"""
+    return value

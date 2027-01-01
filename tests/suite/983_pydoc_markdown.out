@@ -1,0 +1,189 @@
+# Class helper_pydoc_983.DocClass
+
+<a id="description"></a>
+## Description
+
+演示用文档类首行。
+
+类描述正文，含反引号 `code` 与竖线 a|b。
+
+- 列表项一
+- 列表项二
+
+**Module:** `helper_pydoc_983`
+**Source:** `helper_pydoc_983.pyl:25`
+**Bases:** `Base`
+
+<a id="constructor"></a>
+## Constructor
+
+### `DocClass(a: int, b: str='x', *args: int, flag: bool=False, **kwargs: object)`
+
+构造 DocClass（含 `backtick` 与 a|b）。
+
+**Parameters**
+
+| Name | Kind | Type | Default |
+| --- | --- | --- | --- |
+| `a` | positional-or-keyword | `int` | — |
+| `b` | positional-or-keyword | `str` | `'x'` |
+| `args` | var-positional | `int` | — |
+| `flag` | keyword-only | `bool` | `False` |
+| `kwargs` | var-keyword | `object` | — |
+
+<a id="attributes"></a>
+## Attributes
+
+| Name | Type | Default | Defined in | Description |
+| --- | --- | --- | --- | --- |
+| `attr_only` | `typing.Dict[str, int]` | — | `DocClass` | — |
+| `base_field` | `str` | `'base'` | `Base` | — |
+| `count` | `int` | — | `DocClass` | — |
+| `flag` | `bool` | `False` | `DocClass` | — |
+| `label` | `str` | `'demo\|value'` | `DocClass` | — |
+
+<a id="methods"></a>
+## Methods
+
+### `build(a: int) -> DocClass`
+
+**Kind:** class method  ·  **Defined in:** `DocClass`
+
+**Parameters**
+
+| Name | Kind | Type | Default |
+| --- | --- | --- | --- |
+| `a` | positional-or-keyword | `int` | — |
+
+**Returns:** `DocClass`
+
+类方法构建文档。
+
+### `compute(x: int=1) -> str`
+
+**Kind:** instance method  ·  **Defined in:** `DocClass`
+
+**Parameters**
+
+| Name | Kind | Type | Default |
+| --- | --- | --- | --- |
+| `x` | positional-or-keyword | `int` | `1` |
+
+**Returns:** `str`
+
+计算文本。
+
+第二段说明。
+
+### `forward(value: MissingType) -> DocClass`
+
+**Kind:** instance method  ·  **Defined in:** `DocClass`
+
+**Parameters**
+
+| Name | Kind | Type | Default |
+| --- | --- | --- | --- |
+| `value` | positional-or-keyword | `MissingType` | — |
+
+**Returns:** `DocClass`
+
+前向引用方法文档。
+
+### `helper(name: str) -> str`
+
+**Kind:** static method  ·  **Defined in:** `DocClass`
+
+**Parameters**
+
+| Name | Kind | Type | Default |
+| --- | --- | --- | --- |
+| `name` | positional-or-keyword | `str` | — |
+
+**Returns:** `str`
+
+静态辅助方法文档。
+
+### `inherited(n: int=1) -> str`
+
+**Kind:** instance method  ·  **Defined in:** `Base`
+
+**Parameters**
+
+| Name | Kind | Type | Default |
+| --- | --- | --- | --- |
+| `n` | positional-or-keyword | `int` | `1` |
+
+**Returns:** `str`
+
+继承方法文档。
+
+### `no_annotations(value)`
+
+**Kind:** instance method  ·  **Defined in:** `DocClass`
+
+**Parameters**
+
+| Name | Kind | Type | Default |
+| --- | --- | --- | --- |
+| `value` | positional-or-keyword | — | — |
+
+无注解方法文档。
+
+### `property readonly -> str`
+
+**Kind:** property (read-only)  ·  **Defined in:** `DocClass`
+
+**Returns:** `str`
+
+只读属性文档。
+
+### `property size -> int`
+
+**Kind:** property (read-write)  ·  **Defined in:** `DocClass`
+
+**Returns:** `int`
+
+大小属性文档。
+
+**Setter:** `setter(value: int)`
+
+大小 setter 文档。
+
+<a id="nested-classes"></a>
+## Nested Classes
+
+| Name | Summary |
+| --- | --- |
+| `Inner` | 嵌套类文档首行。 |
+
+class-basic: True True True True
+class-sections: True True True True True
+ctor-sig: True True True True True True
+attrs: True True True True
+methods: True True True True True True True True True True True
+property: True True True True True True
+nested: True
+private-default: True
+no-inherited: True True True
+include-private: True True
+module-basic: True True True True True True True
+module-order: True
+module-data: True True True
+module-abstract: True True True
+temp-module: True True True True True True
+function: True True True True True True True True
+backtick-default: True
+builtin: True True True True
+data: True True True
+describe: True True
+locate: True True
+import-error: True
+attr-error: ok
+stream-eq: True
+write-markdown: True True True
+cli-stdout: True True True
+cli-output: True True
+cli-write: True True
+cli-bad-target: True True
+cli-no-online: True True True
+pydoc-ok

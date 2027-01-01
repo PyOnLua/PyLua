@@ -1,0 +1,217 @@
+# 983_pydoc_markdown — pydoc 离线 Markdown 文档生成：
+# 类/模块/函数/属性/数据文档、参数类型与默认值、返回类型、docstring、继承与私有过滤、
+# 前向引用注解容错、表格/反引号转义、点分定位与错误、write_markdown/doc 输出、CLI 与无在线选项。
+import io
+import os
+import shutil
+import subprocess
+import sys
+import types
+import pydoc
+import helper_pydoc_983 as h
+
+BASE = os.path.abspath('build/_983_pydoc')
+if os.path.exists(BASE):
+    shutil.rmtree(BASE)
+os.makedirs(BASE)
+
+# 1) 类文档完整快照
+md = pydoc.render_doc(h.DocClass)
+print(md)
+
+print('class-basic:',
+      md.startswith('# Class helper_pydoc_983.DocClass\n'),
+      md.endswith('\n') and not md.endswith('\n\n'),
+      '\r' not in md,
+      md == pydoc.render_doc(h.DocClass))
+print('class-sections:',
+      '## Description' in md,
+      '## Constructor' in md,
+      '## Attributes' in md,
+      '## Methods' in md,
+      '## Nested Classes' in md)
+print('ctor-sig:',
+      '### `DocClass(a: int, b: str=\'x\', *args: int, flag: bool=False, **kwargs: object)`' in md,
+      '| `a` | positional-or-keyword | `int` | — |' in md,
+      '| `b` | positional-or-keyword | `str` | `\'x\'` |' in md,
+      '| `args` | var-positional | `int` | — |' in md,
+      '| `flag` | keyword-only | `bool` | `False` |' in md,
+      '| `kwargs` | var-keyword | `object` | — |' in md)
+print('attrs:',
+      '| `attr_only` | `typing.Dict[str, int]` | — | `DocClass` | — |' in md,
+      '| `count` | `int` | — | `DocClass` | — |' in md,
+      '| `label` | `str` | `\'demo\\|value\'` | `DocClass` | — |' in md,
+      '| `base_field` | `str` | `\'base\'` | `Base` | — |' in md)
+print('methods:',
+      '### `build(a: int) -> DocClass`' in md,
+      '**Kind:** class method' in md,
+      '### `helper(name: str) -> str`' in md,
+      '**Kind:** static method' in md,
+      '### `compute(x: int=1) -> str`' in md,
+      '**Kind:** instance method  ·  **Defined in:** `DocClass`' in md,
+      '### `inherited(n: int=1) -> str`' in md,
+      '**Defined in:** `Base`' in md,
+      '### `forward(value: MissingType) -> DocClass`' in md,
+      '### `no_annotations(value)`' in md,
+      '| `value` | positional-or-keyword | — | — |' in md)
+print('property:',
+      '### `property readonly -> str`' in md,
+      '**Kind:** property (read-only)' in md,
+      '### `property size -> int`' in md,
+      '**Kind:** property (read-write)' in md,
+      '**Setter:** `setter(value: int)`' in md,
+      '大小 setter 文档。' in md)
+print('nested:', '| `Inner` | 嵌套类文档首行。 |' in md)
+print('private-default:', '_secret' not in md)
+noinherit = pydoc.render_doc(h.DocClass, include_inherited=False)
+print('no-inherited:',
+      'inherited' not in noinherit,
+      'base_field' not in noinherit,
+      'compute' in noinherit)
+priv = pydoc.render_doc(h.DocClass, include_private=True)
+print('include-private:', '_secret' in priv, '私有方法文档。' in priv)
+
+# 2) 模块文档与 __all__ 顺序 / 无 __all__ 模块
+mod_md = pydoc.render_module(h)
+i_base = mod_md.find('[Base](#class-base)')
+i_doc = mod_md.find('[DocClass](#class-docclass)')
+i_fn = mod_md.find('[describe_fn](#function-describe-fn)')
+i_weird = mod_md.find('[weird_default](#function-weird-default)')
+i_const = mod_md.find('[MODULE_CONST](#data)')
+i_abs = mod_md.find('[AbstractShape](#class-abstractshape)')
+print('module-basic:',
+      mod_md.startswith('# Module helper_pydoc_983\n'),
+      'pydoc 用例辅助模块文档。' in mod_md,
+      '**Source:** `helper_pydoc_983.pyl`' in mod_md,
+      '## Contents' in mod_md,
+      '## Classes' in mod_md,
+      '## Functions' in mod_md,
+      '## Data' in mod_md)
+print('module-order:',
+      i_base >= 0 and i_doc > i_base and i_fn > i_doc and
+      i_weird > i_fn and i_const > i_weird and i_abs > i_const)
+print('module-data:',
+      '| `MODULE_CONST` | `int` | `42` | — |' in mod_md,
+      'MODULE_TEXT' not in mod_md,
+      'hidden_value' not in mod_md)
+print('module-abstract:',
+      '**Abstract**' in mod_md,
+      '#### `area() -> float`' in mod_md,
+      '计算面积。' in mod_md)
+
+temp_mod = types.ModuleType('temp983')
+temp_mod.__doc__ = 'Temp module doc.'
+temp_mod.PUBLIC = 7
+temp_mod._private = 1
+temp_mod.sub = sys
+temp_mod.fn = h.weird_default
+temp_md = pydoc.render_module(temp_mod)
+print('temp-module:',
+      temp_md.startswith('# Module temp983\n'),
+      '[PUBLIC](#data)' in temp_md,
+      '[fn](#function-fn)' in temp_md,
+      '_private' not in temp_md,
+      '[sys]' not in temp_md,
+      '| `PUBLIC` | `int` | `7` | — |' in temp_md)
+
+# 3) 函数 / 数据 / 内建 / 定位与错误
+fm = pydoc.render_doc(h.describe_fn)
+print('function:',
+      fm.startswith('# Function helper_pydoc_983.describe_fn\n'),
+      '**Kind:** function' in fm,
+      'def describe_fn(a: int, b: str=\'x\', /, *args: int, k: bool=False, **kw: object) -> typing.List[str]' in fm,
+      '## Description' in fm,
+      '## Parameters' in fm,
+      '**Returns:** `typing.List[str]`' in fm,
+      '| `a` | positional-only | `int` | — |' in fm,
+      '| `k` | keyword-only | `bool` | `False` |' in fm)
+wm = pydoc.render_doc(h.weird_default)
+print('backtick-default:', '``\'a`b\'``' in wm)
+bm = pydoc.render_doc(len)
+print('builtin:',
+      bm.startswith('# Function len\n'),
+      '**Kind:** builtin' in bm,
+      'len(*args, **kwargs)' in bm,
+      '**Module:**' not in bm)
+dm = pydoc.render_doc('helper_pydoc_983.MODULE_CONST')
+print('data:',
+      dm.startswith('# Data helper_pydoc_983.MODULE_CONST\n'),
+      '**Type:** `int`' in dm,
+      '**Value:** `42`' in dm)
+print('describe:',
+      pydoc.describe(h.DocClass) == ('class', 'DocClass', h.DocClass),
+      pydoc.describe(h.describe_fn) == ('function', 'describe_fn', h.describe_fn))
+loc = pydoc.locate('helper_pydoc_983.DocClass.compute')
+print('locate:', pydoc.describe(loc)[0] == 'function', pydoc.describe(loc)[1] == 'DocClass.compute')
+try:
+    pydoc.render_doc('no_such_module_983')
+    print('import-error: unexpected')
+except pydoc.ErrorDuringImport as e:
+    print('import-error:', e.key == 'no_such_module_983')
+try:
+    pydoc.render_doc('helper_pydoc_983.NoSuchAttr983')
+    print('attr-error: unexpected')
+except AttributeError:
+    print('attr-error: ok')
+
+# 4) doc() 输出流与 write_markdown 文件
+buf = io.StringIO()
+pydoc.doc(h.DocClass, output=buf)
+print('stream-eq:', buf.getvalue() == md)
+out_path = os.path.join(BASE, 'DocClass.md')
+ret = pydoc.write_markdown(h.DocClass, out_path)
+fp = open(out_path, 'rb')
+data = fp.read()
+fp.close()
+print('write-markdown:',
+      ret == out_path,
+      data == md.encode('utf-8'),
+      b'\r' not in data)
+
+# 5) CLI：stdout / -o / -w / 错误 / 无在线选项
+cli_path = os.path.join(BASE, 'cli_fixture.py')
+fp = open(cli_path, 'w', encoding='utf-8')
+fp.write('"""CLI fixture module."""\n\n'
+         'class Demo:\n'
+         '    """Demo class."""\n'
+         '    value: int = 1\n\n'
+         '    def run(self, x: int = 1) -> str:\n'
+         '        """Run doc."""\n'
+         '        return str(x)\n')
+fp.close()
+exe = os.path.abspath(sys.executable)
+r = subprocess.run([exe, '-m', 'pydoc', 'cli_fixture.Demo'],
+                   cwd=BASE, capture_output=True, encoding='utf-8')
+print('cli-stdout:',
+      r.returncode == 0,
+      '# Class cli_fixture.Demo' in r.stdout,
+      '**Source:** `cli_fixture.py:3`' in r.stdout)
+r = subprocess.run([exe, '-m', 'pydoc', '-o', 'out.md', 'cli_fixture.Demo'],
+                   cwd=BASE, capture_output=True, encoding='utf-8')
+out_file = os.path.join(BASE, 'out.md')
+ok_out = False
+if os.path.isfile(out_file):
+    fp = open(out_file, 'r', encoding='utf-8')
+    text = fp.read()
+    fp.close()
+    ok_out = (text.startswith('# Class cli_fixture.Demo\n') and
+              '### `run(x: int=1) -> str`' in text)
+print('cli-output:', r.returncode == 0, ok_out)
+r = subprocess.run([exe, '-m', 'pydoc', '-w', 'cli_fixture.Demo'],
+                   cwd=BASE, capture_output=True, encoding='utf-8')
+w_file = os.path.join(BASE, 'cli_fixture.Demo.md')
+print('cli-write:', r.returncode == 0, os.path.isfile(w_file))
+r = subprocess.run([exe, '-m', 'pydoc', 'no_such_983'],
+                   cwd=BASE, capture_output=True, encoding='utf-8')
+print('cli-bad-target:',
+      r.returncode != 0,
+      'no_such_983' in r.stderr)
+r = subprocess.run([exe, '-m', 'pydoc', '-b', 'cli_fixture.Demo'],
+                   cwd=BASE, capture_output=True, encoding='utf-8')
+print('cli-no-online:',
+      r.returncode != 0,
+      r.stdout == '',
+      'unrecognized arguments' in r.stderr)
+
+shutil.rmtree(BASE)
+print('pydoc-ok')

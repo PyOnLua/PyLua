@@ -66,6 +66,8 @@ LAZY = [  # 懒加载（首次 import 时；decimal/base64/csv=_decimal/_base64/
     # typing 轮新增的 8 个（H-10：漏登记触发 embed 构建未登记模块守卫 FATAL）
     "_collections_abc", "_typing", "_weakrefset", "abc",
     "inspect", "keyword", "types", "warnings",
+    # 文档工具（2027-01-02）：pydoc 离线 Markdown 文档生成
+    "pydoc",
     # 调试体系轮（2026-12-04）：命令行/pdb 全为懒载脚本；bdb/pdb 为 debugger 包的
     # 顶层兼容 shim（实现在 stdlib/debugger/，见 PACKAGES）
     "cmd", "codeop", "bdb", "pdb",

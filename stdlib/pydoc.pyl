@@ -1,0 +1,1418 @@
+# pydoc — 离线 Markdown 文档生成（参考 CPython pydoc 功能定位）
+# 支持模块/类/函数/方法/property/数据的离线文档生成，输出 Markdown 文本或 .md 文件；
+# 不提供 HTTP 服务、浏览器界面、分页器或在线检索功能。
+import annotationlib
+import importlib
+import inspect
+import sys
+import typing
+
+__all__ = [
+    'ErrorDuringImport',
+    'MarkdownDoc',
+    'render_doc',
+    'render_class',
+    'render_module',
+    'write_markdown',
+    'doc',
+    'locate',
+    'describe',
+    'main',
+]
+
+# 内部框架属性/框架键：始终不作为文档成员输出
+_FRAMEWORK_ATTRS = (
+    '__module__', '__doc__', '__dict__', '__weakref__', '__slots__',
+    '__annotations__', '__annotate__', '__firstlineno__', '__static_attributes__',
+    '__type_params__', '__abstractmethods__', '__parameters__', '__orig_bases__',
+    '__name__', '__qualname__', '__file__', '__package__', '__loader__', '__spec__',
+    '__builtins__', '__all__', '__mro__', '__bases__', '__class__',
+)
+
+_NO_DEFAULT = object()
+_MISSING = object()
+
+
+class ErrorDuringImport(Exception):
+    """目标模块导入失败时抛出的异常。"""
+
+    def __init__(self, key: str, exc: typing.Any) -> None:
+        """记录失败目标名与原异常信息。"""
+        self.key = key
+        self.exc = exc
+        Exception.__init__(self, "can't import %r: %s" % (key, exc))
+
+
+def _basename(path: str) -> str:
+    """返回路径的最后一段文件名（兼容 / 与 \\ 分隔符）。"""
+    idx = -1
+    for i in range(len(path)):
+        if path[i] == '/' or path[i] == '\\':
+            idx = i
+    if idx >= 0:
+        return path[idx + 1:]
+    return path
+
+
+def _doc_of(obj: typing.Any) -> str:
+    """读取对象的 docstring，执行 cleandoc 并统一为 LF 换行；无文档返回空串。"""
+    doc = getattr(obj, '__doc__', None)
+    if not isinstance(doc, str):
+        return ''
+    text = doc.replace('\r\n', '\n').replace('\r', '\n')
+    return inspect.cleandoc(text)
+
+
+def _format_annotation_value(value: typing.Any) -> str:
+    """把注解值格式化为可读文本（字符串/ForwardRef/类型对象均可）。"""
+    if isinstance(value, str):
+        return value
+    arg = getattr(value, '__forward_arg__', None)
+    if isinstance(arg, str):
+        return arg
+    try:
+        text = annotationlib.type_repr(value)
+    except Exception:
+        text = None
+    if isinstance(text, str) and text:
+        return text
+    try:
+        return repr(value)
+    except Exception:
+        return type(value).__name__
+
+
+def _annotations_of(obj: typing.Any) -> typing.Dict[str, str]:
+    """按 STRING→FORWARDREF→VALUE→原始 __annotations__ 顺序取注解并转为字符串映射。"""
+    for fmt in (annotationlib.Format.STRING,
+                annotationlib.Format.FORWARDREF,
+                annotationlib.Format.VALUE):
+        try:
+            ann = annotationlib.get_annotations(obj, format=fmt)
+        except Exception:
+            continue
+        if isinstance(ann, dict):
+            out = {}
+            for key in ann:
+                out[key] = _format_annotation_value(ann[key])
+            return out
+    try:
+        ann = getattr(obj, '__annotations__', None)
+    except Exception:
+        ann = None
+    if isinstance(ann, dict):
+        out = {}
+        for key in ann:
+            out[key] = _format_annotation_value(ann[key])
+        return out
+    return {}
+
+
+def _safe_repr(value: typing.Any, limit: int = 120) -> str:
+    """返回值的单行截断 repr，repr 失败时退化为 <类型名>。"""
+    try:
+        text = repr(value)
+    except Exception:
+        text = '<' + type(value).__name__ + '>'
+    if not isinstance(text, str):
+        text = str(text)
+    text = text.replace('\r\n', '\n').replace('\r', '\n')
+    if len(text) > limit:
+        text = text[:limit - 1] + '…'
+    return text
+
+
+def _summary(doc: str, limit: int = 120) -> str:
+    """提取文档首行非空摘要并截断到指定长度；无内容返回空串。"""
+    if not isinstance(doc, str) or not doc:
+        return ''
+    for line in doc.split('\n'):
+        text = ' '.join(line.split())
+        if text:
+            if len(text) > limit:
+                text = text[:limit - 1] + '…'
+            return text
+    return ''
+
+
+def _slug(text: str) -> str:
+    """生成 Markdown 标题锚点标识（保留字母/数字/中文，其余折叠为 -）。"""
+    parts = []
+    prev_dash = False
+    for ch in str(text).lower():
+        if ch.isalnum():
+            parts.append(ch)
+            prev_dash = False
+        elif not prev_dash:
+            parts.append('-')
+            prev_dash = True
+    out = ''.join(parts).strip('-')
+    if out:
+        return out
+    return 'section'
+
+
+def _unwrap_descriptor(obj: typing.Any) -> typing.Any:
+    """把 staticmethod/classmethod 描述符解包为内部函数对象。"""
+    if isinstance(obj, (staticmethod, classmethod)):
+        fn = getattr(obj, '__func__', None)
+        if fn is not None:
+            return fn
+    return obj
+
+
+def _raw_name(obj: typing.Any) -> str:
+    """返回对象的短名称（限定名优先，模块/属性/数据有对应回退）。"""
+    if inspect.ismodule(obj):
+        return getattr(obj, '__name__', '<module>')
+    if isinstance(obj, property):
+        fn = getattr(obj, 'fget', None)
+        if fn is not None:
+            return _raw_name(fn)
+        return '<property>'
+    base = _unwrap_descriptor(obj)
+    if inspect.ismethod(base):
+        fn = getattr(base, '__func__', None)
+        if fn is not None:
+            base = fn
+    qual = getattr(base, '__qualname__', None)
+    if isinstance(qual, str) and qual:
+        return qual
+    name = getattr(base, '__name__', None)
+    if isinstance(name, str) and name:
+        return name
+    return type(obj).__name__
+
+
+def _display_name(obj: typing.Any) -> str:
+    """返回带模块前缀的展示名（builtins 省略模块前缀）。"""
+    if inspect.ismodule(obj):
+        return _raw_name(obj)
+    if isinstance(obj, property):
+        return _raw_name(obj)
+    base = _unwrap_descriptor(obj)
+    if inspect.ismethod(base):
+        fn = getattr(base, '__func__', None)
+        if fn is not None:
+            base = fn
+    module = getattr(base, '__module__', None)
+    qual = getattr(base, '__qualname__', None)
+    if not isinstance(qual, str) or not qual:
+        name = getattr(base, '__name__', None)
+        if isinstance(name, str) and name:
+            qual = name
+    if not isinstance(qual, str) or not qual:
+        return type(obj).__name__
+    if isinstance(module, str) and module and module != 'builtins':
+        return module + '.' + qual
+    return qual
+
+
+def _source_location(obj: typing.Any) -> str:
+    """返回对象源码位置（文件名:行号，文件名取 basename）；未知时返回空串。"""
+    file_path = None
+    line_no = None
+    if inspect.ismodule(obj):
+        file_path = getattr(obj, '__file__', None)
+    elif inspect.isclass(obj):
+        file_path = inspect.getsourcefile(obj)
+        d = getattr(obj, '__dict__', None)
+        if d is not None:
+            try:
+                ln = d.get('__firstlineno__', None)
+            except Exception:
+                ln = None
+            if isinstance(ln, int):
+                line_no = ln
+    else:
+        base = _unwrap_descriptor(obj)
+        if inspect.ismethod(base):
+            fn = getattr(base, '__func__', None)
+            if fn is not None:
+                base = fn
+        code = getattr(base, '__code__', None)
+        if code is not None:
+            file_path = getattr(code, 'co_filename', None)
+            ln = getattr(code, 'co_firstlineno', None)
+            if isinstance(ln, int):
+                line_no = ln
+        else:
+            file_path = inspect.getsourcefile(base)
+    if not isinstance(file_path, str) or not file_path:
+        return ''
+    name = _basename(file_path)
+    if line_no is not None:
+        return '%s:%d' % (name, line_no)
+    return name
+
+
+def _kind_label(kind: int) -> str:
+    """把 inspect.Parameter 参数种类常量转为文档展示标签。"""
+    if kind == inspect.Parameter.POSITIONAL_ONLY:
+        return 'positional-only'
+    if kind == inspect.Parameter.POSITIONAL_OR_KEYWORD:
+        return 'positional-or-keyword'
+    if kind == inspect.Parameter.VAR_POSITIONAL:
+        return 'var-positional'
+    if kind == inspect.Parameter.KEYWORD_ONLY:
+        return 'keyword-only'
+    return 'var-keyword'
+
+
+def _make_param(name: str, kind: int, type_text: str,
+                default: typing.Any = _NO_DEFAULT,
+                has_default: bool = False) -> typing.Dict[str, typing.Any]:
+    """构造单个参数的元数据字典。"""
+    return {
+        'name': name,
+        'kind': kind,
+        'kind_label': _kind_label(kind),
+        'type': type_text,
+        'default': default,
+        'has_default': has_default,
+    }
+
+
+def _routine_info(fn: typing.Any,
+                  skip_first: bool = False) -> typing.Dict[str, typing.Any]:
+    """从函数 __code__/默认值/注解提取参数表与返回注解；无代码对象时 params 为 None。"""
+    target = _unwrap_descriptor(fn)
+    if inspect.ismethod(target):
+        inner = getattr(target, '__func__', None)
+        if inner is not None:
+            target = inner
+    code = getattr(target, '__code__', None)
+    if code is None:
+        return {'params': None, 'ret': '', 'has_code': False, 'flags': 0}
+    names = list(getattr(code, 'co_varnames', ()))
+    argcount = int(getattr(code, 'co_argcount', 0))
+    posonly = int(getattr(code, 'co_posonlyargcount', 0))
+    kwonly = int(getattr(code, 'co_kwonlyargcount', 0))
+    flags = int(getattr(code, 'co_flags', 0))
+    defaults = getattr(target, '__defaults__', None)
+    if not isinstance(defaults, (tuple, list)):
+        defaults = ()
+    kwdefaults = getattr(target, '__kwdefaults__', None)
+    if not isinstance(kwdefaults, dict):
+        kwdefaults = {}
+    anns = _annotations_of(target)
+    params = []
+    ndef = len(defaults)
+    for i in range(argcount):
+        if i >= len(names):
+            break
+        name = names[i]
+        kind = (inspect.Parameter.POSITIONAL_ONLY if i < posonly
+                else inspect.Parameter.POSITIONAL_OR_KEYWORD)
+        has_default = i >= argcount - ndef
+        if has_default:
+            default = defaults[i - (argcount - ndef)]
+        else:
+            default = _NO_DEFAULT
+        params.append(_make_param(name, kind, anns.get(name, ''),
+                                  default, has_default))
+    idx = argcount + kwonly
+    vararg = None
+    if (flags & 0x04) and idx < len(names):
+        vararg = names[idx]
+        idx += 1
+    varkw = None
+    if (flags & 0x08) and idx < len(names):
+        varkw = names[idx]
+    if vararg is not None:
+        params.append(_make_param(vararg, inspect.Parameter.VAR_POSITIONAL,
+                                  anns.get(vararg, '')))
+    for i in range(kwonly):
+        pos = argcount + i
+        if pos >= len(names):
+            break
+        name = names[pos]
+        has_default = name in kwdefaults
+        default = kwdefaults[name] if has_default else _NO_DEFAULT
+        params.append(_make_param(name, inspect.Parameter.KEYWORD_ONLY,
+                                  anns.get(name, ''), default, has_default))
+    if varkw is not None:
+        params.append(_make_param(varkw, inspect.Parameter.VAR_KEYWORD,
+                                  anns.get(varkw, '')))
+    if skip_first and params:
+        params = params[1:]
+    return {
+        'params': params,
+        'ret': anns.get('return', ''),
+        'has_code': True,
+        'flags': flags,
+    }
+
+
+def _signature_text(name: str, params: typing.Optional[typing.List[typing.Dict[str, typing.Any]]],
+                    ret: str, include_return: bool = True) -> str:
+    """生成 `name(params) -> ret` 形式的签名文本。"""
+    if params is None:
+        body = '(*args, **kwargs)'
+    else:
+        ivals = []
+        for p in params:
+            ann = p['type'] if p['type'] else inspect.Parameter.empty
+            default = p['default'] if p['has_default'] else inspect.Parameter.empty
+            try:
+                ivals.append(inspect.Parameter(p['name'], p['kind'],
+                                               default=default, annotation=ann))
+            except Exception:
+                continue
+        try:
+            sig = inspect.Signature(
+                ivals,
+                return_annotation=(ret if (include_return and ret)
+                                   else inspect.Signature.empty))
+            body = str(sig)
+        except Exception:
+            body = '(*args, **kwargs)'
+    return name + body
+
+
+def _unwrap_callable(obj: typing.Any) -> typing.Tuple[typing.Any, bool, str]:
+    """归一化可调用对象，返回 (函数对象, 是否跳过首参, 描述符种类提示)。"""
+    if isinstance(obj, staticmethod):
+        fn = getattr(obj, '__func__', obj)
+        return (fn, False, 'static method')
+    if isinstance(obj, classmethod):
+        fn = getattr(obj, '__func__', obj)
+        return (fn, True, 'class method')
+    if inspect.ismethod(obj):
+        fn = getattr(obj, '__func__', obj)
+        return (fn, True, 'method')
+    return (obj, False, '')
+
+
+def _callable_kind(original: typing.Any, target: typing.Any,
+                   hint: str, flags: int) -> str:
+    """生成函数/方法/内建对象的种类标签（含生成器/异步标记）。"""
+    if hint in ('class method', 'static method'):
+        base = hint
+    elif inspect.isbuiltin(target):
+        base = 'builtin'
+    elif hint == 'method' or inspect.ismethod(original):
+        base = 'method'
+    elif inspect.isfunction(target):
+        base = 'function'
+    else:
+        base = type(original).__name__
+    if flags & 0x80:
+        return 'async ' + base
+    if flags & 0x200:
+        return 'async generator ' + base
+    if flags & 0x20:
+        return 'generator ' + base
+    return base
+
+
+def _property_access(raw: property) -> str:
+    """返回 property 的访问能力描述（read-only/read-write/...）。"""
+    has_read = getattr(raw, 'fget', None) is not None
+    has_write = getattr(raw, 'fset', None) is not None
+    has_del = getattr(raw, 'fdel', None) is not None
+    if has_read and has_write and has_del:
+        return 'read-write, deletable'
+    if has_read and has_write:
+        return 'read-write'
+    if has_read and has_del:
+        return 'read, deletable'
+    if has_write and not has_read:
+        return 'write-only'
+    return 'read-only'
+
+
+def _is_visible(name: str, include_private: bool) -> bool:
+    """判断成员名是否应输出（框架键与默认私有成员过滤）。"""
+    if name in _FRAMEWORK_ATTRS:
+        return False
+    if name.startswith('_') and not include_private:
+        return False
+    return True
+
+
+def _method_entry(name: str, fn: typing.Any, kind: str, defined_in: str,
+                  skip_first: bool, raw: typing.Any) -> typing.Dict[str, typing.Any]:
+    """构造单个方法成员的元数据字典。"""
+    abstract = False
+    if getattr(raw, '__isabstractmethod__', False):
+        abstract = True
+    if getattr(fn, '__isabstractmethod__', False):
+        abstract = True
+    return {
+        'name': name,
+        'fn': fn,
+        'kind': kind,
+        'defined_in': defined_in,
+        'skip_first': skip_first,
+        'abstract': abstract,
+    }
+
+
+def _collect_class_members(cls: type, include_private: bool,
+                           include_inherited: bool) -> typing.Dict[str, typing.Any]:
+    """沿 MRO 收集类构造器、字段、方法、属性与嵌套类；首次定义优先并记录定义类。"""
+    mro = list(getattr(cls, '__mro__', (cls,)))
+    all_classes = []
+    for c in mro:
+        if c is not object:
+            all_classes.append(c)
+    if include_inherited:
+        member_classes = all_classes
+    else:
+        member_classes = [cls]
+    result = {
+        'constructor': None,
+        'attrs': [],
+        'methods': [],
+        'properties': [],
+        'nested': [],
+    }
+    # 构造器：优先 __init__，其次 __new__（沿完整 MRO 查找，保证继承构造器签名正确）
+    ctor_raw = None
+    ctor_owner = None
+    ctor_name = None
+    for c in all_classes:
+        d = getattr(c, '__dict__', None)
+        if d is None:
+            continue
+        try:
+            found = d.get('__init__', _MISSING)
+        except Exception:
+            found = _MISSING
+        if found is not _MISSING:
+            ctor_raw = found
+            ctor_owner = c
+            ctor_name = '__init__'
+            break
+    if ctor_raw is None:
+        for c in all_classes:
+            d = getattr(c, '__dict__', None)
+            if d is None:
+                continue
+            try:
+                found = d.get('__new__', _MISSING)
+            except Exception:
+                found = _MISSING
+            if found is not _MISSING:
+                ctor_raw = found
+                ctor_owner = c
+                ctor_name = '__new__'
+                break
+    if ctor_raw is not None:
+        fn = _unwrap_descriptor(ctor_raw)
+        result['constructor'] = {
+            'fn': fn,
+            'raw': ctor_raw,
+            'defined_in': _raw_name(ctor_owner),
+            'name': ctor_name,
+        }
+    seen = set()
+    for c in member_classes:
+        d = getattr(c, '__dict__', None)
+        if d is None:
+            d = {}
+        anns = _annotations_of(c)
+        defined = _raw_name(c)
+        names = []
+        try:
+            for k in d.keys():
+                if isinstance(k, str):
+                    names.append(k)
+        except Exception:
+            pass
+        for k in anns:
+            if k not in names:
+                names.append(k)
+        names.sort()
+        for name in names:
+            if name in seen:
+                continue
+            seen.add(name)
+            raw = _MISSING
+            try:
+                raw = d.get(name, _MISSING)
+            except Exception:
+                raw = _MISSING
+            ann = anns.get(name, '')
+            if name == '__init__' or name == '__new__':
+                continue
+            if not _is_visible(name, include_private):
+                continue
+            if raw is _MISSING:
+                result['attrs'].append({
+                    'name': name, 'type': ann,
+                    'default': _NO_DEFAULT, 'has_default': False,
+                    'defined_in': defined, 'doc': '',
+                })
+                continue
+            if isinstance(raw, staticmethod):
+                fn = getattr(raw, '__func__', raw)
+                result['methods'].append(
+                    _method_entry(name, fn, 'static method', defined, False, raw))
+                continue
+            if isinstance(raw, classmethod):
+                fn = getattr(raw, '__func__', raw)
+                result['methods'].append(
+                    _method_entry(name, fn, 'class method', defined, True, raw))
+                continue
+            if isinstance(raw, property):
+                pdoc = _doc_of(raw)
+                if not pdoc:
+                    pdoc = _doc_of(getattr(raw, 'fget', None))
+                result['properties'].append({
+                    'name': name, 'raw': raw, 'defined_in': defined,
+                    'doc': pdoc,
+                })
+                continue
+            if inspect.isclass(raw):
+                if raw is not cls:
+                    result['nested'].append({
+                        'name': name, 'cls': raw, 'defined_in': defined,
+                    })
+                continue
+            if inspect.isfunction(raw) or inspect.ismethod(raw):
+                result['methods'].append(
+                    _method_entry(name, raw, 'instance method', defined, True, raw))
+                continue
+            if inspect.isbuiltin(raw):
+                result['methods'].append(
+                    _method_entry(name, raw, 'method', defined, True, raw))
+                continue
+            result['attrs'].append({
+                'name': name, 'type': ann,
+                'default': raw, 'has_default': True,
+                'defined_in': defined, 'doc': '',
+            })
+        # __slots__ 中声明的字段
+        slots_raw = _MISSING
+        try:
+            slots_raw = d.get('__slots__', _MISSING)
+        except Exception:
+            slots_raw = _MISSING
+        if slots_raw is not _MISSING and slots_raw is not None:
+            slot_names = []
+            if isinstance(slots_raw, str):
+                slot_names = [slots_raw]
+            else:
+                try:
+                    slot_names = list(slots_raw)
+                except Exception:
+                    slot_names = []
+            for sname in slot_names:
+                if not isinstance(sname, str):
+                    continue
+                if sname in seen:
+                    continue
+                seen.add(sname)
+                if sname == '__dict__' or sname == '__weakref__':
+                    continue
+                if not _is_visible(sname, include_private):
+                    continue
+                result['attrs'].append({
+                    'name': sname, 'type': anns.get(sname, ''),
+                    'default': _NO_DEFAULT, 'has_default': False,
+                    'defined_in': defined, 'doc': '',
+                })
+    return result
+
+
+def _collect_module_members(mod: typing.Any,
+                            include_private: bool) -> typing.List[typing.Dict[str, typing.Any]]:
+    """收集模块成员并按值分类（class/function/data）；有 __all__ 时按其顺序。"""
+    names = None
+    try:
+        all_names = getattr(mod, '__all__', None)
+    except Exception:
+        all_names = None
+    ordered_exports = False
+    if isinstance(all_names, (list, tuple)):
+        names = []
+        for nm in all_names:
+            if isinstance(nm, str):
+                names.append(nm)
+        ordered_exports = True
+    if names is None:
+        try:
+            names = sorted(dir(mod))
+        except Exception:
+            names = []
+    out = []
+    for nm in names:
+        if nm in _FRAMEWORK_ATTRS:
+            continue
+        if not ordered_exports and nm.startswith('_') and not include_private:
+            continue
+        try:
+            val = getattr(mod, nm)
+        except Exception:
+            continue
+        if inspect.ismodule(val):
+            continue
+        if inspect.isclass(val):
+            kind = 'class'
+        elif inspect.isbuiltin(val) or inspect.isfunction(val) or inspect.ismethod(val):
+            kind = 'function'
+        else:
+            kind = 'data'
+        out.append({'kind': kind, 'name': nm, 'obj': val})
+    return out
+
+
+class MarkdownDoc:
+    """把模块、类、函数、property 与数据对象渲染为离线 Markdown 文档。"""
+
+    def __init__(self, include_private: bool = False,
+                 include_inherited: bool = True) -> None:
+        """保存渲染选项并初始化输出块缓冲。"""
+        self.include_private = include_private
+        self.include_inherited = include_inherited
+        self._blocks: typing.List[str] = []
+
+    def _reset(self) -> None:
+        """清空输出块缓冲。"""
+        self._blocks = []
+
+    def _add(self, block: str) -> None:
+        """追加一个非空 Markdown 块。"""
+        if block:
+            self._blocks.append(block)
+
+    def _finish(self) -> str:
+        """合并输出块并返回以单个换行结尾的 Markdown 文本。"""
+        if not self._blocks:
+            return '\n'
+        return '\n\n'.join(self._blocks) + '\n'
+
+    def inline_code(self, text: typing.Any) -> str:
+        """用自适应长度的反引号包裹行内代码文本。"""
+        s = str(text)
+        s = s.replace('\r\n', ' ').replace('\r', ' ').replace('\n', ' ')
+        max_run = 0
+        run = 0
+        for ch in s:
+            if ch == '`':
+                run += 1
+                if run > max_run:
+                    max_run = run
+            else:
+                run = 0
+        fence = '`' * (max_run + 1)
+        pad = ''
+        if s.startswith('`') or s.endswith('`'):
+            pad = ' '
+        return fence + pad + s + pad + fence
+
+    def escape_cell(self, text: typing.Any) -> str:
+        """转义 Markdown 表格单元格中的换行与竖线。"""
+        s = str(text)
+        s = s.replace('\r\n', '\n').replace('\r', '\n')
+        s = s.replace('\n', '<br>')
+        s = s.replace('|', '\\|')
+        return s
+
+    def slug(self, text: typing.Any) -> str:
+        """生成稳定的 Markdown 标题锚点标识。"""
+        return _slug(str(text))
+
+    def _cell_code(self, text: typing.Any) -> str:
+        """生成表格用行内代码单元格（压平换行后再转义）。"""
+        s = str(text)
+        s = s.replace('\r\n', ' ').replace('\r', ' ').replace('\n', ' ')
+        if s == '':
+            return '—'
+        return self.escape_cell(self.inline_code(s))
+
+    def _heading_block(self, level: int, text: str, anchor_id: str = '') -> str:
+        """生成标题块（可附带显式锚点）。"""
+        if level < 1:
+            level = 1
+        line = '#' * level + ' ' + text
+        if anchor_id:
+            return '<a id="' + anchor_id + '"></a>\n' + line
+        return line
+
+    def _fenced_code(self, text: str, lang: str = '') -> str:
+        """生成围栏代码块（围栏长度自适应内容中的反引号）。"""
+        max_run = 0
+        run = 0
+        for ch in text:
+            if ch == '`':
+                run += 1
+                if run > max_run:
+                    max_run = run
+            else:
+                run = 0
+        n = max_run + 1
+        if n < 3:
+            n = 3
+        fence = '`' * n
+        if lang:
+            return fence + lang + '\n' + text + '\n' + fence
+        return fence + '\n' + text + '\n' + fence
+
+    def _table(self, headers: typing.List[str],
+               rows: typing.List[typing.List[str]]) -> str:
+        """由表头与已转义的行构造 Markdown 表格文本。"""
+        lines = []
+        lines.append('| ' + ' | '.join(headers) + ' |')
+        seps = []
+        for h in headers:
+            seps.append('---')
+        lines.append('| ' + ' | '.join(seps) + ' |')
+        for row in rows:
+            lines.append('| ' + ' | '.join(row) + ' |')
+        return '\n'.join(lines)
+
+    def _params_table(self, params: typing.List[typing.Dict[str, typing.Any]]) -> str:
+        """生成参数表的 Markdown 文本（名称/种类/类型/默认值四列）。"""
+        rows = []
+        for p in params:
+            if p['type']:
+                type_cell = self._cell_code(p['type'])
+            else:
+                type_cell = '—'
+            if p['has_default']:
+                default_cell = self._cell_code(_safe_repr(p['default']))
+            else:
+                default_cell = '—'
+            rows.append([
+                self._cell_code(p['name']),
+                self.escape_cell(p['kind_label']),
+                type_cell,
+                default_cell,
+            ])
+        return self._table(['Name', 'Kind', 'Type', 'Default'], rows)
+
+    def render(self, obj: typing.Any,
+               title: typing.Optional[str] = None) -> str:
+        """渲染模块、类、函数、属性或数据对象（支持点分路径字符串）为 Markdown。"""
+        hint = None
+        target = obj
+        if isinstance(target, str):
+            hint = target
+            target = locate(target)
+        kind, name, resolved = describe(target)
+        self._reset()
+        if kind == 'module':
+            self._emit_module(resolved, title)
+        elif kind == 'class':
+            self._emit_class(resolved, title=title)
+        elif kind == 'function' or kind == 'method' or kind == 'builtin':
+            self._emit_function(resolved, title=title)
+        elif kind == 'property':
+            self._emit_standalone_property(resolved, title=title)
+        else:
+            self._emit_data(resolved, name_hint=hint, title=title)
+        return self._finish()
+
+    def docmodule(self, obj: typing.Any,
+                  title: typing.Optional[str] = None) -> str:
+        """渲染模块对象（或模块名字符串）为模块文档。"""
+        if isinstance(obj, str):
+            obj = locate(obj)
+        if not inspect.ismodule(obj):
+            raise TypeError('pydoc.docmodule() expects a module')
+        self._reset()
+        self._emit_module(obj, title)
+        return self._finish()
+
+    def docclass(self, obj: typing.Any,
+                 title: typing.Optional[str] = None) -> str:
+        """渲染类对象（或点分类名字符串）为类文档。"""
+        if isinstance(obj, str):
+            obj = locate(obj)
+        if not inspect.isclass(obj):
+            raise TypeError('pydoc.docclass() expects a class')
+        self._reset()
+        self._emit_class(obj, title=title)
+        return self._finish()
+
+    def docroutine(self, obj: typing.Any,
+                   title: typing.Optional[str] = None) -> str:
+        """渲染函数、方法或内建可调用对象为函数文档。"""
+        if isinstance(obj, str):
+            obj = locate(obj)
+        if not callable(obj):
+            raise TypeError('pydoc.docroutine() expects a callable')
+        self._reset()
+        self._emit_function(obj, title=title)
+        return self._finish()
+
+    def docproperty(self, obj: typing.Any,
+                    title: typing.Optional[str] = None) -> str:
+        """渲染 property 描述符对象为属性文档。"""
+        if isinstance(obj, str):
+            obj = locate(obj)
+        if not isinstance(obj, property):
+            raise TypeError('pydoc.docproperty() expects a property')
+        self._reset()
+        self._emit_standalone_property(obj, title=title)
+        return self._finish()
+
+    def docdata(self, obj: typing.Any,
+                title: typing.Optional[str] = None) -> str:
+        """渲染数据对象为数据文档。"""
+        self._reset()
+        self._emit_data(obj, title=title)
+        return self._finish()
+
+    def _emit_module(self, mod: typing.Any,
+                     title: typing.Optional[str] = None) -> None:
+        """向当前缓冲写入模块文档块。"""
+        name = getattr(mod, '__name__', '<module>')
+        if title is None:
+            title = 'Module ' + name
+        self._add(self._heading_block(1, title))
+        doc = _doc_of(mod)
+        if doc:
+            self._add(doc)
+        src = _source_location(mod)
+        if src:
+            self._add('**Source:** ' + self.inline_code(src))
+        members = _collect_module_members(mod, self.include_private)
+        classes = []
+        funcs = []
+        datas = []
+        for m in members:
+            if m['kind'] == 'class':
+                classes.append(m)
+            elif m['kind'] == 'function':
+                funcs.append(m)
+            else:
+                datas.append(m)
+        anns = _annotations_of(mod)
+        if members:
+            rows = []
+            for m in members:
+                if m['kind'] == 'class':
+                    klabel = 'Class'
+                    anchor = 'class-' + _slug(m['name'])
+                elif m['kind'] == 'function':
+                    klabel = 'Function'
+                    anchor = 'function-' + _slug(m['name'])
+                else:
+                    klabel = 'Data'
+                    anchor = 'data'
+                summary = ''
+                if m['kind'] != 'data':
+                    summary = _summary(_doc_of(m['obj']))
+                if not summary:
+                    summary = '—'
+                rows.append([
+                    klabel,
+                    '[' + self.escape_cell(m['name']) + '](#' + anchor + ')',
+                    self.escape_cell(summary),
+                ])
+            self._add(self._heading_block(2, 'Contents', 'contents'))
+            self._add(self._table(['Kind', 'Name', 'Summary'], rows))
+        if classes:
+            self._add(self._heading_block(2, 'Classes', 'classes'))
+            for m in classes:
+                slug = _slug(m['name'])
+                self._emit_class(
+                    m['obj'], level=2, title='Class ' + m['name'],
+                    anchor_id='class-' + slug, section_prefix=slug)
+        if funcs:
+            self._add(self._heading_block(2, 'Functions', 'functions'))
+            for m in funcs:
+                self._emit_function(
+                    m['obj'], level=3, name=m['name'],
+                    anchor_id='function-' + _slug(m['name']), embedded=True)
+        if datas:
+            self._add(self._heading_block(2, 'Data', 'data'))
+            rows = []
+            for m in datas:
+                val = m['obj']
+                typ = anns.get(m['name'], '')
+                if not typ:
+                    typ = type(val).__name__
+                rows.append([
+                    self._cell_code(m['name']),
+                    self._cell_code(typ),
+                    self._cell_code(_safe_repr(val)),
+                    '—',
+                ])
+            self._add(self._table(['Name', 'Type', 'Value', 'Summary'], rows))
+
+    def _emit_class(self, cls: type, level: int = 1,
+                    title: typing.Optional[str] = None,
+                    anchor_id: str = '',
+                    section_prefix: str = '') -> None:
+        """向当前缓冲写入类文档块（支持嵌入模块时降级标题层级）。"""
+        raw_name = _raw_name(cls)
+        display = _display_name(cls)
+        if title is None:
+            title = 'Class ' + display
+        self._add(self._heading_block(level, title, anchor_id))
+        members = _collect_class_members(
+            cls, self.include_private, self.include_inherited)
+        class_doc = _doc_of(cls)
+        ctor = members['constructor']
+        ctor_doc = ''
+        if ctor is not None:
+            ctor_doc = _doc_of(ctor['fn'])
+        if not class_doc and ctor_doc:
+            class_doc = ctor_doc
+        sec_level = level + 1
+        member_level = sec_level + 1
+        prefix = ''
+        if section_prefix:
+            prefix = section_prefix + '-'
+        if class_doc:
+            self._add(self._heading_block(sec_level, 'Description',
+                                          prefix + 'description'))
+            self._add(class_doc)
+        meta = []
+        module_name = getattr(cls, '__module__', None)
+        if isinstance(module_name, str) and module_name:
+            meta.append('**Module:** ' + self.inline_code(module_name))
+        src = _source_location(cls)
+        if src:
+            meta.append('**Source:** ' + self.inline_code(src))
+        bases = getattr(cls, '__bases__', None)
+        if bases:
+            base_names = []
+            for b in bases:
+                base_names.append(self.inline_code(_raw_name(b)))
+            meta.append('**Bases:** ' + ', '.join(base_names))
+        if meta:
+            self._add('\n'.join(meta))
+        # 构造器
+        self._add(self._heading_block(sec_level, 'Constructor',
+                                      prefix + 'constructor'))
+        if ctor is not None:
+            info = _routine_info(ctor['fn'], skip_first=True)
+        else:
+            info = {'params': [], 'ret': '', 'has_code': True, 'flags': 0}
+        ctor_sig = _signature_text(raw_name, info['params'], info['ret'],
+                                   include_return=False)
+        self._add(self._heading_block(member_level,
+                                      self.inline_code(ctor_sig)))
+        if ctor_doc and ctor_doc != class_doc:
+            self._add(ctor_doc)
+        if info['params']:
+            self._add('**Parameters**')
+            self._add(self._params_table(info['params']))
+        # 字段/类属性
+        attrs = sorted(members['attrs'], key=lambda item: item['name'])
+        if attrs:
+            self._add(self._heading_block(sec_level, 'Attributes',
+                                          prefix + 'attributes'))
+            rows = []
+            for a in attrs:
+                typ = a['type']
+                if not typ and a['has_default']:
+                    typ = type(a['default']).__name__
+                if typ:
+                    type_cell = self._cell_code(typ)
+                else:
+                    type_cell = '—'
+                if a['has_default']:
+                    default_cell = self._cell_code(_safe_repr(a['default']))
+                else:
+                    default_cell = '—'
+                rows.append([
+                    self._cell_code(a['name']),
+                    type_cell,
+                    default_cell,
+                    self._cell_code(a['defined_in']),
+                    '—',
+                ])
+            self._add(self._table(
+                ['Name', 'Type', 'Default', 'Defined in', 'Description'], rows))
+        # 方法与 property（按名称统一排序）
+        entries = []
+        for m in members['methods']:
+            entries.append(('method', m))
+        for p in members['properties']:
+            entries.append(('property', p))
+        entries = sorted(entries, key=lambda item: item[1]['name'])
+        if entries:
+            self._add(self._heading_block(sec_level, 'Methods',
+                                          prefix + 'methods'))
+            for typ, item in entries:
+                if typ == 'method':
+                    self._emit_method(item, member_level)
+                else:
+                    self._emit_property(item, member_level)
+        # 嵌套类
+        nested = sorted(members['nested'], key=lambda item: item['name'])
+        if nested:
+            self._add(self._heading_block(sec_level, 'Nested Classes',
+                                          prefix + 'nested-classes'))
+            rows = []
+            for n in nested:
+                summary = _summary(_doc_of(n['cls']))
+                if not summary:
+                    summary = '—'
+                rows.append([
+                    self._cell_code(n['name']),
+                    self.escape_cell(summary),
+                ])
+            self._add(self._table(['Name', 'Summary'], rows))
+
+    def _emit_method(self, meta: typing.Dict[str, typing.Any],
+                     level: int) -> None:
+        """向当前缓冲写入单个方法小节。"""
+        info = _routine_info(meta['fn'], meta['skip_first'])
+        sig = _signature_text(meta['name'], info['params'], info['ret'])
+        self._add(self._heading_block(level, self.inline_code(sig)))
+        parts = [
+            '**Kind:** ' + meta['kind'],
+            '**Defined in:** ' + self.inline_code(meta['defined_in']),
+        ]
+        if meta['abstract']:
+            parts.append('**Abstract**')
+        self._add('  ·  '.join(parts))
+        if info['params']:
+            self._add('**Parameters**')
+            self._add(self._params_table(info['params']))
+        if info['ret']:
+            self._add('**Returns:** ' + self.inline_code(info['ret']))
+        doc = _doc_of(meta['fn'])
+        if doc:
+            self._add(doc)
+
+    def _emit_property(self, meta: typing.Dict[str, typing.Any],
+                       level: int, include_defined_in: bool = True) -> None:
+        """向当前缓冲写入单个 property 小节（含 setter 概要）。"""
+        raw = meta['raw']
+        fget = getattr(raw, 'fget', None)
+        fset = getattr(raw, 'fset', None)
+        if fget is not None:
+            info = _routine_info(fget, True)
+        else:
+            info = {'params': [], 'ret': '', 'has_code': True, 'flags': 0}
+        head = 'property ' + meta['name']
+        if info['ret']:
+            head = head + ' -> ' + info['ret']
+        self._add(self._heading_block(level, self.inline_code(head)))
+        parts = ['**Kind:** property (' + _property_access(raw) + ')']
+        if include_defined_in and meta.get('defined_in'):
+            parts.append('**Defined in:** ' + self.inline_code(meta['defined_in']))
+        self._add('  ·  '.join(parts))
+        if info['params']:
+            self._add('**Parameters**')
+            self._add(self._params_table(info['params']))
+        if info['ret']:
+            self._add('**Returns:** ' + self.inline_code(info['ret']))
+        doc = meta.get('doc') or _doc_of(raw)
+        if not doc and fget is not None:
+            doc = _doc_of(fget)
+        if doc:
+            self._add(doc)
+        if fset is not None:
+            sinfo = _routine_info(fset, True)
+            ssig = _signature_text('setter', sinfo['params'], sinfo['ret'],
+                                   include_return=False)
+            self._add('**Setter:** ' + self.inline_code(ssig))
+            sdoc = _doc_of(fset)
+            if sdoc and sdoc != doc:
+                self._add(sdoc)
+
+    def _emit_function(self, fn: typing.Any,
+                       title: typing.Optional[str] = None,
+                       level: int = 1,
+                       name: typing.Optional[str] = None,
+                       anchor_id: str = '',
+                       embedded: bool = False) -> None:
+        """向当前缓冲写入函数/方法/内建可调用对象文档块。"""
+        target, skip_first, hint = _unwrap_callable(fn)
+        info = _routine_info(target, skip_first)
+        raw_name = name if name is not None else _raw_name(target)
+        sig = _signature_text(raw_name, info['params'], info['ret'])
+        kind = _callable_kind(fn, target, hint, info['flags'])
+        doc = _doc_of(target)
+        if embedded:
+            self._add(self._heading_block(level, self.inline_code(sig),
+                                          anchor_id))
+            self._add('**Kind:** ' + kind)
+            if doc:
+                self._add(doc)
+            if info['params']:
+                self._add('**Parameters**')
+                self._add(self._params_table(info['params']))
+            if info['ret']:
+                self._add('**Returns:** ' + self.inline_code(info['ret']))
+            return
+        if title is None:
+            title = 'Function ' + _display_name(target)
+        self._add(self._heading_block(level, title))
+        meta = []
+        module_name = getattr(target, '__module__', None)
+        if isinstance(module_name, str) and module_name and module_name != 'builtins':
+            meta.append('**Module:** ' + self.inline_code(module_name))
+        src = _source_location(target)
+        if src:
+            meta.append('**Source:** ' + self.inline_code(src))
+        meta.append('**Kind:** ' + kind)
+        self._add('\n'.join(meta))
+        if info['has_code']:
+            prefix = 'def '
+            if kind.startswith('async '):
+                prefix = 'async def '
+            self._add(self._fenced_code(prefix + sig, 'python'))
+        else:
+            self._add(self._fenced_code(sig, 'python'))
+        if doc:
+            self._add(self._heading_block(level + 1, 'Description'))
+            self._add(doc)
+        if info['params']:
+            self._add(self._heading_block(level + 1, 'Parameters'))
+            self._add(self._params_table(info['params']))
+        if info['ret']:
+            self._add('**Returns:** ' + self.inline_code(info['ret']))
+
+    def _emit_standalone_property(self, obj: property,
+                                  title: typing.Optional[str] = None) -> None:
+        """向当前缓冲写入独立 property 对象文档。"""
+        meta = {
+            'name': _raw_name(obj),
+            'raw': obj,
+            'defined_in': '',
+            'doc': _doc_of(obj),
+        }
+        if title:
+            self._add(self._heading_block(1, title))
+            self._emit_property(meta, 2, False)
+        else:
+            self._emit_property(meta, 1, False)
+
+    def _emit_data(self, obj: typing.Any,
+                   name_hint: typing.Optional[str] = None,
+                   title: typing.Optional[str] = None) -> None:
+        """向当前缓冲写入数据对象文档块。"""
+        type_name = type(obj).__name__
+        display = name_hint if name_hint else type_name
+        if title is None:
+            title = 'Data ' + display
+        self._add(self._heading_block(1, title))
+        self._add('**Type:** ' + self.inline_code(type_name))
+        self._add('**Value:** ' + self.inline_code(_safe_repr(obj)))
+        doc = ''
+        d = getattr(obj, '__dict__', None)
+        if isinstance(d, dict):
+            raw_doc = d.get('__doc__', None)
+            if isinstance(raw_doc, str):
+                text = raw_doc.replace('\r\n', '\n').replace('\r', '\n')
+                doc = inspect.cleandoc(text)
+        if doc:
+            self._add(doc)
+
+
+def locate(path: typing.Any, forceload: bool = False) -> typing.Any:
+    """按点分路径定位对象：导入最长可达模块前缀后逐级 getattr。"""
+    if not isinstance(path, str):
+        return path
+    parts = []
+    for part in path.split('.'):
+        if part:
+            parts.append(part)
+    if not parts:
+        raise ErrorDuringImport(path, ValueError('empty target path'))
+    try:
+        cached = sys.modules.get(path, None)
+    except Exception:
+        cached = None
+    if cached is not None:
+        return cached
+    module = None
+    n = 0
+    last_err = None
+    while n < len(parts):
+        modname = '.'.join(parts[:n + 1])
+        try:
+            mod = importlib.import_module(modname)
+        except Exception as exc:
+            last_err = exc
+            break
+        module = mod
+        n += 1
+    if module is None:
+        if last_err is None:
+            last_err = ValueError('module not found')
+        raise ErrorDuringImport(path, last_err)
+    obj = module
+    for part in parts[n:]:
+        try:
+            obj = getattr(obj, part)
+        except AttributeError:
+            raise AttributeError('%r has no attribute %r'
+                                 % ('.'.join(parts[:n]), part))
+    return obj
+
+
+def describe(obj: typing.Any) -> typing.Tuple[str, str, typing.Any]:
+    """返回对象的 (kind, name, obj)；kind 为 module/class/function/method/builtin/property/data。"""
+    if inspect.ismodule(obj):
+        return ('module', getattr(obj, '__name__', '<module>'), obj)
+    if inspect.isclass(obj):
+        return ('class', _raw_name(obj), obj)
+    if isinstance(obj, property):
+        return ('property', _raw_name(obj), obj)
+    if inspect.isbuiltin(obj):
+        return ('builtin', _raw_name(obj), obj)
+    if inspect.ismethod(obj):
+        return ('method', _raw_name(obj), obj)
+    if inspect.isfunction(obj):
+        return ('function', _raw_name(obj), obj)
+    if isinstance(obj, (staticmethod, classmethod)):
+        return ('function', _raw_name(obj), obj)
+    return ('data', type(obj).__name__, obj)
+
+
+def render_doc(thing: typing.Any,
+               title: typing.Optional[str] = None,
+               forceload: bool = False,
+               *,
+               include_private: bool = False,
+               include_inherited: bool = True) -> str:
+    """把对象或点分路径渲染为完整 Markdown 文档字符串。"""
+    renderer = MarkdownDoc(include_private=include_private,
+                           include_inherited=include_inherited)
+    return renderer.render(thing, title=title)
+
+
+def render_class(cls: typing.Any,
+                 *,
+                 title: typing.Optional[str] = None,
+                 include_private: bool = False,
+                 include_inherited: bool = True) -> str:
+    """渲染类对象（或点分类名字符串）为类文档；非类抛 TypeError。"""
+    if isinstance(cls, str):
+        cls = locate(cls)
+    if not inspect.isclass(cls):
+        raise TypeError('render_class() expects a class')
+    renderer = MarkdownDoc(include_private=include_private,
+                           include_inherited=include_inherited)
+    return renderer.docclass(cls, title=title)
+
+
+def render_module(mod: typing.Any,
+                  *,
+                  title: typing.Optional[str] = None,
+                  include_private: bool = False,
+                  include_inherited: bool = True) -> str:
+    """渲染模块对象（或模块名字符串）为模块文档；非模块抛 TypeError。"""
+    if isinstance(mod, str):
+        mod = locate(mod)
+    if not inspect.ismodule(mod):
+        raise TypeError('render_module() expects a module')
+    renderer = MarkdownDoc(include_private=include_private,
+                           include_inherited=include_inherited)
+    return renderer.docmodule(mod, title=title)
+
+
+def _write_text(path: typing.Any, text: str) -> None:
+    """以 UTF-8（无 BOM）与 LF 换行写入文本文件。"""
+    with open(path, 'w', encoding='utf-8', newline='\n') as fp:
+        fp.write(text)
+
+
+def write_markdown(thing: typing.Any,
+                   path: typing.Any,
+                   *,
+                   include_private: bool = False,
+                   include_inherited: bool = True) -> str:
+    """渲染对象或点分路径并写入 path（UTF-8/LF），返回 path。"""
+    text = render_doc(thing,
+                      include_private=include_private,
+                      include_inherited=include_inherited)
+    _write_text(path, text)
+    return path
+
+
+def doc(thing: typing.Any,
+        output: typing.Any = None,
+        *,
+        include_private: bool = False,
+        include_inherited: bool = True) -> None:
+    """渲染对象或点分路径并写入 output（缺省 sys.stdout）。"""
+    if output is None:
+        output = sys.stdout
+    text = render_doc(thing,
+                      include_private=include_private,
+                      include_inherited=include_inherited)
+    output.write(text)
+
+
+def _safe_target_filename(target: str) -> str:
+    """把目标名转换为安全的输出文件名（保留字母数字、下划线与点）。"""
+    chars = []
+    for ch in target:
+        if (('a' <= ch <= 'z') or ('A' <= ch <= 'Z') or
+                ('0' <= ch <= '9') or ch == '_' or ch == '.' or ch == '-'):
+            chars.append(ch)
+        else:
+            chars.append('_')
+    name = ''.join(chars)
+    if not name or name == '.' or name == '..':
+        return 'target'
+    return name
+
+
+def main(argv: typing.Optional[typing.List[str]] = None) -> None:
+    """pydoc 命令行入口（pylua -m pydoc [options] TARGET...）。"""
+    import argparse
+    if argv is None:
+        argv = sys.argv[1:]
+    parser = argparse.ArgumentParser(
+        prog='pydoc',
+        description='Generate offline Markdown documentation for modules, classes and functions.',
+    )
+    parser.add_argument('-o', '--output', metavar='FILE', default=None,
+                        dest='output',
+                        help='Write Markdown for a single target to FILE.')
+    parser.add_argument('-w', action='store_true', dest='write_files',
+                        help='Write each target to <target>.md in the current directory.')
+    parser.add_argument('--include-private', action='store_true',
+                        dest='include_private',
+                        help='Include private and dunder members.')
+    parser.add_argument('--no-inherited', action='store_true',
+                        dest='no_inherited',
+                        help='Exclude inherited members.')
+    parser.add_argument('targets', nargs='+', metavar='TARGET',
+                        help='Module name or dotted object path.')
+    opts = parser.parse_args(argv)
+    if opts.output is not None and opts.write_files:
+        parser.error('options -o/--output and -w are mutually exclusive')
+    if opts.output is not None and len(opts.targets) != 1:
+        parser.error('option -o/--output requires exactly one TARGET')
+    rendered = []
+    for target in opts.targets:
+        try:
+            text = render_doc(target,
+                              include_private=opts.include_private,
+                              include_inherited=not opts.no_inherited)
+        except ErrorDuringImport as exc:
+            sys.stderr.write('pydoc: %s\n' % (str(exc),))
+            sys.exit(2)
+        except (AttributeError, TypeError, ValueError) as exc:
+            sys.stderr.write('pydoc: cannot document %r: %s\n'
+                             % (target, exc))
+            sys.exit(2)
+        rendered.append((target, text))
+    if opts.output is not None:
+        target, text = rendered[0]
+        try:
+            _write_text(opts.output, text)
+        except Exception as exc:
+            sys.stderr.write('pydoc: cannot write %r: %s\n'
+                             % (opts.output, exc))
+            sys.exit(2)
+        return
+    if opts.write_files:
+        for target, text in rendered:
+            path = _safe_target_filename(target) + '.md'
+            try:
+                _write_text(path, text)
+            except Exception as exc:
+                sys.stderr.write('pydoc: cannot write %r: %s\n' % (path, exc))
+                sys.exit(2)
+        return
+    sep = '\n---\n\n'
+    parts = []
+    for target, text in rendered:
+        parts.append(text)
+    sys.stdout.write(sep.join(parts))

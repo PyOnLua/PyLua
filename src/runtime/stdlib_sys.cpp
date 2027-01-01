@@ -698,6 +698,7 @@ void rt_register_stdlib(VM &vm) {
                                       "_weakrefset",
                                       "abc",
                                       "inspect",
+                                      "pydoc",
                                       "keyword",
                                       "types",
                                       "warnings",
