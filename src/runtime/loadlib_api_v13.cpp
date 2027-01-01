@@ -573,6 +573,7 @@ static uint64_t x_hash(pyl_vm *v, pyl_value val, int *err) {
     }
 }
 
+// maybe-reentrant: pyl_call 执行 __create_class__/异常类构造脚本。
 static pyl_value x_new_exception_type(pyl_vm *v, const char *module, const char *name, pyl_value base) {
     VM &vm = as_vm(v);
     if (!name || !name[0]) {
@@ -606,8 +607,8 @@ static pyl_value x_new_exception_type(pyl_vm *v, const char *module, const char 
         Dict *ns = pyl_new_dict(vm);
         if (module && module[0])
             dict_set_str_internal(vm, ::pyl::root_arg(vm, ns), pyl_str_c(vm, "__module__"), v_ptrv(pyl_str_c(vm, module)));
-        Root<Value> pname(vm, v_ptrv(pyl_str_c(vm, name)));
-        Value args[3] = {pname.get(), pbases, v_ptrv(ns)};
+        Value name_v = v_ptrv(pyl_str_c(vm, name));
+        Value args[3] = {name_v, pbases, v_ptrv(ns)}; // pyl_call 入口复制 callee/实参成根（传不钉）
         Value cls = pyl_call(vm, cc, args, 3);
         return api_ret(vm, cls);
     } catch (...) {

@@ -50,6 +50,7 @@ Value n_yf_adapter(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
 }
 // __yf_send(it, v)：yield from 委托步进。子迭代器是 Coroutine 时直接 pyl_resume（免每次
 // GETFIELD it.send 绑方法对象+属性查找）；kind20 适配器直接 iternext；自定义 send 对象回退通用调用。
+// maybe-reentrant: 可走生成器/协程恢复或 pyl_call 调用用户代码。
 Value n_yf_send(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
     NARGC(nargs, 2);
     Value it = ARG(0);
@@ -82,9 +83,8 @@ Value n_yf_send(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
     }
     Root<Value> pit(vm, it), pv(vm, ARG(1));
     Value f = pyl_getattr(vm, pit.get(), pyl_str_c(vm, "send"));
-    Root<Value> pf(vm, f);
     Value args[1] = {pv.get()};
-    return pyl_call(vm, pf.get(), args, 1);
+    return pyl_call(vm, f, args, 1); // callee/实参由 pyl_call 入口复制成根（传不钉）
 }
 int pyl_yield_from_step(VM &vm, Value it, Value sendv, Value *out) {
     if (v_is_ptr(it) && v_ptr(it)->tt == T_NATITER && ((NatIter *)v_ptr(it))->kind == 20) {
@@ -129,9 +129,8 @@ int pyl_yield_from_step(VM &vm, Value it, Value sendv, Value *out) {
     // 自定义 send 对象：沿用旧路径（send 后 __co_alive 对非协程/适配器报 TypeError）
     Root<Value> pit(vm, it), pv(vm, sendv);
     Value f = pyl_getattr(vm, pit.get(), pyl_str_c(vm, "send"));
-    Root<Value> pf(vm, f);
     Value args[1] = {pv.get()};
-    (void)pyl_call(vm, pf.get(), args, 1);
+    (void)pyl_call(vm, f, args, 1); // callee/实参由 pyl_call 入口复制成根（传不钉）
     pyl_error(vm, EXC_TYPE, "__co_alive expects a coroutine");
 }
 
@@ -413,18 +412,16 @@ Value n_gen_finish(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
 }
 
 // __yf_throw(it, exc)：yield from 异常注入。普通迭代器适配器无 throw：异常在 yield from 点向上传播。
+// maybe-reentrant: pyl_getattr/pyl_call 可执行用户代码。
 Value n_yf_throw(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
     NARGC(nargs, 2);
     Value it = ARG(0), exc = ARG(1);
-    if (v_is_ptr(it) && v_ptr(it)->tt == T_NATITER && ((NatIter *)v_ptr(it))->kind == 20) {
-        Root<Value> pe(vm, exc);
-        pyl_throw(vm, pe.get());
-    }
+    if (v_is_ptr(it) && v_ptr(it)->tt == T_NATITER && ((NatIter *)v_ptr(it))->kind == 20)
+        pyl_throw(vm, exc);
     Root<Value> pit(vm, it), pe(vm, exc);
     Value f = pyl_getattr(vm, pit.get(), pyl_str_c(vm, "throw"));
-    Root<Value> pf(vm, f);
     Value args[1] = {pe.get()};
-    return pyl_call(vm, pf.get(), args, 1);
+    return pyl_call(vm, f, args, 1); // callee/实参由 pyl_call 入口复制成根（传不钉）
 }
 
 // ---------------- async socket 底座 natives ----

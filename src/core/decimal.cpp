@@ -40,6 +40,7 @@ uint32_t dec_map_status(uint32_t status) {
 }
 
 void dec_register_exc(VM &vm, int idx, Value cls) { vm.dec_exc[idx] = cls; }
+// non-reentrant: 读取 VM 异常类槽，无用户代码/GC 点。
 Value dec_exc_cls(VM &vm, int idx) {
     Value v = vm.dec_exc[idx];
     return (v_is_ptr(v) && v_ptr(v)->tt == T_TYPE) ? v : VAL_UNDEF;
@@ -50,6 +51,7 @@ void dec_free_mpd(void *p) {
         mpd_del((mpd_t *)p);
 }
 
+// maybe-reentrant: pyl_call 调用异常类构造（可执行用户代码）；此前仅 non-reentrant 分配/写入。
 [[noreturn]] void dec_raise(VM &vm, int idx) {
     static const ExcKind kFallback[9] = {
         EXC_ARITH, EXC_ARITH, EXC_ZERODIV, EXC_ARITH, EXC_ARITH, EXC_ARITH, EXC_OVERFLOW, EXC_ARITH, EXC_TYPE,
@@ -62,11 +64,10 @@ void dec_free_mpd(void *p) {
     if (cls == VAL_UNDEF)
         pyl_error(vm, kFallback[idx], "decimal.%s", kNames[idx]);
     List *lst = pyl_new_list(vm);
-    Root<List> rl(vm, lst);
     list_push(vm, lst, cls);
     // CPython 异常 args = ([信号类],)：列表作为唯一位置实参，不能再包一层 tuple
     Value cargs[1] = {v_ptrv(lst)};
-    Value inst = pyl_call(vm, cls, cargs, 1);
+    Value inst = pyl_call(vm, cls, cargs, 1); // pyl_call 入口复制 callee/实参成根（传不钉）
     pyl_throw(vm, inst);
 }
 

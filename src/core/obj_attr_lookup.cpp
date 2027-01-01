@@ -283,7 +283,7 @@ static Value type_find_attr_cached(VM &vm, Type *t, Str *name, Type **owner_out)
             *owner_out = ce->owner;
         return ce->value;
     }
-    // 未命中：MRO 扫描走 dict_get_str_internal（不重入；本段无 GC 点）
+    // non-reentrant: MRO 扫描仅走 dict_get_str_internal；本段无用户代码、无 GC 点。
     Value out = VAL_UNDEF;
     Type *owner = nullptr;
     for (uint32_t i = 0; i < t->nmro; i++) {
@@ -313,6 +313,7 @@ static Value type_find_attr_cached(VM &vm, Type *t, Str *name, Type **owner_out)
     return out;
 }
 
+// non-reentrant: 委托 type_find_attr_cached；只读类字典，不跑用户代码。
 Value type_find_attr(VM &vm, Type *t, Str *name) { return type_find_attr_cached(vm, t, name, nullptr); }
 
 // 带"定义者类"的 MRO 属性查找：owner 收命中类——实例级 __setattr__/__delattr__ 分派以
@@ -443,6 +444,7 @@ bool pyl_type_has_finalizer(VM &vm, Type *t) {
 }
 
 // ---------------- 属性协议 ----
+// non-reentrant: 仅分配 Bound 并写字段/屏障，不跑用户代码、无 GC 点。
 Value bind_method(VM &vm, Value self, Value func) {
     Bound *b = (Bound *)gc_alloc(vm, T_BOUND, sizeof(Bound));
     b->self = self;
@@ -474,6 +476,7 @@ static void type_refresh_descr_flags(VM &vm, Type *t) {
     t->descr_epoch = ep;
 }
 
+// non-reentrant: 读取类型/标志位或经 type_find_attr 做纯类字典查找，不跑用户代码、无 GC 点。
 uint32_t pyl_descr_kind(VM &vm, Value v) {
     if (!v_is_ptr(v))
         return 0;
@@ -560,6 +563,7 @@ bool descr_field_get(VM &vm, Value obj, Str *name, Value *out) {
 
 // 描述符 dunder 目标：T_WRAPPER 取对应原生类型字典里的 __get__/__set__/__delete__；
 // T_INSTANCE 沿其类型 MRO 查找（子类覆写自然生效）。类字典非 generic，无用户代码。
+// non-reentrant: 仅 dict_get_str_internal/type_find_attr + 名字驻留分配，不跑用户代码、无 GC 点。
 static Value descr_dunder(VM &vm, Value descr, const char *name) {
     if (!v_is_ptr(descr))
         return VAL_UNDEF;
@@ -594,7 +598,7 @@ bool pyl_descr_cache_get(VM &vm, Type *t, Str *name, Value *descr_out, Value *ge
         *kind_out = ce->kind;
         return true;
     }
-    // 本函数无重入/GC 点：类字典查找与描述符字段直读均使用裸值。
+    // non-reentrant: 类字典查找与描述符字段直读均使用裸值，无重入/GC 点。
     Value cv = type_find_attr(vm, t, name);
     uint32_t dk = v_is_ptr(cv) ? pyl_descr_kind(vm, cv) : 0;
     if (!v_is_ptr(cv) || !dk) {
@@ -644,17 +648,17 @@ bool pyl_descr_cache_get(VM &vm, Type *t, Str *name, Value *descr_out, Value *ge
 }
 
 // 调 __get__(descr, obj, objtype)：1=已取值（*out）；0=无 __get__；-1=抛 AttributeError（*exc），
-// 其余异常原样上抛。显式传 self，避免构造 T_BOUND；descr 可搬 → Root<Value> + 调用后按槽重取。
+// 其余异常原样上抛。显式传 self，避免构造 T_BOUND。
+// maybe-reentrant: pyl_pcall 执行用户 __get__；descr_dunder non-reentrant，实参到 pyl_pcall 入口之间
+// 无 GC 点且入口先复制 callee/实参成根（传不钉），调用后不再解引用这些值。
 int descr_get_call(VM &vm, Value descr, Value obj, Value objtype, Value *out, Value *exc) {
     ReentryGuard reentry_guard(vm, "descr_get_call");
-    Root<Value> pd(vm, descr), pobj(vm, obj), pot(vm, objtype);
-    Value fn = descr_dunder(vm, pd.get(), "__get__");
+    Value fn = descr_dunder(vm, descr, "__get__");
     if (fn == VAL_UNDEF)
         return 0;
-    Root<Value> pf(vm, fn);
-    Value args[3] = {pd.get(), pobj.get(), pot.get()};
-    Value r;
-    if (pyl_pcall(vm, pf.get(), args, 3, &r) == 0) {
+    Value args[3] = {descr, obj, objtype};
+    Value r = VAL_NONE;
+    if (pyl_pcall(vm, fn, args, 3, &r) == 0) {
         *out = r;
         return 1;
     }
@@ -664,68 +668,63 @@ int descr_get_call(VM &vm, Value descr, Value obj, Value objtype, Value *out, Va
     return -1;
 }
 
+// maybe-reentrant: 描述符 __get__ 经 descr_get_call 执行用户代码；前置 pyl_type_of/type_find_attr/
+// pyl_descr_kind/bind_method non-reentrant，且 pyl_pcall 入口先复制 callee/实参成根（传不钉）。
 Value pyl_lookup_special(VM &vm, Value self, Str *name) {
-    Root<Value> pself(vm, self);
-    Root<Value> pname(vm, v_ptrv(name));
-    Value tv = pyl_type_of(vm, pself.get());
+    Value tv = pyl_type_of(vm, self);
     if (!(v_is_ptr(tv) && v_ptr(tv)->tt == T_TYPE))
         return VAL_UNDEF;
-    Root<Value> ptv(vm, tv);
-    Value raw = type_find_attr(vm, (Type *)v_ptr(ptv.get()), (Str *)v_ptr(pname.get()));
+    Value raw = type_find_attr(vm, (Type *)v_ptr(tv), name);
     if (raw == VAL_UNDEF)
         return VAL_UNDEF;
-    Root<Value> praw(vm, raw);
-    Value rv = praw.get();
-    if (v_is_ptr(rv) && v_ptr(rv)->tt == T_FUNCTION)
-        return bind_method(vm, pself.get(), rv);
-    uint32_t dk = pyl_descr_kind(vm, rv);
+    if (v_is_ptr(raw) && v_ptr(raw)->tt == T_FUNCTION)
+        return bind_method(vm, self, raw);
+    uint32_t dk = pyl_descr_kind(vm, raw);
     if (dk & TF_HAS_GET) {
         Value out = VAL_UNDEF, exc = VAL_UNDEF;
-        int rc = descr_get_call(vm, praw.get(), pself.get(), ptv.get(), &out, &exc);
+        int rc = descr_get_call(vm, raw, self, tv, &out, &exc);
         if (rc > 0)
             return out;
         if (rc < 0)
             pyl_throw(vm, exc);
-        return praw.get();
+        return raw;
     }
-    return praw.get();
+    return raw;
 }
 
+// maybe-reentrant: pyl_call 执行用户 __set__；descr_dunder non-reentrant，pyl_call 入口复制 callee/实参（传不钉）。
 void descr_set_call(VM &vm, Value descr, Value obj, Value v) {
     ReentryGuard reentry_guard(vm, "descr_set_call");
-    Root<Value> pd(vm, descr), pobj(vm, obj), pv(vm, v);
-    Value fn = descr_dunder(vm, pd.get(), "__set__");
+    Value fn = descr_dunder(vm, descr, "__set__");
     if (fn == VAL_UNDEF)
         pyl_error(vm, EXC_ATTRIBUTE, "__set__");
-    Root<Value> pf(vm, fn);
-    Value args[3] = {pd.get(), pobj.get(), pv.get()};
-    pyl_call(vm, pf.get(), args, 3); // 返回值丢弃（CPython 同）
+    Value args[3] = {descr, obj, v};
+    pyl_call(vm, fn, args, 3); // 返回值丢弃（CPython 同）
 }
 
 // 已从 Type.descr_cache 取到 __set__/__delete__ 目标的快速入口（省一次类字典查找）。
+// maybe-reentrant: pyl_call 执行用户 __set__；入口复制 callee/实参成根（传不钉），此前无 GC 点。
 void pyl_descr_set_call_fn(VM &vm, Value descr, Value fn, Value obj, Value v) {
     ReentryGuard reentry_guard(vm, "pyl_descr_set_call_fn");
-    Root<Value> pd(vm, descr), pf(vm, fn), pv(vm, v);
-    Value args[3] = {pd.get(), obj, pv.get()};
-    pyl_call(vm, pf.get(), args, 3);
+    Value args[3] = {descr, obj, v};
+    pyl_call(vm, fn, args, 3);
 }
 
+// maybe-reentrant: pyl_call 执行用户 __delete__；入口复制 callee/实参成根（传不钉），此前无 GC 点。
 void descr_del_call_fn(VM &vm, Value descr, Value fn, Value obj) {
     ReentryGuard reentry_guard(vm, "descr_del_call_fn");
-    Root<Value> pd(vm, descr), pf(vm, fn);
-    Value args[2] = {pd.get(), obj};
-    pyl_call(vm, pf.get(), args, 2);
+    Value args[2] = {descr, obj};
+    pyl_call(vm, fn, args, 2);
 }
 
+// maybe-reentrant: pyl_call 执行用户 __delete__；descr_dunder non-reentrant，pyl_call 入口复制 callee/实参（传不钉）。
 void descr_del_call(VM &vm, Value descr, Value obj) {
     ReentryGuard reentry_guard(vm, "descr_del_call");
-    Root<Value> pd(vm, descr), pobj(vm, obj);
-    Value fn = descr_dunder(vm, pd.get(), "__delete__");
+    Value fn = descr_dunder(vm, descr, "__delete__");
     if (fn == VAL_UNDEF)
         pyl_error(vm, EXC_ATTRIBUTE, "__delete__");
-    Root<Value> pf(vm, fn);
-    Value args[2] = {pd.get(), pobj.get()};
-    pyl_call(vm, pf.get(), args, 2); // 返回值丢弃（CPython 同）
+    Value args[2] = {descr, obj};
+    pyl_call(vm, fn, args, 2); // 返回值丢弃（CPython 同）
 }
 
 // 实例访问的通用描述符分支（CPython object.__getattribute__ 状态机）：
@@ -805,8 +804,7 @@ int descr_instance_get(VM &vm, Value obj, Str *name, Value cv, Value *out, bool 
             return 1;
         }
         if (w->kind == W_CLASSMETHOD) {
-            Root<Value> pfn(vm, w->a);
-            *out = bind_method(vm, v_ptrv(IN()->type), pfn.get());
+            *out = bind_method(vm, v_ptrv(IN()->type), w->a);
             return 1;
         }
     }
@@ -847,8 +845,7 @@ bool descr_class_get(VM &vm, Value cv, Value obj, Value objtype, Value *out) {
                     pyl_error(vm, EXC_TYPE, "__get__(None, None) is invalid");
                 owner = pyl_type_of(vm, obj);
             }
-            Root<Value> pfn(vm, w->a);
-            *out = bind_method(vm, owner, pfn.get());
+            *out = bind_method(vm, owner, w->a);
             return true;
         }
         if (w->kind == W_PROPERTY && v_is_none(obj)) {

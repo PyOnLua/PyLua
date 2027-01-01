@@ -1183,10 +1183,10 @@ static Value create_class_impl(VM &vm, uint32_t args_base, int nargs, Handle<Dic
             Value fn = pyl_lookup_special(vm, val, (Str *)v_ptr(rksn.value()));
             if (fn == VAL_UNDEF)
                 continue; // 快照后被改掉（防御）
-            Root<Value> pf(vm, fn);
             Value nm = scope.get(nslots[i]);
             Value args[2] = {v_ptrv(t), nm}; // __set_name__(owner, name)；self 已由 special lookup 绑定
-            pyl_call(vm, pf.get(), args, 2); // 异常原样上抛（CPython 3.12 前口径）
+            // maybe-reentrant: pyl_call 执行用户 __set_name__；callee/实参由入口复制成根（传不钉）。
+            pyl_call(vm, fn, args, 2); // 异常原样上抛（CPython 3.12 前口径）
         }
     }
     // ② __init_subclass__：沿新类的 MRO（跳过自身）取第一个自带者——隐式类方法，以 (cls, **kwds)调用

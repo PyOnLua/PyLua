@@ -625,6 +625,7 @@ Str *pyl_str_alloc(VM &vm, uint32_t n, bool may_non_ascii);
 // 0 = 未知，首次 len() 再算。ascii 为 false 时分配时 may_non_ascii 必须为 true。
 Str *pyl_str_finalize(VM &vm, Str *s, uint32_t n, bool ascii, uint32_t cplen_hint = 0);
 void strtab_remove(VM &vm, Str *s);                  // GC sweep 时摘除驻留串
+// non-reentrant: 仅分配/驻留查找，不跑用户代码、无 GC 点。
 inline Str *pyl_str_c(VM &vm, const char *s) { return pyl_str_new(vm, s, (uint32_t)strlen(s), true); }
 const char *pyl_rid_name(Rid rid); // Rid→字面名（string.cpp 名表；B1 驻留缓存用）
 inline Str *pyl_rstr(VM &vm, Rid rid) {

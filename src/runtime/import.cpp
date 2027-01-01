@@ -599,6 +599,7 @@ static Module *exec_module_proto(VM &vm, Str *name, Proto *p, const char *file =
     }
 }
 
+// maybe-reentrant: 导入/执行模块体可跑用户代码；name 参数由入口地址锚根保活。
 Module *pyl_import_module(VM &vm, Str *name) {
     validate_import_name(vm, name);
     // name 是可搬 Str：编译/反序列化/父包递归/模块体执行都是 GC 点；入口即地址锚根，全程按 NAME() 重取
@@ -1025,6 +1026,7 @@ static Value n_import(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
 // __import_from__(module, modname, name)：`from modname import name` 的取值（CPython IMPORT_FROM
 // 同型）——先取模块属性；属性缺失且模块为包（带 __path__）时回退导入子模块 modname.name。
 // modname 为相对名时按当前帧定基（与 __import__ 同口径）。
+// maybe-reentrant: pyl_trygetattr/pyl_getattr/pyl_pcall 可执行用户/模块代码。
 static Value n_import_from(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
     if (nargs != 3 || !(v_is_ptr(vm.co->vs.slots[args_base]) && v_ptr(vm.co->vs.slots[args_base])->tt == T_MODULE) ||
         !(v_is_ptr(vm.co->vs.slots[args_base + 1]) && v_ptr(vm.co->vs.slots[args_base + 1])->tt == T_STR) ||
@@ -1057,8 +1059,7 @@ static Value n_import_from(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) 
     Value fnv;
     if (dict_get_str_internal(vm, ::pyl::root_arg(vm, vm.builtins), pyl_str_c(vm, "__import__"), &fnv)) {
         Str *fs = pyl_str_new(vm, full.data(), (uint32_t)full.size(), false);
-        Root<Value> pf(vm, v_ptrv(fs)); // 跨 pyl_pcall（子模块体执行）
-        Value args[1] = {v_ptrv(fs)};
+        Value args[1] = {v_ptrv(fs)}; // callee/实参由 pyl_pcall 入口复制成根（传不钉）
         Value sub;
         int rc = pyl_pcall(vm, fnv, args, 1, &sub);
         if (rc == 0 && v_is_ptr(sub) && v_ptr(sub)->tt == T_MODULE)

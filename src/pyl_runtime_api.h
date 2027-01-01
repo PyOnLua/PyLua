@@ -4,7 +4,7 @@
 
 namespace pyl {
 
-Value pyl_int(VM &vm, int64_t i); // int48 快路径，溢出走堆 Int64
+Value pyl_int(VM &vm, int64_t i); // int48 快路径，溢出走堆 Int64（non-reentrant: 无用户代码/GC 点）
 Value pyl_float(VM &vm, double d);
 // v_as_* / v_is_* 契约：纯数值判断，不调用 __index__、不抛异常、不重入。
 bool v_as_int64(VM &vm, Value v, int64_t *out);     // int48 / bool / Int64对象（BigInt 恒 false）
@@ -66,6 +66,7 @@ Value dec_ctx_construct(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw);
 Value dec_round_builtin(VM &vm, Value d, int64_t nd, bool has_nd);
 
 // 容器构造：全部返回【未根】对象；调用方必须立即写回栈槽/容器，或显式 Root<...> 后再跨 safepoint。
+// non-reentrant: 仅分配/初始化，不跑用户代码、无 GC 点。
 List *pyl_new_list(VM &vm);
 // 已知元素数：总大小 ≤ kListInlineMax 时整个列表内联在对象里（容量由分配大小推出，≥ n），
 // 否则默认对象 + 外置块。同样返回未根对象。
@@ -73,6 +74,7 @@ List *pyl_new_list_n(VM &vm, uint32_t n);
 List *pyl_new_list_tmp(VM &vm);
 void list_push_slow(VM &vm, List *l, Value v);
 // 热路径：容量未满时直接写入并走内联屏障；扩容/溢出/报错回落冷路径。
+// non-reentrant: 仅分配/写屏障或报错，不跑用户代码、无 GC 点。
 inline void list_push(VM &vm, List *l, Value v) {
     if (PYL_MM_LIKELY(l->size < l->cap)) {
         list_observe_val(l, v);

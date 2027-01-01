@@ -224,10 +224,10 @@ static inline bool is_cmpkey_value(Value v) {
     return v_is_ptr(v) && v_ptr(v)->tt == T_BOUND && (v_ptr(v)->flags & mm::OBJ_FLAG_CMPKEY) != 0;
 }
 // cmp_to_key 键比较：调用 mycmp(a.obj, b.obj) 并归约到 -1/0/1
+// maybe-reentrant: pyl_call 调用用户 mycmp；调用前仅字段读取，callee/实参由 pyl_call 入口复制成根（传不钉）。
 static int cmpkey_order(VM &vm, Value a, Value b) {
-    Root<Value> pa(vm, a), pb(vm, b);
-    Bound *ba = (Bound *)v_ptr(pa.get());
-    Bound *bb = (Bound *)v_ptr(pb.get());
+    Bound *ba = (Bound *)v_ptr(a);
+    Bound *bb = (Bound *)v_ptr(b);
     Value fn = ba->func, oa = ba->self, ob = bb->self;
     Value args[2] = {oa, ob};
     Value r = pyl_call(vm, fn, args, 2);

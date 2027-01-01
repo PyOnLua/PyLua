@@ -253,9 +253,9 @@ Value Engine::asyncio_run_fn() {
         if (!dict_get_str_internal(*vm_, ::pyl::root_arg(*vm_, vm_->builtins), pyl_str_c(*vm_, "__import__"), &imp))
             return VAL_NONE;
         Value name = v_ptrv(pyl_str_c(*vm_, "asyncio"));
-        Root<Value> pname(*vm_, name); // 跨 pyl_pcall 保活实参（同下方 prun）
         Value args[1] = {name};
         Value r;
+        // maybe-reentrant: pyl_pcall 执行 import 脚本；callee/实参由 pyl_pcall 入口复制成根（传不钉）。
         if (pyl_pcall(*vm_, imp, args, 1, &r) != 0) {
             set_error_from_exc(*vm_, r); // 记录 import 的真实失败原因（审核-14 E3）
             return VAL_NONE;

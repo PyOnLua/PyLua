@@ -764,10 +764,10 @@ Value pyl_defaultdict_missing(VM &vm, Value self, Value key) {
     Value factory = dd->default_factory;
     if (factory == VAL_NONE)
         dd_raise_key(vm, pkey.get());
-    Root<Value> pf(vm, factory);
     Value v;
-    if (v_is_ptr(pf.get()) && v_ptr(pf.get())->tt == T_TYPE) {
-        Type *ft = (Type *)v_ptr(pf.get());
+    // maybe-reentrant: 非内建工厂经 pyl_call 执行用户代码；callee 由入口复制成根（传不钉）。
+    if (v_is_ptr(factory) && v_ptr(factory)->tt == T_TYPE) {
+        Type *ft = (Type *)v_ptr(factory);
         if (ft == vm.prim_types[PK_LIST])
             v = v_ptrv(pyl_new_list(vm));
         else if (ft == vm.prim_types[PK_DICT])
@@ -775,9 +775,9 @@ Value pyl_defaultdict_missing(VM &vm, Value self, Value key) {
         else if (ft == vm.prim_types[PK_SET])
             v = v_ptrv(pyl_new_set(vm, false));
         else
-            v = pyl_call(vm, pf.get(), nullptr, 0);
+            v = pyl_call(vm, factory, nullptr, 0);
     } else {
-        v = pyl_call(vm, pf.get(), nullptr, 0);
+        v = pyl_call(vm, factory, nullptr, 0);
     }
     Root<Value> pv(vm, v);
     dd = dd_of(vm, pself.get(), "__missing__");

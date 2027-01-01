@@ -150,6 +150,7 @@ uint8_t type_payload_base(VM &vm, Type *t) {
     }
 }
 
+// non-reentrant: 仅按类型/元类/载荷读取类型对象，不跑用户代码、无 GC 点。
 Value pyl_type_of(VM &vm, Value v) {
     if (v_is_ptr(v) && v_ptr(v)->tt == T_TYPE) {
         Type *t = (Type *)v_ptr(v);

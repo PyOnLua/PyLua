@@ -216,9 +216,9 @@ static Value n_object_init_subclass(VM &vm, uint32_t args_base, int nargs, Handl
 }
 
 // __generic_base__：typing.Generic——带类型参数的类（class C[T]:，PEP 695）的隐式基类，代码生成在基类表末尾调它。
+// maybe-reentrant: pyl_import_module/pyl_trygetattr 可执行模块代码；modname 由 import 入口内部锚根。
 static Value n_generic_base(VM &vm, uint32_t, int, Handle<Dict>) {
     Str *modname = pyl_str_c(vm, "typing");
-    Root<Value> pmod(vm, v_ptrv(modname));
     Module *m = pyl_import_module(vm, modname);
     Value g = VAL_UNDEF;
     if (!m || !pyl_trygetattr(vm, v_ptrv(m), pyl_str_c(vm, "Generic"), &g))
@@ -227,11 +227,11 @@ static Value n_generic_base(VM &vm, uint32_t, int, Handle<Dict>) {
 }
 
 // 内建容器的 __class_getitem__：list[int] → types.GenericAlias(list, (int,))。
+// maybe-reentrant: pyl_import_module/pyl_trygetattr/pyl_call 可执行用户/模块代码；modname 由 import 内部锚根。
 static Value n_class_getitem(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
     if (nargs < 2)
         pyl_error(vm, EXC_TYPE, "__class_getitem__() requires 2 arguments");
     Str *modname = pyl_str_c(vm, "types");
-    Root<Value> pmod(vm, v_ptrv(modname));
     Module *tm = pyl_import_module(vm, modname);
     Value GA = VAL_UNDEF;
     if (!tm || !pyl_trygetattr(vm, v_ptrv(tm), pyl_str_c(vm, "GenericAlias"), &GA))
@@ -243,11 +243,11 @@ static Value n_class_getitem(VM &vm, uint32_t args_base, int nargs, Handle<Dict>
 }
 
 // 类的 __or__ / __ror__：int | str → types.UnionType（经 types._make_union 折叠）。
+// maybe-reentrant: pyl_import_module/pyl_trygetattr/pyl_call 可执行用户/模块代码；modname 由 import 内部锚根。
 static Value n_type_or(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
     if (nargs < 2)
         pyl_error(vm, EXC_TYPE, "__or__() requires 2 arguments");
     Str *modname = pyl_str_c(vm, "types");
-    Root<Value> pmod(vm, v_ptrv(modname));
     Module *tm = pyl_import_module(vm, modname);
     Value mk = VAL_UNDEF;
     if (!tm || !pyl_trygetattr(vm, v_ptrv(tm), pyl_str_c(vm, "_make_union"), &mk))
@@ -255,11 +255,11 @@ static Value n_type_or(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
     Value args[2] = {ARG(0), ARG(1)};
     return pyl_call(vm, mk, args, 2);
 }
+// maybe-reentrant: pyl_import_module/pyl_trygetattr/pyl_call 可执行用户/模块代码；modname 由 import 内部锚根。
 static Value n_type_ror(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
     if (nargs < 2)
         pyl_error(vm, EXC_TYPE, "__ror__() requires 2 arguments");
     Str *modname = pyl_str_c(vm, "types");
-    Root<Value> pmod(vm, v_ptrv(modname));
     Module *tm = pyl_import_module(vm, modname);
     Value mk = VAL_UNDEF;
     if (!tm || !pyl_trygetattr(vm, v_ptrv(tm), pyl_str_c(vm, "_make_union"), &mk))

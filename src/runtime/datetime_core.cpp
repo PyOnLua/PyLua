@@ -534,14 +534,14 @@ static __int128 dt_wall_us(const DateTime *d) {
     return ((__int128)days * 86400 + d->hour * 3600 + d->minute * 60 + d->second) * 1000000 + d->microsecond;
 }
 
+// maybe-reentrant: pyl_getattr/pyl_call 可执行用户代码；parg 根跨其重入，fn 由 pyl_call 入口复制成根（传不钉）。
 static Value tz_call_utcoffset(VM &vm, Value tz, Value arg) {
     Root<Value> ptz(vm, tz);
     Root<Value> parg(vm, arg);
     Str *nm = pyl_str_c(vm, "utcoffset");
     Value fn = pyl_getattr(vm, ptz.get(), nm);
-    Root<Value> pfn(vm, fn);
     Value a = parg.get();
-    return pyl_call(vm, pfn.get(), &a, 1);
+    return pyl_call(vm, fn, &a, 1);
 }
 
 static __int128 tz_offset_value(VM &vm, Value off) {

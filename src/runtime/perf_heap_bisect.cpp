@@ -248,11 +248,11 @@ static Value do_insort(VM &vm, uint32_t ab, int nargs, Handle<Dict> kw, bool rig
         gc_barrier_holder(vm, (GCObject *)l);
     } else {
         Str *iname = pyl_str_c(vm, "insert");
+        // maybe-reentrant: pyl_getattr/pyl_call 可执行用户代码；callee/实参由 pyl_call 入口复制成根（传不钉）。
         Value meth = pyl_getattr(vm, pa.get(), iname);
-        Root<Value> pm(vm, meth);
         Value iv = pyl_int(vm, idx);
         Value args[2] = {iv, px.get()};
-        pyl_call(vm, pm.get(), args, 2);
+        pyl_call(vm, meth, args, 2);
     }
     return VAL_NONE;
 }

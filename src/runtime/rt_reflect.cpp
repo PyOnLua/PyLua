@@ -346,9 +346,9 @@ Value n_breakpoint(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
     Value *args = nargs > 0 ? &vm.co->vs.slots[args_base] : nullptr;
     return pyl_call_kw(vm, hook, args, (uint32_t)nargs, kw);
 }
+// maybe-reentrant: pyl_import_module/pyl_call 可执行模块/用户代码；modname 由 import 入口内部锚根。
 Value sy_breakpointhook(VM &vm, uint32_t, int, Handle<Dict>) {
     Str *modname = pyl_str_c(vm, "pdb");
-    Root<Value> pmod(vm, v_ptrv(modname)); // import 全程可能跑脚本/GC
     Module *m = pyl_import_module(vm, modname);
     Value f;
     if (!m || !dict_get_str_internal(vm, ::pyl::root_arg(vm, m->globals), pyl_str_c(vm, "set_trace"), &f))

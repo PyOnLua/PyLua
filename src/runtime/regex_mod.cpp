@@ -655,12 +655,11 @@ void rt_register_re(VM &vm) {
         Value cc;
         if (dict_get_str_internal(vm, ::pyl::root_arg(vm, vm.builtins), pyl_str_c(vm, "__create_class__"), &cc) &&
             vm.exc_types[EXC_EXCEPTION]) {
-            // 惰性注册期 GC 已开启：实参须挂根（bootstrap 冻结窗内无此风险）
-            Root<Value> pname(vm, v_ptrv(pyl_str_c(vm, "error")));
-            Root<Value> pbases(vm, v_ptrv(pyl_new_tuple(
-                                      vm, (Value[]){v_ptrv(vm.exc_types[EXC_EXCEPTION])}, 1)));
-            Root<Value> pdict(vm, v_ptrv(pyl_new_dict(vm)));
-            Value args[3] = {pname.get(), pbases.get(), pdict.get()};
+            // maybe-reentrant: pyl_call 执行 prelude 建类脚本；实参到入口之间无 GC 点，入口复制成根（传不钉）。
+            Value name_v = v_ptrv(pyl_str_c(vm, "error"));
+            Value bases_v = v_ptrv(pyl_new_tuple(vm, (Value[]){v_ptrv(vm.exc_types[EXC_EXCEPTION])}, 1));
+            Value dict_v = v_ptrv(pyl_new_dict(vm));
+            Value args[3] = {name_v, bases_v, dict_v};
             Value cls = pyl_call(vm, cc, args, 3);
             dict_set_str_internal(vm, ::pyl::root_arg(vm, m->globals), pyl_str_c(vm, "error"), cls);
         }
