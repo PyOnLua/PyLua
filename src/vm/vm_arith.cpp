@@ -668,6 +668,51 @@ static Value seq_repeat(VM &vm, Value a, int64_t n) {
     }
 }
 
+// 浮点二元运算快路：命中返回 true 并写 *out；不支持返回 false（调用方继续通用路径）。
+// allow_pow=false 用于双 double 快路（POW 留给后续统一处理）。
+static bool float_binop_fast(VM &vm, Op op, double x, double y, bool allow_pow, Value *out) {
+    switch (op) {
+    case OP_ADD:
+        *out = v_dblv(x + y);
+        return true;
+    case OP_SUB:
+        *out = v_dblv(x - y);
+        return true;
+    case OP_MUL:
+        *out = v_dblv(x * y);
+        return true;
+    case OP_DIV:
+        if (y == 0.0)
+            pyl_error(vm, EXC_ZERODIV, "float division by zero");
+        *out = v_dblv(x / y);
+        return true;
+    case OP_IDIV:
+        if (y == 0.0)
+            pyl_error(vm, EXC_ZERODIV, "float floor division by zero");
+        *out = v_dblv(floor(x / y));
+        return true;
+    case OP_MOD: {
+        if (y == 0.0)
+            pyl_error(vm, EXC_ZERODIV, "float modulo");
+        double r = fmod(x, y);
+        if (r != 0.0 && ((r < 0) != (y < 0)))
+            r += y;
+        *out = v_dblv(r);
+        return true;
+    }
+    case OP_POW:
+        if (!allow_pow)
+            return false;
+        // CPython：0.0 的负数次幂抛 ZeroDivisionError（pow 本身返回 inf）
+        if (x == 0.0 && y < 0.0)
+            pyl_error(vm, EXC_ZERODIV, "0.0 cannot be raised to a negative power");
+        *out = v_dblv(pow(x, y));
+        return true;
+    default:
+        return false;
+    }
+}
+
 Value pyl_arith(VM &vm, Op op, Value a, Value b) {
     chk_def(vm, a);
     chk_def(vm, b);
@@ -731,33 +776,9 @@ Value pyl_arith(VM &vm, Op op, Value a, Value b) {
             break;
         }
     } else if (v_is_double(a) && v_is_double(b)) {
-        double x = v_dbl(a), y = v_dbl(b);
-        switch (op) {
-        case OP_ADD:
-            return v_dblv(x + y);
-        case OP_SUB:
-            return v_dblv(x - y);
-        case OP_MUL:
-            return v_dblv(x * y);
-        case OP_DIV:
-            if (y == 0.0)
-                pyl_error(vm, EXC_ZERODIV, "float division by zero");
-            return v_dblv(x / y);
-        case OP_IDIV:
-            if (y == 0.0)
-                pyl_error(vm, EXC_ZERODIV, "float floor division by zero");
-            return v_dblv(floor(x / y));
-        case OP_MOD: {
-            if (y == 0.0)
-                pyl_error(vm, EXC_ZERODIV, "float modulo");
-            double r = fmod(x, y);
-            if (r != 0.0 && ((r < 0) != (y < 0)))
-                r += y;
-            return v_dblv(r);
-        }
-        default:
-            break;
-        }
+        Value out;
+        if (float_binop_fast(vm, op, v_dbl(a), v_dbl(b), false, &out))
+            return out;
     }
     // "fmt % args"：printf 风格格式化（Python % 运算符）
     if (op == OP_MOD && v_is_ptr(a) && v_ptr(a)->tt == T_STR)
@@ -1192,38 +1213,11 @@ Value pyl_arith(VM &vm, Op op, Value a, Value b) {
         bool oky = okx && v_as_double(vm, b, &y);
         if (okx && !oky && v_is_bigint(b))
             pyl_error(vm, EXC_OVERFLOW, "int too large to convert to float");
-        if (okx && oky)
-            switch (op) {
-            case OP_ADD:
-                return v_dblv(x + y);
-            case OP_SUB:
-                return v_dblv(x - y);
-            case OP_MUL:
-                return v_dblv(x * y);
-            case OP_DIV:
-                if (y == 0.0)
-                    pyl_error(vm, EXC_ZERODIV, "float division by zero");
-                return v_dblv(x / y);
-            case OP_IDIV:
-                if (y == 0.0)
-                    pyl_error(vm, EXC_ZERODIV, "float floor division by zero");
-                return v_dblv(floor(x / y));
-            case OP_MOD: {
-                if (y == 0.0)
-                    pyl_error(vm, EXC_ZERODIV, "float modulo");
-                double r = fmod(x, y);
-                if (r != 0.0 && ((r < 0) != (y < 0)))
-                    r += y;
-                return v_dblv(r);
-            }
-            case OP_POW:
-                // CPython：0.0 的负数次幂抛 ZeroDivisionError（pow 本身返回 inf）
-                if (x == 0.0 && y < 0.0)
-                    pyl_error(vm, EXC_ZERODIV, "0.0 cannot be raised to a negative power");
-                return v_dblv(pow(x, y));
-            default:
-                break;
-            }
+        if (okx && oky) {
+            Value out;
+            if (float_binop_fast(vm, op, x, y, true, &out))
+                return out;
+        }
     }
 
     if ((v_is_bigint(a) || v_is_bigint(b)) && v_is_int_kind(vm, a) && v_is_int_kind(vm, b) &&

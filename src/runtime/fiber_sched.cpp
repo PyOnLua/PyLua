@@ -1204,6 +1204,55 @@ int green_plugin_wait_precheck(VM &vm, Coroutine *cur, int *err) {
     return 0;
 }
 
+// 填充 GreenWait 公共字段（waiter/mode/token/node/state/timer）并返回 token。
+static uint64_t green_wait_init(GreenRt *rt, Coroutine *cur, GreenWait &w, uint8_t mode, FiberWaitType wtype,
+                                double timeout_s) {
+    w.waiter = cur;
+    w.mode = mode;
+    w.token = rt->next_token++;
+    w.node.fiber = FiberHandle{cur->fiber_id, cur->fiber_generation};
+    w.node.token = w.token;
+    w.node.status = WaitStatus::PENDING;
+    w.state.type = wtype;
+    w.state.token = w.token;
+    w.state.pending_count = 1;
+    w.state.completed_count = 0;
+    w.state.result_kind = WaitCompleteKind::NONE;
+    if (timeout_s > 0.0) {
+        uint64_t ns = green_secs_to_ns(timeout_s);
+        if (ns == 0)
+            ns = 1;
+        uint64_t now = green_now_ns();
+        w.deadline_ns = now + ns;
+        w.timer_id = rt->timers.add(ns, 0, now);
+    }
+    return w.token;
+}
+
+// 挂起当前 Fiber 等待已登记 token；成功返回 true 并写 r，异常路径写 *err 返回 false。
+static bool green_wait_suspend_tok(VM &vm, GreenRt *rt, Coroutine *cur, uint64_t tok, Value &r, int *err) {
+    cur->green_wait_token = tok;
+    rt->wait_count++;
+    cur->green_state = 3;
+    try {
+        r = green_suspend_current(vm, cur);
+    } catch (const PylThrown &) {
+        cur->green_wait_token = 0;
+        green_drop_wait_by_token(vm, rt, cur, tok);
+        if (err)
+            *err = PYL_FIBER_WAIT_ERR_ABORTED; // vm.err_pending 保留，调用方须立即返回
+        return false;
+    } catch (...) {
+        cur->green_wait_token = 0;
+        green_drop_wait_by_token(vm, rt, cur, tok);
+        if (err)
+            *err = PYL_FIBER_WAIT_ERR_FAILED;
+        throw;
+    }
+    cur->green_wait_token = 0;
+    return true;
+}
+
 // 插件 ABI：在 GreenThread 内等待 fd 可读/可写（等价 fiber._io_wait 的 C 入口，mode=8）。
 // 返回 >0=就绪位（1 读 / 2 写），0=超时，-1=失败（*err=PYL_FIBER_WAIT_ERR_*）。
 int fiber_event_wait_impl(VM &vm, intptr_t fd, uint32_t mask, double timeout_s, int *err) {
@@ -1235,29 +1284,10 @@ int fiber_event_wait_impl(VM &vm, intptr_t fd, uint32_t mask, double timeout_s, 
         return -1;
     }
     GreenWait w;
-    w.waiter = cur;
-    w.mode = 8;
     w.io_token = io_tok;
     w.io_fd = fd;
     w.io_mask = mask;
-    w.token = rt->next_token++;
-    const uint64_t tok = w.token;
-    w.node.fiber = FiberHandle{cur->fiber_id, cur->fiber_generation};
-    w.node.token = w.token;
-    w.node.status = WaitStatus::PENDING;
-    w.state.type = FiberWaitType::WAIT_IO;
-    w.state.token = w.token;
-    w.state.pending_count = 1;
-    w.state.completed_count = 0;
-    w.state.result_kind = WaitCompleteKind::NONE;
-    if (timeout_s > 0.0) {
-        uint64_t ns = green_secs_to_ns(timeout_s);
-        if (ns == 0)
-            ns = 1;
-        uint64_t now = green_now_ns();
-        w.deadline_ns = now + ns;
-        w.timer_id = rt->timers.add(ns, 0, now);
-    }
+    const uint64_t tok = green_wait_init(rt, cur, w, 8, FiberWaitType::WAIT_IO, timeout_s);
     const uint64_t timer_id = w.timer_id;
     try {
         rt->waits.push_back(std::move(w));
@@ -1269,26 +1299,9 @@ int fiber_event_wait_impl(VM &vm, intptr_t fd, uint32_t mask, double timeout_s, 
             *err = PYL_FIBER_WAIT_ERR_FAILED;
         return -1;
     }
-    cur->green_wait_token = tok;
-    rt->wait_count++;
-    cur->green_state = 3;
     Value r = VAL_NONE;
-    try {
-        r = green_suspend_current(vm, cur);
-    } catch (const PylThrown &) {
-        cur->green_wait_token = 0;
-        green_drop_wait_by_token(vm, rt, cur, tok);
-        if (err)
-            *err = PYL_FIBER_WAIT_ERR_ABORTED; // vm.err_pending 保留，调用方须立即返回
+    if (!green_wait_suspend_tok(vm, rt, cur, tok, r, err))
         return -1;
-    } catch (...) {
-        cur->green_wait_token = 0;
-        green_drop_wait_by_token(vm, rt, cur, tok);
-        if (err)
-            *err = PYL_FIBER_WAIT_ERR_FAILED;
-        throw;
-    }
-    cur->green_wait_token = 0;
     if (r == VAL_NONE || !v_is_int(r))
         return 0; // 超时
     int bits = (int)v_int(r);
@@ -1320,26 +1333,7 @@ int fiber_external_wait_impl(VM &vm, double timeout_s, int *err) {
         return -1;
     }
     GreenWait w;
-    w.waiter = cur;
-    w.mode = 9;
-    w.token = rt->next_token++;
-    const uint64_t tok = w.token;
-    w.node.fiber = FiberHandle{cur->fiber_id, cur->fiber_generation};
-    w.node.token = w.token;
-    w.node.status = WaitStatus::PENDING;
-    w.state.type = FiberWaitType::WAIT_EVENT;
-    w.state.token = w.token;
-    w.state.pending_count = 1;
-    w.state.completed_count = 0;
-    w.state.result_kind = WaitCompleteKind::NONE;
-    if (timeout_s > 0.0) {
-        uint64_t ns = green_secs_to_ns(timeout_s);
-        if (ns == 0)
-            ns = 1;
-        uint64_t now = green_now_ns();
-        w.deadline_ns = now + ns;
-        w.timer_id = rt->timers.add(ns, 0, now);
-    }
+    const uint64_t tok = green_wait_init(rt, cur, w, 9, FiberWaitType::WAIT_EVENT, timeout_s);
     const uint64_t timer_id = w.timer_id;
     try {
         rt->waits.push_back(std::move(w));
@@ -1350,26 +1344,9 @@ int fiber_external_wait_impl(VM &vm, double timeout_s, int *err) {
             *err = PYL_FIBER_WAIT_ERR_FAILED;
         return -1;
     }
-    cur->green_wait_token = tok;
-    rt->wait_count++;
-    cur->green_state = 3;
     Value r = VAL_NONE;
-    try {
-        r = green_suspend_current(vm, cur);
-    } catch (const PylThrown &) {
-        cur->green_wait_token = 0;
-        green_drop_wait_by_token(vm, rt, cur, tok);
-        if (err)
-            *err = PYL_FIBER_WAIT_ERR_ABORTED;
+    if (!green_wait_suspend_tok(vm, rt, cur, tok, r, err))
         return -1;
-    } catch (...) {
-        cur->green_wait_token = 0;
-        green_drop_wait_by_token(vm, rt, cur, tok);
-        if (err)
-            *err = PYL_FIBER_WAIT_ERR_FAILED;
-        throw;
-    }
-    cur->green_wait_token = 0;
     return (r != VAL_NONE) ? 1 : 0;
 }
 

@@ -436,8 +436,10 @@ restart:
     return false;
 }
 // 查找即插入。set.add 原形是 dict_get + dict_set：对同一个键算两遍pyl_hash、探两遍索引表（对象键的 __hash__
-// 还得现查类型槽）。
-bool dict_add_if_absent_slow(VM &vm, Handle<Dict> hd, Value k, Value v) {
+// 还得现查类型槽）。update_existing=true 时命中则更新值（dict_set），false 时命中保持原值（add_if_absent）。
+static bool dict_probe_insert_slow(VM &vm, Handle<Dict> hd, Value k, Value v, bool update_existing) {
+    // v8 搬迁：d/k/v 都能在 pyl_hash/pyl_eq 里被搬走。RootScope 槽是唯一真相，
+    // 每次回调后从槽重新取址；本函数返回后调用方也必须重取（见 dict_set 调用点纪律）。
     Dict *d = nullptr;
     RootScope rs(vm);
     auto sd = rs.slot(hd.value());
@@ -466,85 +468,6 @@ restart:
     dict_guard_tombs(vm, d);                  // 非空槽将达半表先压缩（墓碑不变式的插入半边）
     const uint64_t gen0 = d->gen;             // 探测期间结构是否被 __eq__ 改动（64 位不截断）
     uint32_t j = (uint32_t)h & (d->icap - 1);
-    while (d->index[j]) { // pyl_eq 可重入并搬迁
-        if (d->index[j] != DICT_TOMB) {
-            uint32_t ei = d->index[j] - 1;
-            ek = d->entries[ei].k;
-            if (ek != VAL_UNDEF) {
-                if (ek == K() || pyl_eq(vm, ek, K())) {
-                    d = D();
-                    if (d->gen == gen0 && d->index && j < d->icap && d->index[j] == ei + 1 && d->entries[ei].k == ek)
-                        return false; // 已存在（值不动）
-                    goto restart;     // __eq__ 再入改了结构——按现态重探
-                }
-            }
-        }
-        d = D();
-        k = K();
-        v = V();
-        if (d->gen != gen0)
-            goto restart;
-        j = (j + 1) & (d->icap - 1);
-    }
-    d = D();
-    k = K();
-    v = V();
-    if (d->esize == d->ecap) {
-        dict_rehash(vm, d, dict_grow_cap(d));
-        j = (uint32_t)h & (d->icap - 1);
-        while (d->index[j])
-            j = (j + 1) & (d->icap - 1);
-    }
-    // 备注键首次入表：条目块转成带备注区的布局（失败抛错时 d 未动）
-    if (key_needs_memo(k) && !d->generic)
-        dict_make_generic(vm, d);
-    d->entries[d->esize] = {k, v};
-    if (d->generic)
-        dict_memo(d)[d->esize] = h; // 备注键：记下入表时的哈希（非备注键的位不读）
-    d->index[j] = d->esize + 1;
-    dict_ctrl_set(dict_ctrl(d), d->icap, j, dict_h2((uint32_t)h));
-    d->esize++;
-    d->elive++;
-    d->key_bloom |= dict_key_bloom_bit((uint32_t)h);
-    d->gen++; // 新键 = 尺寸变化：进行中的迭代器失效（Python RuntimeError 语义）
-    d->version++;
-    { // 新条目下标 → 脏块号（dict 按条目下标分块，同 gc_dirty_chunks_dict；esize 已 ++）
-        const uint32_t chunk = (d->esize - 1u) >> 6;
-        gc_barrier_chunk(vm, (GCObject *)d, chunk, k);
-        gc_barrier_chunk(vm, (GCObject *)d, chunk, v);
-    }
-    return true;
-}
-void dict_set_slow(VM &vm, Handle<Dict> hd, Value k, Value v) {
-    // v8 搬迁：d/k/v 都能在 pyl_hash/pyl_eq 里被搬走。RootScope 槽是唯一真相，
-    // 每次回调后从槽重新取址；本函数返回后调用方也必须重取（见 dict_set 调用点纪律）。
-    Dict *d = nullptr;
-    RootScope rs(vm);
-    auto sd = rs.slot(hd.value());
-    auto sk = rs.slot(k);
-    auto sv = rs.slot(v);
-    auto D = [&]() -> Dict * { return (Dict *)v_ptr(rs.get(sd)); };
-    auto K = [&]() { return rs.get(sk); };
-    auto V = [&]() { return rs.get(sv); };
-    d = D();
-    if (d->ecap == 0)
-        dict_rehash(vm, d, DICT_INLINE_ECAP);
-    uint64_t h = pyl_hash(vm, K());
-    uint32_t tries = 0;
-    Value ek = VAL_NONE;
-    Root<Value> lpek(RootLocalTag{}, vm, ek); // 循环复用探针键根（跨 pyl_eq 重入更新）
-
-restart:
-    if (++tries > 64)
-        pyl_error(vm, EXC_RUNTIME, "dictionary mutated during lookup");
-    d = D();
-    k = K();
-    v = V();
-    if (d->icap == 0)
-        dict_rehash(vm, d, DICT_INLINE_ECAP); // 键的 __hash__ / 探测中的 __eq__ 把表清空了：重建（空的）索引表
-    dict_guard_tombs(vm, d);                  // 非空槽将达半表先压缩（墓碑不变式的插入半边，见其头注）
-    const uint64_t gen0 = d->gen;             // 探测期间结构是否被 __eq__ 改动（64 位不截断）
-    uint32_t j = (uint32_t)h & (d->icap - 1);
     while (d->index[j]) { // pyl_eq 可重入并搬迁：每轮后重取 d/k/v
         if (d->index[j] != DICT_TOMB) {
             uint32_t ei = d->index[j] - 1;
@@ -555,10 +478,12 @@ restart:
                     k = K();
                     v = V();
                     if (d->gen == gen0 && d->index && j < d->icap && d->index[j] == ei + 1 && d->entries[ei].k == ek) {
+                        if (!update_existing)
+                            return false; // 已存在（值不动）
                         d->entries[ei].v = v;
                         d->version++;                                    // 内容变更：IC 失效
                         gc_barrier_chunk(vm, (GCObject *)d, ei >> 6, v); // 仅标该条目所在脏块
-                        return;
+                        return false;
                     }
                     goto restart; // __eq__ 再入改了结构——重探（未命中则走下方插入，语义正确）
                 }
@@ -599,6 +524,14 @@ restart:
         gc_barrier_chunk(vm, (GCObject *)d, chunk, k);
         gc_barrier_chunk(vm, (GCObject *)d, chunk, v);
     }
+    return true;
+}
+
+bool dict_add_if_absent_slow(VM &vm, Handle<Dict> hd, Value k, Value v) {
+    return dict_probe_insert_slow(vm, hd, k, v, false);
+}
+void dict_set_slow(VM &vm, Handle<Dict> hd, Value k, Value v) {
+    (void)dict_probe_insert_slow(vm, hd, k, v, true);
 }
 // entries 下标定位。
 int32_t dict_find_index_slow(VM &vm, Handle<Dict> hd, Value k) {
