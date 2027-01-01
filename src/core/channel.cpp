@@ -1289,6 +1289,7 @@ static Value n_send_ser(VM &vm, uint32_t ab, int nargs, Handle<Dict>) {
 }
 
 // __th_recv_ser(ch, timeout_ms)：取消息并直接 v4 解码；None=EOF，False=超时
+// maybe-reentrant: pyl_ser_loads_buf 解码可能执行用户 __setstate__；其后仅 tuple 分配，无 GC 点。
 static Value n_recv_ser(VM &vm, uint32_t ab, int nargs, Handle<Dict>) {
     TNARG(1);
     if (!(v_is_ptr(TARG(0)) && v_ptr(TARG(0))->tt == T_CHANNEL))
@@ -1306,8 +1307,7 @@ static Value n_recv_ser(VM &vm, uint32_t ab, int nargs, Handle<Dict>) {
     // EOF/超时哨兵重合。status: 0=消息 1=关闭 2=超时。
     if (rc == 0) {
         Value got = pyl_ser_loads_buf(vm, payload.p ? payload.p : "", payload.n, ::pyl::root_arg<Dict>(vm, nullptr));
-        Root<Value> pg(vm, got);
-        Value items[2] = {pyl_int(vm, 0), pg.get()};
+        Value items[2] = {pyl_int(vm, 0), got};
         return v_ptrv(pyl_new_tuple(vm, items, 2));
     }
     Value items[2] = {pyl_int(vm, rc == 1 ? 1 : 2), VAL_NONE};
@@ -1315,6 +1315,7 @@ static Value n_recv_ser(VM &vm, uint32_t ab, int nargs, Handle<Dict>) {
 }
 
 // __th_result_ser(t) → None(未结束) | (True, 解码结果) | (False, 异常文本)
+// maybe-reentrant: pyl_ser_loads_buf 解码可能执行用户 __setstate__；其后仅 tuple 分配，无 GC 点。
 static Value n_result_ser(VM &vm, uint32_t ab, int nargs, Handle<Dict>) {
     TNARG(1);
     Value tv = TARG(0);
@@ -1339,7 +1340,6 @@ static Value n_result_ser(VM &vm, uint32_t ab, int nargs, Handle<Dict>) {
         v = pyl_ser_loads_buf(vm, payload.data(), (uint32_t)payload.size(), ::pyl::root_arg<Dict>(vm, nullptr));
     else
         v = v_ptrv(pyl_str_new(vm, payload.data(), (uint32_t)payload.size(), false));
-    Root<Value> pv(vm, v);
     Value items[2] = {ok ? VAL_TRUE : VAL_FALSE, v};
     Tuple *tp = pyl_new_tuple(vm, items, 2);
     return v_ptrv(tp);
@@ -1351,6 +1351,7 @@ static Value n_result_ser(VM &vm, uint32_t ab, int nargs, Handle<Dict>) {
 //   status 2=仍在等待
 //   status 3=thread 已结束（payload=(ok, 结果或异常文本)）
 // 审计-15 H-44：业务值 None/False 不再与 EOF/等待/关闭哨兵重合。
+// maybe-reentrant: pyl_ser_loads_buf 解码可能执行用户 __setstate__；其后仅 tuple 分配，无 GC 点。
 static Value n_watch_ser(VM &vm, uint32_t ab, int nargs, Handle<Dict>) {
     TNARG(1);
     Value obj = TARG(0);
@@ -1399,8 +1400,7 @@ static Value n_watch_ser(VM &vm, uint32_t ab, int nargs, Handle<Dict>) {
         if (rc == 0) {
             Value got =
                 pyl_ser_loads_buf(vm, payload.p ? payload.p : "", payload.n, ::pyl::root_arg<Dict>(vm, nullptr));
-            Root<Value> pg(vm, got);
-            Value items[2] = {pyl_int(vm, 0), pg.get()};
+            Value items[2] = {pyl_int(vm, 0), got};
             return v_ptrv(pyl_new_tuple(vm, items, 2));
         }
         Value items[2] = {pyl_int(vm, rc == 1 ? 1 : 2), VAL_NONE};
@@ -1430,11 +1430,9 @@ static Value n_watch_ser(VM &vm, uint32_t ab, int nargs, Handle<Dict>) {
         v = pyl_ser_loads_buf(vm, payload.data(), (uint32_t)payload.size(), ::pyl::root_arg<Dict>(vm, nullptr));
     else
         v = v_ptrv(pyl_str_new(vm, payload.data(), (uint32_t)payload.size(), false));
-    Root<Value> pv(vm, v);
-    Value inner[2] = {ok ? VAL_TRUE : VAL_FALSE, pv.get()};
+    Value inner[2] = {ok ? VAL_TRUE : VAL_FALSE, v};
     Tuple *itp = pyl_new_tuple(vm, inner, 2);
-    Root<Value> pit(vm, v_ptrv(itp));
-    Value items[2] = {pyl_int(vm, 3), pit.get()};
+    Value items[2] = {pyl_int(vm, 3), v_ptrv(itp)};
     return v_ptrv(pyl_new_tuple(vm, items, 2));
 }
 
@@ -1449,16 +1447,17 @@ static Value n_call(VM &vm, uint32_t ab, int nargs, Handle<Dict>) {
 }
 
 // __th_mod_classes(m) → {类名: 类}
+// maybe-reentrant: dict_set 对非 str 全局键可执行用户 __hash__/__eq__；Module 非移动且由参数槽保活，
+// 结果字典可搬，须挂根以跨重入更新。
 static Value n_mod_classes(VM &vm, uint32_t ab, int nargs, Handle<Dict>) {
     TNARG(1);
     Value mv = TARG(0);
     if (!(v_is_ptr(mv) && v_ptr(mv)->tt == T_MODULE))
         pyl_error(vm, EXC_TYPE, "__th_mod_classes expects module");
     Module *m = (Module *)v_ptr(mv);
-    Root<Module> pm(vm, m);               // 非 str 全局键的 __hash__/__eq__ 可重入并搬迁模块
     Root<Dict> out(vm, pyl_new_dict(vm)); // 构造窗：dict_set 实例键重入
     for (uint32_t i = 0;; i++) {
-        Dict *g = pm->globals; // 每轮从根槽重取当前 Module 的 globals
+        Dict *g = m->globals; // Module 非移动：每轮重取当前 globals
         if (!g || i >= g->esize)
             break;
         // 条目引用跨 dict_set 的用户回调不可持有：先按值拷贝，回调可能 rehash/搬迁 globals。
