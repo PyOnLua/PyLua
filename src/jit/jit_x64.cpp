@@ -247,6 +247,28 @@ struct X64Emitter {
         a.bind_label(l_skip);
     }
 
+    // 将虚拟元组元素打包到栈缓冲 [RSP+136..]（IR_ALLOC_TUPLE 与快照物化共用）
+    void emit_pack_vtuple(const IRVTuple &vt) {
+        for (size_t k = 0; k < vt.elems.size(); k++) {
+            IRRef er = vt.elems[k];
+            IRType et = fn.insns[er].type;
+            if (et == IRT_INT) {
+                load_gpr(RAX, er);
+                a.mov_ri64(R10, 0x0000FFFFFFFFFFFFull);
+                a.alu_rr(0x21, RAX, R10);
+                a.mov_ri64(R10, TAG_INT48);
+                a.alu_rr(0x09, RAX, R10);
+            } else if (et == IRT_DBL) {
+                load_xmm(XMM0, er);
+                canon_xmm(XMM0);
+                a.movq_r64_xmm(RAX, XMM0);
+            } else {
+                load_gpr(RAX, er);
+            }
+            a.store64(RSP, 136 + (int32_t)k * 8, RAX);
+        }
+    }
+
     bool emit() {
         int32_t spills = ra.num_spills;
         if (spills & 1)
@@ -390,24 +412,7 @@ struct X64Emitter {
             case IR_ALLOC_TUPLE: {
                 if (ins.aux < fn.vtuples.size()) {
                     const IRVTuple &vt = fn.vtuples[ins.aux];
-                    for (size_t k = 0; k < vt.elems.size(); k++) {
-                        IRRef er = vt.elems[k];
-                        IRType et = fn.insns[er].type;
-                        if (et == IRT_INT) {
-                            load_gpr(RAX, er);
-                            a.mov_ri64(R10, 0x0000FFFFFFFFFFFFull);
-                            a.alu_rr(0x21, RAX, R10);
-                            a.mov_ri64(R10, TAG_INT48);
-                            a.alu_rr(0x09, RAX, R10);
-                        } else if (et == IRT_DBL) {
-                            load_xmm(XMM0, er);
-                            canon_xmm(XMM0);
-                            a.movq_r64_xmm(RAX, XMM0);
-                        } else {
-                            load_gpr(RAX, er);
-                        }
-                        a.store64(RSP, 136 + (int32_t)k * 8, RAX);
-                    }
+                    emit_pack_vtuple(vt);
                     save_caller_regs();
 #ifdef _WIN32
                     a.load64(RCX, RSP, 32);
@@ -1081,24 +1086,7 @@ struct X64Emitter {
                 IRType t = fn.insns[e.ref].type;
                 if (t == IRT_VTUPLE && fn.insns[e.ref].aux < fn.vtuples.size()) {
                     const IRVTuple &vt = fn.vtuples[fn.insns[e.ref].aux];
-                    for (size_t k = 0; k < vt.elems.size(); k++) {
-                        IRRef er = vt.elems[k];
-                        IRType et = fn.insns[er].type;
-                        if (et == IRT_INT) {
-                            load_gpr(RAX, er);
-                            a.mov_ri64(R10, 0x0000FFFFFFFFFFFFull);
-                            a.alu_rr(0x21, RAX, R10);
-                            a.mov_ri64(R10, TAG_INT48);
-                            a.alu_rr(0x09, RAX, R10);
-                        } else if (et == IRT_DBL) {
-                            load_xmm(XMM0, er);
-                            canon_xmm(XMM0);
-                            a.movq_r64_xmm(RAX, XMM0);
-                        } else {
-                            load_gpr(RAX, er);
-                        }
-                        a.store64(RSP, 136 + (int32_t)k * 8, RAX);
-                    }
+                    emit_pack_vtuple(vt);
                     save_caller_regs();
 #ifdef _WIN32
                     a.load64(RCX, RSP, 32);

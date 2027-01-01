@@ -510,6 +510,167 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
         VM_BREAK();                                                                                                    \
     } while (0)
 
+// FORITER/FORLOOP 容器特化共同尾段（逐字对齐各特化分支：监控事件 + 回边 GC/green 抢占）。
+#define VM_ITER_SPEC_YIELD()                                                                                           \
+    do {                                                                                                               \
+        bool reentered_ = false;                                                                                       \
+        if (__builtin_expect(vm.mon_active != 0, 0)) {                                                                 \
+            mon_branch_event(vm, proto, (uint32_t)(pc - 1 - proto->code),                                              \
+                             (uint32_t)(pc + 1 - proto->code), false);                                                 \
+            reentered_ = true;                                                                                         \
+        }                                                                                                              \
+        pc += 1;                                                                                                       \
+        if (__builtin_expect(gc_backedge_due(vm), 0)) {                                                                \
+            ci->saved_pc = pc - 1; /* 循环步进已 pc+=1：故障点回到本迭代指令 */                                        \
+            gc_safepoint_blocked(vm);                                                                                  \
+            if (pyl_green_preempt_take(vm, pc, ci))                                                                    \
+                return ExecOutcome{VAL_NONE, 1};                                                                       \
+            reentered_ = true;                                                                                         \
+        }                                                                                                              \
+        if (reentered_) {                                                                                              \
+            VM_BREAK();                                                                                                \
+        }                                                                                                              \
+        DISPATCH_NEXT();                                                                                               \
+    } while (0)
+#define VM_ITER_SPEC_STOP()                                                                                            \
+    do {                                                                                                               \
+        if (__builtin_expect(vm.mon_active != 0, 0))                                                                   \
+            mon_stop_iteration(vm, proto, (uint32_t)(pc - 1 - proto->code), VAL_NONE);                                 \
+        VM_BREAK();                                                                                                    \
+    } while (0)
+#define VM_ITER_SPEC_DEOPT(OPKIND, STEPFN)                                                                             \
+    do {                                                                                                               \
+        SAVE_PC();                                                                                                     \
+        quicken_deopt(vm, proto, (uint32_t)(pc - 1 - proto->code), inst, OPKIND);                                      \
+        if (STEPFN(vm, proto, inst, pc, base, false) != 0)                                                             \
+            return ExecOutcome{VAL_NONE, 1};                                                                           \
+        VM_BREAK();                                                                                                    \
+    } while (0)
+
+// FCMP*：比较分支特化（数值快路 + 通用比较慢路 + 监视分支）
+#define VM_FCMP_CASE(OPNAME, INTEXPR, DBLTEXPR, SLOWCALL)                                                              \
+    VM_CASE(OPNAME) {                                                                                                  \
+        Value av = base[i_a(inst)], bv2 = base[i_b(inst)];                                                             \
+        bool t, reentered = false;                                                                                     \
+        if (v_is_int(av) && v_is_int(bv2)) {                                                                           \
+            t = INTEXPR;                                                                                               \
+        } else if (v_is_double(av) && v_is_double(bv2)) {                                                              \
+            t = DBLTEXPR;                                                                                              \
+        } else {                                                                                                       \
+            SAVE_PC();                                                                                                 \
+            chk_def(vm, av);                                                                                           \
+            chk_def(vm, bv2);                                                                                          \
+            SLOWCALL;                                                                                                  \
+            base = vm.co->ci->base;                                                                                    \
+            t = base[i_c(inst)] == VAL_TRUE;                                                                           \
+            reentered = true;                                                                                          \
+        }                                                                                                              \
+        if (t) {                                                                                                       \
+            if (__builtin_expect(vm.mon_active != 0, 0)) {                                                             \
+                mon_branch_event(vm, proto, (uint32_t)(pc - 1 - proto->code),                                          \
+                                 (uint32_t)(pc + 1 - proto->code), false);                                             \
+                reentered = true;                                                                                      \
+            }                                                                                                          \
+            pc += 1;                                                                                                   \
+        } else {                                                                                                       \
+            base[i_c(inst)] = VAL_FALSE;                                                                               \
+        }                                                                                                              \
+        if (reentered) {                                                                                               \
+            VM_BREAK();                                                                                                \
+        }                                                                                                              \
+        DISPATCH_NEXT();                                                                                               \
+    }
+
+// IS* 比较指令族（B 轨 dst 写回）：数值快路 + pyl_cmp/pyl_eq/pyl_ne 慢路
+#define VM_ISCMP_CASE(OPNAME, INTEXPR, DBLTEXPR, CMPOP)                                                                \
+    VM_CASE(OPNAME) {                                                                                                  \
+        Value bv = base[i_b(inst)], cv = base[i_c(inst)];                                                              \
+        if (v_is_int(bv) && v_is_int(cv)) {                                                                            \
+            R(i_a(inst)) = (INTEXPR) ? VAL_TRUE : VAL_FALSE;                                                           \
+            DISPATCH_NEXT();                                                                                           \
+        }                                                                                                              \
+        if (v_is_double(bv) && v_is_double(cv)) {                                                                      \
+            R(i_a(inst)) = (DBLTEXPR) ? VAL_TRUE : VAL_FALSE;                                                          \
+            DISPATCH_NEXT();                                                                                           \
+        }                                                                                                              \
+        SAVE_PC();                                                                                                     \
+        chk_def(vm, bv);                                                                                               \
+        chk_def(vm, cv);                                                                                               \
+        pyl_cmp(vm, bv, cv, i_a(inst), CMPOP);                                                                         \
+        VM_BREAK();                                                                                                    \
+    }
+#define VM_ISCMPK_CASE(OPNAME, INTEXPR, DBLTEXPR, CMPOP)                                                               \
+    VM_CASE(OPNAME) {                                                                                                  \
+        uint32_t _a = i_a(inst);                                                                                       \
+        uint32_t _k = (uint32_t)i_c(inst) | ((uint32_t)i_k(inst) << 8);                                                \
+        Value bv = base[i_b(inst)], cv = kconst_at_save(vm, ci, pc, proto, _k);                                        \
+        if (v_is_int(bv) && v_is_int(cv)) {                                                                            \
+            R(_a) = (INTEXPR) ? VAL_TRUE : VAL_FALSE;                                                                  \
+            DISPATCH_NEXT();                                                                                           \
+        }                                                                                                              \
+        if (v_is_double(bv) && v_is_double(cv)) {                                                                      \
+            R(_a) = (DBLTEXPR) ? VAL_TRUE : VAL_FALSE;                                                                 \
+            DISPATCH_NEXT();                                                                                           \
+        }                                                                                                              \
+        SAVE_PC();                                                                                                     \
+        chk_def(vm, bv);                                                                                               \
+        chk_def(vm, cv);                                                                                               \
+        pyl_cmp(vm, bv, cv, _a, CMPOP);                                                                                \
+        VM_BREAK();                                                                                                    \
+    }
+#define VM_ISEQ_CASE(OPNAME, IS_NE, SLOWFN)                                                                            \
+    VM_CASE(OPNAME) {                                                                                                  \
+        Value bv = base[i_b(inst)], cv = base[i_c(inst)];                                                              \
+        if (v_is_int(bv) && v_is_int(cv)) {                                                                            \
+            bool eq = v_int(bv) == v_int(cv);                                                                          \
+            R(i_a(inst)) = (eq != (IS_NE)) ? VAL_TRUE : VAL_FALSE;                                                     \
+            DISPATCH_NEXT();                                                                                           \
+        }                                                                                                              \
+        if (v_is_double(bv) && v_is_double(cv)) {                                                                      \
+            bool eq = v_dbl(bv) == v_dbl(cv);                                                                          \
+            R(i_a(inst)) = (eq != (IS_NE)) ? VAL_TRUE : VAL_FALSE;                                                     \
+            DISPATCH_NEXT();                                                                                           \
+        }                                                                                                              \
+        if (v_is_ptr(bv) && v_is_ptr(cv) && v_ptr(bv)->tt == T_STR && v_ptr(cv)->tt == T_STR) {                        \
+            Str *sa = (Str *)v_ptr(bv), *sb = (Str *)v_ptr(cv);                                                        \
+            bool eq = sa == sb;                                                                                        \
+            if (!eq && sa->len == sb->len) {                                                                           \
+                if (sa->len < 128)                                                                                     \
+                    eq = sa->len == 0 || memcmp(sa->data, sb->data, sa->len) == 0;                                     \
+                else                                                                                                   \
+                    eq = ::pyl::simd::bytes_equal(sa->data, sb->data, sa->len);                                        \
+            }                                                                                                          \
+            R(i_a(inst)) = (eq != (IS_NE)) ? VAL_TRUE : VAL_FALSE;                                                     \
+            DISPATCH_NEXT();                                                                                           \
+        }                                                                                                              \
+        SAVE_PC();                                                                                                     \
+        chk_def(vm, bv);                                                                                               \
+        chk_def(vm, cv);                                                                                               \
+        SLOWFN(vm, bv, cv, i_a(inst));                                                                                 \
+        VM_BREAK();                                                                                                    \
+    }
+#define VM_ISEQK_CASE(OPNAME, IS_NE, SLOWFN)                                                                           \
+    VM_CASE(OPNAME) {                                                                                                  \
+        uint32_t _a = i_a(inst);                                                                                       \
+        uint32_t _k = (uint32_t)i_c(inst) | ((uint32_t)i_k(inst) << 8);                                                \
+        Value bv = base[i_b(inst)], cv = kconst_at_save(vm, ci, pc, proto, _k);                                        \
+        if (v_is_int(bv) && v_is_int(cv)) {                                                                            \
+            bool eq = v_int(bv) == v_int(cv);                                                                          \
+            R(_a) = (eq != (IS_NE)) ? VAL_TRUE : VAL_FALSE;                                                            \
+            DISPATCH_NEXT();                                                                                           \
+        }                                                                                                              \
+        if (v_is_double(bv) && v_is_double(cv)) {                                                                      \
+            bool eq = v_dbl(bv) == v_dbl(cv);                                                                          \
+            R(_a) = (eq != (IS_NE)) ? VAL_TRUE : VAL_FALSE;                                                            \
+            DISPATCH_NEXT();                                                                                           \
+        }                                                                                                              \
+        SAVE_PC();                                                                                                     \
+        chk_def(vm, bv);                                                                                               \
+        chk_def(vm, cv);                                                                                               \
+        SLOWFN(vm, bv, cv, _a);                                                                                        \
+        VM_BREAK();                                                                                                    \
+    }
+
 #define R(i) base[i]
 #if defined(PYL_COMPUTED_GOTO) && !defined(PYL_VM_TRACE)
 #define SYNC()                                                                                                         \
@@ -1353,192 +1514,18 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                     ext = (ext << 8) | i_c(inst);
                     DISPATCH_NEXT();
                 }
-                VM_CASE(FCMPLT) {
-                    Value av = base[i_a(inst)], bv2 = base[i_b(inst)];
-                    bool t, reentered = false;
-                    if (v_is_int(av) && v_is_int(bv2)) {
-                        t = v_int(av) < v_int(bv2);
-                    } else if (v_is_double(av) && v_is_double(bv2)) {
-                        t = v_dbl(av) < v_dbl(bv2);
-                    } else {
-                        SAVE_PC();
-                        chk_def(vm, av);
-                        chk_def(vm, bv2);                   // 慢路径不得把未初始化寄存器当值比较
-                        pyl_cmp(vm, av, bv2, i_c(inst), 0); // B 轨 dst（ISLT 同款 cmpop=0）
-                        base = vm.co->ci->base;             // 重取（用户 __lt__ 可搬栈）
-                        t = base[i_c(inst)] == VAL_TRUE;
-                        reentered = true;
-                    }
-                    if (t) {
-                        if (__builtin_expect(vm.mon_active != 0, 0)) {
-                            mon_branch_event(vm, proto, (uint32_t)(pc - 1 - proto->code),
-                                             (uint32_t)(pc + 1 - proto->code), false); // 跳过后继 JMP
-                            reentered = true;
-                        }
-                        pc += 1;
-                    } else {
-                        base[i_c(inst)] = VAL_FALSE;
-                    }
-                    if (reentered) {
-                        VM_BREAK();
-                    } // 回调/__lt__ 后栈基址/监控分发表可能变
-                    DISPATCH_NEXT();
-                }
-                VM_CASE(FCMPLE) {
-                    Value av = base[i_a(inst)], bv2 = base[i_b(inst)];
-                    bool t, reentered = false;
-                    if (v_is_int(av) && v_is_int(bv2)) {
-                        t = v_int(av) <= v_int(bv2);
-                    } else if (v_is_double(av) && v_is_double(bv2)) {
-                        t = v_dbl(av) <= v_dbl(bv2);
-                    } else {
-                        SAVE_PC();
-                        chk_def(vm, av);
-                        chk_def(vm, bv2);
-                        pyl_cmp(vm, av, bv2, i_c(inst), 1);
-                        base = vm.co->ci->base;
-                        t = base[i_c(inst)] == VAL_TRUE;
-                        reentered = true;
-                    }
-                    if (t) {
-                        if (__builtin_expect(vm.mon_active != 0, 0)) {
-                            mon_branch_event(vm, proto, (uint32_t)(pc - 1 - proto->code),
-                                             (uint32_t)(pc + 1 - proto->code), false); // 跳过后继 JMP
-                            reentered = true;
-                        }
-                        pc += 1;
-                    } else {
-                        base[i_c(inst)] = VAL_FALSE;
-                    }
-                    if (reentered) {
-                        VM_BREAK();
-                    }
-                    DISPATCH_NEXT();
-                }
-                VM_CASE(FCMPGT) {
-                    Value av = base[i_a(inst)], bv2 = base[i_b(inst)];
-                    bool t, reentered = false;
-                    if (v_is_int(av) && v_is_int(bv2)) {
-                        t = v_int(av) > v_int(bv2);
-                    } else if (v_is_double(av) && v_is_double(bv2)) {
-                        t = v_dbl(av) > v_dbl(bv2);
-                    } else {
-                        SAVE_PC();
-                        chk_def(vm, av);
-                        chk_def(vm, bv2);
-                        pyl_cmp(vm, av, bv2, i_c(inst), 2);
-                        base = vm.co->ci->base;
-                        t = base[i_c(inst)] == VAL_TRUE;
-                        reentered = true;
-                    }
-                    if (t) {
-                        if (__builtin_expect(vm.mon_active != 0, 0)) {
-                            mon_branch_event(vm, proto, (uint32_t)(pc - 1 - proto->code),
-                                             (uint32_t)(pc + 1 - proto->code), false); // 跳过后继 JMP
-                            reentered = true;
-                        }
-                        pc += 1;
-                    } else {
-                        base[i_c(inst)] = VAL_FALSE;
-                    }
-                    if (reentered) {
-                        VM_BREAK();
-                    }
-                    DISPATCH_NEXT();
-                }
-                VM_CASE(FCMPGE) {
-                    Value av = base[i_a(inst)], bv2 = base[i_b(inst)];
-                    bool t, reentered = false;
-                    if (v_is_int(av) && v_is_int(bv2)) {
-                        t = v_int(av) >= v_int(bv2);
-                    } else if (v_is_double(av) && v_is_double(bv2)) {
-                        t = v_dbl(av) >= v_dbl(bv2);
-                    } else {
-                        SAVE_PC();
-                        chk_def(vm, av);
-                        chk_def(vm, bv2);
-                        pyl_cmp(vm, av, bv2, i_c(inst), 3);
-                        base = vm.co->ci->base;
-                        t = base[i_c(inst)] == VAL_TRUE;
-                        reentered = true;
-                    }
-                    if (t) {
-                        if (__builtin_expect(vm.mon_active != 0, 0)) {
-                            mon_branch_event(vm, proto, (uint32_t)(pc - 1 - proto->code),
-                                             (uint32_t)(pc + 1 - proto->code), false); // 跳过后继 JMP
-                            reentered = true;
-                        }
-                        pc += 1;
-                    } else {
-                        base[i_c(inst)] = VAL_FALSE;
-                    }
-                    if (reentered) {
-                        VM_BREAK();
-                    }
-                    DISPATCH_NEXT();
-                }
-                VM_CASE(FCMPEQ) {
-                    Value av = base[i_a(inst)], bv2 = base[i_b(inst)];
-                    bool t, reentered = false;
-                    if (v_is_int(av) && v_is_int(bv2)) {
-                        t = v_int(av) == v_int(bv2);
-                    } else if (v_is_double(av) && v_is_double(bv2)) {
-                        t = v_dbl(av) == v_dbl(bv2);
-                    } else {
-                        SAVE_PC();
-                        chk_def(vm, av);
-                        chk_def(vm, bv2);
-                        pyl_eq(vm, av, bv2, i_c(inst)); // B 轨 dst（ISEQ 同款）
-                        base = vm.co->ci->base;
-                        t = base[i_c(inst)] == VAL_TRUE;
-                        reentered = true;
-                    }
-                    if (t) {
-                        if (__builtin_expect(vm.mon_active != 0, 0)) {
-                            mon_branch_event(vm, proto, (uint32_t)(pc - 1 - proto->code),
-                                             (uint32_t)(pc + 1 - proto->code), false); // 跳过后继 JMP
-                            reentered = true;
-                        }
-                        pc += 1;
-                    } else {
-                        base[i_c(inst)] = VAL_FALSE;
-                    }
-                    if (reentered) {
-                        VM_BREAK();
-                    }
-                    DISPATCH_NEXT();
-                }
-                VM_CASE(FCMPNE) {
-                    Value av = base[i_a(inst)], bv2 = base[i_b(inst)];
-                    bool t, reentered = false;
-                    if (v_is_int(av) && v_is_int(bv2)) {
-                        t = v_int(av) != v_int(bv2);
-                    } else if (v_is_double(av) && v_is_double(bv2)) {
-                        t = v_dbl(av) != v_dbl(bv2);
-                    } else {
-                        SAVE_PC();
-                        chk_def(vm, av);
-                        chk_def(vm, bv2);
-                        pyl_ne(vm, av, bv2, i_c(inst)); // B 轨 dst（ISNE 同款）
-                        base = vm.co->ci->base;
-                        t = base[i_c(inst)] == VAL_TRUE;
-                        reentered = true;
-                    }
-                    if (t) {
-                        if (__builtin_expect(vm.mon_active != 0, 0)) {
-                            mon_branch_event(vm, proto, (uint32_t)(pc - 1 - proto->code),
-                                             (uint32_t)(pc + 1 - proto->code), false); // 跳过后继 JMP
-                            reentered = true;
-                        }
-                        pc += 1;
-                    } else {
-                        base[i_c(inst)] = VAL_FALSE;
-                    }
-                    if (reentered) {
-                        VM_BREAK();
-                    }
-                    DISPATCH_NEXT();
-                }
+                VM_FCMP_CASE(FCMPLT, v_int(av) < v_int(bv2), v_dbl(av) < v_dbl(bv2),
+                             pyl_cmp(vm, av, bv2, i_c(inst), 0))
+                VM_FCMP_CASE(FCMPLE, v_int(av) <= v_int(bv2), v_dbl(av) <= v_dbl(bv2),
+                             pyl_cmp(vm, av, bv2, i_c(inst), 1))
+                VM_FCMP_CASE(FCMPGT, v_int(av) > v_int(bv2), v_dbl(av) > v_dbl(bv2),
+                             pyl_cmp(vm, av, bv2, i_c(inst), 2))
+                VM_FCMP_CASE(FCMPGE, v_int(av) >= v_int(bv2), v_dbl(av) >= v_dbl(bv2),
+                             pyl_cmp(vm, av, bv2, i_c(inst), 3))
+                VM_FCMP_CASE(FCMPEQ, v_int(av) == v_int(bv2), v_dbl(av) == v_dbl(bv2),
+                             pyl_eq(vm, av, bv2, i_c(inst)))
+                VM_FCMP_CASE(FCMPNE, v_int(av) != v_int(bv2), v_dbl(av) != v_dbl(bv2),
+                             pyl_ne(vm, av, bv2, i_c(inst)))
                 VM_CASE(TOSTR) { // k=0 str / k=1 repr
                     bool is_repr = i_k(inst) != 0;
                     Value v = R(i_b(inst));
@@ -4096,114 +4083,12 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                     pyl_arith(vm, OP_SHR, bv, cv, _a);
                     VM_BREAK();
                 }
-                VM_CASE(ISEQK) {
-                    uint32_t _a = i_a(inst);
-                    uint32_t _k = (uint32_t)i_c(inst) | ((uint32_t)i_k(inst) << 8);
-                    Value bv = base[i_b(inst)], cv = kconst_at_save(vm, ci, pc, proto, _k);
-                    if (v_is_int(bv) && v_is_int(cv)) {
-                        R(_a) = v_int(bv) == v_int(cv) ? VAL_TRUE : VAL_FALSE;
-                        DISPATCH_NEXT();
-                    }
-                    if (v_is_double(bv) && v_is_double(cv)) {
-                        R(_a) = v_dbl(bv) == v_dbl(cv) ? VAL_TRUE : VAL_FALSE;
-                        DISPATCH_NEXT();
-                    }
-                    SAVE_PC();
-                    chk_def(vm, bv);
-                    chk_def(vm, cv);
-                    pyl_eq(vm, bv, cv, _a);
-                    VM_BREAK();
-                }
-                VM_CASE(ISNEK) {
-                    uint32_t _a = i_a(inst);
-                    uint32_t _k = (uint32_t)i_c(inst) | ((uint32_t)i_k(inst) << 8);
-                    Value bv = base[i_b(inst)], cv = kconst_at_save(vm, ci, pc, proto, _k);
-                    if (v_is_int(bv) && v_is_int(cv)) {
-                        R(_a) = v_int(bv) != v_int(cv) ? VAL_TRUE : VAL_FALSE;
-                        DISPATCH_NEXT();
-                    }
-                    if (v_is_double(bv) && v_is_double(cv)) {
-                        R(_a) = v_dbl(bv) != v_dbl(cv) ? VAL_TRUE : VAL_FALSE;
-                        DISPATCH_NEXT();
-                    }
-                    SAVE_PC();
-                    chk_def(vm, bv);
-                    chk_def(vm, cv);
-                    pyl_ne(vm, bv, cv, _a);
-                    VM_BREAK();
-                }
-                VM_CASE(ISLTK) {
-                    uint32_t _a = i_a(inst);
-                    uint32_t _k = (uint32_t)i_c(inst) | ((uint32_t)i_k(inst) << 8);
-                    Value bv = base[i_b(inst)], cv = kconst_at_save(vm, ci, pc, proto, _k);
-                    if (v_is_int(bv) && v_is_int(cv)) {
-                        R(_a) = v_int(bv) < v_int(cv) ? VAL_TRUE : VAL_FALSE;
-                        DISPATCH_NEXT();
-                    }
-                    if (v_is_double(bv) && v_is_double(cv)) {
-                        R(_a) = v_dbl(bv) < v_dbl(cv) ? VAL_TRUE : VAL_FALSE;
-                        DISPATCH_NEXT();
-                    }
-                    SAVE_PC();
-                    chk_def(vm, bv);
-                    chk_def(vm, cv);
-                    pyl_cmp(vm, bv, cv, _a, 0);
-                    VM_BREAK();
-                }
-                VM_CASE(ISLEK) {
-                    uint32_t _a = i_a(inst);
-                    uint32_t _k = (uint32_t)i_c(inst) | ((uint32_t)i_k(inst) << 8);
-                    Value bv = base[i_b(inst)], cv = kconst_at_save(vm, ci, pc, proto, _k);
-                    if (v_is_int(bv) && v_is_int(cv)) {
-                        R(_a) = v_int(bv) <= v_int(cv) ? VAL_TRUE : VAL_FALSE;
-                        DISPATCH_NEXT();
-                    }
-                    if (v_is_double(bv) && v_is_double(cv)) {
-                        R(_a) = v_dbl(bv) <= v_dbl(cv) ? VAL_TRUE : VAL_FALSE;
-                        DISPATCH_NEXT();
-                    }
-                    SAVE_PC();
-                    chk_def(vm, bv);
-                    chk_def(vm, cv);
-                    pyl_cmp(vm, bv, cv, _a, 1);
-                    VM_BREAK();
-                }
-                VM_CASE(ISGTK) {
-                    uint32_t _a = i_a(inst);
-                    uint32_t _k = (uint32_t)i_c(inst) | ((uint32_t)i_k(inst) << 8);
-                    Value bv = base[i_b(inst)], cv = kconst_at_save(vm, ci, pc, proto, _k);
-                    if (v_is_int(bv) && v_is_int(cv)) {
-                        R(_a) = v_int(bv) > v_int(cv) ? VAL_TRUE : VAL_FALSE;
-                        DISPATCH_NEXT();
-                    }
-                    if (v_is_double(bv) && v_is_double(cv)) {
-                        R(_a) = v_dbl(bv) > v_dbl(cv) ? VAL_TRUE : VAL_FALSE;
-                        DISPATCH_NEXT();
-                    }
-                    SAVE_PC();
-                    chk_def(vm, bv);
-                    chk_def(vm, cv);
-                    pyl_cmp(vm, bv, cv, _a, 2);
-                    VM_BREAK();
-                }
-                VM_CASE(ISGEK) {
-                    uint32_t _a = i_a(inst);
-                    uint32_t _k = (uint32_t)i_c(inst) | ((uint32_t)i_k(inst) << 8);
-                    Value bv = base[i_b(inst)], cv = kconst_at_save(vm, ci, pc, proto, _k);
-                    if (v_is_int(bv) && v_is_int(cv)) {
-                        R(_a) = v_int(bv) >= v_int(cv) ? VAL_TRUE : VAL_FALSE;
-                        DISPATCH_NEXT();
-                    }
-                    if (v_is_double(bv) && v_is_double(cv)) {
-                        R(_a) = v_dbl(bv) >= v_dbl(cv) ? VAL_TRUE : VAL_FALSE;
-                        DISPATCH_NEXT();
-                    }
-                    SAVE_PC();
-                    chk_def(vm, bv);
-                    chk_def(vm, cv);
-                    pyl_cmp(vm, bv, cv, _a, 3);
-                    VM_BREAK();
-                }
+                VM_ISEQK_CASE(ISEQK, false, pyl_eq)
+                VM_ISEQK_CASE(ISNEK, true, pyl_ne)
+                VM_ISCMPK_CASE(ISLTK, v_int(bv) < v_int(cv), v_dbl(bv) < v_dbl(cv), 0)
+                VM_ISCMPK_CASE(ISLEK, v_int(bv) <= v_int(cv), v_dbl(bv) <= v_dbl(cv), 1)
+                VM_ISCMPK_CASE(ISGTK, v_int(bv) > v_int(cv), v_dbl(bv) > v_dbl(cv), 2)
+                VM_ISCMPK_CASE(ISGEK, v_int(bv) >= v_int(cv), v_dbl(bv) >= v_dbl(cv), 3)
                 VM_CASE(BNOT) {
                     Value bv = base[i_b(inst)];
                     if (v_is_int(bv)) {
@@ -4394,126 +4279,12 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                 }
 
                 // pyl_cmp 返回 2 = NaN 无序
-                VM_CASE(ISEQ) {
-                    Value bv = base[i_b(inst)], cv = base[i_c(inst)];
-                    if (v_is_int(bv) && v_is_int(cv)) {
-                        R(i_a(inst)) = v_int(bv) == v_int(cv) ? VAL_TRUE : VAL_FALSE;
-                        DISPATCH_NEXT(); // 纯寄存器
-                    }
-                    if (v_is_double(bv) && v_is_double(cv)) {
-                        R(i_a(inst)) = v_dbl(bv) == v_dbl(cv) ? VAL_TRUE : VAL_FALSE;
-                        DISPATCH_NEXT();
-                    }
-                    if (v_is_ptr(bv) && v_is_ptr(cv) && v_ptr(bv)->tt == T_STR && v_ptr(cv)->tt == T_STR) {
-                        Str *sa = (Str *)v_ptr(bv), *sb = (Str *)v_ptr(cv);
-                        bool eq = sa == sb;
-                        if (!eq && sa->len == sb->len) {
-                            if (sa->len < 128)
-                                eq = sa->len == 0 || memcmp(sa->data, sb->data, sa->len) == 0;
-                            else
-                                eq = ::pyl::simd::bytes_equal(sa->data, sb->data, sa->len);
-                        }
-                        R(i_a(inst)) = eq ? VAL_TRUE : VAL_FALSE;
-                        DISPATCH_NEXT();
-                    }
-                    SAVE_PC();
-                    chk_def(vm, bv);
-                    chk_def(vm, cv);
-                    pyl_eq(vm, bv, cv, i_a(inst)); // B 轨 dst
-                    VM_BREAK();
-                }
-                VM_CASE(ISNE) {
-                    Value bv = base[i_b(inst)], cv = base[i_c(inst)];
-                    if (v_is_int(bv) && v_is_int(cv)) {
-                        R(i_a(inst)) = v_int(bv) != v_int(cv) ? VAL_TRUE : VAL_FALSE;
-                        DISPATCH_NEXT();
-                    }
-                    if (v_is_double(bv) && v_is_double(cv)) {
-                        R(i_a(inst)) = v_dbl(bv) != v_dbl(cv) ? VAL_TRUE : VAL_FALSE;
-                        DISPATCH_NEXT();
-                    }
-                    if (v_is_ptr(bv) && v_is_ptr(cv) && v_ptr(bv)->tt == T_STR && v_ptr(cv)->tt == T_STR) {
-                        Str *sa = (Str *)v_ptr(bv), *sb = (Str *)v_ptr(cv);
-                        bool eq = sa == sb;
-                        if (!eq && sa->len == sb->len) {
-                            if (sa->len < 128)
-                                eq = sa->len == 0 || memcmp(sa->data, sb->data, sa->len) == 0;
-                            else
-                                eq = ::pyl::simd::bytes_equal(sa->data, sb->data, sa->len);
-                        }
-                        R(i_a(inst)) = eq ? VAL_FALSE : VAL_TRUE;
-                        DISPATCH_NEXT();
-                    }
-                    SAVE_PC();
-                    chk_def(vm, bv);
-                    chk_def(vm, cv);
-                    pyl_ne(vm, bv, cv, i_a(inst)); // B 轨 dst
-                    VM_BREAK();
-                }
-                VM_CASE(ISLT) {
-                    Value bv = base[i_b(inst)], cv = base[i_c(inst)];
-                    if (v_is_int(bv) && v_is_int(cv)) {
-                        R(i_a(inst)) = v_int(bv) < v_int(cv) ? VAL_TRUE : VAL_FALSE;
-                        DISPATCH_NEXT();
-                    }
-                    if (v_is_double(bv) && v_is_double(cv)) {
-                        R(i_a(inst)) = v_dbl(bv) < v_dbl(cv) ? VAL_TRUE : VAL_FALSE;
-                        DISPATCH_NEXT();
-                    }
-                    SAVE_PC();
-                    chk_def(vm, bv);
-                    chk_def(vm, cv);
-                    pyl_cmp(vm, bv, cv, i_a(inst), 0); // B 轨 dst（cmpop=0）
-                    VM_BREAK();
-                }
-                VM_CASE(ISLE) {
-                    Value bv = base[i_b(inst)], cv = base[i_c(inst)];
-                    if (v_is_int(bv) && v_is_int(cv)) {
-                        R(i_a(inst)) = v_int(bv) <= v_int(cv) ? VAL_TRUE : VAL_FALSE;
-                        DISPATCH_NEXT();
-                    }
-                    if (v_is_double(bv) && v_is_double(cv)) {
-                        R(i_a(inst)) = v_dbl(bv) <= v_dbl(cv) ? VAL_TRUE : VAL_FALSE;
-                        DISPATCH_NEXT();
-                    }
-                    SAVE_PC();
-                    chk_def(vm, bv);
-                    chk_def(vm, cv);
-                    pyl_cmp(vm, bv, cv, i_a(inst), 1); // B 轨 dst（cmpop=1）
-                    VM_BREAK();
-                }
-                VM_CASE(ISGT) {
-                    Value bv = base[i_b(inst)], cv = base[i_c(inst)];
-                    if (v_is_int(bv) && v_is_int(cv)) {
-                        R(i_a(inst)) = v_int(bv) > v_int(cv) ? VAL_TRUE : VAL_FALSE;
-                        DISPATCH_NEXT();
-                    }
-                    if (v_is_double(bv) && v_is_double(cv)) {
-                        R(i_a(inst)) = v_dbl(bv) > v_dbl(cv) ? VAL_TRUE : VAL_FALSE;
-                        DISPATCH_NEXT();
-                    }
-                    SAVE_PC();
-                    chk_def(vm, bv);
-                    chk_def(vm, cv);
-                    pyl_cmp(vm, bv, cv, i_a(inst), 2); // B 轨 dst（cmpop=2）
-                    VM_BREAK();
-                }
-                VM_CASE(ISGE) {
-                    Value bv = base[i_b(inst)], cv = base[i_c(inst)];
-                    if (v_is_int(bv) && v_is_int(cv)) {
-                        R(i_a(inst)) = v_int(bv) >= v_int(cv) ? VAL_TRUE : VAL_FALSE;
-                        DISPATCH_NEXT();
-                    }
-                    if (v_is_double(bv) && v_is_double(cv)) {
-                        R(i_a(inst)) = v_dbl(bv) >= v_dbl(cv) ? VAL_TRUE : VAL_FALSE;
-                        DISPATCH_NEXT();
-                    }
-                    SAVE_PC();
-                    chk_def(vm, bv);
-                    chk_def(vm, cv);
-                    pyl_cmp(vm, bv, cv, i_a(inst), 3); // B 轨 dst（cmpop=3）
-                    VM_BREAK();
-                }
+                VM_ISEQ_CASE(ISEQ, false, pyl_eq)
+                VM_ISEQ_CASE(ISNE, true, pyl_ne)
+                VM_ISCMP_CASE(ISLT, v_int(bv) < v_int(cv), v_dbl(bv) < v_dbl(cv), 0)
+                VM_ISCMP_CASE(ISLE, v_int(bv) <= v_int(cv), v_dbl(bv) <= v_dbl(cv), 1)
+                VM_ISCMP_CASE(ISGT, v_int(bv) > v_int(cv), v_dbl(bv) > v_dbl(cv), 2)
+                VM_ISCMP_CASE(ISGE, v_int(bv) >= v_int(cv), v_dbl(bv) >= v_dbl(cv), 3)
                 VM_CASE(ISID) {
                     Value bv = R(i_b(inst)), cv = R(i_c(inst));
                     SAVE_PC();
@@ -4739,11 +4510,7 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                             DISPATCH_NEXT();
                         }
                     }
-                    SAVE_PC();
-                    quicken_deopt(vm, proto, (uint32_t)(pc - 1 - proto->code), inst, OP_FORLOOP);
-                    if (vm_forloop_step_generic(vm, proto, inst, pc, base, false) != 0)
-                        return ExecOutcome{VAL_NONE, 1};
-                    VM_BREAK();
+                    VM_ITER_SPEC_DEOPT(OP_FORLOOP, vm_forloop_step_generic);
                 }
                 VM_CASE(FORLOOP_LIST) {
                     if (vm.prof)
@@ -4759,35 +4526,12 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                                 Value ev = l->items[pos];
                                 it->pos = pos + 1;
                                 base[_b] = ev;
-                                bool reentered = false;
-                                if (__builtin_expect(vm.mon_active != 0, 0)) {
-                                    mon_branch_event(vm, proto, (uint32_t)(pc - 1 - proto->code),
-                                                     (uint32_t)(pc + 1 - proto->code), false);
-                                    reentered = true;
-                                }
-                                pc += 1;
-                                if (__builtin_expect(gc_backedge_due(vm), 0)) {
-                                    ci->saved_pc = pc - 1; // 循环步进已 pc+=1：故障点回到本迭代指令
-                                    gc_safepoint_blocked(vm);
-                                    if (pyl_green_preempt_take(vm, pc, ci))
-                                        return ExecOutcome{VAL_NONE, 1};
-                                    reentered = true;
-                                }
-                                if (reentered) {
-                                    VM_BREAK();
-                                }
-                                DISPATCH_NEXT();
+                                VM_ITER_SPEC_YIELD();
                             }
-                            if (__builtin_expect(vm.mon_active != 0, 0))
-                                mon_stop_iteration(vm, proto, (uint32_t)(pc - 1 - proto->code), VAL_NONE);
-                            VM_BREAK();
+                            VM_ITER_SPEC_STOP();
                         }
                     }
-                    SAVE_PC();
-                    quicken_deopt(vm, proto, (uint32_t)(pc - 1 - proto->code), inst, OP_FORLOOP);
-                    if (vm_forloop_step_generic(vm, proto, inst, pc, base, false) != 0)
-                        return ExecOutcome{VAL_NONE, 1};
-                    VM_BREAK();
+                    VM_ITER_SPEC_DEOPT(OP_FORLOOP, vm_forloop_step_generic);
                 }
                 VM_CASE(FORLOOP_TUPLE) {
                     if (vm.prof)
@@ -4803,35 +4547,12 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                                 Value ev = t->items[pos];
                                 it->pos = pos + 1;
                                 base[_b] = ev;
-                                bool reentered = false;
-                                if (__builtin_expect(vm.mon_active != 0, 0)) {
-                                    mon_branch_event(vm, proto, (uint32_t)(pc - 1 - proto->code),
-                                                     (uint32_t)(pc + 1 - proto->code), false);
-                                    reentered = true;
-                                }
-                                pc += 1;
-                                if (__builtin_expect(gc_backedge_due(vm), 0)) {
-                                    ci->saved_pc = pc - 1; // 循环步进已 pc+=1：故障点回到本迭代指令
-                                    gc_safepoint_blocked(vm);
-                                    if (pyl_green_preempt_take(vm, pc, ci))
-                                        return ExecOutcome{VAL_NONE, 1};
-                                    reentered = true;
-                                }
-                                if (reentered) {
-                                    VM_BREAK();
-                                }
-                                DISPATCH_NEXT();
+                                VM_ITER_SPEC_YIELD();
                             }
-                            if (__builtin_expect(vm.mon_active != 0, 0))
-                                mon_stop_iteration(vm, proto, (uint32_t)(pc - 1 - proto->code), VAL_NONE);
-                            VM_BREAK();
+                            VM_ITER_SPEC_STOP();
                         }
                     }
-                    SAVE_PC();
-                    quicken_deopt(vm, proto, (uint32_t)(pc - 1 - proto->code), inst, OP_FORLOOP);
-                    if (vm_forloop_step_generic(vm, proto, inst, pc, base, false) != 0)
-                        return ExecOutcome{VAL_NONE, 1};
-                    VM_BREAK();
+                    VM_ITER_SPEC_DEOPT(OP_FORLOOP, vm_forloop_step_generic);
                 }
                 VM_CASE(FORITER_LIST) {
                     if (vm.prof)
@@ -4847,35 +4568,12 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                                 Value ev = l->items[pos];
                                 it->pos = pos + 1;
                                 base[_b] = ev;
-                                bool reentered = false;
-                                if (__builtin_expect(vm.mon_active != 0, 0)) {
-                                    mon_branch_event(vm, proto, (uint32_t)(pc - 1 - proto->code),
-                                                     (uint32_t)(pc + 1 - proto->code), false);
-                                    reentered = true;
-                                }
-                                pc += 1;
-                                if (__builtin_expect(gc_backedge_due(vm), 0)) {
-                                    ci->saved_pc = pc - 1; // 循环步进已 pc+=1：故障点回到本迭代指令
-                                    gc_safepoint_blocked(vm);
-                                    if (pyl_green_preempt_take(vm, pc, ci))
-                                        return ExecOutcome{VAL_NONE, 1};
-                                    reentered = true;
-                                }
-                                if (reentered) {
-                                    VM_BREAK();
-                                }
-                                DISPATCH_NEXT();
+                                VM_ITER_SPEC_YIELD();
                             }
-                            if (__builtin_expect(vm.mon_active != 0, 0))
-                                mon_stop_iteration(vm, proto, (uint32_t)(pc - 1 - proto->code), VAL_NONE);
-                            VM_BREAK();
+                            VM_ITER_SPEC_STOP();
                         }
                     }
-                    SAVE_PC();
-                    quicken_deopt(vm, proto, (uint32_t)(pc - 1 - proto->code), inst, OP_FORITER);
-                    if (vm_foriter_step_generic(vm, proto, inst, pc, base, false) != 0)
-                        return ExecOutcome{VAL_NONE, 1};
-                    VM_BREAK();
+                    VM_ITER_SPEC_DEOPT(OP_FORITER, vm_foriter_step_generic);
                 }
                 VM_CASE(FORITER_TUPLE) {
                     if (vm.prof)
@@ -4891,35 +4589,12 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                                 Value ev = t->items[pos];
                                 it->pos = pos + 1;
                                 base[_b] = ev;
-                                bool reentered = false;
-                                if (__builtin_expect(vm.mon_active != 0, 0)) {
-                                    mon_branch_event(vm, proto, (uint32_t)(pc - 1 - proto->code),
-                                                     (uint32_t)(pc + 1 - proto->code), false);
-                                    reentered = true;
-                                }
-                                pc += 1;
-                                if (__builtin_expect(gc_backedge_due(vm), 0)) {
-                                    ci->saved_pc = pc - 1; // 循环步进已 pc+=1：故障点回到本迭代指令
-                                    gc_safepoint_blocked(vm);
-                                    if (pyl_green_preempt_take(vm, pc, ci))
-                                        return ExecOutcome{VAL_NONE, 1};
-                                    reentered = true;
-                                }
-                                if (reentered) {
-                                    VM_BREAK();
-                                }
-                                DISPATCH_NEXT();
+                                VM_ITER_SPEC_YIELD();
                             }
-                            if (__builtin_expect(vm.mon_active != 0, 0))
-                                mon_stop_iteration(vm, proto, (uint32_t)(pc - 1 - proto->code), VAL_NONE);
-                            VM_BREAK();
+                            VM_ITER_SPEC_STOP();
                         }
                     }
-                    SAVE_PC();
-                    quicken_deopt(vm, proto, (uint32_t)(pc - 1 - proto->code), inst, OP_FORITER);
-                    if (vm_foriter_step_generic(vm, proto, inst, pc, base, false) != 0)
-                        return ExecOutcome{VAL_NONE, 1};
-                    VM_BREAK();
+                    VM_ITER_SPEC_DEOPT(OP_FORITER, vm_foriter_step_generic);
                 }
                 VM_CASE(FORITER_BYTES) {
                     if (vm.prof)
@@ -4935,35 +4610,12 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                                 uint8_t ch = (uint8_t)b->data[pos];
                                 it->pos = pos + 1;
                                 base[_b] = v_int48(ch);
-                                bool reentered = false;
-                                if (__builtin_expect(vm.mon_active != 0, 0)) {
-                                    mon_branch_event(vm, proto, (uint32_t)(pc - 1 - proto->code),
-                                                     (uint32_t)(pc + 1 - proto->code), false);
-                                    reentered = true;
-                                }
-                                pc += 1;
-                                if (__builtin_expect(gc_backedge_due(vm), 0)) {
-                                    ci->saved_pc = pc - 1; // 循环步进已 pc+=1：故障点回到本迭代指令
-                                    gc_safepoint_blocked(vm);
-                                    if (pyl_green_preempt_take(vm, pc, ci))
-                                        return ExecOutcome{VAL_NONE, 1};
-                                    reentered = true;
-                                }
-                                if (reentered) {
-                                    VM_BREAK();
-                                }
-                                DISPATCH_NEXT();
+                                VM_ITER_SPEC_YIELD();
                             }
-                            if (__builtin_expect(vm.mon_active != 0, 0))
-                                mon_stop_iteration(vm, proto, (uint32_t)(pc - 1 - proto->code), VAL_NONE);
-                            VM_BREAK();
+                            VM_ITER_SPEC_STOP();
                         }
                     }
-                    SAVE_PC();
-                    quicken_deopt(vm, proto, (uint32_t)(pc - 1 - proto->code), inst, OP_FORITER);
-                    if (vm_foriter_step_generic(vm, proto, inst, pc, base, false) != 0)
-                        return ExecOutcome{VAL_NONE, 1};
-                    VM_BREAK();
+                    VM_ITER_SPEC_DEOPT(OP_FORITER, vm_foriter_step_generic);
                 }
                 VM_CASE(FORITER_STR) {
                     if (vm.prof)
@@ -4982,37 +4634,14 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                                 if (__builtin_expect(cs != nullptr, 1)) {
                                     it->pos = pos + 1;
                                     base[_b] = v_ptrv(cs);
-                                    bool reentered = false;
-                                    if (__builtin_expect(vm.mon_active != 0, 0)) {
-                                        mon_branch_event(vm, proto, (uint32_t)(pc - 1 - proto->code),
-                                                         (uint32_t)(pc + 1 - proto->code), false);
-                                        reentered = true;
-                                    }
-                                    pc += 1;
-                                    if (__builtin_expect(gc_backedge_due(vm), 0)) {
-                                        ci->saved_pc = pc - 1;
-                                        gc_safepoint_blocked(vm);
-                                        if (pyl_green_preempt_take(vm, pc, ci))
-                                            return ExecOutcome{VAL_NONE, 1};
-                                        reentered = true;
-                                    }
-                                    if (reentered) {
-                                        VM_BREAK();
-                                    }
-                                    DISPATCH_NEXT();
+                                    VM_ITER_SPEC_YIELD();
                                 }
                             } else {
-                                if (__builtin_expect(vm.mon_active != 0, 0))
-                                    mon_stop_iteration(vm, proto, (uint32_t)(pc - 1 - proto->code), VAL_NONE);
-                                VM_BREAK();
+                                VM_ITER_SPEC_STOP();
                             }
                         }
                     }
-                    SAVE_PC();
-                    quicken_deopt(vm, proto, (uint32_t)(pc - 1 - proto->code), inst, OP_FORITER);
-                    if (vm_foriter_step_generic(vm, proto, inst, pc, base, false) != 0)
-                        return ExecOutcome{VAL_NONE, 1};
-                    VM_BREAK();
+                    VM_ITER_SPEC_DEOPT(OP_FORITER, vm_foriter_step_generic);
                 }
                 VM_CASE(FORITER_BYTEARRAY) {
                     if (vm.prof)
@@ -5028,35 +4657,12 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                                 uint8_t ch = ba->data[pos];
                                 it->pos = pos + 1;
                                 base[_b] = v_int48(ch);
-                                bool reentered = false;
-                                if (__builtin_expect(vm.mon_active != 0, 0)) {
-                                    mon_branch_event(vm, proto, (uint32_t)(pc - 1 - proto->code),
-                                                     (uint32_t)(pc + 1 - proto->code), false);
-                                    reentered = true;
-                                }
-                                pc += 1;
-                                if (__builtin_expect(gc_backedge_due(vm), 0)) {
-                                    ci->saved_pc = pc - 1; // 循环步进已 pc+=1：故障点回到本迭代指令
-                                    gc_safepoint_blocked(vm);
-                                    if (pyl_green_preempt_take(vm, pc, ci))
-                                        return ExecOutcome{VAL_NONE, 1};
-                                    reentered = true;
-                                }
-                                if (reentered) {
-                                    VM_BREAK();
-                                }
-                                DISPATCH_NEXT();
+                                VM_ITER_SPEC_YIELD();
                             }
-                            if (__builtin_expect(vm.mon_active != 0, 0))
-                                mon_stop_iteration(vm, proto, (uint32_t)(pc - 1 - proto->code), VAL_NONE);
-                            VM_BREAK();
+                            VM_ITER_SPEC_STOP();
                         }
                     }
-                    SAVE_PC();
-                    quicken_deopt(vm, proto, (uint32_t)(pc - 1 - proto->code), inst, OP_FORITER);
-                    if (vm_foriter_step_generic(vm, proto, inst, pc, base, false) != 0)
-                        return ExecOutcome{VAL_NONE, 1};
-                    VM_BREAK();
+                    VM_ITER_SPEC_DEOPT(OP_FORITER, vm_foriter_step_generic);
                 }
                 VM_CASE(SLICE_GET) { // dst=A；slice 三量在 A+1..A+3（缺省=VAL_NONE），obj=B
                     SAVE_PC();

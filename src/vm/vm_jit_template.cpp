@@ -484,62 +484,64 @@ struct JitCompiler {
         emit_store_dbl((int)dst, XMM0);
     }
 
+    // 整型二元/比较核心发射（RAX=左, RCX=右）；命中返回 true，否则由调用方继续其它 opcode。
+    bool emit_int_core(Op op, uint32_t pc, uint32_t dst) {
+        switch (op) {
+        case OP_ADD:
+        case OP_ADDK:
+            a.alu_rr(0x01, RAX, RCX);
+            emit_fits48(RAX, pc);
+            emit_store_int((int)dst, RAX);
+            return true;
+        case OP_SUB:
+        case OP_SUBK:
+            a.alu_rr(0x29, RAX, RCX);
+            emit_fits48(RAX, pc);
+            emit_store_int((int)dst, RAX);
+            return true;
+        case OP_MUL:
+        case OP_MULK:
+            a.imul_rr(RAX, RCX);
+            emit_return_if(CC_O, pc);
+            emit_fits48(RAX, pc);
+            emit_store_int((int)dst, RAX);
+            return true;
+        case OP_ISEQ:
+        case OP_ISEQK:
+            a.alu_rr(0x39, RAX, RCX);
+            emit_store_cmp_bool((int)dst, CC_E);
+            return true;
+        case OP_ISNE:
+        case OP_ISNEK:
+            a.alu_rr(0x39, RAX, RCX);
+            emit_store_cmp_bool((int)dst, CC_NE);
+            return true;
+        case OP_ISLT:
+        case OP_ISLTK:
+            a.alu_rr(0x39, RAX, RCX);
+            emit_store_cmp_bool((int)dst, CC_L);
+            return true;
+        case OP_ISLE:
+        case OP_ISLEK:
+            a.alu_rr(0x39, RAX, RCX);
+            emit_store_cmp_bool((int)dst, CC_LE);
+            return true;
+        case OP_ISGT:
+        case OP_ISGTK:
+            a.alu_rr(0x39, RAX, RCX);
+            emit_store_cmp_bool((int)dst, CC_G);
+            return true;
+        case OP_ISGE:
+        case OP_ISGEK:
+            a.alu_rr(0x39, RAX, RCX);
+            emit_store_cmp_bool((int)dst, CC_GE);
+            return true;
+        default:
+            return false;
+        }
+    }
+
     void emit_num_binop(Op op, uint32_t pc, uint32_t dst, uint32_t b, uint32_t c, bool kconst, bool k_is_dbl, uint64_t kval) {
-        auto emit_int_core = [&]() {
-            switch (op) {
-            case OP_ADD:
-            case OP_ADDK:
-                a.alu_rr(0x01, RAX, RCX);
-                emit_fits48(RAX, pc);
-                emit_store_int((int)dst, RAX);
-                break;
-            case OP_SUB:
-            case OP_SUBK:
-                a.alu_rr(0x29, RAX, RCX);
-                emit_fits48(RAX, pc);
-                emit_store_int((int)dst, RAX);
-                break;
-            case OP_MUL:
-            case OP_MULK:
-                a.imul_rr(RAX, RCX);
-                emit_return_if(CC_O, pc);
-                emit_fits48(RAX, pc);
-                emit_store_int((int)dst, RAX);
-                break;
-            case OP_ISEQ:
-            case OP_ISEQK:
-                a.alu_rr(0x39, RAX, RCX);
-                emit_store_cmp_bool((int)dst, CC_E);
-                break;
-            case OP_ISNE:
-            case OP_ISNEK:
-                a.alu_rr(0x39, RAX, RCX);
-                emit_store_cmp_bool((int)dst, CC_NE);
-                break;
-            case OP_ISLT:
-            case OP_ISLTK:
-                a.alu_rr(0x39, RAX, RCX);
-                emit_store_cmp_bool((int)dst, CC_L);
-                break;
-            case OP_ISLE:
-            case OP_ISLEK:
-                a.alu_rr(0x39, RAX, RCX);
-                emit_store_cmp_bool((int)dst, CC_LE);
-                break;
-            case OP_ISGT:
-            case OP_ISGTK:
-                a.alu_rr(0x39, RAX, RCX);
-                emit_store_cmp_bool((int)dst, CC_G);
-                break;
-            case OP_ISGE:
-            case OP_ISGEK:
-                a.alu_rr(0x39, RAX, RCX);
-                emit_store_cmp_bool((int)dst, CC_GE);
-                break;
-            default:
-                break;
-            }
-        };
         auto emit_dbl_core = [&]() {
             if (op == OP_ADD || op == OP_ADDK) {
                 a.addsd(XMM0, XMM1);
@@ -571,12 +573,12 @@ struct JitCompiler {
         a.bind_label(l_b_int);
         if (kconst) {
             a.mov_ri64_opt(RCX, kval);
-            emit_int_core();
+            emit_int_core(op, pc, dst);
             a.jmp_label(l_done);
         } else {
             emit_load_num(RCX, XMM1, (int)c, l_ii, l_id, pc);
             a.bind_label(l_ii);
-            emit_int_core();
+            emit_int_core(op, pc, dst);
             a.jmp_label(l_done);
             a.bind_label(l_id);
             a.cvtsi2sd(XMM0, RAX);
@@ -607,26 +609,9 @@ struct JitCompiler {
         } else {
             emit_load_int(RCX, (int)c, pc);
         }
+        if (emit_int_core(op, pc, dst))
+            return;
         switch (op) {
-        case OP_ADD:
-        case OP_ADDK:
-            a.alu_rr(0x01, RAX, RCX);
-            emit_fits48(RAX, pc);
-            emit_store_int((int)dst, RAX);
-            break;
-        case OP_SUB:
-        case OP_SUBK:
-            a.alu_rr(0x29, RAX, RCX);
-            emit_fits48(RAX, pc);
-            emit_store_int((int)dst, RAX);
-            break;
-        case OP_MUL:
-        case OP_MULK:
-            a.imul_rr(RAX, RCX);
-            emit_return_if(CC_O, pc);
-            emit_fits48(RAX, pc);
-            emit_store_int((int)dst, RAX);
-            break;
         case OP_IDIV:
         case OP_MOD: {
             a.test_rr(RCX, RCX);
@@ -733,36 +718,6 @@ struct JitCompiler {
             emit_return_if(CC_GE, pc);
             a.sar_cl(RAX);
             emit_store_int((int)dst, RAX);
-            break;
-        case OP_ISEQ:
-        case OP_ISEQK:
-            a.alu_rr(0x39, RAX, RCX);
-            emit_store_cmp_bool((int)dst, CC_E);
-            break;
-        case OP_ISNE:
-        case OP_ISNEK:
-            a.alu_rr(0x39, RAX, RCX);
-            emit_store_cmp_bool((int)dst, CC_NE);
-            break;
-        case OP_ISLT:
-        case OP_ISLTK:
-            a.alu_rr(0x39, RAX, RCX);
-            emit_store_cmp_bool((int)dst, CC_L);
-            break;
-        case OP_ISLE:
-        case OP_ISLEK:
-            a.alu_rr(0x39, RAX, RCX);
-            emit_store_cmp_bool((int)dst, CC_LE);
-            break;
-        case OP_ISGT:
-        case OP_ISGTK:
-            a.alu_rr(0x39, RAX, RCX);
-            emit_store_cmp_bool((int)dst, CC_G);
-            break;
-        case OP_ISGE:
-        case OP_ISGEK:
-            a.alu_rr(0x39, RAX, RCX);
-            emit_store_cmp_bool((int)dst, CC_GE);
             break;
         default:
             break;

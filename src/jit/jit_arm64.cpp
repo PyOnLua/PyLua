@@ -112,6 +112,28 @@ struct Arm64Emitter {
         a.blr(X9);
     }
 
+    // 将虚拟元组元素打包到栈刮擦区 SP[0..]（IR_ALLOC_TUPLE 与快照物化共用）
+    void emit_pack_vtuple(const IRVTuple &vt) {
+        for (size_t k = 0; k < vt.elems.size() && k < 8; k++) {
+            IRRef er = vt.elems[k];
+            IRType et = fn.insns[er].type;
+            if (et == IRT_INT) {
+                load_gpr(X9, er);
+                a.mov_i64(X10, 0x0000FFFFFFFFFFFFull);
+                a.and_rrr(X9, X9, X10);
+                a.mov_i64(X10, TAG_INT48);
+                a.orr_rrr(X9, X9, X10);
+            } else if (et == IRT_DBL) {
+                load_fpr(D0, er);
+                canon_fpr(D0);
+                a.fmov_xd(X9, D0);
+            } else {
+                load_gpr(X9, er);
+            }
+            a.str64(X9, 31, (int32_t)k * 8);
+        }
+    }
+
     bool emit() {
         // 序言：保存 X29, X30 与被调用者保存寄存器 X19..X28, D8..D11
         a.stp_pre(X29, X30, -2); // -16
@@ -817,24 +839,7 @@ struct Arm64Emitter {
             case IR_ALLOC_TUPLE:
                 if (ins.aux < fn.vtuples.size()) {
                     const IRVTuple &vt = fn.vtuples[ins.aux];
-                    for (size_t k = 0; k < vt.elems.size() && k < 8; k++) {
-                        IRRef er = vt.elems[k];
-                        IRType et = fn.insns[er].type;
-                        if (et == IRT_INT) {
-                            load_gpr(X9, er);
-                            a.mov_i64(X10, 0x0000FFFFFFFFFFFFull);
-                            a.and_rrr(X9, X9, X10);
-                            a.mov_i64(X10, TAG_INT48);
-                            a.orr_rrr(X9, X9, X10);
-                        } else if (et == IRT_DBL) {
-                            load_fpr(D0, er);
-                            canon_fpr(D0);
-                            a.fmov_xd(X9, D0);
-                        } else {
-                            load_gpr(X9, er);
-                        }
-                        a.str64(X9, 31, (int32_t)k * 8);
-                    }
+                    emit_pack_vtuple(vt);
                     a.ldr64(X0, 31, 72); // VM*
                     a.mov_from_sp(X1);   // elems buffer at SP+0
                     a.mov_i64(X2, (uint64_t)vt.elems.size());
@@ -1040,24 +1045,7 @@ struct Arm64Emitter {
                 IRType t = fn.insns[e.ref].type;
                 if (t == IRT_VTUPLE && fn.insns[e.ref].aux < fn.vtuples.size()) {
                     const IRVTuple &vt = fn.vtuples[fn.insns[e.ref].aux];
-                    for (size_t k = 0; k < vt.elems.size() && k < 8; k++) {
-                        IRRef er = vt.elems[k];
-                        IRType et = fn.insns[er].type;
-                        if (et == IRT_INT) {
-                            load_gpr(X9, er);
-                            a.mov_i64(X10, 0x0000FFFFFFFFFFFFull);
-                            a.and_rrr(X9, X9, X10);
-                            a.mov_i64(X10, TAG_INT48);
-                            a.orr_rrr(X9, X9, X10);
-                        } else if (et == IRT_DBL) {
-                            load_fpr(D0, er);
-                            canon_fpr(D0);
-                            a.fmov_xd(X9, D0);
-                        } else {
-                            load_gpr(X9, er);
-                        }
-                        a.str64(X9, 31, (int32_t)k * 8);
-                    }
+                    emit_pack_vtuple(vt);
                     a.ldr64(X0, 31, 72); // VM*
                     a.mov_from_sp(X1);   // elems buffer at SP+0
                     a.mov_i64(X2, (uint64_t)vt.elems.size());
