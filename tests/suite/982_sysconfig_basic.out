@@ -1,0 +1,18 @@
+pyver: 3.15
+default: True
+preferred: True
+venv scheme: True
+venv purelib: True
+venv scripts: True
+venv stdlib: True
+paths keys: True
+default purelib: True
+default scripts: True
+expand false: True
+config py_version: True
+config missing: True
+config vars: ['3.15', None]
+platform has dash: True
+build: True
+bad name: KeyError
+bad scheme: ValueError

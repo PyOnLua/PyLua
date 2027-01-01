@@ -82,6 +82,8 @@ LAZY = [  # 懒加载（首次 import 时；decimal/base64/csv=_decimal/_base64/
     "MySQLdb",
     # 2026-12-09 stdlib 审核修复：html.parser 依赖的 CPython 顶层模块
     "_markupbase",
+    # venv 轮（2027-01-02）：虚拟环境创建 + 最小 sysconfig
+    "sysconfig", "venv",
 ]
 # 包目录（点分名递归登记）：包含 __init__.pyl 的目录按包条目内嵌，普通 .pyl 按模块。
 # 现有 CPython 镜像包（email/html/http/urllib/xml）暂不登记——保持既往“包不入内嵌表”

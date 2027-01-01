@@ -31,7 +31,7 @@
 | `property/classmethod/staticmethod/slice` | 真类型化，**优先实施（Phase A 首位）** |
 | `tarfile` | 暂缓 |
 | 高层网络/TLS | **已完成（2026-12-03）**：`socket/_socket.pil`、`select/selectors`、`socketserver`、`ipaddress`、`http`、`urllib`、`email`、`xml`、`ssl/_ssl.pil`（动态 OpenSSL 3.x） |
-| threading/进程兼容层、GUI、pip/venv | 明确不做 |
+| threading/进程兼容层、GUI、pip/ensurepip | 明确不做（`venv` 基础能力已于 2027-01-02 落地，不含 pip/ensurepip） |
 
 ---
 
@@ -162,7 +162,8 @@
 - **暂缓**：`tarfile`。
 - **已完成（2026-12-03）**：`urllib/http/email/xml/ipaddress/socketserver/ssl` 与 `_socket.pil`、`pyexpat.pil`、`_ssl.pil`（详见 `已知问题.md` §3.3 与 `标准库说明.md`）。
 - **以后做**：`dbm/shelve`（需 C，单独立项；`sqlite3` 已于 Phase F 落地）、`bz2/lzma`（需 C）。
-- **明确不做**：`threading/_thread/queue/multiprocessing/concurrent.futures` 兼容层（保留现有 `threads` 多 VM 模型）、GUI（`tkinter/turtle/curses`）、`pip/venv/ensurepip` 安装链、CPython `.pyd` 扩展 ABI。
+- **明确不做**：`threading/_thread/queue/multiprocessing/concurrent.futures` 兼容层（保留现有 `threads` 多 VM 模型）、GUI（`tkinter/turtle/curses`）、`pip/ensurepip` 安装链、CPython `.pyd` 扩展 ABI。
+- **已完成（2027-01-02）**：`venv` 基础能力与最小 `sysconfig`（`EnvBuilder`/`create`/`main`、`pylua -m venv ENV`、全套激活脚本、启动期 `pyvenv.cfg` 父目录探测与 `<home>/Lib` 注入；无 pip/ensurepip、`symlinks` 回退复制；偏差见 `已知问题.md` §3.3）。
 - **只做接口桩**：`ast/dis/tokenize/symtable` 与自研字节码强绑定，提供接口存在性并在文档标注不可用细节。
 
 ---

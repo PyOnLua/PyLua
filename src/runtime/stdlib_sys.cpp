@@ -240,7 +240,20 @@ static bool init_venv_impl(VM &vm, const char *root) {
                 break;
             }
         }
-    // 落 sys：prefix 重设 + path 查重后插在 "." 之前（script_dir 首位不动）
+    // 启动器被复制进 <env>/bin（POSIX）或 <env>/Scripts（Windows）后，<exe目录>/Lib 不再指向 base，
+    // 需把 <home>/Lib 补进 sys.path 才能找到 base 标准库（home 缺省/无 Lib 目录时不补）
+    std::string base_lib;
+    if (!home.empty()) {
+        const char *LIBS[2] = {"Lib", "lib"};
+        for (const char *t : LIBS) {
+            std::string cand = home + "/" + t;
+            if (fs::exists(cand, fec)) {
+                base_lib = cand;
+                break;
+            }
+        }
+    }
+    // 落 sys：prefix/exec_prefix 重设 + path 查重后插在 "." 之前（script_dir 首位不动）
     Value sv;
     if (!dict_get_str_internal(vm, ::pyl::root_arg(vm, vm.modules), pyl_str_c(vm, "sys"), &sv) || !v_is_ptr(sv) ||
         v_ptr(sv)->tt != T_MODULE)
@@ -248,6 +261,7 @@ static bool init_venv_impl(VM &vm, const char *root) {
     Module *sys = (Module *)v_ptr(sv);
     Str *root_s = pyl_str_new(vm, root, (uint32_t)strlen(root), false);
     dict_set_str_internal(vm, ::pyl::root_arg(vm, sys->globals), pyl_str_c(vm, "prefix"), v_ptrv(root_s));
+    dict_set_str_internal(vm, ::pyl::root_arg(vm, sys->globals), pyl_str_c(vm, "exec_prefix"), v_ptrv(root_s));
     if (!home.empty())
         dict_set_str_internal(vm, ::pyl::root_arg(vm, sys->globals), pyl_str_c(vm, "base_prefix"),
                      v_ptrv(pyl_str_new(vm, home.data(), (uint32_t)home.size(), false)));
@@ -278,6 +292,18 @@ static bool init_venv_impl(VM &vm, const char *root) {
             path->items[dot_at] = v_ptrv(as);
             gc_barrier_holder(vm, (GCObject *)path); // 插入移位：全块标脏
             dot_at++;                                // 多项时依次后移
+        }
+        if (!base_lib.empty()) {
+            Str *bs = pyl_str_new(vm, base_lib.data(), (uint32_t)base_lib.size(), false);
+            bool dup = false;
+            for (uint32_t i = 0; i < path->size; i++)
+                if (v_is_ptr(path->items[i]) && v_ptr(path->items[i])->tt == T_STR &&
+                    str_eq((Str *)v_ptr(path->items[i]), bs)) {
+                    dup = true;
+                    break;
+                }
+            if (!dup)
+                list_push(vm, path, v_ptrv(bs)); // base 标准库追加在 venv site-packages 之后
         }
     }
     return true;
@@ -739,6 +765,7 @@ void rt_register_stdlib(VM &vm) {
                                       "tkinter",
                                       "turtle",
                                       "curses",
+                                      "sysconfig",
                                       "venv",
                                       "pip",
                                       "ensurepip"};
@@ -752,15 +779,31 @@ void rt_register_stdlib(VM &vm) {
     {
         std::string exe_dir = current_exe_dir();
         Str *dir_s = pyl_str_new(vm, exe_dir.data(), (uint32_t)exe_dir.size(), false);
-        // dir_s 只在下面三条 dict_set_str 里使用——其间只有分配，无需挂根
+        // dir_s 只在下面几条 dict_set_str 里使用——其间只有分配，无需挂根
         dict_set_str_internal(vm, ::pyl::root_arg(vm, sys->globals), pyl_str_c(vm, "prefix"), v_ptrv(dir_s));
         dict_set_str_internal(vm, ::pyl::root_arg(vm, sys->globals), pyl_str_c(vm, "base_prefix"), v_ptrv(dir_s));
         dict_set_str_internal(vm, ::pyl::root_arg(vm, sys->globals), pyl_str_c(vm, "exec_prefix"), v_ptrv(dir_s));
-        const char *venv_env = getenv("PYLUAVENV"); // 显式指定 → 否则 exe 目录 pyvenv.cfg
+        dict_set_str_internal(vm, ::pyl::root_arg(vm, sys->globals), pyl_str_c(vm, "base_exec_prefix"), v_ptrv(dir_s));
+        // venv 探测：PYLUAVENV 显式指定 → exe 目录 pyvenv.cfg → 启动器目录（bin/Scripts）的父目录 pyvenv.cfg
+        const char *venv_env = getenv("PYLUAVENV");
+        bool venv_ok = false;
         if (venv_env && *venv_env)
-            init_venv_impl(vm, venv_env);
-        else
-            init_venv_impl(vm, exe_dir.c_str()); // 无 cfg 时 impl 内部静默返回
+            venv_ok = init_venv_impl(vm, venv_env);
+        if (!venv_ok)
+            venv_ok = init_venv_impl(vm, exe_dir.c_str()); // 无 cfg 时 impl 内部静默返回
+        if (!venv_ok) {
+            namespace fs = std::filesystem;
+            fs::path ep(exe_dir);
+            std::string leaf = ep.filename().string();
+            for (char &c : leaf)
+                if (c >= 'A' && c <= 'Z')
+                    c = (char)(c - 'A' + 'a');
+            if (leaf == "bin" || leaf == "scripts") { // <env>/bin/pylua 或 <env>/Scripts/pylua.exe
+                fs::path parent = ep.parent_path();
+                if (!parent.empty() && parent != ep)
+                    init_venv_impl(vm, parent.string().c_str());
+            }
+        }
     }
 
     {

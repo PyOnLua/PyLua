@@ -1,0 +1,20 @@
+create: True
+cfg file: True
+site-packages: True
+cfg keys: True
+cfg include: false
+cfg version: 3.15.2
+cfg home: True
+launcher: True
+scripts: True
+activate vars: True
+reuse keeps: True
+clear removes: True
+with_pip: True
+upgrade_deps: True
+main: True
+main system-site: True
+main prompt: True
+m venv: True
+child: True
+venv-ok

@@ -1,0 +1,40 @@
+# 982_sysconfig_basic — 最小 sysconfig 模块：版本、scheme 表、路径展开、配置变量与错误路径。
+import os
+import sys
+import sysconfig
+
+BIN_NAME = 'Scripts' if os.name == 'nt' else 'bin'
+
+print('pyver:', sysconfig.get_python_version())
+print('default:', sysconfig.get_default_scheme() == ('nt' if os.name == 'nt' else 'posix_prefix'))
+print('preferred:', sysconfig.get_preferred_scheme('prefix') == sysconfig.get_default_scheme())
+print('venv scheme:', 'venv' in sysconfig.get_scheme_names())
+
+paths = sysconfig.get_paths('venv', vars={'prefix': '/fake/env', 'base_prefix': '/fake/base', 'exec_prefix': '/fake/env', 'base_exec_prefix': '/fake/base'})
+print('venv purelib:', paths['purelib'] == '/fake/env/Lib/site-packages')
+print('venv scripts:', paths['scripts'] == '/fake/env/' + BIN_NAME)
+print('venv stdlib:', paths['stdlib'] == '/fake/base/Lib')
+
+dp = sysconfig.get_paths(vars={'base_prefix': '/fake/base', 'base_exec_prefix': '/fake/base'})
+print('paths keys:', sorted(dp.keys()) == ['data', 'include', 'platinclude', 'platlib', 'platstdlib', 'purelib', 'scripts', 'stdlib'])
+print('default purelib:', dp['purelib'] == '/fake/base/Lib/site-packages')
+print('default scripts:', dp['scripts'] == '/fake/base/' + BIN_NAME)
+print('expand false:', sysconfig.get_path('scripts', scheme='venv', expand=False) == '{prefix}/' + BIN_NAME)
+
+ver = '%d.%d.%d' % (sys.version_info[0], sys.version_info[1], sys.version_info[2])
+print('config py_version:', sysconfig.get_config_var('py_version') == ver)
+print('config missing:', sysconfig.get_config_var('no_such_var') is None)
+print('config vars:', sysconfig.get_config_vars('py_version_short', 'no_such_var'))
+print('platform has dash:', '-' in sysconfig.get_platform())
+print('build:', sysconfig.is_python_build() is False)
+
+try:
+    sysconfig.get_path('nope')
+    print('bad name: unexpected')
+except KeyError:
+    print('bad name: KeyError')
+try:
+    sysconfig.get_paths('nope')
+    print('bad scheme: unexpected')
+except ValueError:
+    print('bad scheme: ValueError')

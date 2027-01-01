@@ -97,6 +97,7 @@ static void print_usage(FILE* f) {
       "  -h, --help                   show this help message and exit\n"
       "      --version                show version information and exit\n"
       "  -c CODE                      execute CODE (following args go to sys.argv)\n"
+      "  -m MODULE                    import MODULE and call its main() (following args go to sys.argv)\n"
       "      --source-encoding ENC    source file encoding (default: UTF-8)\n"
       "      --pdb                    enter the debugger at the script's first line\n"
       "      --test-suite DIR         run consistency tests from DIR\n"
@@ -625,10 +626,11 @@ int main(int argc, char** argv) {
   const char* suite_dir = nullptr;
   const char* precompile_imports_arg = nullptr;
   const char* inline_code = nullptr;
+  const char* module = nullptr;        // -m MODULE：导入模块并调用其 main()
   const char* script = nullptr;
   const char* src_encoding = nullptr;  // v0.11：非 UTF-8 源文件（如 GBK 保存的中文脚本）
   bool use_pdb = false;                // --pdb：在脚本首行进入本地调试器
-  int script_idx = 0, inline_idx = 0;  // v0.12：sys.argv 填充用（参数原样透传给脚本）
+  int script_idx = 0, inline_idx = 0, module_idx = 0;  // v0.12：sys.argv 填充用（参数原样透传给脚本）
   for (int i = 1; i < argc; i++) {
     // 脚本名之后的参数归脚本（sys.argv 原样透传），不再解释为解释器选项（2026-11-26，中低危清单：
     // 此前 pylua script.pyl -c "…" 会改去执行 -c 的代码、脚本不跑；--test-suite X 被当成测试目录）
@@ -656,6 +658,10 @@ int main(int argc, char** argv) {
     else if (strcmp(argv[i], "-c") == 0 && i + 1 < argc) { inline_idx = i; inline_code = argv[++i]; break; }  // -c 之后归 sys.argv（第二轮审核 Reg-11）
     else if (strcmp(argv[i], "-c") == 0) {
       fprintf(stderr, "pylua: -c requires a code argument\n"); return 2;
+    }
+    else if (strcmp(argv[i], "-m") == 0 && i + 1 < argc) { module_idx = i; module = argv[++i]; break; }  // 同 -c：之后归模块
+    else if (strcmp(argv[i], "-m") == 0) {
+      fprintf(stderr, "pylua: -m requires a module name\n"); return 2;
     }
     else if (strcmp(argv[i], "--source-encoding") == 0 && i + 1 < argc) src_encoding = argv[++i];
     else if (strcmp(argv[i], "--source-encoding") == 0) {
@@ -759,6 +765,53 @@ int main(int argc, char** argv) {
     int rc = pyl_run_source(*vm, inline_code, (uint32_t)strlen(inline_code), "<cmd>");
     cli_run_atexit(vm);
     pyl_threads_shutdown(true);  // 非守护线程 join（CPython 退出语义）
+    vm_destroy(vm);
+    return rc;
+  }
+  if (module) {
+    // 模块名白名单：仅允许点分标识符（引导源码拼接，防注入）
+    bool valid_mod = module[0] != '\0';
+    for (const char* p = module; *p; p++) {
+      char ch = *p;
+      bool ok = (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') ||
+                (ch >= '0' && ch <= '9') || ch == '_' || ch == '.';
+      if (!ok) { valid_mod = false; break; }
+    }
+    if (!valid_mod) {
+      fprintf(stderr, "pylua: invalid module name %s\n", module);
+      return 2;
+    }
+    VM* vm = cli_vm_create();
+    if (!vm) {
+      fprintf(stderr, "pylua: out of memory\n");
+      return 1;
+    }
+    {  // sys.argv = [模块名] + -m 之后的剩余参数（原样透传）
+      std::vector<char*> av;
+      av.push_back((char*)module);
+      for (int k = module_idx + 2; k < argc; k++) av.push_back(argv[k]);
+      pyl_set_argv(*vm, (int)av.size(), av.data());
+    }
+    {  // CPython -m：当前工作目录绝对路径插入 sys.path[0]
+      char* cwd = pyl_abs_path(".");
+      if (cwd) {
+        pyl_set_script_dir(*vm, cwd);
+        free(cwd);
+      }
+    }
+    if (use_pdb) cli_enable_pdb(vm);
+    // 约定式 -m：导入模块并调用其 main()（本仓脚本模块无 __main__.pyl；与 CPython runpy 语义不同，见已知问题）
+    std::string boot = "import sys\nimport ";
+    boot += module;
+    boot += " as _m\nsys.argv[0] = getattr(_m, '__file__', '";
+    boot += module;
+    boot += "')\n_main = getattr(_m, 'main', None)\n"
+            "if _main is None:\n"
+            "    raise SystemExit('pylua: module has no main(): " + std::string(module) + "')\n"
+            "_main()\n";
+    int rc = pyl_run_source(*vm, boot.c_str(), (uint32_t)boot.size(), "<module>");
+    cli_run_atexit(vm);
+    pyl_threads_shutdown(true);
     vm_destroy(vm);
     return rc;
   }

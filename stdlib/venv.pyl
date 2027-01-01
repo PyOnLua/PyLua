@@ -1,0 +1,515 @@
+# venv — 虚拟环境创建（CPython 3.15 Lib/venv/__init__.py 基础功能移植）
+# 目录布局对齐运行期 sys._init_venv / PYLUAVENV 消费端：<env>/pyvenv.cfg + <env>/Lib/site-packages；
+# 偏差：无 pip/ensurepip（with_pip=True 或 --upgrade-deps 抛 RuntimeError）；无 os.symlink，
+# symlinks=True 回退为复制可执行文件；POSIX 亦使用 Lib/site-packages（非 lib/pythonX.Y/site-packages）。
+import argparse
+import os
+import shutil
+import sys
+import sysconfig
+import types
+import typing
+
+__all__ = ['EnvBuilder', 'create', 'main']
+
+_ACTIVATE_SH = r'''# This file must be used with "source bin/activate" *from bash*
+# You cannot run it directly
+
+deactivate () {
+    # reset old environment variables
+    if [ -n "${_OLD_VIRTUAL_PATH:-}" ] ; then
+        PATH="${_OLD_VIRTUAL_PATH:-}"
+        export PATH
+        unset _OLD_VIRTUAL_PATH
+    fi
+    if [ "${_OLD_PYLUAVENV_SET:-0}" = "1" ] ; then
+        PYLUAVENV="${_OLD_PYLUAVENV:-}"
+        export PYLUAVENV
+    else
+        unset PYLUAVENV
+    fi
+    unset _OLD_PYLUAVENV
+    unset _OLD_PYLUAVENV_SET
+    if [ -n "${_OLD_VIRTUAL_PS1:-}" ] ; then
+        PS1="${_OLD_VIRTUAL_PS1:-}"
+        export PS1
+        unset _OLD_VIRTUAL_PS1
+    fi
+    unset VIRTUAL_ENV
+    unset VIRTUAL_ENV_PROMPT
+    if [ ! "${1:-}" = "nondestructive" ] ; then
+        # Self destruct!
+        unset -f deactivate
+    fi
+}
+
+# unset irrelevant variables
+deactivate nondestructive
+
+VIRTUAL_ENV="__VENV_DIR__"
+export VIRTUAL_ENV
+
+_OLD_VIRTUAL_PATH="$PATH"
+PATH="$VIRTUAL_ENV/__VENV_BIN_NAME__:$PATH"
+export PATH
+
+if [ -n "${PYLUAVENV+x}" ] ; then
+    _OLD_PYLUAVENV="$PYLUAVENV"
+    _OLD_PYLUAVENV_SET=1
+else
+    _OLD_PYLUAVENV=""
+    _OLD_PYLUAVENV_SET=0
+fi
+PYLUAVENV="$VIRTUAL_ENV"
+export PYLUAVENV
+
+# unset PYTHONHOME if set
+if [ -n "${PYTHONHOME:-}" ] ; then
+    unset PYTHONHOME
+fi
+
+if [ -z "${VIRTUAL_ENV_DISABLE_PROMPT:-}" ] ; then
+    _OLD_VIRTUAL_PS1="${PS1:-}"
+    PS1="__VENV_PROMPT__${PS1:-}"
+    export PS1
+    VIRTUAL_ENV_PROMPT="__VENV_PROMPT__"
+    export VIRTUAL_ENV_PROMPT
+fi
+'''
+
+_ACTIVATE_CSH = r'''# This file must be used with "source bin/activate.csh" *from csh*.
+alias deactivate 'test $?_OLD_VIRTUAL_PATH != 0 && setenv PATH "$_OLD_VIRTUAL_PATH" && unset _OLD_VIRTUAL_PATH; test $?_OLD_PYLUAVENV_SET != 0 && test $_OLD_PYLUAVENV_SET == 1 && setenv PYLUAVENV "$_OLD_PYLUAVENV"; test $?_OLD_PYLUAVENV_SET != 0 && test $_OLD_PYLUAVENV_SET == 0 && unsetenv PYLUAVENV; unset _OLD_PYLUAVENV; unset _OLD_PYLUAVENV_SET; test $?_OLD_VIRTUAL_PROMPT != 0 && set prompt="$_OLD_VIRTUAL_PROMPT" && unset _OLD_VIRTUAL_PROMPT; unsetenv VIRTUAL_ENV; unsetenv VIRTUAL_ENV_PROMPT; test "\!:*" != "nondestructive" && unalias deactivate'
+
+# Unset irrelevant variables.
+deactivate nondestructive
+
+setenv VIRTUAL_ENV "__VENV_DIR__"
+
+set _OLD_VIRTUAL_PATH="$PATH"
+setenv PATH "$VIRTUAL_ENV/__VENV_BIN_NAME__:$PATH"
+
+set _OLD_PYLUAVENV=""
+set _OLD_PYLUAVENV_SET=0
+setenv PYLUAVENV "$VIRTUAL_ENV"
+
+if ("$?PYTHONHOME" != 0) then
+    unsetenv PYTHONHOME
+endif
+
+set _OLD_VIRTUAL_PROMPT="$prompt"
+
+if (! "$?VIRTUAL_ENV_DISABLE_PROMPT") then
+    set prompt = "__VENV_PROMPT__$prompt"
+    setenv VIRTUAL_ENV_PROMPT "__VENV_PROMPT__"
+endif
+
+rehash
+'''
+
+_ACTIVATE_FISH = r'''# This file must be used with "source bin/activate.fish" *from fish*
+
+function deactivate -d "Exit virtual environment and return to normal shell environment"
+    if test -n "$_OLD_VIRTUAL_PATH"
+        set -gx PATH $_OLD_VIRTUAL_PATH
+        set -e _OLD_VIRTUAL_PATH
+    end
+    if test "$_OLD_PYLUAVENV_SET" = "1"
+        set -gx PYLUAVENV $_OLD_PYLUAVENV
+    else
+        set -e PYLUAVENV
+    end
+    set -e _OLD_PYLUAVENV
+    set -e _OLD_PYLUAVENV_SET
+    if test -n "$_OLD_VIRTUAL_PROMPT"
+        set -gx PROMPT $_OLD_VIRTUAL_PROMPT
+        set -e _OLD_VIRTUAL_PROMPT
+    end
+    if test -n "$_OLD_FISH_PROMPT_OVERRIDE"
+        functions --erase _old_fish_prompt
+        set -e _OLD_FISH_PROMPT_OVERRIDE
+    end
+    set -e VIRTUAL_ENV
+    set -e VIRTUAL_ENV_PROMPT
+    if test "$argv[1]" != "nondestructive"
+        functions --erase deactivate
+    end
+end
+
+deactivate nondestructive
+
+set -gx VIRTUAL_ENV "__VENV_DIR__"
+
+set -gx _OLD_VIRTUAL_PATH $PATH
+set -gx PATH "$VIRTUAL_ENV/__VENV_BIN_NAME__" $PATH
+
+if set -q PYLUAVENV
+    set -gx _OLD_PYLUAVENV $PYLUAVENV
+    set -gx _OLD_PYLUAVENV_SET 1
+else
+    set -gx _OLD_PYLUAVENV ""
+    set -gx _OLD_PYLUAVENV_SET 0
+end
+set -gx PYLUAVENV "$VIRTUAL_ENV"
+
+if test -z "$VIRTUAL_ENV_DISABLE_PROMPT"
+    set -gx _OLD_VIRTUAL_PROMPT "$PROMPT"
+    if functions -q _old_fish_prompt
+        functions --erase _old_fish_prompt
+    end
+    functions -c fish_prompt _old_fish_prompt
+    function fish_prompt
+        set -l old_status $status
+        printf "%s" "__VENV_PROMPT__"
+        _old_fish_prompt
+        return $old_status
+    end
+    set -gx _OLD_FISH_PROMPT_OVERRIDE 1
+    set -gx VIRTUAL_ENV_PROMPT "__VENV_PROMPT__"
+end
+'''
+
+_ACTIVATE_PS1 = r'''# This file must be dot sourced from PowerShell: . <venv>/Scripts/Activate.ps1
+function global:deactivate ([switch]$NonDestructive) {
+    if (Test-Path variable:_OLD_VIRTUAL_PATH) {
+        $env:PATH = $variable:_OLD_VIRTUAL_PATH
+        Remove-Variable "_OLD_VIRTUAL_PATH" -Scope Global
+    }
+    if (Test-Path variable:_OLD_PYLUAVENV_SET) {
+        if ($variable:_OLD_PYLUAVENV_SET -eq 1) {
+            $env:PYLUAVENV = $variable:_OLD_PYLUAVENV
+        } else {
+            Remove-Item Env:PYLUAVENV -ErrorAction SilentlyContinue
+        }
+        Remove-Variable "_OLD_PYLUAVENV" -Scope Global
+        Remove-Variable "_OLD_PYLUAVENV_SET" -Scope Global
+    }
+    if (Test-Path variable:_OLD_VIRTUAL_PROMPT) {
+        $function:prompt = $variable:_OLD_VIRTUAL_PROMPT
+        Remove-Variable "_OLD_VIRTUAL_PROMPT" -Scope Global
+    }
+    Remove-Item Env:VIRTUAL_ENV -ErrorAction SilentlyContinue
+    Remove-Item Env:VIRTUAL_ENV_PROMPT -ErrorAction SilentlyContinue
+    if (-not $NonDestructive) {
+        Remove-Item function:deactivate
+    }
+}
+
+deactivate -NonDestructive
+
+$env:VIRTUAL_ENV = "__VENV_DIR__"
+
+$global:_OLD_VIRTUAL_PATH = $env:PATH
+$env:PATH = $env:VIRTUAL_ENV + "\__VENV_BIN_NAME__;" + $env:PATH
+
+if (Test-Path Env:PYLUAVENV) {
+    $global:_OLD_PYLUAVENV = $env:PYLUAVENV
+    $global:_OLD_PYLUAVENV_SET = 1
+} else {
+    $global:_OLD_PYLUAVENV = ""
+    $global:_OLD_PYLUAVENV_SET = 0
+}
+$env:PYLUAVENV = $env:VIRTUAL_ENV
+
+if (-not $env:VIRTUAL_ENV_DISABLE_PROMPT) {
+    if (-not (Test-Path variable:_OLD_VIRTUAL_PROMPT)) {
+        $global:_OLD_VIRTUAL_PROMPT = $function:prompt
+    }
+    function global:prompt {
+        $previous_prompt_value = & $global:_OLD_VIRTUAL_PROMPT
+        "__VENV_PROMPT__$previous_prompt_value"
+    }
+    $env:VIRTUAL_ENV_PROMPT = "__VENV_PROMPT__"
+}
+'''
+
+_ACTIVATE_BAT = r'''@echo off
+
+rem This file must be used with "call Scripts\activate.bat" from cmd.exe
+
+set "VIRTUAL_ENV=__VENV_DIR__"
+
+if defined _OLD_VIRTUAL_PATH (
+    set "PATH=%_OLD_VIRTUAL_PATH%"
+) else (
+    set "_OLD_VIRTUAL_PATH=%PATH%"
+)
+set "PATH=%VIRTUAL_ENV%\__VENV_BIN_NAME__;%PATH%"
+
+if defined PYLUAVENV (
+    set "_OLD_PYLUAVENV=%PYLUAVENV%"
+    set "_OLD_PYLUAVENV_SET=1"
+) else (
+    set "_OLD_PYLUAVENV_SET=0"
+)
+set "PYLUAVENV=%VIRTUAL_ENV%"
+
+if defined VIRTUAL_ENV_DISABLE_PROMPT goto :done
+set "VIRTUAL_ENV_PROMPT=__VENV_PROMPT__"
+if defined PROMPT set "PROMPT=__VENV_PROMPT__%PROMPT%"
+
+:done
+'''
+
+_DEACTIVATE_BAT = r'''@echo off
+
+rem This file must be used with "call Scripts\deactivate.bat" from cmd.exe
+
+if defined _OLD_VIRTUAL_PATH (
+    set "PATH=%_OLD_VIRTUAL_PATH%"
+    set "_OLD_VIRTUAL_PATH="
+)
+if "%_OLD_PYLUAVENV_SET%"=="1" (
+    set "PYLUAVENV=%_OLD_PYLUAVENV%"
+) else (
+    set "PYLUAVENV="
+)
+set "_OLD_PYLUAVENV="
+set "_OLD_PYLUAVENV_SET="
+set "VIRTUAL_ENV="
+set "VIRTUAL_ENV_PROMPT="
+if defined _OLD_VIRTUAL_PROMPT (
+    set "PROMPT=%_OLD_VIRTUAL_PROMPT%"
+    set "_OLD_VIRTUAL_PROMPT="
+)
+'''
+
+
+def _command_line() -> str:
+    """返回拼接后的当前创建命令行文本（写入 pyvenv.cfg 的 command 项）。"""
+    parts = []
+    for arg in sys.argv:
+        text = str(arg)
+        if text == '' or ' ' in text or '\t' in text or '"' in text:
+            text = '"' + text.replace('"', '\\"') + '"'
+        parts.append(text)
+    return ' '.join(parts)
+
+
+def _replace_variables(text: str, context: typing.Any) -> str:
+    """把脚本模板中的 __VENV_DIR__ / __VENV_BIN_NAME__ / __VENV_PROMPT__ 占位符替换为环境取值。"""
+    text = text.replace('__VENV_DIR__', str(context.env_dir))
+    text = text.replace('__VENV_BIN_NAME__', str(context.bin_name))
+    text = text.replace('__VENV_PROMPT__', str(context.prompt))
+    return text
+
+
+def _script_templates() -> typing.List[typing.Tuple[str, str]]:
+    """按当前平台返回应写入脚本目录的激活脚本模板列表。"""
+    if os.name == 'nt':
+        return [
+            ('activate.bat', _ACTIVATE_BAT),
+            ('deactivate.bat', _DEACTIVATE_BAT),
+            ('Activate.ps1', _ACTIVATE_PS1),
+        ]
+    return [
+        ('activate', _ACTIVATE_SH),
+        ('activate.csh', _ACTIVATE_CSH),
+        ('activate.fish', _ACTIVATE_FISH),
+        ('Activate.ps1', _ACTIVATE_PS1),
+    ]
+
+
+class EnvBuilder:
+    """虚拟环境构建器：创建 pyvenv.cfg、site-packages、解释器启动器与激活脚本。"""
+
+    def __init__(self,
+                 system_site_packages: bool = False,
+                 clear: bool = False,
+                 symlinks: bool = False,
+                 upgrade: bool = False,
+                 with_pip: bool = False,
+                 prompt: typing.Optional[str] = None,
+                 upgrade_deps: bool = False) -> None:
+        """保存创建选项（参数名与语义对齐 CPython venv.EnvBuilder）。"""
+        self.system_site_packages = system_site_packages
+        self.clear = clear
+        self.symlinks = symlinks
+        self.upgrade = upgrade
+        self.with_pip = with_pip
+        self.prompt = prompt
+        self.upgrade_deps = upgrade_deps
+
+    def create(self, env_dir: str) -> bool:
+        """在 env_dir 创建或更新虚拟环境，成功返回 True。"""
+        env_dir = os.path.abspath(env_dir)
+        if self.clear and os.path.exists(env_dir):
+            self.clear_directory(env_dir)
+        env_name = os.path.basename(env_dir.rstrip('/\\'))
+        if not env_name:
+            env_name = env_dir
+        prompt = self.prompt if self.prompt is not None else env_name
+        base_prefix = getattr(sys, 'base_prefix', sys.prefix)
+        base_exec_prefix = getattr(sys, 'base_exec_prefix', base_prefix)
+        context = types.SimpleNamespace(
+            env_dir=env_dir,
+            env_name=env_name,
+            prompt='(%s) ' % prompt,
+            executable=sys.executable,
+            exec_prefix=getattr(sys, 'exec_prefix', sys.prefix),
+            base_prefix=base_prefix,
+            base_exec_prefix=base_exec_prefix,
+            bin_name='Scripts' if os.name == 'nt' else 'bin',
+            symlinks=self.symlinks,
+        )
+        self.ensure_directories(context)
+        self.create_configuration(context)
+        self.setup_python(context)
+        self.setup_scripts(context)
+        self.post_setup(context)
+        return True
+
+    def clear_directory(self, env_dir: str) -> None:
+        """清空已存在的环境目录内容（目录本身保留，供后续重建）。"""
+        if not os.path.exists(env_dir):
+            return
+        if not os.path.isdir(env_dir):
+            os.remove(env_dir)
+            return
+        for name in os.listdir(env_dir):
+            path = os.path.join(env_dir, name)
+            if os.path.isdir(path) and not os.path.islink(path):
+                shutil.rmtree(path, ignore_errors=True)
+            else:
+                try:
+                    os.remove(path)
+                except OSError:
+                    pass
+
+    def ensure_directories(self, context: typing.Any) -> None:
+        """创建环境根目录、脚本目录与 Lib/site-packages 目录，并登记到 context。"""
+        os.makedirs(context.env_dir, exist_ok=True)
+        scheme_vars = {
+            'prefix': context.env_dir,
+            'exec_prefix': context.env_dir,
+            'base_prefix': context.base_prefix,
+            'base_exec_prefix': context.base_exec_prefix,
+        }
+        bin_path = sysconfig.get_path('scripts', scheme='venv', vars=scheme_vars)
+        site_packages = sysconfig.get_path('purelib', scheme='venv', vars=scheme_vars)
+        context.bin_path = bin_path
+        context.bin_name = os.path.basename(bin_path)
+        context.site_packages = site_packages
+        os.makedirs(bin_path, exist_ok=True)
+        os.makedirs(site_packages, exist_ok=True)
+
+    def create_configuration(self, context: typing.Any) -> None:
+        """写入 pyvenv.cfg（home / include-system-site-packages / version / executable / command）。"""
+        major = int(sys.version_info[0])
+        minor = int(sys.version_info[1])
+        micro = int(sys.version_info[2])
+        lines = [
+            'home = ' + str(context.base_prefix),
+            'include-system-site-packages = ' + ('true' if self.system_site_packages else 'false'),
+            'version = %d.%d.%d' % (major, minor, micro),
+            'executable = ' + str(context.executable),
+            'command = ' + _command_line(),
+        ]
+        path = os.path.join(context.env_dir, 'pyvenv.cfg')
+        with open(path, 'w', encoding='utf-8') as f:
+            f.write('\n'.join(lines) + '\n')
+
+    def setup_python(self, context: typing.Any) -> None:
+        """把当前解释器复制到环境脚本目录（symlinks=True 因无 os.symlink 回退为复制）。"""
+        src = context.executable
+        if not src or not os.path.isfile(src):
+            raise OSError('cannot locate base interpreter: %r' % (src,))
+        dst_name = 'pylua.exe' if os.name == 'nt' else 'pylua'
+        dst = os.path.join(context.bin_path, dst_name)
+        if os.path.abspath(src) != os.path.abspath(dst):
+            shutil.copy2(src, dst)
+        if os.name != 'nt':
+            try:
+                os.chmod(dst, 0o755)
+            except OSError:
+                pass
+
+    def setup_scripts(self, context: typing.Any) -> None:
+        """生成平台对应的激活脚本（POSIX: activate/activate.csh/activate.fish/Activate.ps1）。"""
+        for name, template in _script_templates():
+            dst = os.path.join(context.bin_path, name)
+            with open(dst, 'w', encoding='utf-8') as f:
+                f.write(_replace_variables(template, context))
+            if os.name != 'nt' and not name.endswith('.ps1'):
+                try:
+                    os.chmod(dst, 0o755)
+                except OSError:
+                    pass
+
+    def post_setup(self, context: typing.Any) -> None:
+        """创建完成后的扩展钩子；默认按 with_pip/upgrade_deps 检查 pip 可用性。"""
+        if self.with_pip or self.upgrade_deps:
+            self._setup_pip(context)
+
+    def install_scripts(self, context: typing.Any, path: str) -> None:
+        """把 path 目录下的普通文件复制到环境脚本目录并做占位符替换（CPython 兼容接口）。"""
+        if not path or not os.path.isdir(path):
+            raise OSError('invalid script path: %r' % (path,))
+        for name in os.listdir(path):
+            src = os.path.join(path, name)
+            if not os.path.isfile(src):
+                continue
+            dst = os.path.join(context.bin_path, name)
+            with open(src, 'r', encoding='utf-8') as f:
+                data = f.read()
+            with open(dst, 'w', encoding='utf-8') as f:
+                f.write(_replace_variables(data, context))
+            if os.name != 'nt':
+                try:
+                    os.chmod(dst, 0o755)
+                except OSError:
+                    pass
+
+    def _setup_pip(self, context: typing.Any) -> None:
+        """安装 pip 的扩展点：本仓无 ensurepip/pip，启用 with_pip/upgrade_deps 时抛 RuntimeError。"""
+        raise RuntimeError('Unable to bootstrap pip; ensurepip is not available.')
+
+
+def create(env_dir: str,
+           system_site_packages: bool = False,
+           clear: bool = False,
+           symlinks: bool = False,
+           with_pip: bool = False,
+           prompt: typing.Optional[str] = None,
+           upgrade_deps: bool = False) -> bool:
+    """创建虚拟环境的便捷入口（等价于 EnvBuilder(...).create(env_dir)）。"""
+    builder = EnvBuilder(system_site_packages=system_site_packages,
+                         clear=clear,
+                         symlinks=symlinks,
+                         with_pip=with_pip,
+                         prompt=prompt,
+                         upgrade_deps=upgrade_deps)
+    return builder.create(env_dir)
+
+
+def main(args: typing.Optional[typing.List[str]] = None) -> typing.Any:
+    """venv 命令行入口（pylua -m venv ENV_DIR [options]）。"""
+    parser = argparse.ArgumentParser(
+        prog='venv',
+        description='Creates virtual Python environments in one or more target directories.',
+    )
+    parser.add_argument('env_dir', metavar='ENV_DIR', help='A directory to create the environment in.')
+    parser.add_argument('--system-site-packages', action='store_true',
+                        help='Give the virtual environment access to the system site-packages dir.')
+    parser.add_argument('--symlinks', action='store_true', default=False,
+                        help='Try to use symlinks rather than copies (falls back to copies in PyLua).')
+    parser.add_argument('--copies', action='store_false', dest='symlinks',
+                        help='Use copies rather than symlinks (default).')
+    parser.add_argument('--clear', action='store_true',
+                        help='Delete the contents of the environment directory if it already exists.')
+    parser.add_argument('--upgrade', action='store_true',
+                        help='Upgrade the environment directory to use this version of PyLua.')
+    parser.add_argument('--without-pip', action='store_true',
+                        help='Accepted for CPython compatibility; PyLua venv never installs pip.')
+    parser.add_argument('--upgrade-deps', action='store_true',
+                        help='Upgrade core dependencies (pip); unsupported without ensurepip.')
+    parser.add_argument('--prompt', metavar='PROMPT', default=None,
+                        help="Provides an alternative prompt prefix for this environment.")
+    opts = parser.parse_args(args)
+    builder = EnvBuilder(system_site_packages=opts.system_site_packages,
+                         clear=opts.clear,
+                         symlinks=opts.symlinks,
+                         upgrade=opts.upgrade,
+                         with_pip=False,
+                         prompt=opts.prompt,
+                         upgrade_deps=opts.upgrade_deps)
+    return builder.create(opts.env_dir)

@@ -1,0 +1,106 @@
+# 981_venv_create — venv 模块基础能力：创建 pyvenv.cfg / Lib/site-packages / 启动器 / 激活脚本，
+# 验证 clear 复用、with_pip 报错、venv.main()、-m venv 入口，以及子解释器经父目录 pyvenv.cfg 自动激活。
+import os
+import shutil
+import subprocess
+import sys
+import venv
+
+BASE = 'build/_981_venv'
+ENV1 = BASE + '/env1'
+ENV2 = BASE + '/env2'
+ENV3 = BASE + '/env3'
+BIN_NAME = 'Scripts' if os.name == 'nt' else 'bin'
+LAUNCHER = 'pylua.exe' if os.name == 'nt' else 'pylua'
+
+if os.path.exists(BASE):
+    shutil.rmtree(BASE)
+os.makedirs(BASE)
+
+base_prefix = getattr(sys, 'base_prefix', sys.prefix)
+
+r = venv.create(ENV1, prompt='demo')
+print('create:', r is True)
+print('cfg file:', os.path.isfile(ENV1 + '/pyvenv.cfg'))
+print('site-packages:', os.path.isdir(ENV1 + '/Lib/site-packages'))
+
+cfg = {}
+fp = open(ENV1 + '/pyvenv.cfg', 'r', encoding='utf-8')
+for line in fp.read().splitlines():
+    if '=' in line:
+        k, v = line.split('=', 1)
+        cfg[k.strip()] = v.strip()
+fp.close()
+print('cfg keys:', sorted(cfg.keys()) == ['command', 'executable', 'home', 'include-system-site-packages', 'version'])
+print('cfg include:', cfg['include-system-site-packages'])
+print('cfg version:', cfg['version'])
+print('cfg home:', os.path.normcase(os.path.abspath(cfg['home'])) == os.path.normcase(os.path.abspath(base_prefix)))
+
+print('launcher:', os.path.isfile(os.path.join(ENV1, BIN_NAME, LAUNCHER)))
+if os.name == 'nt':
+    script_names = ['activate.bat', 'deactivate.bat', 'Activate.ps1']
+    active_name = 'activate.bat'
+else:
+    script_names = ['activate', 'activate.csh', 'activate.fish', 'Activate.ps1']
+    active_name = 'activate'
+print('scripts:', all(os.path.isfile(os.path.join(ENV1, BIN_NAME, s)) for s in script_names))
+fp = open(os.path.join(ENV1, BIN_NAME, active_name), 'r', encoding='utf-8')
+active_text = fp.read()
+fp.close()
+print('activate vars:', 'VIRTUAL_ENV' in active_text and 'PYLUAVENV' in active_text and '(demo)' in active_text)
+
+# 重复创建保留已有 site-packages；clear=True 才清空
+fp = open(ENV1 + '/Lib/site-packages/keep.pyl', 'w', encoding='utf-8')
+fp.write('X = 1\n')
+fp.close()
+venv.create(ENV1)
+print('reuse keeps:', os.path.isfile(ENV1 + '/Lib/site-packages/keep.pyl'))
+fp = open(ENV1 + '/stale.txt', 'w', encoding='utf-8')
+fp.write('stale\n')
+fp.close()
+venv.create(ENV1, clear=True)
+print('clear removes:', not os.path.exists(ENV1 + '/stale.txt') and not os.path.exists(ENV1 + '/Lib/site-packages/keep.pyl'))
+
+# with_pip / upgrade_deps：本仓无 ensurepip，明确报错
+try:
+    venv.create(ENV3, with_pip=True)
+    print('with_pip: unexpected')
+except RuntimeError as e:
+    print('with_pip:', 'ensurepip' in str(e))
+try:
+    venv.create(ENV3, upgrade_deps=True)
+    print('upgrade_deps: unexpected')
+except RuntimeError as e:
+    print('upgrade_deps:', 'ensurepip' in str(e))
+
+# venv.main() CLI 解析
+r = venv.main([ENV2, '--system-site-packages', '--prompt', 'p'])
+print('main:', r is True)
+fp = open(ENV2 + '/pyvenv.cfg', 'r', encoding='utf-8')
+cfg2 = fp.read()
+fp.close()
+print('main system-site:', 'include-system-site-packages = true' in cfg2)
+print('main prompt:', '(p) ' in open(os.path.join(ENV2, BIN_NAME, active_name), 'r', encoding='utf-8').read())
+
+# -m venv 入口
+exe = os.path.abspath(sys.executable)
+p = subprocess.run([exe, '-m', 'venv', ENV3, '--without-pip'], capture_output=True, encoding='utf-8')
+print('m venv:', p.returncode == 0 and os.path.isfile(ENV3 + '/pyvenv.cfg'))
+
+# 子解释器：经 <env>/bin/pylua 自动激活（父目录 pyvenv.cfg + home/Lib 注入）
+fp = open(ENV1 + '/Lib/site-packages/venv_probe.pyl', 'w', encoding='utf-8')
+fp.write("VAL = 'from-venv'\n")
+fp.close()
+probe_path = os.path.abspath(BASE + '/probe.pyl')
+fp = open(probe_path, 'w', encoding='utf-8')
+fp.write("import os, sys, venv_probe\n")
+fp.write("print('child:', venv_probe.VAL, os.path.normcase(os.path.abspath(sys.prefix)) == os.path.normcase(os.path.abspath(%r)), os.path.normcase(os.path.abspath(sys.base_prefix)) == os.path.normcase(os.path.abspath(%r)))\n"
+         % (os.path.abspath(ENV1), os.path.abspath(base_prefix)))
+fp.close()
+launcher = os.path.join(os.path.abspath(ENV1), BIN_NAME, LAUNCHER)
+p = subprocess.run([launcher, probe_path], capture_output=True, encoding='utf-8')
+out = p.stdout.strip().splitlines() if p.stdout else []
+print('child:', p.returncode == 0 and len(out) > 0 and out[0] == 'child: from-venv True True')
+
+shutil.rmtree(BASE)
+print('venv-ok')

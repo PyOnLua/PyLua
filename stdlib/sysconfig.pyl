@@ -1,0 +1,196 @@
+# sysconfig — Python 安装路径与配置变量（CPython 3.15 Lib/sysconfig.py 最小子集）
+# 偏差：只描述 PyLua 布局（<prefix>/Lib、<prefix>/Lib/site-packages、bin 或 Scripts）；
+# 不读写 Makefile / pyconfig.h；仅提供 venv 与常用打包工具所需的基础接口。
+import os
+import sys
+import typing
+
+__all__ = [
+    'get_python_version',
+    'get_platform',
+    'get_default_scheme',
+    'get_preferred_scheme',
+    'get_scheme_names',
+    'get_paths',
+    'get_path',
+    'get_config_vars',
+    'get_config_var',
+    'is_python_build',
+]
+
+
+def _is_nt() -> bool:
+    """当前平台是否为 Windows（与 CPython sysconfig 的 os.name 判据一致）。"""
+    return os.name == 'nt'
+
+
+def _install_schemes() -> typing.Dict[str, typing.Dict[str, str]]:
+    """构造 PyLua 安装 scheme 表（标准布局与 venv 布局，按平台选默认命名）。"""
+    bin_name = 'Scripts' if _is_nt() else 'bin'
+    base_scheme = {
+        'stdlib': '{base_prefix}/Lib',
+        'platstdlib': '{base_prefix}/Lib',
+        'purelib': '{base_prefix}/Lib/site-packages',
+        'platlib': '{base_prefix}/Lib/site-packages',
+        'include': '{base_prefix}/include',
+        'platinclude': '{base_prefix}/include',
+        'scripts': '{base_prefix}/' + bin_name,
+        'data': '{base_prefix}',
+    }
+    venv_scheme = {
+        'stdlib': '{base_prefix}/Lib',
+        'platstdlib': '{base_prefix}/Lib',
+        'purelib': '{prefix}/Lib/site-packages',
+        'platlib': '{prefix}/Lib/site-packages',
+        'include': '{base_prefix}/include',
+        'platinclude': '{base_prefix}/include',
+        'scripts': '{prefix}/' + bin_name,
+        'data': '{prefix}',
+    }
+    default_name = 'nt' if _is_nt() else 'posix_prefix'
+    venv_name = 'nt_venv' if _is_nt() else 'posix_venv'
+    schemes = {}
+    schemes[default_name] = base_scheme
+    schemes[venv_name] = venv_scheme
+    schemes['venv'] = venv_scheme
+    return schemes
+
+
+_SCHEMES = _install_schemes()
+
+
+def _base_vars() -> typing.Dict[str, str]:
+    """从当前 sys 运行期状态收集路径模板展开用的基础变量。"""
+    base_prefix = getattr(sys, 'base_prefix', sys.prefix)
+    base_exec_prefix = getattr(sys, 'base_exec_prefix', base_prefix)
+    prefix = sys.prefix
+    exec_prefix = getattr(sys, 'exec_prefix', prefix)
+    major = int(sys.version_info[0])
+    minor = int(sys.version_info[1])
+    return {
+        'prefix': str(prefix),
+        'exec_prefix': str(exec_prefix),
+        'base_prefix': str(base_prefix),
+        'base_exec_prefix': str(base_exec_prefix),
+        'py_version_short': '%d.%d' % (major, minor),
+        'py_version_nodot': '%d%d' % (major, minor),
+    }
+
+
+def _expand_vars(scheme: str, vars: typing.Optional[typing.Dict[str, str]] = None) -> typing.Dict[str, str]:
+    """把指定 scheme 的路径模板按基础变量与 vars 覆盖值展开为实际路径。"""
+    if scheme not in _SCHEMES:
+        raise ValueError('unknown scheme: %r' % (scheme,))
+    values = _base_vars()
+    if vars is not None:
+        for key in vars:
+            if vars[key] is not None:
+                values[key] = str(vars[key])
+    out = {}
+    for name in _SCHEMES[scheme]:
+        text = _SCHEMES[scheme][name]
+        for key in values:
+            text = text.replace('{' + key + '}', values[key])
+        out[name] = text
+    return out
+
+
+def get_python_version() -> str:
+    """返回主次版本号字符串（如 "3.15"）。"""
+    return '%d.%d' % (int(sys.version_info[0]), int(sys.version_info[1]))
+
+
+def get_platform() -> str:
+    """返回当前平台标识（POSIX 形如 linux-x86_64，Windows 形如 win-amd64）。"""
+    import platform
+    machine = (platform.machine() or '').lower()
+    if _is_nt():
+        if machine in ('amd64', 'x86_64', 'x64'):
+            machine = 'amd64'
+        elif machine in ('x86', 'i386', 'i686'):
+            machine = 'win32'
+        elif not machine:
+            machine = 'amd64'
+        return 'win-' + machine
+    if not machine:
+        machine = 'unknown'
+    plat = getattr(sys, 'platform', '')
+    return plat + '-' + machine
+
+
+def get_default_scheme() -> str:
+    """返回默认安装 scheme 名（Windows 为 "nt"，POSIX 为 "posix_prefix"）。"""
+    return 'nt' if _is_nt() else 'posix_prefix'
+
+
+def get_preferred_scheme(key: str) -> str:
+    """返回给定用途（"prefix"/"home"/"user"）的首选 scheme 名；未知 key 抛 KeyError。"""
+    if key not in ('prefix', 'home', 'user'):
+        raise KeyError(key)
+    return get_default_scheme()
+
+
+def get_scheme_names() -> typing.Tuple[str, ...]:
+    """返回已注册的 scheme 名元组。"""
+    return tuple(_SCHEMES.keys())
+
+
+def get_paths(scheme: typing.Optional[str] = None,
+              vars: typing.Optional[typing.Dict[str, str]] = None,
+              expand: bool = True) -> typing.Dict[str, str]:
+    """返回指定 scheme 的路径字典（stdlib/platstdlib/purelib/platlib/include/platinclude/scripts/data）。"""
+    if scheme is None:
+        scheme = get_default_scheme()
+    if scheme not in _SCHEMES:
+        raise ValueError('unknown scheme: %r' % (scheme,))
+    if not expand:
+        return dict(_SCHEMES[scheme])
+    return _expand_vars(scheme, vars)
+
+
+def get_path(name: str,
+             scheme: typing.Optional[str] = None,
+             vars: typing.Optional[typing.Dict[str, str]] = None,
+             expand: bool = True) -> str:
+    """返回指定 scheme 下单个路径项；未知项名抛 KeyError。"""
+    paths = get_paths(scheme, vars, expand)
+    if name not in paths:
+        raise KeyError(name)
+    return paths[name]
+
+
+def get_config_vars(*args: str) -> typing.Any:
+    """无参数返回配置变量字典；有参数时按名返回取值列表（缺项为 None）。"""
+    major = int(sys.version_info[0])
+    minor = int(sys.version_info[1])
+    micro = int(sys.version_info[2])
+    base_prefix = getattr(sys, 'base_prefix', sys.prefix)
+    base_exec_prefix = getattr(sys, 'base_exec_prefix', base_prefix)
+    exec_prefix = getattr(sys, 'exec_prefix', sys.prefix)
+    config = {
+        'py_version': '%d.%d.%d' % (major, minor, micro),
+        'py_version_short': '%d.%d' % (major, minor),
+        'py_version_nodot': '%d%d' % (major, minor),
+        'prefix': str(sys.prefix),
+        'exec_prefix': str(exec_prefix),
+        'base_prefix': str(base_prefix),
+        'base_exec_prefix': str(base_exec_prefix),
+        'platform': get_platform(),
+        'SIZEOF_VOID_P': '8' if int(sys.maxsize) > 2 ** 32 else '4',
+    }
+    if args:
+        vals = []
+        for name in args:
+            vals.append(config.get(name))
+        return vals
+    return config
+
+
+def get_config_var(name: str) -> typing.Any:
+    """返回单个配置变量取值，缺项返回 None。"""
+    return get_config_vars().get(name)
+
+
+def is_python_build() -> bool:
+    """PyLua 无源码树构建概念，恒返回 False。"""
+    return False
