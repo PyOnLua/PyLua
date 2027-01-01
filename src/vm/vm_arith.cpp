@@ -180,12 +180,10 @@ static void inplace_list_iadd(VM &vm, Value a, Value b) {
         list_push(vm, L(), tmp->items[i]); // 迭代期可能搬迁目标
 }
 static void inplace_list_imul(VM &vm, Value a, Value b) {
-    Root<Value> pa(vm, a);
-    auto L = [&]() -> List * { return (List *)v_ptr(pa.get()); };
     int64_t n;
     if (!v_as_int64(vm, b, &n))
         pyl_error(vm, EXC_TYPE, "can't multiply sequence by non-int of type '%s'", pyl_type_name(vm, b));
-    List *l = L(); // 转换可调 __index__ → 可能搬迁
+    List *l = (List *)v_ptr(a);
     if (n <= 0) {
         l->size = 0;
         return;
@@ -1189,7 +1187,13 @@ Value pyl_arith(VM &vm, Op op, Value a, Value b) {
         !((v_is_ptr(a) && (v_ptr(a)->tt == T_INSTANCE || v_ptr(a)->tt == T_DECIMAL)) ||
           (v_is_ptr(b) && (v_ptr(b)->tt == T_INSTANCE || v_ptr(b)->tt == T_DECIMAL)))) {
         double x, y;
-        if (v_as_double_chk(vm, a, &x) && v_as_double_chk(vm, b, &y))
+        bool okx = v_as_double(vm, a, &x);
+        if (!okx && v_is_bigint(a))
+            pyl_error(vm, EXC_OVERFLOW, "int too large to convert to float");
+        bool oky = okx && v_as_double(vm, b, &y);
+        if (okx && !oky && v_is_bigint(b))
+            pyl_error(vm, EXC_OVERFLOW, "int too large to convert to float");
+        if (okx && oky)
             switch (op) {
             case OP_ADD:
                 return v_dblv(x + y);

@@ -277,18 +277,17 @@ static pyl_value x_dict_get_cstr(pyl_vm *v, pyl_value dict, const char *key, int
     AbiSlotGuard guard(vm);
     ExtSelfGuard esg(vm);
     try {
-        Root<Dict> pd(vm, (Dict *)v_ptr(dv));
+        Dict *d = (Dict *)v_ptr(dv);
         Value out = VAL_NONE;
         bool hit = false;
         {
             NoGCGuard ng(vm);
-            Dict *dp = pd.raw(ng);
-            if (!dp->generic) {
-                hit = dict_get_str_view(vm, ::pyl::root_arg(vm, pd), key, (uint32_t)strlen(key), &out);
+            if (!d->generic) {
+                hit = dict_get_str_view(vm, ::pyl::root_arg(vm, d), key, (uint32_t)strlen(key), &out);
             }
         }
-        if (!hit && ((Dict *)v_ptr(pd.value()))->generic)
-            hit = dict_get_str_internal(vm, ::pyl::root_arg(vm, pd), pyl_str_c(vm, key), &out);
+        if (!hit && d->generic)
+            hit = dict_get_str_internal(vm, ::pyl::root_arg(vm, d), pyl_str_c(vm, key), &out);
         if (hit) {
             if (found)
                 *found = 1;
@@ -588,7 +587,6 @@ static pyl_value x_new_exception_type(pyl_vm *v, const char *module, const char 
             abi_slot_error(vm, EXC_RUNTIME, "__create_class__ missing");
             return PYL_UNDEF;
         }
-        Root<Value> pcc(vm, cc);
         Value bv = VAL_NONE;
         if (base == PYL_NONE || base == PYL_UNDEF) {
             if (!dict_get_str_internal(vm, ::pyl::root_arg(vm, vm.builtins), pyl_str_c(vm, "Exception"), &bv)) {
@@ -604,15 +602,13 @@ static pyl_value x_new_exception_type(pyl_vm *v, const char *module, const char 
                 return PYL_UNDEF;
             }
         }
-        Root<Value> pbase(vm, bv);
-        Value bval = pbase.get();
-        Root<Value> pbases(vm, v_ptrv(pyl_new_tuple(vm, &bval, 1)));
-        Root<Dict> pns(vm, pyl_new_dict(vm));
+        Value pbases = v_ptrv(pyl_new_tuple(vm, &bv, 1));
+        Dict *ns = pyl_new_dict(vm);
         if (module && module[0])
-            dict_set_str_internal(vm, ::pyl::root_arg(vm, pns), pyl_str_c(vm, "__module__"), v_ptrv(pyl_str_c(vm, module)));
+            dict_set_str_internal(vm, ::pyl::root_arg(vm, ns), pyl_str_c(vm, "__module__"), v_ptrv(pyl_str_c(vm, module)));
         Root<Value> pname(vm, v_ptrv(pyl_str_c(vm, name)));
-        Value args[3] = {pname.get(), pbases.get(), pns.value()};
-        Value cls = pyl_call(vm, pcc.get(), args, 3);
+        Value args[3] = {pname.get(), pbases, v_ptrv(ns)};
+        Value cls = pyl_call(vm, cc, args, 3);
         return api_ret(vm, cls);
     } catch (...) {
         guard.land();

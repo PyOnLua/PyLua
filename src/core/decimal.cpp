@@ -343,7 +343,7 @@ Value dec_construct(VM &vm, Value arg, DecCtx *use_ctx) {
         Value r = dec_from_double_exact(vm, v_dbl(arg));
         Root<Value> pr(vm, r);
         dec_signal_check(vm, use_ctx ? use_ctx : dec_ctx_current(vm), kSigBits[DEC_S_FLOATOP]);
-        return r;
+        return pr.get();
     }
     if (v_is_ptr(arg)) {
         GCObject *o = v_ptr(arg);
@@ -972,7 +972,7 @@ Value dec_unary(VM &vm, Op op, Value a) {
     Value rv = dec_wrap(vm, r);
     Root<Value> pr(vm, rv); // 产物过信号检查（信号可抛、可重入）
     dec_signal_check(vm, c, status);
-    return rv;
+    return pr.get();
 }
 
 Value dec_abs(VM &vm, Value a) {
@@ -984,7 +984,7 @@ Value dec_abs(VM &vm, Value a) {
     Value rv = dec_wrap(vm, r);
     Root<Value> pr(vm, rv); // 产物过信号检查（信号可抛、可重入）
     dec_signal_check(vm, c, status);
-    return rv;
+    return pr.get();
 }
 
 } // namespace pyl

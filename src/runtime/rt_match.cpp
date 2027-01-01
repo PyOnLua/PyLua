@@ -249,15 +249,14 @@ static Value n_object_getstate(VM &vm, uint32_t args_base, int nargs, Handle<Dic
         slots[n] = s->slot;
         n++;
     }
-    Root<Dict> d(vm, pyl_new_dict(vm));
+    Dict *d = pyl_new_dict(vm);
+    Instance *cur = (Instance *)v_ptr(ARG(0));
     for (uint32_t i = n; i > 0; i--) {
-        Value sv = ARG(0); // 每次分配后按栈槽重取实例
-        Instance *cur = (Instance *)v_ptr(sv);
         Value v = (cur->slots && slots[i - 1] < inst_cap(cur)) ? cur->slots[slots[i - 1]] : VAL_UNDEF;
         if (v != VAL_UNDEF)
             dict_set_str_internal(vm, ::pyl::root_arg(vm, d), keys[i - 1], v);
     }
-    return d.value();
+    return v_ptrv(d);
 }
 
 // object.__setattr__(obj, name, value) / object.__delattr__(obj, name)：通用（generic）属性写/删
@@ -564,15 +563,11 @@ static bool round_ndigits_i64(VM &vm, Value ndv, int64_t *out, bool *overflow) {
 }
 static Value n_round(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
     NARGC(nargs, 1);
-    Root<Value> pkw(vm, kw.value());
     auto KW = [&]() -> Handle<Dict> { return kw; };
     Value x = ARG(0);
     Value ndv = nargs >= 2 ? ARG(1) : VAL_NONE;
-    // kw 查询（generic kw 的 __hash__/__eq__）可重入搬迁：局部参数由 Root<Value> 自动更新（H24）。
-    Root<Value> lpx(RootLocalTag{}, vm, x), lpnd(RootLocalTag{}, vm, ndv);
     if (KW()) {
         Value ndkw = VAL_UNDEF;
-        Root<Value> lpndkw(RootLocalTag{}, vm, ndkw);
         Str *ndkey = pyl_str_c(vm, "ndigits");
         if (dict_get_str_internal(vm, ::pyl::root_arg(vm, KW()), ndkey, &ndkw)) {
             if (nargs >= 2)
@@ -593,7 +588,6 @@ static Value n_round(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
             if (!str_eq((Str *)v_ptr(kk), pyl_str_c(vm, "ndigits")))
                 pyl_error(vm, EXC_TYPE, "round() got an unexpected keyword argument '%s'", ((Str *)v_ptr(kk))->data);
         }
-        x = ARG(0); // kw 查询可重入搬迁：按栈槽重取
     }
     bool has_nd = ndv != VAL_NONE;
     // L17：__round__ 必须先于 ndigits 类型校验分派，且 ndigits 原样传给钩子

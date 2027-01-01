@@ -22,7 +22,7 @@ bool pyl_trygetattr(VM &vm, Value obj, Str *name, Value *out) {
             return try_call_swallows(vm, getattr_fn, gargs, 2, 1, ATTR, out);
         }
         if (o->tt == T_INSTANCE) {
-            // 实例可搬 + attrs 字典的键 __eq__ 可重入（generic 实例字典）：typed 根，
+            // 实例可搬 + 自定义 __getattribute__/描述符 __get__ 可重入：typed 根，
             // obj/in 都在每次潜在重入后从根槽重取。
             Root<Instance> robj(vm, (Instance *)o);
             auto IN = [&]() -> Instance * {
@@ -101,7 +101,7 @@ bool pyl_trygetattr(VM &vm, Value obj, Str *name, Value *out) {
                     return false;
                 cv = lpcv.get();
                 name = NAME();
-                if (inst_attr_get(vm, ::pyl::root_arg(vm, in), name, &av)) {
+                if (inst_attr_get(vm, ::pyl::root_arg(vm, IN()), name, &av)) { // descr_instance_get 可重入：实例重取
                     *out = av;
                     return true;
                 }
@@ -184,7 +184,6 @@ bool pyl_trygetattr(VM &vm, Value obj, Str *name, Value *out) {
                     *out = av;
                     return true;
                 }
-                name = NAME();
             }
             if (hk && PYL_OBJ_HAS(hk, enter) && hk->enter && dunder_name(name, 9) &&
                 strcmp(name->data, "__enter__") == 0) {
@@ -200,28 +199,23 @@ bool pyl_trygetattr(VM &vm, Value obj, Str *name, Value *out) {
         }
         if (o->tt == T_FUNCTION) { // 函数属性（与 pyl_getattr 的 T_FUNCTION 分支同序；未命中落方法表）
             // 函数 attrs（= __dict__）可被用户写入非 str 键而变 generic；dict_get_str_internal 只按
-            // str 键探测、不跑用户代码。仍钉住 fn（槽随 GC 更新，防御性）。
-            Root<Value> pfn(vm, obj);
-            Function *fn = (Function *)v_ptr(pfn.get());
+            // str 键探测、不跑用户代码（本分支无 GC 点）。
+            Function *fn = (Function *)o;
             Value fav;
             if (fn->slots && dict_get_str_internal(vm, ::pyl::root_arg(vm, fn->slots), name, &fav)) {
                 *out = fav;
                 return true;
             }
-            fn = (Function *)v_ptr(pfn.get()); // 防御性重取（查找不重入）
-            name = NAME();
             if (dunder_name(name, 7) &&
                 (str_eq(name, pyl_str_c(vm, "__globals__")) || str_eq(name, pyl_rstr(vm, RID_MODULE)) ||
                  str_eq(name, pyl_str_c(vm, "__code__")))) {
-                *out = pyl_getattr(vm, pfn.get(), name); // 数据描述符：先于 __dict__（同 pyl_getattr）
+                *out = pyl_getattr(vm, obj, name); // 数据描述符：先于 __dict__（同 pyl_getattr）
                 return true;
             }
             if (fn->attrs && dict_get_str_internal(vm, ::pyl::root_arg(vm, fn->attrs), name, &fav)) {
                 *out = fav;
                 return true;
             }
-            fn = (Function *)v_ptr(pfn.get()); // 同上：防御性重取
-            name = NAME();
             if (fn->p->name && str_eq(name, pyl_rstr(vm, RID_NAME))) {
                 *out = v_ptrv(fn->p->name);
                 return true;
@@ -230,11 +224,10 @@ bool pyl_trygetattr(VM &vm, Value obj, Str *name, Value *out) {
                 str_eq(name, pyl_str_c(vm, "__type_params__")) || str_eq(name, pyl_str_c(vm, "__defaults__")) ||
                 str_eq(name, pyl_str_c(vm, "__kwdefaults__")) || str_eq(name, pyl_rstr(vm, RID_DICT)) ||
                 str_eq(name, pyl_str_c(vm, "__doc__")) || str_eq(name, pyl_str_c(vm, "__qualname__"))) {
-                *out = pyl_getattr(vm, pfn.get(), name); // 前面的 dict_get 可重入搬迁：用根槽真相
+                *out = pyl_getattr(vm, obj, name); // 数据描述符：先于 __dict__（同 pyl_getattr）
                 return true;
             }
-            // 未命中继续落方法表/prim_kind：同步根槽真相，避免后续使用已搬迁的旧 obj/o。
-            o = v_ptr(obj = pfn.get()); // pinlocal: 赋值同步根槽（非重入后读取旧 obj）
+            // 未命中继续落方法表/prim_kind（本分支未发生重入：裸 obj/o 仍有效）。
         }
         if (o->tt == T_TYPE) {
             Type *t = (Type *)o;
@@ -446,6 +439,7 @@ bool pyl_trygetattr(VM &vm, Value obj, Str *name, Value *out) {
                     Root<Value> pobj(RootLocalTag{}, vm, obj);
                     bool ok = pyl_trygetattr(vm, fn, name, out);
                     obj = pobj.get();
+                    name = NAME();
                     o = v_ptr(obj);
                     if (ok)
                         return true;
@@ -603,11 +597,9 @@ bool pyl_trygetitem(VM &vm, Value obj, Value key, Value *out) {
     case T_DEFAULTDICT:
         return dict_get(vm, ::pyl::root_arg(vm, ((DefaultDict *)o)->d), key, out);
     case T_DEQUE: {
-        Root<Value> po(vm, obj);
-        Deque *dq = (Deque *)v_ptr(po.get());
         if (!v_as_int64(vm, key, &idx))
             return false;
-        dq = (Deque *)v_ptr(po.get());
+        Deque *dq = (Deque *)o;
         if (idx < 0)
             idx += (int64_t)dq->size;
         if (idx < 0 || idx >= (int64_t)dq->size)
@@ -618,11 +610,9 @@ bool pyl_trygetitem(VM &vm, Value obj, Value key, Value *out) {
     case T_MAPPINGPROXY: // 只读视图：转发底层字典
         return dict_get(vm, ::pyl::root_arg(vm, ((MappingProxy *)o)->d), key, out);
     case T_LIST: {
-        Root<Value> po(vm, obj);
-        List *l = (List *)v_ptr(po.get());
         if (!v_as_int64(vm, key, &idx))
             return false;
-        l = (List *)v_ptr(po.get()); // __index__ 回调可能搬迁
+        List *l = (List *)o;
         if (idx < 0)
             idx += l->size;
         if (idx < 0 || idx >= (int64_t)l->size)
@@ -631,11 +621,9 @@ bool pyl_trygetitem(VM &vm, Value obj, Value key, Value *out) {
         return true;
     }
     case T_TUPLE: {
-        Root<Value> po(vm, obj);
-        Tuple *t = (Tuple *)v_ptr(po.get());
         if (!v_as_int64(vm, key, &idx))
             return false;
-        t = (Tuple *)v_ptr(po.get()); // __index__ 回调可能搬迁
+        Tuple *t = (Tuple *)o;
         if (idx < 0)
             idx += t->len;
         if (idx < 0 || idx >= (int64_t)t->len)
@@ -644,9 +632,9 @@ bool pyl_trygetitem(VM &vm, Value obj, Value key, Value *out) {
         return true;
     }
     case T_STR: { // 码点索引
-        Str *s = (Str *)o;
         if (!v_as_int64(vm, key, &idx))
             return false;
+        Str *s = (Str *)o;
         uint32_t cplen = pyl_str_cplen_vm(vm, s);
         if (idx < 0)
             idx += cplen;
@@ -679,9 +667,9 @@ bool pyl_trygetitem(VM &vm, Value obj, Value key, Value *out) {
     }
     case T_BYTES:
     case T_BYTEARRAY: { // 字节索引（全吞：非整/越界 → false）
-        uint32_t n = v_bl_len(obj);
         if (!v_as_int64(vm, key, &idx))
             return false;
+        uint32_t n = v_bl_len(obj);
         if (idx < 0)
             idx += (int64_t)n;
         if (idx < 0 || idx >= (int64_t)n)
@@ -704,9 +692,9 @@ bool pyl_trygetitem(VM &vm, Value obj, Value key, Value *out) {
         return true;
     }
     case T_RANGE: {
-        Range *r = (Range *)o;
         if (!v_as_int64(vm, key, &idx))
             return false;
+        Range *r = (Range *)o;
         uint64_t cnt = range_count(r);
         __int128 pos = idx;
         if (pos < 0)
@@ -770,10 +758,9 @@ bool func_slot_attr(VM &vm, Str *name) {
 
 // 函数槽位表取值：无表 / 无此条目 → dflt
 static Value func_slot_value(VM &vm, Handle<Function> hf, const char *name, Value dflt) {
-    Root<Function> f(vm, hf.value());
     Value v = VAL_UNDEF;
-    if (f->slots)
-        dict_get_str_internal(vm, ::pyl::root_arg(vm, f->slots), pyl_str_c(vm, name), &v);
+    if (hf->slots)
+        dict_get_str_internal(vm, ::pyl::root_arg(vm, hf->slots), pyl_str_c(vm, name), &v);
     return v == VAL_UNDEF ? dflt : v;
 }
 
@@ -790,20 +777,18 @@ static Value call_annotate(VM &vm, Value ann) {
 
 // 函数的 __annotations__：槽位表里有（算过或被赋值）就返回它
 static Value func_annotations(VM &vm, GCObject *o, Handle<Function> hf, bool create) {
-    Root<Function> f(vm, hf.value());
-    Root<Value> po(vm, v_ptrv(o)); // call_annotate 可重入（用户 __annotate__）→ f->slots 重取前须保活宿主
+    (void)o;
+    Root<Function> f(vm, hf.value()); // call_annotate 可重入（用户 __annotate__）→ f->slots 重取前须保活宿主
     Value d = func_slot_value(vm, ::pyl::root_arg(vm, f), "__annotations__", VAL_UNDEF);
     if (d != VAL_UNDEF || !create)
         return d;
     d = call_annotate(vm, func_slot_value(vm, ::pyl::root_arg(vm, f), "__annotate__", VAL_NONE));
-    Root<Value> pd(RootLocalTag{}, vm, d); // 跨建槽表/dict_set 的键 __eq__ 重入（审计-11 H9）
-
     if (!f->slots) { // 槽位表先建后写：新字典到手即进已挂根的容器；首建边屏障（同 B2）
         f->slots = pyl_new_dict(vm);
         gc_barrier(vm, (GCObject *)v_ptr(f.value()), v_ptrv(f->slots));
     }
-    dict_set_str_internal(vm, ::pyl::root_arg(vm, f->slots), pyl_str_c(vm, "__annotations__"), pd.get());
-    return pd.get();
+    dict_set_str_internal(vm, ::pyl::root_arg(vm, f->slots), pyl_str_c(vm, "__annotations__"), d);
+    return d;
 }
 
 // 类的 __annotations__：类字典里有（算过或被赋值）就返回它
@@ -819,15 +804,14 @@ static Value type_annotations(VM &vm, Type *t) {
     if (t->dict)
         dict_get_str_internal(vm, ::pyl::root_arg(vm, t->dict), pyl_str_c(vm, "__annotate__"), &ann);
     d = call_annotate(vm, ann);
-    Root<Value> pd(RootLocalTag{}, vm, d); // 跨建类字典/dict_set 的键 __eq__ 重入（审计-11 H9）
     t = (Type *)v_ptr(pt.get());
     if (!t->dict) {
         t->dict = pyl_new_dict(vm);
         gc_barrier(vm, (GCObject *)t, v_ptrv(t->dict));
     }
-    dict_set_str_internal(vm, ::pyl::root_arg(vm, t->dict), kann, pd.get());
+    dict_set_str_internal(vm, ::pyl::root_arg(vm, t->dict), kann, d);
     vm.type_dict_epoch++; // 类字典新增 __annotations__：令子类实例属性 IC 失效
-    return pd.get();
+    return d;
 }
 
 // 模块的 __annotations__：模块全局表里有（算过或被赋值）就返回它
@@ -846,10 +830,9 @@ Value module_annotations(VM &vm, Module *m) {
     if (v_is_ptr(ann) && v_ptr(ann)->tt == T_FUNCTION) // 所属对象 = 这个模块（随 ForwardRef 走）
         pyl_setattr(vm, ann, pyl_str_c(vm, "__ann_owner__"), v_ptrv(m));
     d = call_annotate(vm, pann.get());
-    Root<Value> pd(RootLocalTag{}, vm, d); // 跨 dict_set 的键 __eq__ 重入
     m = (Module *)v_ptr(pm.get());
-    dict_set_str_internal(vm, ::pyl::root_arg(vm, m->globals), kann, pd.get());
-    return pd.get();
+    dict_set_str_internal(vm, ::pyl::root_arg(vm, m->globals), kann, d);
+    return d;
 }
 
 // 类对象上的 getset 属性（CPython：type 上的数据描述符，先于类字典）：__mro__/__bases__/ __base__/__dict__。
@@ -969,9 +952,6 @@ static bool type_slot_write(VM &vm, Value obj, Str *name, Value v) {
 // type.__delattr__(cls, name) 的默认实现：类字典里有就删，没有报 AttributeError。
 void type_delattr_default(VM &vm, Value obj, Str *name) {
     vm.type_dict_epoch++;
-    Value name_v = v_ptrv(name);
-    Root<Value> pname(RootLocalTag{}, vm, name_v);
-    auto NAME = [&]() -> Str * { return (Str *)v_ptr(name_v); };
     Type *t = (Type *)v_ptr(obj);
     // IMMUTABLETYPE（类型标志轮）：静态内建类型不可删属性。CPython 文案恒用 "cannot set"
     if ((t->tp_flags & TFC_IMMUTABLETYPE) && !(t->tp_flags & TFC_HEAPTYPE))
@@ -998,18 +978,15 @@ void type_delattr_default(VM &vm, Value obj, Str *name) {
                 pyl_error(vm, EXC_TYPE, "cannot delete '%s' attribute of type '%s'", name->data,
                           t->name ? t->name->data : "?");
     }
-    if (t->dict && dict_del_str_internal(vm, ::pyl::root_arg(vm, t->dict), NAME()))
+    if (t->dict && dict_del_str_internal(vm, ::pyl::root_arg(vm, t->dict), name))
         return;
-    pyl_error(vm, EXC_ATTRIBUTE, "type object '%s' has no attribute '%s'", t->name ? t->name->data : "?", NAME()->data);
+    pyl_error(vm, EXC_ATTRIBUTE, "type object '%s' has no attribute '%s'", t->name ? t->name->data : "?", name->data);
 }
 
 // type.__setattr__(cls, name, value) 的默认实现：直写类字典。
 void type_setattr_default(VM &vm, Value obj, Str *name, Value v) {
     vm.type_dict_epoch++;
     Type *t = (Type *)v_ptr(obj);
-    Root<Value> pname(vm, v_ptrv(name)); // type_slot_write 可跑描述符/property setter；名字跨调用
-    Root<Value> pv(vm, v);
-    auto NAME = [&]() -> Str * { return (Str *)v_ptr(pname.get()); };
     // IMMUTABLETYPE（类型标志轮）
     if ((t->tp_flags & TFC_IMMUTABLETYPE) && !(t->tp_flags & TFC_HEAPTYPE))
         pyl_error(vm, EXC_TYPE, "cannot set '%s' attribute of immutable type '%s'", name->data,
@@ -1037,19 +1014,17 @@ void type_setattr_default(VM &vm, Value obj, Str *name, Value v) {
         dict_set_str_internal(vm, ::pyl::root_arg(vm, t->dict), pyl_str_c(vm, "__annotate__"), VAL_NONE);
         return;
     }
-    if (type_slot_write(vm, obj, NAME(), pv.get()))
+    if (type_slot_write(vm, obj, name, v))
         return;
-    name = NAME();
-    v = pv.get();
     // 后挂数据描述符不再强制升级 TF_MODEL_LIKE：mro_stamp/type_dict_epoch 使旧 shape IC 失效，
     // 读写仍先走数据描述符（与建类判定同理）；实例访问 __dict__ 时才物化升级。
     if (!t->dict) {
         t->dict = pyl_new_dict(vm);
         gc_barrier(vm, (GCObject *)t, v_ptrv(t->dict));
     }
-    dict_set_str_internal(vm, ::pyl::root_arg(vm, t->dict), NAME(), v);
+    dict_set_str_internal(vm, ::pyl::root_arg(vm, t->dict), name, v);
     // 运行期新增/替换 __del__：既存实例可能未带 OBJ_FINALIZABLE，补登记老年代候选。
-    if (vm.gc.heap && NAME()->len == 7 && memcmp(NAME()->data, "__del__", 7) == 0)
+    if (vm.gc.heap && name->len == 7 && memcmp(name->data, "__del__", 7) == 0)
         vm.gc.heap->scan_old_finalizable_candidates();
 }
 
@@ -1352,14 +1327,11 @@ static Value pyl_getattr_impl(VM &vm, Value obj, Str *name, bool use_getattr, bo
             pyl_error(vm, EXC_ATTRIBUTE, "'%s' object has no attribute '%s'", pyl_type_name(vm, po.get()), name->data);
         }
         if (o->tt == T_FUNCTION) {
-            // 同 pyl_trygetattr：函数 __dict__ 可成 generic，查找键 __eq__ 可重入搬迁。
-            Root<Value> pfn(vm, obj);
-            Function *f = (Function *)v_ptr(pfn.get());
+            // 同 pyl_trygetattr：函数 __dict__ 查找走 dict_get_str_internal（纯 str 键，不重入、无 GC 点）。
+            Function *f = (Function *)o;
             Value fav;
             if (f->slots && dict_get_str_internal(vm, ::pyl::root_arg(vm, f->slots), name, &fav))
                 return fav;
-            f = (Function *)v_ptr(pfn.get()); // 查找可重入（generic 字典键 __eq__/__hash__）→ 重取
-            name = NAME();
             // 合成属性全是 dunder 名：非 dunder 名直接落到 attrs → 方法表，不做名字比较
             if (dunder_name(name, 7) &&
                 (str_eq(name, pyl_str_c(vm, "__globals__")) || str_eq(name, pyl_rstr(vm, RID_MODULE)))) {
@@ -1379,19 +1351,16 @@ static Value pyl_getattr_impl(VM &vm, Value obj, Str *name, bool use_getattr, bo
                 Value code = pyl_code_from_proto(vm, f->p);
                 if (!v_is_ptr(code))
                     pyl_error(vm, EXC_ATTRIBUTE, "'function' object has no attribute '__code__'");
-                Root<Value> pcode(vm, code);
                 f = (Function *)v_ptr(pf.get());
                 if (!f->slots) {
                     f->slots = pyl_new_dict(vm);
                     gc_barrier(vm, (GCObject *)f, v_ptrv(f->slots)); // 首建边屏障（同实例 attrs 的 B2）
                 }
-                dict_set_str_internal(vm, ::pyl::root_arg(vm, f->slots), (Str *)v_ptr(pname.get()), pcode.get());
-                return pcode.get();
+                dict_set_str_internal(vm, ::pyl::root_arg(vm, f->slots), (Str *)v_ptr(pname.get()), code);
+                return code;
             }
             if (f->attrs && dict_get_str_internal(vm, ::pyl::root_arg(vm, f->attrs), name, &fav))
                 return fav;
-            f = (Function *)v_ptr(pfn.get()); // attrs 查找可重入（generic 键哈希）→ 重取
-            name = NAME();
             if (dunder_name(name, 7)) {
                 if (str_eq(name, pyl_rstr(vm, RID_DICT))) {
                     if (!f->attrs) {
@@ -1411,10 +1380,8 @@ static Value pyl_getattr_impl(VM &vm, Value obj, Str *name, bool use_getattr, bo
                 if (str_eq(name, pyl_str_c(vm, "__type_params__"))) // PEP 695：带类型参数的 def 才有；其余空元组
                     return func_slot_value(vm, ::pyl::root_arg(vm, f), "__type_params__",
                                            v_ptrv(pyl_new_tuple(vm, nullptr, 0)));
-                if (str_eq(name, pyl_str_c(vm, "__annotations__"))) {
-                    f = (Function *)v_ptr(pfn.get()); // 前面的 slot/str 查找亦可能重入
+                if (str_eq(name, pyl_str_c(vm, "__annotations__")))
                     return func_annotations(vm, (GCObject *)f, ::pyl::root_arg(vm, f), true);
-                }
                 if (str_eq(name, pyl_str_c(vm, "__defaults__"))) { // Phase C：位置形参默认值
                     if (!f->defaults || f->defaults->size == 0)
                         return VAL_NONE;
@@ -1452,8 +1419,7 @@ static Value pyl_getattr_impl(VM &vm, Value obj, Str *name, bool use_getattr, bo
                     return any ? v_ptrv(kd) : VAL_NONE;
                 }
             }
-            // 未命中继续落方法表/prim_kind：同步根槽真相，避免后续使用已搬迁的旧 obj/o。
-            o = v_ptr(obj = pfn.get()); // pinlocal: 赋值同步根槽（非重入后读取旧 obj）
+            // 未命中继续落方法表/prim_kind（本分支未发生重入：裸 obj/o 仍有效）。
         }
         if (o->tt == T_FILE) {
             File *f = (File *)o;
@@ -1653,7 +1619,6 @@ static Value pyl_getattr_impl(VM &vm, Value obj, Str *name, bool use_getattr, bo
                 Value out;
                 if (dict_get_str_internal(vm, ::pyl::root_arg(vm, po->attrs), name, &out))
                     return out;
-                name = NAME();
             }
             // ④ v13 上下文管理器协议（__enter__ / __exit__）
             if (hk && PYL_OBJ_HAS(hk, enter) && hk->enter && dunder_name(name, 9) &&

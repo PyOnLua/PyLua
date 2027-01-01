@@ -682,22 +682,18 @@ static void print_exc_chain(VM &vm, Value exc, const char *final_frames, int dep
     Instance *in = current_instance();
     if (in && in->attrs) {
         Value cause = VAL_NONE, ctx = VAL_NONE, sup = VAL_FALSE;
-        Root<Value> pcause(RootLocalTag{}, vm, cause), pctx(RootLocalTag{}, vm, ctx), psup(RootLocalTag{}, vm, sup);
-        // 异常 attrs 可能是 generic 字典：内部读按 str 键直接探测，不跑用户 __eq__/__hash__；
-        // 仍每步从根槽重取 in/attrs（前面的元数据读取/字符串驻留可分配搬迁）。
+        // 异常 attrs 可能是 generic 字典：内部读按 str 键直接探测，不跑用户 __eq__/__hash__（本段无 GC 点）。
         dict_get_str_internal(vm, ::pyl::root_arg(vm, in->attrs), pyl_str_c(vm, "__cause__"), &cause);
-        in = current_instance();
-        if (in && in->attrs)
+        if (in->attrs)
             dict_get_str_internal(vm, ::pyl::root_arg(vm, in->attrs), pyl_str_c(vm, "__context__"), &ctx);
-        in = current_instance();
-        if (in && in->attrs)
+        if (in->attrs)
             dict_get_str_internal(vm, ::pyl::root_arg(vm, in->attrs), pyl_str_c(vm, "__suppress_context__"), &sup);
         const Value ecur = pe.get();
         if (cause != VAL_NONE && cause != ecur) {
-            next = pcause.get();
+            next = cause;
             sep = "The above exception was the direct cause of the following exception:";
         } else if (sup != VAL_TRUE && ctx != VAL_NONE && ctx != ecur) {
-            next = pctx.get();
+            next = ctx;
             sep = "During handling of the above exception, another exception occurred:";
         }
     }

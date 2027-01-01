@@ -1233,9 +1233,9 @@ static Value n_set_attr(VM &vm, uint32_t ab, int nargs, Handle<Dict>) {
     Value tv = PARG(0), nv = PARG(1);
     if (!(v_is_ptr(tv) && v_ptr(tv)->tt == T_TYPE) || !(v_is_ptr(nv) && v_ptr(nv)->tt == T_STR))
         pyl_error(vm, EXC_TYPE, "_set_attr() expects type and str name");
-    Root<Value> pv(vm, PARG(2));
+    Value v = PARG(2);
     Type *t = (Type *)v_ptr(tv);
-    dict_set_str_internal(vm, ::pyl::root_arg(vm, t->dict), (Str *)v_ptr(nv), pv.get());
+    dict_set_str_internal(vm, ::pyl::root_arg(vm, t->dict), (Str *)v_ptr(nv), v);
     vm.type_dict_epoch++;
     return VAL_NONE;
 }

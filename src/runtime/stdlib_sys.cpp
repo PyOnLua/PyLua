@@ -109,7 +109,6 @@ static Value sy_getdefaultencoding(VM &vm, uint32_t args_base, int nargs, Handle
 // IC / quickening 观测计数（调优/回归；键名稳定）
 static Value sy_ic_stats(VM &vm, uint32_t, int, Handle<Dict>) {
     Dict *d = pyl_new_dict(vm);
-    Root<Dict> rd(vm, d);
     dict_set_str_internal(vm, ::pyl::root_arg(vm, d), pyl_str_c(vm, "lookups"), pyl_int(vm, (int64_t)vm.ic_lookups));
     dict_set_str_internal(vm, ::pyl::root_arg(vm, d), pyl_str_c(vm, "hits"), pyl_int(vm, (int64_t)vm.ic_hits));
     const uint64_t misses = vm.ic_lookups >= vm.ic_hits ? vm.ic_lookups - vm.ic_hits : 0;
@@ -315,17 +314,15 @@ void pyl_set_argv(VM &vm, int argc, char **argv) {
 static Value wk_ref(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
     NA1();
     Value target = ARG(0);
-    Root<Value> lptarget(RootLocalTag{}, vm, target); // kw 查询可重入搬迁目标
     if (!v_is_ptr(target))
         pyl_error(vm, EXC_TYPE, "cannot create weak reference to '%s' object", pyl_type_name(vm, target));
     // kw 解析（"callback" 键查找）放在 w 创建之前：w 从分配到挂链之间只填字段，不穿插分配
     Value cb = VAL_NONE;
-    Root<Value> lpcb(RootLocalTag{}, vm, cb);
-    Root<Value> pkw(vm, kw.value());
     if (nargs >= 2 && !v_is_none(ARG(1)))
         cb = ARG(1);
-    if (v_is_ptr(pkw.get()) && v_ptr(pkw.get())->tt == T_DICT) {
-        Dict *kwc = (Dict *)v_ptr(pkw.get());
+    Value kwv = kw.value();
+    if (v_is_ptr(kwv) && v_ptr(kwv)->tt == T_DICT) {
+        Dict *kwc = (Dict *)v_ptr(kwv);
         Value k;
         if (dict_get_str_internal(vm, ::pyl::root_arg(vm, kwc), pyl_str_c(vm, "callback"), &k) && !v_is_none(k))
             cb = k;

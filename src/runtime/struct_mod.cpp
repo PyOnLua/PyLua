@@ -230,8 +230,10 @@ static void st_pack_int(VM &vm, Value v, char code, uint32_t size, bool big, uin
 }
 static double st_as_double(VM &vm, Value v) {
     double d;
-    if (v_as_double_chk(vm, v, &d))
+    if (v_as_double(vm, v, &d))
         return d;
+    if (v_is_bigint(v))
+        pyl_error(vm, EXC_OVERFLOW, "int too large to convert to float");
     pyl_error(vm, EXC_TYPE, "must be real number, not '%s'", pyl_type_name(vm, v));
     return 0.0;
 }

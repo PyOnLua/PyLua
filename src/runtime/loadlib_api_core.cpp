@@ -977,8 +977,7 @@ int x_module_set(pyl_vm *v, pyl_value m, const char *name, pyl_value val) {
     }
     AbiSlotGuard guard(vm);
     try {
-        Root<Value> pmv(vm, mv), pvv(vm, vv);
-        dict_set_str_internal(vm, ::pyl::root_arg(vm, ((Module *)v_ptr(pmv.get()))->globals), pyl_str_c(vm, name), pvv.get());
+        dict_set_str_internal(vm, ::pyl::root_arg(vm, ((Module *)v_ptr(mv))->globals), pyl_str_c(vm, name), vv);
     } catch (...) {
         guard.land();
         if (!vm.err_pending)

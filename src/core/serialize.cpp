@@ -1237,8 +1237,7 @@ static Dict *ser_registry(VM &vm) {
 Value pyl_ser_register(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
     if (nargs < 1)
         pyl_error(vm, EXC_TYPE, "register() takes at least 1 argument");
-    // 注册表是普通 Dict（可搬）：跨多次注册调用用 Rooted 挂根（审计-11 H9）
-    Root<Dict> reg(vm, ser_registry(vm));
+    Dict *reg = ser_registry(vm);
     for (int i = 0; i < nargs; i++) {
         Value c = SR_ARG(i);
         if (!v_is_ptr(c) || v_ptr(c)->tt != T_TYPE)
@@ -1254,15 +1253,12 @@ Value pyl_ser_register(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
         kbuf.push_back('.');
         kbuf.append(qn->data, qn->len);
         Str *key = pyl_str_new(vm, kbuf.data(), (uint32_t)kbuf.size(), false);
-        Root<Value> pkey(vm, v_ptrv(key));
         Value old;
-        if (dict_get_str_internal(vm, ::pyl::root_arg(vm, reg), (Str *)v_ptr(pkey.get()), &old)) {
+        if (dict_get_str_internal(vm, ::pyl::root_arg(vm, reg), key, &old)) {
             if (old == c)
                 continue; // 同一类重复登记 = 幂等
-            key = (Str *)v_ptr(pkey.get());
             pyl_error(vm, EXC_VALUE, "duplicate class registration: %.*s", (int)key->len, key->data);
         }
-        key = (Str *)v_ptr(pkey.get());
         dict_set_str_internal(vm, ::pyl::root_arg(vm, reg), key, c);
     }
     return VAL_NONE;

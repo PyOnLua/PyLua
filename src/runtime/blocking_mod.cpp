@@ -180,9 +180,8 @@ Value pyl_native_invoke(VM &vm, Native *n, uint32_t args_base, int nargs, Handle
         Value wrap;
         if (dict_get_str_internal(vm, ::pyl::root_arg<Dict>(vm, m->globals), pyl_str_c(vm, "_wrap"), &wrap) &&
             v_is_ptr(wrap)) {
-            Root<Value> rwrap(vm, wrap);
             Value argv[1] = {pyl_int(vm, (int64_t)task_id)};
-            return pyl_call(vm, rwrap.get(), argv, 1);
+            return pyl_call(vm, wrap, argv, 1);
         }
     }
     return pyl_int(vm, (int64_t)task_id);

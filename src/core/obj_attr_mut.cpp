@@ -4,7 +4,7 @@
 namespace pyl {
 
 void pyl_inst_setattr_generic(VM &vm, Value obj, Str *name, Value v) {
-    Root<Instance> robj(vm, (Instance *)v_ptr(obj)); // typed 根：探测里的 __eq__ 可能触发 GC
+    Root<Instance> robj(vm, (Instance *)v_ptr(obj)); // typed 根：描述符 setter 等可重入触发 GC
     Root<Value> lpv(RootLocalTag{}, vm, v);          // 值也跨 type_find_attr / property setter 重入（早于全部使用点）
     Root<Value> pname(vm, v_ptrv(name));
     auto NAME = [&]() -> Str * { return (Str *)v_ptr(pname.get()); };
@@ -109,43 +109,23 @@ void pyl_inst_setattr_generic(VM &vm, Value obj, Str *name, Value v) {
         pyl_inst_materialize(vm, robj.value());
         in = IN();
     }
-    // attrs 是裸 Dict*：dict_find_index_str_internal 只按 str 键探测、不跑用户代码。仍 pin 住
-    // 探测时的字典，探测后复核仍是同一字典/同一条目（防御：旧实现拿旧下标直接写 in->attrs，
-    // 字典若已不是原先那个，新字典可能 entries==nullptr）；变化则重试或走原子 set。
-    for (uint32_t tries = 0; tries < 64; tries++) {
-        in = IN();
-        name = NAME();
-        v = lpv.get();
-        if (!in->attrs) {
-            in->attrs = pyl_new_dict(vm);
-            // 首建边无屏障——OLD 实例惰性建表（如 self.cache={}）时新生 dict下轮 minor 无人标记即被回收
-            gc_barrier(vm, (GCObject *)in, v_ptrv(in->attrs));
-        }
-        Dict *d0 = in->attrs;
-        Root<Value> pd(vm, v_ptrv(d0));
-        int32_t ei = dict_find_index_str_internal(vm, ::pyl::root_arg(vm, d0), name);
-        in = IN();
-        name = NAME();
-        v = lpv.get();
-        Dict *dnow = (Dict *)v_ptr(pd.get()); // 探测期间 attrs 字典也可能被搬迁
-        if (in->attrs != dnow)
-            continue; // __eq__ 期间 __dict__ 被替换：以新字典重试
-        if (ei >= 0 && (uint32_t)ei < dnow->esize && dnow->entries[ei].k == v_ptrv(name)) {
-            dnow->entries[ei].v = v;
-            dnow->version++;
-            // 🔴holder 须为直接容器 attrs dict：记忆集重扫traverse_obj(holder)
-            gc_barrier_chunk(vm, (GCObject *)dnow, (uint32_t)ei >> 6, v); // 仅标该条目所在脏块
-            return;
-        }
-        dict_set_str_internal(vm, ::pyl::root_arg(vm, dnow), name, v);
-        in = IN();
-        dnow = (Dict *)v_ptr(pd.get());
-        if (in->attrs == dnow) {
-            in->attrs_version++; // 形状变化（新键插入）：IC/迭代器失效
-            return;
-        }
+    // attrs 是裸 Dict*：dict_*_str_internal 只按 str 键探测/落位，不跑用户代码；此处无 GC 点。
+    if (!in->attrs) {
+        in->attrs = pyl_new_dict(vm);
+        // 首建边无屏障——OLD 实例惰性建表（如 self.cache={}）时新生 dict下轮 minor 无人标记即被回收
+        gc_barrier(vm, (GCObject *)in, v_ptrv(in->attrs));
     }
-    pyl_error(vm, EXC_RUNTIME, "instance attributes mutated during setattr");
+    Dict *dnow = in->attrs;
+    int32_t ei = dict_find_index_str_internal(vm, ::pyl::root_arg(vm, dnow), name);
+    if (ei >= 0 && (uint32_t)ei < dnow->esize && dnow->entries[ei].k == v_ptrv(name)) {
+        dnow->entries[ei].v = v;
+        dnow->version++;
+        // 🔴holder 须为直接容器 attrs dict：记忆集重扫traverse_obj(holder)
+        gc_barrier_chunk(vm, (GCObject *)dnow, (uint32_t)ei >> 6, v); // 仅标该条目所在脏块
+        return;
+    }
+    dict_set_str_internal(vm, ::pyl::root_arg(vm, dnow), name, v);
+    in->attrs_version++; // 形状变化（新键插入）：IC/迭代器失效
 }
 
 // 实例 setattro 钩子的绑定规约（CPython slot_tp_setattro：查到的特殊方法先过描述符
@@ -241,20 +221,15 @@ void pyl_setattr(VM &vm, Value obj, Str *name, Value v) {
                     pyl_error(vm, EXC_TYPE, "__class__ must be set to a class, not '%s' object", pyl_type_name(vm, v));
                 pyl_error(vm, EXC_TYPE, "__class__ assignment is not supported");
             }
-            // dict_set_str_internal 只按 str 键探测/落位，不跑用户代码；Root 保留为防御（函数不跨裸指针缓存）。
-            Root<Value> pfn(vm, obj);
-            Function *fn = (Function *)v_ptr(pfn.get());
+            Function *fn = (Function *)o;
             Dict **slotp = func_slot_attr(vm, NAME()) ? &fn->slots : &fn->attrs;
             if (!*slotp) {
                 *slotp = pyl_new_dict(vm);
                 gc_barrier(vm, o, v_ptrv(*slotp)); // 首建边屏障（同实例 attrs 的 B2）
             }
             dict_set_str_internal(vm, ::pyl::root_arg(vm, *slotp), NAME(), v);
-            name = NAME();
-            if (str_eq(name, pyl_str_c(vm, "__annotations__"))) { // 赋值即缓存；__annotate__ 置 None（CPython 同）
-                Function *fn2 = (Function *)v_ptr(pfn.get());     // 防御性重取（dict_set_str_internal 不重入）
-                dict_set_str_internal(vm, ::pyl::root_arg(vm, fn2->slots), pyl_str_c(vm, "__annotate__"), VAL_NONE);
-            }
+            if (str_eq(name, pyl_str_c(vm, "__annotations__"))) // 赋值即缓存；__annotate__ 置 None（CPython 同）
+                dict_set_str_internal(vm, ::pyl::root_arg(vm, fn->slots), pyl_str_c(vm, "__annotate__"), VAL_NONE);
             return;
         }
         if (o->tt == T_MODULE) {
@@ -374,28 +349,12 @@ void pyl_inst_delattr_generic(VM &vm, Value obj, Str *name) {
         in = IN(); // cache_get 可能刷新名字驻留/搬迁实例
         name = NAME();
     }
-    // 同 setattr：generic attrs 的 __eq__ 可替换 __dict__；pin 住探测字典并复核。
     // shape 快速模式的删除一律先物化（删除是冷路径；复用字典删除的完整语义）。
     if (!in->attrs && in->shape)
         pyl_inst_materialize(vm, robj.value());
-    for (uint32_t tries = 0; tries < 64; tries++) {
-        in = IN();
-        name = NAME();
-        if (!in->attrs)
-            break;
-        Dict *d0 = in->attrs;
-        Root<Value> pd(vm, v_ptrv(d0));
-        bool deleted = dict_del_str_internal(vm, ::pyl::root_arg(vm, d0), name);
-        in = IN();
-        name = NAME();
-        d0 = (Dict *)v_ptr(pd.get());
-        if (in->attrs != d0)
-            continue;
-        if (deleted) {
-            in->attrs_version++; // 形状变化（删除）：IC/迭代器失效
-            return;
-        }
-        break;
+    if (in->attrs && dict_del_str_internal(vm, ::pyl::root_arg(vm, in->attrs), name)) {
+        in->attrs_version++; // 形状变化（删除）：IC/迭代器失效
+        return;
     }
     pyl_error(vm, EXC_ATTRIBUTE, "'%s' object has no attribute '%s'", pyl_type_name(vm, robj.value()), NAME()->data);
 }
@@ -436,16 +395,12 @@ void pyl_delattr(VM &vm, Value obj, Str *name) {
                 pyl_error(vm, EXC_ATTRIBUTE, "cannot delete '%s' attribute of 'function' objects", NAME()->data);
             if (dunder_name(fn_attr, 9) && str_eq(fn_attr, pyl_rstr(vm, RID_CLASS)))
                 pyl_error(vm, EXC_TYPE, "can't delete __class__ attribute");
-            // T_FUNCTION 可搬：generic 属性字典的 __eq__ 可重入 GC，两次删除之间须从根槽重取 fn
-            Root<Value> pf(vm, obj);
-            Function *fn = (Function *)v_ptr(pf.get());
-            bool deleted = fn->attrs && dict_del_str_internal(vm, ::pyl::root_arg(vm, fn->attrs), NAME());
-            fn = (Function *)v_ptr(pf.get());
-            name = NAME();
+            Function *fn = (Function *)o;
+            bool deleted = fn->attrs && dict_del_str_internal(vm, ::pyl::root_arg(vm, fn->attrs), name);
             if (!deleted && fn->slots)
                 deleted = dict_del_str_internal(vm, ::pyl::root_arg(vm, fn->slots), name);
             if (!deleted)
-                pyl_error(vm, EXC_ATTRIBUTE, "function has no attribute '%s'", NAME()->data);
+                pyl_error(vm, EXC_ATTRIBUTE, "function has no attribute '%s'", name->data);
             return;
         }
         if (o->tt == T_MODULE) { // 模块 globals；缺失属性报 AttributeError（旧版静默吞——CPython 同文案）

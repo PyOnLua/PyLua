@@ -380,7 +380,7 @@ bool pyl_contains(VM &vm, Value item, Value container) {
             if (!v_as_int64(vm, item, &i))
                 pyl_error(vm, EXC_TYPE, "'in <range>' requires integer as left operand, not %s",
                           pyl_type_name(vm, item));
-            Range *r = (Range *)v_ptr(container); // item 的 __index__ 可搬迁 Range
+            Range *r = (Range *)v_ptr(container);
             if (r->step > 0) {
                 if (i < r->start || i >= r->stop)
                     return false;

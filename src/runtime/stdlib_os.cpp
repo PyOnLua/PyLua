@@ -303,7 +303,6 @@ static Value os_replace(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
 // ---------------- os：Phase A 文件系统/熵源面 ----------------
 static Value os_makedirs(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
     NA1();
-    Root<Value> pkw(vm, kw.value());
     auto KW = [&]() -> Handle<Dict> { return kw; };
     Str *pdir = arg_str(vm, args_base, 0, "makedirs");
     int64_t mode = 0777;
@@ -342,7 +341,6 @@ static Value os_makedirs(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw)
             if (!(str_eq(kn, pyl_str_c(vm, "mode")) || str_eq(kn, pyl_str_c(vm, "exist_ok"))))
                 pyl_error(vm, EXC_TYPE, "makedirs() got an unexpected keyword argument '%s'", kn->data);
         }
-        pdir = arg_str(vm, args_base, 0, "makedirs"); // KW() 若为 generic 字典可触发搬迁 GC，重取最新 Str*
     }
 #ifdef _WIN32
     fs::path fp(path_wide(pdir));

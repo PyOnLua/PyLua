@@ -53,8 +53,6 @@ static Value mv_tolist_rec(VM &vm, MemView *m, int dim, const uint8_t *base) {
     return v_ptrv(l);
 }
 Value m_mv_tobytes(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
-    Root<Value> pm(vm, MSELF);
-    Root<Value> pkw(vm, kw.value());
     auto KW = [&]() -> Handle<Dict> { return kw; };
     bool fortran = false;
     Value ov = VAL_UNDEF;
@@ -71,8 +69,8 @@ Value m_mv_tobytes(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
     if (nargs >= 3)
         pyl_error(vm, EXC_TYPE, "tobytes() takes at most 2 arguments (%d given)", nargs);
     if (nargs >= 2)
-        ov = MARG(1); // kw 查询后可重入搬迁：按栈槽重取
-    MemView *m = (MemView *)v_ptr(pm.get());
+        ov = MARG(1);
+    MemView *m = (MemView *)v_ptr(MSELF);
     mv_check_live(vm, m);
     if (nargs >= 2 || has_kw_order) {
         if (v_is_none(ov)) {
@@ -86,8 +84,6 @@ Value m_mv_tobytes(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
             pyl_error(vm, EXC_TYPE, "tobytes() argument 'order' must be str or None, not %s", pyl_type_name(vm, ov));
         }
     }
-    m = (MemView *)v_ptr(pm.get());
-    mv_check_live(vm, m);
     return v_ptrv(mv_to_bytes_flat(vm, m, fortran));
 }
 Value m_mv_tolist(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
@@ -190,7 +186,6 @@ Value m_mv_index(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
     if (nargs >= 3) { // start（nargs 含 self：2=仅 value、3=value+start、4=+stop）
         if (!v_as_int64(vm, MARG(2), &st))
             pyl_error(vm, EXC_TYPE, "slice indices must be integers");
-        m = (MemView *)v_ptr(MSELF); // __index__ 回调可能搬迁 self
         if (st < 0)
             st += (int64_t)m->len;
         if (st < 0)
@@ -202,7 +197,6 @@ Value m_mv_index(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
     if (nargs >= 4) {
         if (!v_as_int64(vm, MARG(3), &en))
             pyl_error(vm, EXC_TYPE, "slice indices must be integers");
-        m = (MemView *)v_ptr(MSELF);
         if (en < 0)
             en += (int64_t)m->len;
         if (en < 0)
@@ -227,8 +221,6 @@ Value m_mv_hex(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
     int64_t bps = 1;
     if (nargs >= 3 && !v_as_int64(vm, MARG(2), &bps))
         pyl_error(vm, EXC_TYPE, "bytes_per_sep must be an integer");
-    m = (MemView *)v_ptr(MSELF);
-    mv_check_live(vm, m);
     Value sepv = VAL_UNDEF;
     if (nargs >= 2)
         sepv = MARG(1);
@@ -279,16 +271,11 @@ Value m_mv_hex(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
 Value m_mv_cast(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
     MemView *m = (MemView *)v_ptr(MSELF);
     mv_check_live(vm, m);
-    // self/kw 均可能是可搬对象；下方解析 format/shape 的 v_as_int64 可跑用户 __index__，
-    // 触发搬迁 GC。先钉住，保证裸指针在整段解析期间稳定。
-    Root<Value> pm(vm, MSELF);
-    Root<Value> pkw(vm, kw.value());
-    // 关键字 dict 查询自身可重入（__hash__/__eq__）：查询后再从栈槽/关键字值取形参。
     Value shp = VAL_UNDEF;
     bool shp_from_kw = false;
     if (kw && kw->elive) {
         Value kv;
-        if (dict_get_str_internal(vm, ::pyl::root_arg(vm, kw), pyl_str_c(vm, "shape"), &kv)) {
+        if (dict_get_str_internal(vm, kw, pyl_str_c(vm, "shape"), &kv)) {
             if (nargs >= 3)
                 pyl_error(vm, EXC_TYPE, "argument for memoryview.cast() given by name and position");
             shp = kv;
@@ -298,7 +285,6 @@ Value m_mv_cast(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
     Value fv = nargs >= 2 ? MARG(1) : VAL_UNDEF;
     if (!shp_from_kw && nargs >= 3)
         shp = MARG(2);
-    m = (MemView *)v_ptr(pm.get()); // kw 查询可重入搬迁：重取视图指针
     if (fv == VAL_UNDEF)
         pyl_error(vm, EXC_TYPE, "cast() missing required argument 'format' (pos 1)");
     // 格式串：str；剥离一个前导 '@'；余下须单字符原生码
@@ -343,23 +329,15 @@ Value m_mv_cast(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
     } else {
         if (!(v_is_ptr(shp) && (v_ptr(shp)->tt == T_LIST || v_ptr(shp)->tt == T_TUPLE)))
             pyl_error(vm, EXC_TYPE, "shape must be a list or a tuple");
-        // shape 自身也可搬：__index__/__hash__ 重入前先钉住，后续 items 访问一律从根槽重取。
-        Root<Value> pshp(vm, shp);
-        const bool shp_list = v_ptr(pshp.get())->tt == T_LIST;
-        const uint32_t nsh = shp_list ? ((List *)v_ptr(pshp.get()))->size : ((Tuple *)v_ptr(pshp.get()))->len;
+        const bool shp_list = v_ptr(shp)->tt == T_LIST;
+        const uint32_t nsh = shp_list ? ((List *)v_ptr(shp))->size : ((Tuple *)v_ptr(shp))->len;
         if (nsh > 64)
             pyl_error(vm, EXC_VALUE, "memoryview: number of dimensions must not exceed 64");
         if (m->ndim != 1 && nsh != 1)
             pyl_error(vm, EXC_TYPE, "memoryview: cast must be 1D -> ND or ND -> 1D");
-        // 单遍解析：__index__ 只调用一次/元素（第二遍会再次重入并可能改写 shape）。
         uint64_t prod = 1;
         for (uint32_t i = 0; i < nsh; i++) {
-            // __index__ 可重入并缩容 list（tuple 不可变）：每轮按当前长度校验。
-            Value shpv = pshp.get();
-            const uint32_t cur_n = shp_list ? ((List *)v_ptr(shpv))->size : ((Tuple *)v_ptr(shpv))->len;
-            if (cur_n != nsh)
-                pyl_error(vm, EXC_VALUE, "memoryview.cast(): shape changed size during cast");
-            Value e = shp_list ? ((List *)v_ptr(shpv))->items[i] : ((Tuple *)v_ptr(shpv))->items[i];
+            Value e = shp_list ? ((List *)v_ptr(shp))->items[i] : ((Tuple *)v_ptr(shp))->items[i];
             int64_t v;
             if (!v_as_int64(vm, e, &v))
                 pyl_error(vm, EXC_TYPE, "memoryview.cast(): elements of shape must be integers");
@@ -388,9 +366,6 @@ Value m_mv_cast(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
             }
         }
     }
-    // 上方 __index__/__hash__ 重入可 release 本视图（data 置空）：建结果前重取并验活。
-    m = (MemView *)v_ptr(pm.get());
-    mv_check_live(vm, m);
     // 建结果视图（ndim 可能变——内联构造，不用 mv_derive）
     MemView *r = (MemView *)gc_alloc(vm, T_MEMVIEW, sizeof(MemView) + 2 * sizeof(int64_t) * ndim);
     // H-37：Queue 槽视图派生链指向父视图（父 release 后整链失效）

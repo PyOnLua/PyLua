@@ -326,7 +326,6 @@ static Value zn_read_at(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
     int64_t idx = 0;
     if (!v_as_int64(vm, ARG(1), &idx))
         pyl_error(vm, EXC_TYPE, "__zip_read_at index must be int");
-    p = (Str *)v_ptr(ARG(0)); // v_as_int64 可能触发 __index__ 搬迁 Str
     bool corrupt = false;
     mz_zip_archive *arc = get_reader(vm, p->data, &corrupt);
     if (!arc)
@@ -384,8 +383,6 @@ static Value zn_wadd(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
         mtime = (MZ_TIME_T)t;
         has_mtime = true;
     }
-    p = (Str *)v_ptr(ARG(0)); // v_as_int64 可能触发 __index__ 搬迁 Str
-    e = (Str *)v_ptr(ARG(1));
     ZipState *zs = zstate(vm);
     auto it = zs->writers.find(std::string(p->data, p->len));
     if (it == zs->writers.end())

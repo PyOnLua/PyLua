@@ -6,9 +6,9 @@ namespace pyl {
 
 Value pyl_int(VM &vm, int64_t i); // int48 快路径，溢出走堆 Int64
 Value pyl_float(VM &vm, double d);
+// v_as_* / v_is_* 契约：纯数值判断，不调用 __index__、不抛异常、不重入。
 bool v_as_int64(VM &vm, Value v, int64_t *out);     // int48 / bool / Int64对象（BigInt 恒 false）
-double v_as_double(VM &vm, Value v);                // 数值统一转 double（BigInt 超界抛 OverflowError）
-bool v_as_double_chk(VM &vm, Value v, double *out); // 受检版：非数值返回 false（不静默给 0.0）
+bool v_as_double(VM &vm, Value v, double *out);     // double/int/bool/Int64/BigInt → double；非数值或 BigInt 超出 double 范围返回 false
 bool v_is_int_kind(VM &vm, Value v);                // int48/bool/Int64
 
 // ---------------- 任意精度整数 ----

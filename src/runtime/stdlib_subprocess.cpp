@@ -599,7 +599,7 @@ Value os_utime(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
         if (t->len != 2)
             pyl_error(vm, EXC_TYPE, "utime: times must be a 2-tuple");
         double at, mt;
-        if (!v_as_double_chk(vm, t->items[0], &at) || !v_as_double_chk(vm, t->items[1], &mt))
+        if (!v_as_double(vm, t->items[0], &at) || !v_as_double(vm, t->items[1], &mt))
             pyl_error(vm, EXC_TYPE, "utime: times must be numbers");
         // 浮点→time_t 越界/NaN 是 UB：先界检（±9.2e18 覆盖 64 位 time_t）
         if (!(at == at) || at < -9.2e18 || at > 9.2e18 || !(mt == mt) || mt < -9.2e18 || mt > 9.2e18)

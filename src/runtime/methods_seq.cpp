@@ -43,7 +43,6 @@ static Value m_list_insert(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) 
     int64_t idx;
     if (!v_as_int64(vm, MARG(1), &idx))
         pyl_error(vm, EXC_TYPE, "insert index must be int");
-    l = methods_as_list(vm, MSELF, "insert"); // 转换可调 __index__ → 可能搬迁
     if (idx < 0)
         idx += l->size;
     if (idx < 0)
@@ -63,7 +62,6 @@ static Value m_list_pop(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
     int64_t idx = l->size - 1;
     if (MNARG(1) && !v_as_int64(vm, MARG(1), &idx))
         pyl_error(vm, EXC_TYPE, "pop index must be int");
-    l = methods_as_list(vm, MSELF, "pop"); // 转换可调 __index__ → 可能搬迁
     if (idx < 0)
         idx += l->size;
     if (idx < 0 || idx >= (int64_t)l->size)
@@ -86,7 +84,6 @@ static Value m_list_index(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
     if (MNARG(2)) {
         if (!v_as_int64(vm, MARG(2), &st))
             pyl_error(vm, EXC_TYPE, "slice indices must be integers or have an __index__ method");
-        l = methods_as_list(vm, MSELF, "index");
         if (st < 0)
             st += l->size;
         if (st < 0)
@@ -97,7 +94,6 @@ static Value m_list_index(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
     if (MNARG(3)) {
         if (!v_as_int64(vm, MARG(3), &en))
             pyl_error(vm, EXC_TYPE, "slice indices must be integers or have an __index__ method");
-        l = methods_as_list(vm, MSELF, "index");
         if (en < 0)
             en += l->size;
         if (en < 0)
@@ -106,7 +102,6 @@ static Value m_list_index(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
             en = l->size;
     }
     Root<Value> pe(vm, VAL_NONE);
-    l = methods_as_list(vm, MSELF, "index");     // 索引转换可调 __index__ → 可能搬迁
     // int48 目标 + 全 int48 区间：直接比较（无 pyl_eq/无重入），遇非 int 元素回退通用循环
     if (v_is_int(MARG(1))) {
         const int64_t needle = v_int(MARG(1));
@@ -778,7 +773,6 @@ static Value m_tuple_index(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) 
     if (MNARG(2)) {
         if (!v_as_int64(vm, MARG(2), &st))
             pyl_error(vm, EXC_TYPE, "slice indices must be integers or have an __index__ method");
-        t = (Tuple *)v_ptr(MSELF); // __index__ 回调可能搬迁 self
         if (st < 0)
             st += t->len;
         if (st < 0)
@@ -790,7 +784,6 @@ static Value m_tuple_index(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) 
     if (MNARG(3)) {
         if (!v_as_int64(vm, MARG(3), &en))
             pyl_error(vm, EXC_TYPE, "slice indices must be integers or have an __index__ method");
-        t = (Tuple *)v_ptr(MSELF);
         if (en < 0)
             en += t->len;
         if (en < 0)
@@ -987,8 +980,7 @@ static Value agen_call_helper(VM &vm, const char *name, Value *args, int nargs) 
     if (!dict_get_str_internal(vm, ::pyl::root_arg(vm, vm.builtins), pyl_str_c(vm, name), &fn) ||
         !(v_is_ptr(fn) && v_ptr(fn)->tt == T_FUNCTION))
         pyl_error(vm, EXC_RUNTIME, "async generator helper missing: %s", name);
-    Root<Value> lpf(RootLocalTag{}, vm, fn);
-    return pyl_call(vm, lpf.get(), args, nargs);
+    return pyl_call(vm, fn, args, nargs);
 }
 static bool agen_is_exc_inst(VM &vm, Value v) {
     if (!(v_is_ptr(v) && v_ptr(v)->tt == T_INSTANCE))

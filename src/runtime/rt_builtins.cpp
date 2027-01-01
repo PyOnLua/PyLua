@@ -12,8 +12,6 @@ static Value n_print(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
     FILE *out = vm.out;
     File *outf = nullptr;
     Root<Value> poutf(vm, VAL_NONE); // 跨 pyl_strvalue(__str__) 保活 outf
-    // H-11：多次 kw 查询前钉住字典并在每次查询时从根槽重取（generic 键 __hash__/__eq__ 可重入搬迁）。
-    Root<Value> pkw(vm, kw.value());
     auto KW = [&]() -> Handle<Dict> { return kw; };
     bool flush = false;
     if (KW()) {
@@ -564,7 +562,6 @@ Value n_breakpoint(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw);
 // open(path, mode='r')：mode 支持 r/w/a + 可选 b/+（'x' 暂不支持）
 static Value n_open(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
     NARGC(nargs, 1);
-    Root<Value> pkw(vm, kw.value());
     auto KW = [&]() -> Handle<Dict> { return kw; };
     if (!(v_is_ptr(ARG(0)) && v_ptr(ARG(0))->tt == T_STR))
         pyl_error(vm, EXC_TYPE, "open() expects file path str");
@@ -574,15 +571,11 @@ static Value n_open(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
         pyl_error(vm, EXC_VALUE, "open(): embedded null character in path");
     char mode_c[8] = "r";
     Value enc_v = VAL_NONE, errs_v = VAL_NONE;
-    Root<Value> lpe(RootLocalTag{}, vm, enc_v), lpr(RootLocalTag{}, vm, errs_v); // kw 重入期间保活编码/错误名串
     Value mode_v = v_ptrv(pyl_str_c(vm, "r"));
-    Root<Value> lpm(RootLocalTag{}, vm, mode_v);
     bool have_mode = nargs >= 2;
     Value modev = nargs >= 2 ? ARG(1) : VAL_NONE;
-    Root<Value> lpmodev(RootLocalTag{}, vm, modev); // kw 查询可重入搬迁：位置/关键字 mode 随 Root<Value> 更新（H24）
     if (KW()) {
         Value mkv = VAL_UNDEF;
-        Root<Value> lpmkv(RootLocalTag{}, vm, mkv);
         Str *mkey = pyl_str_c(vm, "mode");
         if (dict_get_str_internal(vm, ::pyl::root_arg(vm, KW()), mkey, &mkv)) {
             if (have_mode)

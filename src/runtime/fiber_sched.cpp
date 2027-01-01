@@ -139,14 +139,13 @@ Value green_timer_roots(VM &vm, bool create) {
     Module *m = green_fiber_module(vm);
     if (!m)
         return VAL_NONE;
-    Root<Dict> rg(vm, m->globals);
     Value rv = VAL_NONE;
-    if (!dict_get_str_internal(vm, rg.handle(), pyl_str_c(vm, "_timer_roots"), &rv) ||
+    if (!dict_get_str_internal(vm, ::pyl::root_arg(vm, m->globals), pyl_str_c(vm, "_timer_roots"), &rv) ||
         !(v_is_ptr(rv) && v_ptr(rv)->tt == T_LIST)) {
         if (!create)
             return VAL_NONE;
-        Root<List> rl(vm, pyl_new_list(vm));
-        dict_set_str_internal(vm, rg.handle(), pyl_str_c(vm, "_timer_roots"), v_ptrv(rl));
+        List *rl = pyl_new_list(vm);
+        dict_set_str_internal(vm, ::pyl::root_arg(vm, m->globals), pyl_str_c(vm, "_timer_roots"), v_ptrv(rl));
         return v_ptrv(rl);
     }
     return rv;
@@ -1153,7 +1152,7 @@ Value nf_io_wait(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
     if (nargs >= 3) {
         Value tv = vm.co->vs.slots[args_base + 2];
         if (tv != VAL_NONE) {
-            if (!v_as_double_chk(vm, tv, &timeout_s))
+            if (!v_as_double(vm, tv, &timeout_s))
                 pyl_error(vm, EXC_TYPE, "_io_wait: timeout must be a number or None");
             if (timeout_s < 0.0 || timeout_s != timeout_s)
                 pyl_error(vm, EXC_VALUE, "_io_wait: timeout must be >= 0");

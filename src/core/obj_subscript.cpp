@@ -16,10 +16,8 @@ Value pyl_getitem(VM &vm, Value obj, Value key) {
         GCObject *o = v_ptr(obj);
         switch (o->tt) {
         case T_LIST: {
-            Root<Value> po(vm, obj);
-            List *l = (List *)v_ptr(po.get());
+            List *l = (List *)o;
             if (v_as_int64(vm, key, &idx)) {
-                l = (List *)v_ptr(po.get()); // __index__ 回调可能搬迁
                 if (idx < 0)
                     idx += l->size;
                 if (idx < 0 || idx >= (int64_t)l->size)
@@ -27,14 +25,12 @@ Value pyl_getitem(VM &vm, Value obj, Value key) {
                 return l->items[idx];
             }
             if (v_is_ptr(key) && v_ptr(key)->tt == T_SLICE)
-                return slice_container(vm, po.get(), (Slice *)v_ptr(key));
+                return slice_container(vm, obj, (Slice *)v_ptr(key));
             pyl_error(vm, EXC_TYPE, "list indices must be integers or slices, not %s", pyl_type_name(vm, key));
         }
         case T_TUPLE: {
-            Root<Value> po(vm, obj);
-            Tuple *t = (Tuple *)v_ptr(po.get());
+            Tuple *t = (Tuple *)o;
             if (v_as_int64(vm, key, &idx)) {
-                t = (Tuple *)v_ptr(po.get()); // __index__ 回调可能搬迁
                 if (idx < 0)
                     idx += t->len;
                 if (idx < 0 || idx >= (int64_t)t->len)
@@ -42,7 +38,7 @@ Value pyl_getitem(VM &vm, Value obj, Value key) {
                 return t->items[idx];
             }
             if (v_is_ptr(key) && v_ptr(key)->tt == T_SLICE)
-                return slice_container(vm, po.get(), (Slice *)v_ptr(key));
+                return slice_container(vm, obj, (Slice *)v_ptr(key));
             pyl_error(vm, EXC_TYPE, "tuple indices must be integers or slices, not %s", pyl_type_name(vm, key));
         }
         case T_DICT: {
@@ -349,11 +345,10 @@ static void arr_assign_slice_impl(VM &vm, Value selfv, Slice *sl, Value val) {
         }
         return;
     }
-    // 同型 array 源：slice_bounds 可触发 __index__ 并导致 moving GC
-    Root<Value> psrc(vm, val);
+    // 同型 array 源：本段无重入（slice_bounds 只做数值判断、arr_* 不跑用户代码）
     int64_t lo, hi, st;
     slice_bounds(vm, (int64_t)A()->size, ::pyl::root_arg(vm, rsl), &lo, &hi, &st);
-    Array *src = (Array *)v_ptr(psrc.get());
+    Array *src = (Array *)v_ptr(val);
     if (st == 1 && hi < lo)
         hi = lo; // 同 list_assign_slice：空正向区间按插入处理
     if (st == 1) {
@@ -365,7 +360,6 @@ static void arr_assign_slice_impl(VM &vm, Value selfv, Slice *sl, Value val) {
             pyl_error(vm, EXC_BUFFER, "Existing exports of data: object cannot be re-sized");
         if (need != (int64_t)A()->size)
             arr_reserve(vm, A(), (uint32_t)need);
-        src = (Array *)v_ptr(psrc.get());
         size_t tail_bytes = (size_t)((int64_t)A()->size - hi) * isz;
         if (tail_bytes > 0)
             memmove(A()->data + (size_t)(lo + (int64_t)src->size) * isz, A()->data + (size_t)hi * isz, tail_bytes);
@@ -397,36 +391,34 @@ static void arr_assign_slice_impl(VM &vm, Value selfv, Slice *sl, Value val) {
     }
 }
 
-static void arr_del_slice_impl(VM &vm, Value selfv, Slice *sl) {
-    Root<Value> pa(vm, selfv); // array 可搬：slice_bounds 的 __index__ 可搬走接收者
-    auto A = [&]() -> Array * { return (Array *)v_ptr(pa.get()); };
+static void arr_del_slice_impl(VM &vm, Array *a, Slice *sl) {
     int64_t lo, hi, st;
-    slice_bounds(vm, (int64_t)A()->size, ::pyl::root_arg(vm, sl), &lo, &hi, &st);
+    slice_bounds(vm, (int64_t)a->size, ::pyl::root_arg(vm, sl), &lo, &hi, &st);
     if (st == 1 && hi < lo)
         hi = lo; // 空正向区间：无删除（否则 size -= (hi-lo) 反而变大）
-    if (A()->exports)
+    if (a->exports)
         pyl_error(vm, EXC_BUFFER, "Existing exports of data: object cannot be re-sized");
-    uint8_t isz = arr_itemsize(A());
+    uint8_t isz = arr_itemsize(a);
     if (st == 1) {
-        size_t tail_bytes = (size_t)((int64_t)A()->size - hi) * isz;
+        size_t tail_bytes = (size_t)((int64_t)a->size - hi) * isz;
         if (tail_bytes > 0)
-            memmove(A()->data + (size_t)lo * isz, A()->data + (size_t)hi * isz, tail_bytes);
-        A()->size = (uint32_t)((int64_t)A()->size - (hi - lo));
+            memmove(a->data + (size_t)lo * isz, a->data + (size_t)hi * isz, tail_bytes);
+        a->size = (uint32_t)((int64_t)a->size - (hi - lo));
         return;
     }
     // 步长绝对值取无符号域：st == INT64_MIN 时 -st 是有符号溢出 UB；st > 0 时禁止 st + 1 溢出
     uint64_t ast = (st < 0) ? ((uint64_t)(-(st + 1)) + 1) : (uint64_t)st;
     uint32_t w = 0;
-    for (int64_t i = 0; i < (int64_t)A()->size; i++) {
+    for (int64_t i = 0; i < (int64_t)a->size; i++) {
         bool sel =
             (st > 0) ? (i >= lo && i < hi && (i - lo) % st == 0) : (i > hi && i <= lo && (uint64_t)(lo - i) % ast == 0);
         if (!sel) {
             if (w != (uint32_t)i)
-                memcpy(A()->data + (size_t)w * isz, A()->data + (size_t)i * isz, isz);
+                memcpy(a->data + (size_t)w * isz, a->data + (size_t)i * isz, isz);
             w++;
         }
     }
-    A()->size = w;
+    a->size = w;
 }
 
 void pyl_setitem(VM &vm, Value obj, Value key, Value v) {
@@ -445,8 +437,6 @@ void pyl_setitem(VM &vm, Value obj, Value key, Value v) {
             Root<Value> lpv(RootLocalTag{}, vm, v);
             List *l = (List *)v_ptr(po.get());
             if (v_as_int64(vm, key, &idx)) {
-                l = (List *)v_ptr(po.get()); // __index__ 回调可能搬迁
-                v = lpv.get();
                 if (idx < 0)
                     idx += l->size;
                 if (idx < 0 || idx >= (int64_t)l->size)
@@ -467,7 +457,7 @@ void pyl_setitem(VM &vm, Value obj, Value key, Value v) {
             Root<Value> lpv(RootLocalTag{}, vm, v);
             auto A = [&]() -> Array * { return (Array *)v_ptr(po.get()); };
             if (v_as_int64(vm, key, &idx)) {
-                Array *a = A(); // __index__ 回调可能搬迁
+                Array *a = A();
                 if (idx < 0)
                     idx += a->size;
                 if (idx < 0 || idx >= (int64_t)a->size)
@@ -554,7 +544,7 @@ void pyl_setitem(VM &vm, Value obj, Value key, Value v) {
             }
             int64_t idx, val; // int 下标写：值须 0..255（CPython 语义）
             if (v_as_int64(vm, key, &idx) && v_as_int64(vm, lpv.get(), &val)) {
-                ByteArray *bn = (ByteArray *)v_ptr(po.get()); // 两次 __index__ 都可能搬迁
+                ByteArray *bn = (ByteArray *)v_ptr(po.get());
                 if (idx < 0)
                     idx += bn->size;
                 if (idx < 0 || idx >= (int64_t)bn->size)
@@ -567,7 +557,6 @@ void pyl_setitem(VM &vm, Value obj, Value key, Value v) {
             pyl_error(vm, EXC_TYPE, "'%s' object does not support item assignment", pyl_type_name(vm, obj));
         }
         if (o->tt == T_MEMVIEW) {                   // memoryview（本次轮）：CPython memory_ass_sub 同型（检查顺序同）
-            Root<Value> lpv(RootLocalTag{}, vm, v); // 值/键的 __index__ 可重入并搬迁被写值
             MemView *m = (MemView *)o;
             mv_check_live(vm, m);
             if (m->readonly) // 先于值检查（CPython 同序）
@@ -599,38 +588,30 @@ void pyl_setitem(VM &vm, Value obj, Value key, Value v) {
                     if (tk->len > m->ndim)
                         pyl_error(vm, EXC_TYPE, "cannot index %d-dimension view with %u-element tuple", (int)m->ndim,
                                   tk->len);
-                    Root<Value> lpm(RootLocalTag{}, vm, obj), lpk(RootLocalTag{}, vm, key);
                     ptrdiff_t off = 0;
-                    for (uint32_t i = 0; i < ((Tuple *)v_ptr(key))->len; i++) {
+                    for (uint32_t i = 0; i < tk->len; i++) {
                         int64_t di;
-                        if (!v_as_int64(vm, ((Tuple *)v_ptr(key))->items[i], &di))
+                        if (!v_as_int64(vm, tk->items[i], &di))
                             pyl_error(vm, EXC_TYPE, "memoryview: invalid slice key");
-                        off += mv_dim_offset(vm, (MemView *)v_ptr(obj), di, (int)i);
+                        off += mv_dim_offset(vm, m, di, (int)i);
                     }
                     mv_setitem_pack(vm, obj, off, v);
                     return;
                 }
                 pyl_error(vm, EXC_TYPE, "memoryview: invalid slice key");
             }
-            {
-                Root<Value> lpm(RootLocalTag{}, vm, obj); // key 的 __index__ 可搬迁视图
-                if (v_as_int64(vm, key, &idx)) {
-                    m = (MemView *)v_ptr(obj);
-                    mv_check_live(vm, m);
-                    if (m->ndim != 1)
-                        pyl_error(vm, EXC_NOT_IMPL, "sub-views are not implemented");
-                    uint8_t *p = (uint8_t *)mv_elem_ptr(vm, m, idx, 0);
-                    mv_setitem_pack(vm, obj, p - m->data, v);
-                    return;
-                }
+            if (v_as_int64(vm, key, &idx)) {
+                if (m->ndim != 1)
+                    pyl_error(vm, EXC_NOT_IMPL, "sub-views are not implemented");
+                uint8_t *p = (uint8_t *)mv_elem_ptr(vm, m, idx, 0);
+                mv_setitem_pack(vm, obj, p - m->data, v);
+                return;
             }
             if (v_is_ptr(key) && v_ptr(key)->tt == T_SLICE && m->ndim == 1) {
                 // 1 维切片赋值：rvalue 须 buffer 且结构等价（格式/itemsize/ndim/shape[0]）
-                Root<Value> lpm(RootLocalTag{}, vm, obj); // slice 分量 __index__ 可搬迁视图
                 Slice *sl = (Slice *)v_ptr(key);
                 int64_t lo, hi, st;
                 slice_bounds(vm, (int64_t)mv_shape(m)[0], ::pyl::root_arg(vm, sl), &lo, &hi, &st);
-                m = (MemView *)v_ptr(obj); // slice_bounds 内可搬迁
                 mv_check_live(vm, m);
                 int64_t cnt = slice_count(lo, hi, st);
                 const uint8_t *rdata = nullptr; // R12
@@ -722,11 +703,9 @@ void pyl_delitem(VM &vm, Value obj, Value key) {
     if (v_is_ptr(obj)) {
         GCObject *o = v_ptr(obj);
         if (o->tt == T_LIST) {
-            Root<Value> po(vm, obj);
-            List *l = (List *)v_ptr(po.get());
+            List *l = (List *)o;
             int64_t idx;
             if (v_as_int64(vm, key, &idx)) {
-                l = (List *)v_ptr(po.get()); // __index__ 回调可能搬迁
                 if (idx < 0)
                     idx += l->size;
                 if (idx < 0 || idx >= (int64_t)l->size)
@@ -737,17 +716,15 @@ void pyl_delitem(VM &vm, Value obj, Value key) {
                 return;
             }
             if (v_is_ptr(key) && v_ptr(key)->tt == T_SLICE) {
-                list_del_slice(vm, (List *)v_ptr(po.get()), (Slice *)v_ptr(key));
+                list_del_slice(vm, l, (Slice *)v_ptr(key));
                 return;
             }
             pyl_error(vm, EXC_TYPE, "list indices must be integers, not %s", pyl_type_name(vm, key));
         }
         if (o->tt == T_BYTEARRAY) {
-            Root<Value> po(vm, obj); // bytearray 可搬：v_as_int64 可跑 __index__
-            ByteArray *b = (ByteArray *)v_ptr(po.get());
+            ByteArray *b = (ByteArray *)o;
             int64_t idx;
             if (v_as_int64(vm, key, &idx)) {
-                b = (ByteArray *)v_ptr(po.get()); // __index__ 回调可能搬迁
                 if (idx < 0)
                     idx += b->size;
                 if (idx < 0 || idx >= (int64_t)b->size)
@@ -764,11 +741,9 @@ void pyl_delitem(VM &vm, Value obj, Value key) {
             pyl_error(vm, EXC_TYPE, "bytearray indices must be integers, not %s", pyl_type_name(vm, key));
         }
         if (o->tt == T_ARRAY) {
-            Root<Value> po(vm, obj); // array 可搬：v_as_int64 可跑 __index__
-            auto A = [&]() -> Array * { return (Array *)v_ptr(po.get()); };
+            Array *a = (Array *)o;
             int64_t idx;
             if (v_as_int64(vm, key, &idx)) {
-                Array *a = A();
                 if (idx < 0)
                     idx += a->size;
                 if (idx < 0 || idx >= (int64_t)a->size)
@@ -782,7 +757,7 @@ void pyl_delitem(VM &vm, Value obj, Value key) {
                 return;
             }
             if (v_is_ptr(key) && v_ptr(key)->tt == T_SLICE) {
-                arr_del_slice_impl(vm, obj, (Slice *)v_ptr(key));
+                arr_del_slice_impl(vm, a, (Slice *)v_ptr(key));
                 return;
             }
             pyl_error(vm, EXC_TYPE, "array indices must be integers, not %s", pyl_type_name(vm, key));

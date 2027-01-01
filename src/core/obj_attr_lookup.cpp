@@ -283,22 +283,18 @@ static Value type_find_attr_cached(VM &vm, Type *t, Str *name, Type **owner_out)
             *owner_out = ce->owner;
         return ce->value;
     }
-    // 未命中：MRO 扫描走 dict_get_str_internal（不重入），名字与结果仍按根槽保活（防御）
-    Root<Value> pname(vm, v_ptrv(name));
-    auto NAME = [&]() -> Str * { return (Str *)v_ptr(pname.get()); };
+    // 未命中：MRO 扫描走 dict_get_str_internal（不重入；本段无 GC 点）
     Value out = VAL_UNDEF;
     Type *owner = nullptr;
     for (uint32_t i = 0; i < t->nmro; i++) {
         Dict *d = t->mro[i]->dict;
         if (!d)
             continue;
-        name = NAME();
         if (dict_get_str_internal(vm, ::pyl::root_arg(vm, d), name, &out)) {
             owner = t->mro[i];
             break;
         }
     }
-    name = NAME();
 #ifdef PYLUA_APICHECK
     gc_apicheck_value(vm, out, "type_find_attr.dict", &out);
 #endif
@@ -514,10 +510,9 @@ static Value descr_native_payload(VM &vm, Value obj) {
 
 // getset 字段读取（CPython property.fget/fset/fdel/__doc__、classmethod/staticmethod.__func__、
 // 三者 __isabstractmethod__）：原生载荷直读，不绑定（数据描述符语义）。
-// 载荷 T_WRAPPER 可搬；dict_get_str_internal 不重入，仍不得复用入口裸 Wrapper*（每次从 Root<Value> 重取，防御）。
+// 载荷 T_WRAPPER 可搬：pw 根跨 __isabstractmethod__ 的 pyl_truthy 重入保活。
 bool descr_field_get(VM &vm, Value obj, Str *name, Value *out) {
-    Root<Value> pobj(vm, obj);
-    Value wv = descr_native_payload(vm, pobj.get());
+    Value wv = descr_native_payload(vm, obj);
     if (wv == VAL_UNDEF)
         return false;
     Root<Value> pw(vm, wv);
@@ -549,8 +544,7 @@ bool descr_field_get(VM &vm, Value obj, Str *name, Value *out) {
         for (int i = 0; i < ncheck; i++) { // nogc: 只产出布尔，本轮不产根
             Value f = i == 0 ? W()->a : i == 1 ? W()->b : W()->c;
             if (v_is_ptr(f) && v_ptr(f)->tt == T_FUNCTION && ((Function *)v_ptr(f))->attrs) {
-                Root<Value> lpf(RootLocalTag{}, vm, f);
-                Function *fn = (Function *)v_ptr(lpf.get());
+                Function *fn = (Function *)v_ptr(f);
                 Value av;
                 if (dict_get_str_internal(vm, ::pyl::root_arg(vm, fn->attrs), abl, &av) && pyl_truthy(vm, av)) {
                     *out = VAL_TRUE;
@@ -600,10 +594,8 @@ bool pyl_descr_cache_get(VM &vm, Type *t, Str *name, Value *descr_out, Value *ge
         *kind_out = ce->kind;
         return true;
     }
-    Root<Value> pname(vm, v_ptrv(name));
-    auto NAME = [&]() -> Str * { return (Str *)v_ptr(pname.get()); };
+    // 本函数无重入/GC 点：类字典查找与描述符字段直读均使用裸值。
     Value cv = type_find_attr(vm, t, name);
-    name = NAME();
     uint32_t dk = v_is_ptr(cv) ? pyl_descr_kind(vm, cv) : 0;
     if (!v_is_ptr(cv) || !dk) {
         // 负缓存：当前 epoch 内该类无此描述符；类字典变更会递增 type_dict_epoch 使槽失效
@@ -619,21 +611,13 @@ bool pyl_descr_cache_get(VM &vm, Type *t, Str *name, Value *descr_out, Value *ge
         }
         return false;
     }
-    cv = type_find_attr(vm, t, name); // 能力位刷新可能驻留名字：按现地址重取
-    name = NAME();
-    if (!v_is_ptr(cv))
-        return false;
-    Root<Value> pcv(RootLocalTag{}, vm, cv);
     Value g = VAL_UNDEF, s = VAL_UNDEF, d = VAL_UNDEF;
-    Root<Value> pg(RootLocalTag{}, vm, g), ps(RootLocalTag{}, vm, s), pd(RootLocalTag{}, vm, d);
     if (dk & TF_HAS_GET)
-        g = descr_dunder(vm, pcv.get(), "__get__");
+        g = descr_dunder(vm, cv, "__get__");
     if (dk & TF_HAS_SET)
-        s = descr_dunder(vm, pcv.get(), "__set__");
+        s = descr_dunder(vm, cv, "__set__");
     if (dk & TF_HAS_DELETE)
-        d = descr_dunder(vm, pcv.get(), "__delete__");
-    cv = pcv.get();
-    name = NAME();
+        d = descr_dunder(vm, cv, "__delete__");
     ce->name = name;
     ce->descr = cv;
     ce->get_fn = g;
@@ -951,23 +935,20 @@ bool attrs_name_traceback(const Str *n) {
 }
 bool attrs_name_dict(const Str *n) { return n && n->len == 8 && memcmp(n->data, "__dict__", 8) == 0; }
 bool inst_attr_get(VM &vm, Handle<Instance> hin, Str *name, Value *out) {
-    Root<Value> pname(vm, v_ptrv(name));
     // 延迟 traceback：首次读取 __traceback__ 才物化文本（避免展开期读盘/格式化）。
     if (attrs_name_traceback(name))
         pyl_materialize_lazy_traceback(vm, hin.value());
-    name = (Str *)v_ptr(pname.get());
-    Root<Instance> in(vm, hin.value());
-    if (in->attrs)
-        return dict_get_str_internal(vm, ::pyl::root_arg(vm, in->attrs), name, out);
-    if (!in->shape)
+    if (hin->attrs)
+        return dict_get_str_internal(vm, ::pyl::root_arg(vm, hin->attrs), name, out);
+    if (!hin->shape)
         return false;
-    int32_t sl = shape_find_slot(in->shape, name);
+    int32_t sl = shape_find_slot(hin->shape, name);
     if (sl < 0)
         return false;
     Value v = VAL_UNDEF;
     {
         NoGCGuard ng(vm);
-        Instance *ip = in.raw(ng);
+        Instance *ip = hin.raw(ng);
         v = (ip->slots && (uint32_t)sl < inst_cap(ip)) ? ip->slots[sl] : VAL_UNDEF;
     }
     if (v == VAL_UNDEF)
@@ -1001,38 +982,23 @@ bool pyl_inst_attr_get_internal(VM &vm, Value obj, Str *name, Value *out) {
 }
 
 int pyl_lookup_attr(VM &vm, Value obj, Str *name, Value *raw) {
-    Root<Value> pname(vm, v_ptrv(name));
-    auto NAME = [&]() -> Str * { return (Str *)v_ptr(pname.get()); };
     if (v_is_ptr(obj)) {
         GCObject *o = v_ptr(obj);
         if (o->tt == T_INSTANCE) {
-            // 实例字典/类字典查找可重入键 __eq__（generic 表）与分配：typed 根，每次从根槽重取。
-            Root<Instance> robj(vm, (Instance *)o);
-            auto IN = [&]() -> Instance * {
-                NoGCGuard nogc(vm);
-                return robj.raw(nogc);
-            };
-            Instance *in = IN();
+            // 本函数无重入/GC 点：实例与类字典查找走 dict_get_str_internal，裸指针直接使用。
+            Instance *in = (Instance *)o;
             // 实例级 __getattribute__ 覆写：所有名字（含 __class__/__dict__）都必须走用户钩子，IC 让路。
             if (pyl_type_has_custom_getattribute(vm, in->type))
                 return 3;
-            in = IN(); // 钩子判定可能驻留名字
-            name = NAME();
             if (dunder_name(name, 8) && (str_eq(name, pyl_rstr(vm, RID_CLASS)) || str_eq(name, pyl_rstr(vm, RID_DICT))))
                 return 3; // __class__ / __dict__ 与 pyl_getattr 同序，不走 attrs 遮蔽
-            in = IN();    // pyl_rstr 首用可分配搬迁
-            name = NAME();
             // 描述符三类型实例（真类型化轮）：getset 字段直读在 pyl_getattr——类字典原生一律慢路径
             if (in->type->payload_kind == PK_PROPERTY || in->type->payload_kind == PK_CLASSMETHOD ||
                 in->type->payload_kind == PK_STATICMETHOD)
                 return 3;
             Value cv = type_find_attr(vm, in->type, name);
-            // 类字典 MRO 遍历可重入键 __eq__：实例可能已搬迁，后续 inst_attr_get 必须用现地址
-            in = IN();
-            name = NAME();
             if (cv != VAL_UNDEF) {
-                Root<Value> lpcv(RootLocalTag{}, vm, cv); // inst_attr_get 可重入搬迁：cv 随槽更新，未命中回填时不悬垂
-                if (pyl_descr_kind(vm, lpcv.get()) != 0)
+                if (pyl_descr_kind(vm, cv) != 0)
                     return 3; // property/class/static（含三类型子类实例）
                               // 与脚本通用描述符：慢路径（kind2 值缓存按
                               // tt<<8 键会跨实例串值，且必须走 __get__）
@@ -1041,12 +1007,6 @@ int pyl_lookup_attr(VM &vm, Value obj, Str *name, Value *raw) {
                     *raw = out;
                     return 2;
                 }
-                name = NAME();
-                // inst_attr_get 可重入（generic attrs 键 __eq__）删除类属性：不得缓存/返回已删的旧 cv，
-                // 按未命中交慢路径回落 __getattr__/AttributeError（H17）。
-                cv = type_find_attr(vm, IN()->type, name);
-                if (cv == VAL_UNDEF)
-                    return 3;
                 if (v_is_ptr(cv) &&
                     (v_ptr(cv)->tt == T_FUNCTION || v_ptr(cv)->tt == T_NATIVE || v_ptr(cv)->tt == T_LRU)) {
                     *raw = cv;
@@ -1070,10 +1030,8 @@ int pyl_lookup_attr(VM &vm, Value obj, Str *name, Value *raw) {
         if (o->tt == T_LRU)
             return 3; // 含 __wrapped__ 等实例异质属性，走慢路径
         if (o->tt == T_ARRAY) {
-            // 名字比较要 intern（可分配搬迁）：本分支内钉住 array，prim_kind 再取现态
-            Root<Value> lpobj(RootLocalTag{}, vm, obj);
             if (str_eq(name, pyl_str_c(vm, "typecode")) || str_eq(name, pyl_str_c(vm, "itemsize")))
-                return 3; // 同上：各 array 实例 typecode/itemsize 不同，不能按 tt<<8 缓存
+                return 3; // 各 array 实例 typecode/itemsize 不同，不能按 tt<<8 缓存
         }
         PrimKind k = prim_kind(vm, obj);
         if (vm.method_tables[k]) {
@@ -1082,7 +1040,6 @@ int pyl_lookup_attr(VM &vm, Value obj, Str *name, Value *raw) {
                 *raw = out;
                 return 1; // bind self=obj
             }
-            name = NAME();
         }
         {
             Value cv;
@@ -1100,17 +1057,10 @@ int pyl_lookup_attr(VM &vm, Value obj, Str *name, Value *raw) {
 
 // 下方 super_getattr 的只读快查（OP_SELF 用）：非 bind 形态、MRO 命中原始函数/native 才成功。
 bool pyl_super_method_lookup(VM &vm, Super *sp, Str *name, Value *fn_out, Value *self_out) {
-    Root<Super> rsp(vm, sp);
-    Root<Value> pname(vm, v_ptrv(name));
-    auto SP = [&]() -> Super * {
-        Value v = rsp.value();
-        return (v_is_ptr(v) && v_ptr(v)) ? (Super *)v_ptr(v) : nullptr;
-    };
-    auto NAME = [&]() -> Str * { return (Str *)v_ptr(pname.get()); };
-    if (v_is_ptr(SP()->bind))
+    if (!sp || v_is_ptr(sp->bind))
         return false;
     Type *t = nullptr;
-    Value ob = SP()->obj;
+    Value ob = sp->obj;
     if (v_is_ptr(ob) && v_ptr(ob)->tt == T_INSTANCE)
         t = ((Instance *)v_ptr(ob))->type;
     else if (v_is_ptr(ob) && v_ptr(ob)->tt == T_TYPE)
@@ -1118,7 +1068,7 @@ bool pyl_super_method_lookup(VM &vm, Super *sp, Str *name, Value *fn_out, Value 
     if (!t)
         return false;
     uint32_t from = 0;
-    Type *cls = SP()->cls;
+    Type *cls = sp->cls;
     for (uint32_t i = 0; i < t->nmro; i++)
         if (t->mro[i] == cls) {
             from = i + 1;
@@ -1127,12 +1077,11 @@ bool pyl_super_method_lookup(VM &vm, Super *sp, Str *name, Value *fn_out, Value 
     for (uint32_t j = from; j < t->nmro; j++) {
         Dict *d = t->mro[j]->dict;
         Value out;
-        if (!(d && dict_get_str_internal(vm, ::pyl::root_arg(vm, d), NAME(), &out)))
+        if (!(d && dict_get_str_internal(vm, ::pyl::root_arg(vm, d), name, &out)))
             continue;
         if (v_is_ptr(out) && (v_ptr(out)->tt == T_FUNCTION || v_ptr(out)->tt == T_NATIVE)) {
-            Value ob2 = SP()->obj; // 查找可重入搬迁：按根槽重取
             *fn_out = out;
-            *self_out = (v_is_ptr(ob2) && v_ptr(ob2)->tt == T_INSTANCE) ? ob2 : VAL_NOSELF;
+            *self_out = (v_is_ptr(ob) && v_ptr(ob)->tt == T_INSTANCE) ? ob : VAL_NOSELF;
             return true;
         }
         return false; // 描述符/普通值：交完整 super_getattr
@@ -1142,37 +1091,32 @@ bool pyl_super_method_lookup(VM &vm, Super *sp, Str *name, Value *fn_out, Value 
 
 // super 代理属性查找：沿 obj 实际类型 MRO 中 cls 之后的区间
 Value super_getattr(VM &vm, Handle<Super> hsp, Str *name) {
-    Root<Super> sp(vm, hsp.value());
-    Root<Value> pname(vm, v_ptrv(name));
-    auto NAME = [&]() -> Str * { return (Str *)v_ptr(pname.get()); };
     // 内省属性（CPython 同）：__thisclass__ = 起点类
     if (str_eq(name, pyl_str_c(vm, "__thisclass__")))
-        return v_ptrv(sp->cls);
+        return v_ptrv(hsp->cls);
     if (str_eq(name, pyl_str_c(vm, "__self__")))
-        return v_is_ptr(sp->bind) ? sp->bind : sp->obj;
+        return v_is_ptr(hsp->bind) ? hsp->bind : hsp->obj;
     // 沿 obj 的类型的 MRO
     Type *t = nullptr;
-    if (v_is_ptr(sp->obj) && v_ptr(sp->obj)->tt == T_INSTANCE)
-        t = ((Instance *)v_ptr(sp->obj))->type;
-    else if (v_is_ptr(sp->obj) && v_ptr(sp->obj)->tt == T_TYPE)
-        t = (Type *)v_ptr(sp->obj);
+    if (v_is_ptr(hsp->obj) && v_ptr(hsp->obj)->tt == T_INSTANCE)
+        t = ((Instance *)v_ptr(hsp->obj))->type;
+    else if (v_is_ptr(hsp->obj) && v_ptr(hsp->obj)->tt == T_TYPE)
+        t = (Type *)v_ptr(hsp->obj);
     if (!t)
         pyl_error(vm, EXC_TYPE, "super(cls, obj): obj is not an instance of cls");
     Value out = VAL_UNDEF;
     uint32_t from = 0; // 起点类在 MRO 里的下标 + 1；不在则 0
     for (uint32_t i = 0; i < t->nmro; i++)
-        if (t->mro[i] == sp->cls) {
+        if (t->mro[i] == hsp->cls) {
             from = i + 1;
             break;
         }
     // 取到的方法绑定到谁：常规是 obj；元类方法里的 super.__call__ 绑定到首参 cls
     for (uint32_t j = from; j < t->nmro; j++) { // nogc: 命中即返回，至多产出一个绑定方法
         Dict *d = t->mro[j]->dict;
-        name = NAME();
         if (!(d && dict_get_str_internal(vm, ::pyl::root_arg(vm, d), name, &out)))
             continue;
-        name = NAME();
-        Value self_v = v_is_ptr(sp->bind) ? sp->bind : sp->obj;
+        Value self_v = v_is_ptr(hsp->bind) ? hsp->bind : hsp->obj;
         // 描述符统一协议（P4）：沿 MRO 取到即调 __get__(descr, self, type(self))；
         // 数据描述符无 __get__ 时返回对象本身（CPython super 同型）。三件套/脚本描述符同一路径。
         if (v_is_ptr(out)) {
@@ -1212,7 +1156,7 @@ Value super_getattr(VM &vm, Handle<Super> hsp, Str *name) {
         Value f;
         if (dict_get_str_internal(vm, ::pyl::root_arg(vm, vm.builtins), pyl_str_c(vm, "__object_init__"), &f)) {
             Bound *b = (Bound *)gc_alloc(vm, T_BOUND, sizeof(Bound));
-            b->self = sp->obj;
+            b->self = hsp->obj;
             b->func = f;
             gc_barrier(vm, (GCObject *)b, b->self); // OLD Bound → 幼年 self/func
             gc_barrier(vm, (GCObject *)b, b->func);
@@ -1224,14 +1168,14 @@ Value super_getattr(VM &vm, Handle<Super> hsp, Str *name) {
         Value f;
         if (dict_get_str_internal(vm, ::pyl::root_arg(vm, vm.builtins), pyl_str_c(vm, "__object_init_subclass__"), &f)) {
             Bound *b = (Bound *)gc_alloc(vm, T_BOUND, sizeof(Bound));
-            b->self = v_is_ptr(sp->bind) ? sp->bind : sp->obj;
+            b->self = v_is_ptr(hsp->bind) ? hsp->bind : hsp->obj;
             b->func = f;
             gc_barrier(vm, (GCObject *)b, b->self); // OLD Bound → 幼年 self/func
             gc_barrier(vm, (GCObject *)b, b->func);
             return v_ptrv(b);
         }
     }
-    pyl_error(vm, EXC_ATTRIBUTE, "super() has no attribute '%s'", NAME()->data);
+    pyl_error(vm, EXC_ATTRIBUTE, "super() has no attribute '%s'", name->data);
 }
 
 // ---------------- 全吞读取（??. / getattr 三参） ----

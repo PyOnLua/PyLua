@@ -490,18 +490,16 @@ class Engine {
                 n->owner = VAL_NONE; // gc_trav_native 会读取该槽
                 n->fn = FieldThunk<T, F>::call;
                 n->user = box;
-                Root<Native> rn(*eng_.vm_, n);
-                rn->name = pyl_str_c(*eng_.vm_, fname);
-                gc_barrier(*eng_.vm_, (GCObject *)v_ptr(rn.value()), v_ptrv(rn->name));
+                n->name = pyl_str_c(*eng_.vm_, fname);
+                gc_barrier(*eng_.vm_, (GCObject *)n, v_ptrv(n->name));
                 Wrapper *w = (Wrapper *)gc_alloc(*eng_.vm_, T_WRAPPER, sizeof(Wrapper));
                 w->kind = W_PROPERTY;
-                w->a = rn.value(); // fget
+                w->a = v_ptrv(n); // fget
                 w->b = VAL_NONE;   // 无 setter
                 w->c = VAL_NONE;   // 无 fdel（VAL_NONE != 0，四槽逐一写全）
                 w->d = VAL_NONE;   // 无 doc
-                gc_barrier(*eng_.vm_, (GCObject *)w, rn.value());
-                Root<Wrapper> rw(*eng_.vm_, w);
-                dict_set_str_internal(*eng_.vm_, ::pyl::root_arg(*eng_.vm_, type()->dict), pyl_str_c(*eng_.vm_, fname), rw.value());
+                gc_barrier(*eng_.vm_, (GCObject *)w, v_ptrv(n));
+                dict_set_str_internal(*eng_.vm_, ::pyl::root_arg(*eng_.vm_, type()->dict), pyl_str_c(*eng_.vm_, fname), v_ptrv(w));
                 eng_.vm_->type_dict_epoch++; // 类字典变更：使旧属性/描述符 IC 失效（M14）
             });
             return *this;

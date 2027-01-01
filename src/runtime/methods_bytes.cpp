@@ -44,41 +44,36 @@ Value m_file_truncate(VM &vm, uint32_t args_base, int nargs, Handle<Dict>);
 // ---------------- bytes / bytearray ----
 // encode/decode 公共取参：encoding/errors 位置 + kw 双通道。输出 Value（调用方须挂根跨编码/解码）。
 void codec_args(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw, Str *self_name, Value *enc, Value *errs) {
-    Root<Value> pkw(vm, kw.value());
-    Value self_name_v = v_ptrv(self_name);
-    Root<Value> pself_name(RootLocalTag{}, vm, self_name_v);
-    auto SELF_NAME = [&]() -> Str * { return (Str *)v_ptr(self_name_v); };
     auto KW = [&]() -> Handle<Dict> { return kw; };
     Value encv = v_ptrv(pyl_str_c(vm, "utf-8"));
     Value errsv = v_ptrv(pyl_str_c(vm, "strict"));
-    Root<Value> penc(vm, encv), perrs(vm, errsv);
     Value v;
     if (MNARG(1)) {
         v = MARG(1);
         if (!(v_is_ptr(v) && v_ptr(v)->tt == T_STR))
-            pyl_error(vm, EXC_TYPE, "%s() encoding must be str", SELF_NAME()->data);
-        penc.rebind(v);
+            pyl_error(vm, EXC_TYPE, "%s() encoding must be str", self_name->data);
+        encv = v;
     }
     if (MNARG(2)) {
         v = MARG(2);
         if (!(v_is_ptr(v) && v_ptr(v)->tt == T_STR))
-            pyl_error(vm, EXC_TYPE, "%s() errors must be str", SELF_NAME()->data);
-        perrs.rebind(v);
+            pyl_error(vm, EXC_TYPE, "%s() errors must be str", self_name->data);
+        errsv = v;
     }
     if (KW()) {
         if (dict_get_str_internal(vm, ::pyl::root_arg(vm, KW()), pyl_str_c(vm, "encoding"), &v) && !v_is_none(v)) {
             if (!(v_is_ptr(v) && v_ptr(v)->tt == T_STR))
-                pyl_error(vm, EXC_TYPE, "%s() encoding must be str", SELF_NAME()->data);
-            penc.rebind(v);
+                pyl_error(vm, EXC_TYPE, "%s() encoding must be str", self_name->data);
+            encv = v;
         }
         if (dict_get_str_internal(vm, ::pyl::root_arg(vm, KW()), pyl_str_c(vm, "errors"), &v) && !v_is_none(v)) {
             if (!(v_is_ptr(v) && v_ptr(v)->tt == T_STR))
-                pyl_error(vm, EXC_TYPE, "%s() errors must be str", SELF_NAME()->data);
-            perrs.rebind(v);
+                pyl_error(vm, EXC_TYPE, "%s() errors must be str", self_name->data);
+            errsv = v;
         }
     }
-    *enc = penc.get();
-    *errs = perrs.get();
+    *enc = encv;
+    *errs = errsv;
 }
 Value m_str_encode(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
     if ((!kw || !kw->elive) && (nargs == 1 || (nargs == 2 && v_is_ptr(MARG(1)) && v_ptr(MARG(1))->tt == T_STR &&
@@ -681,10 +676,9 @@ static Value m_bl_splitlines(VM &vm, uint32_t args_base, int nargs, Handle<Dict>
 
 static Value m_bl_split(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
     Value self = MSELF;
-    Root<Value> lpself(RootLocalTag{}, vm, self); // bytearray 可搬：arg_maxsplit 的 __index__ 可搬走接收者
     int64_t maxsplit = arg_maxsplit(vm, args_base, nargs, 2);
-    List *out = pyl_new_list(vm);        // 必须在参数求值之后分配：否则 fresh 列表跨重入无根
-    const uint8_t *sd = v_bl_data(self); // 参数求值之后取：__index__ 可能 extend/缩容使缓冲搬迁
+    List *out = pyl_new_list(vm);
+    const uint8_t *sd = v_bl_data(self);
     uint32_t sl = v_bl_len(self);
     const bool self_is_ba = v_ptr(self)->tt == T_BYTEARRAY;
     auto mkpart = [&](const uint8_t *p, uint32_t n) -> Value {

@@ -349,7 +349,7 @@ TsTimeout ts_parse_timeout(VM &vm, Value v) {
     if (v == VAL_UNDEF || v == VAL_NONE)
         return TsTimeout{};
     double d;
-    if (!v_as_double_chk(vm, v, &d))
+    if (!v_as_double(vm, v, &d))
         pyl_error(vm, EXC_TYPE, "timeout must be a number or None, not %s", pyl_type_name(vm, v));
     if (d != d)
         pyl_error(vm, EXC_VALUE, "timeout must not be NaN");
@@ -557,7 +557,6 @@ Value n_ts_stats(VM &vm, uint32_t, int nargs, Handle<Dict>) {
         }
     }
     Dict *d = pyl_new_dict(vm);
-    Root<Dict> rd(vm, d);
     dict_set_str_internal(vm, ::pyl::root_arg(vm, d), pyl_str_c(vm, "regions"), pyl_int(vm, (int64_t)regions));
     dict_set_str_internal(vm, ::pyl::root_arg(vm, d), pyl_str_c(vm, "named"), pyl_int(vm, (int64_t)named));
     dict_set_str_internal(vm, ::pyl::root_arg(vm, d), pyl_str_c(vm, "allocated_bytes"),
@@ -566,13 +565,11 @@ Value n_ts_stats(VM &vm, uint32_t, int nargs, Handle<Dict>) {
     dict_set_str_internal(vm, ::pyl::root_arg(vm, d), pyl_str_c(vm, "overhead_bytes"),
                  pyl_int(vm, (int64_t)(total_alloc - total_data)));
     Dict *by_kind = pyl_new_dict(vm);
-    Root<Dict> rk(vm, by_kind);
     for (uint32_t k = 0; k <= SHARED_KIND_COUNTER; ++k) {
         const KindAgg &ka = kinds[k];
         if (!ka.count)
             continue;
         Dict *e = pyl_new_dict(vm);
-        Root<Dict> re(vm, e);
         dict_set_str_internal(vm, ::pyl::root_arg(vm, e), pyl_str_c(vm, "count"), pyl_int(vm, (int64_t)ka.count));
         dict_set_str_internal(vm, ::pyl::root_arg(vm, e), pyl_str_c(vm, "allocated_bytes"),
                      pyl_int(vm, (int64_t)ka.allocated));

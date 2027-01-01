@@ -189,7 +189,7 @@ static double cs_num_val(VM &vm, Value v) {
     if (v_as_int64(vm, v, &i))
         return (double)i;
     double d = 0;
-    if (v_as_double_chk(vm, v, &d))
+    if (v_as_double(vm, v, &d))
         return d;
     pyl_error(vm, EXC_RUNTIME, "cachestore: corrupt numeric field");
 }
@@ -315,7 +315,7 @@ static Value cs_new(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
     double ttl = 0.0;
     if (nargs >= 2 && !v_is_none(ARG(1))) {
         if (ARG(1) == VAL_TRUE || ARG(1) == VAL_FALSE || v_is_bigint(ARG(1)) ||
-            !v_as_double_chk(vm, ARG(1), &ttl))
+            !v_as_double(vm, ARG(1), &ttl))
             pyl_error(vm, EXC_TYPE, "cachestore: ttl must be a number or None");
         if (!std::isfinite(ttl) || ttl < 0.0)
             pyl_error(vm, EXC_VALUE, "cachestore: ttl must be a non-negative finite number");

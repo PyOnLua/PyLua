@@ -444,7 +444,7 @@ bool str_to_double(VM &vm, const char *s, uint32_t n, double *out) {
 // ---------------- format 精简规格 ----
 // [[fill]align][width][.prec][type]   align: < ^ >   type: s d f g e x o b %上限
 Str *format_value(VM &vm, Value v, Str *spec) {
-    // v/spec 跨 __format__ / __index__ / __str__ 可重入搬迁：地址锚根写回局部变量
+    // v/spec 跨 __format__ / __str__ 可重入搬迁：地址锚根写回局部变量
     Root<Value> pv_local(RootLocalTag{}, vm, v);
     Value spec_v = v_ptrv(spec);
     Root<Value> pspec(RootLocalTag{}, vm, spec_v);
@@ -691,7 +691,9 @@ Str *format_value(VM &vm, Value v, Str *spec) {
     case 'E': {
         if (!v_is_double(v) && !is_int && !is_big)
             pyl_error(vm, EXC_VALUE, "Unknown format code '%c' for object of type '%s'", type, pyl_type_name(vm, v));
-        double d = v_as_double(vm, v);
+        double d;
+        if (!v_as_double(vm, v, &d)) // 上面已限定数值：唯一失败情形是 BigInt 超出 double 范围
+            pyl_error(vm, EXC_OVERFLOW, "int too large to convert to float");
         if (zflag && d == 0.0)
             d = 0.0; // z 旗标：-0.0 归一（赋 +0.0 清符号位）
         if (prec < 0)
@@ -720,8 +722,11 @@ Str *format_value(VM &vm, Value v, Str *spec) {
     }
     case '%': {
         double d;
-        if (!v_as_double_chk(vm, v, &d))
+        if (!v_as_double(vm, v, &d)) {
+            if (v_is_bigint(v))
+                pyl_error(vm, EXC_OVERFLOW, "int too large to convert to float");
             pyl_error(vm, EXC_VALUE, "Unknown format code '%%' for object of type '%s'", pyl_type_name(vm, v));
+        }
         if (zflag && d == 0.0)
             d = 0.0; // 同 f 族
         if (prec < 0)
@@ -1134,8 +1139,11 @@ Str *str_percent_format(VM &vm, Str *fmt, Value rhs) {
             continue;
         }
         double d;
-        if (!v_as_double_chk(vm, av, &d))
+        if (!v_as_double(vm, av, &d)) {
+            if (v_is_bigint(av))
+                pyl_error(vm, EXC_OVERFLOW, "int too large to convert to float");
             pyl_error(vm, EXC_TYPE, "must be real number, not %s", pyl_type_name(vm, av));
+        }
         if (pct_put_double(vm, sb, d, type, prec, left, plus, space, zero, width))
             continue;
         char spec[48];

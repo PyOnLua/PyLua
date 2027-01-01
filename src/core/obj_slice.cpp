@@ -4,31 +4,29 @@
 namespace pyl {
 
 void slice_bounds(VM &vm, int64_t len, Handle<Slice> hs, int64_t *out_lo, int64_t *out_hi, int64_t *out_st) {
-    Root<Slice> s(vm, hs.value());
     static const char *MUST_INT = "slice indices must be integers or have an __index__ method";
-    Root<Value> ps(vm, v_ptrv(s)); // 分量 __index__ 可跑用户代码：Slice 自身可能被搬迁
     int64_t step = 1;
-    if (!v_is_none(s->step)) {
-        if (!v_as_int64(vm, s->step, &step))
+    if (!v_is_none(hs->step)) {
+        if (!v_as_int64(vm, hs->step, &step))
             pyl_error(vm, EXC_TYPE, "%s", MUST_INT);
 
         if (step == 0)
             pyl_error(vm, EXC_VALUE, "slice step cannot be zero");
     }
     int64_t lo, hi;
-    if (v_is_none(s->start)) {
+    if (v_is_none(hs->start)) {
         lo = (step > 0) ? 0 : len - 1;
     } else {
-        if (!v_as_int64(vm, s->start, &lo))
+        if (!v_as_int64(vm, hs->start, &lo))
             pyl_error(vm, EXC_TYPE, "%s", MUST_INT);
 
         if (lo < 0)
             lo += len;
     }
-    if (v_is_none(s->stop)) {
+    if (v_is_none(hs->stop)) {
         hi = (step > 0) ? len : -1;
     } else {
-        if (!v_as_int64(vm, s->stop, &hi))
+        if (!v_as_int64(vm, hs->stop, &hi))
             pyl_error(vm, EXC_TYPE, "%s", MUST_INT);
 
         if (hi < 0)
@@ -61,9 +59,8 @@ void slice_bounds(VM &vm, int64_t len, Handle<Slice> hs, int64_t *out_lo, int64_
 // slice.indices(length)（CPython slice.indices 同型）：复用上方钳位规约，返回 (start, stop, step)。
 // 调用方已校验 length 为非负 int。
 Value pyl_slice_indices(VM &vm, Handle<Slice> hs, int64_t len) {
-    Root<Slice> s(vm, hs.value());
     int64_t lo, hi, st;
-    slice_bounds(vm, len, ::pyl::root_arg(vm, s), &lo, &hi, &st);
+    slice_bounds(vm, len, hs, &lo, &hi, &st);
     Value items[3] = {pyl_int(vm, lo), pyl_int(vm, hi), pyl_int(vm, st)};
     return v_ptrv(pyl_new_tuple(vm, items, 3));
 }
@@ -322,8 +319,6 @@ bool pyl_slice_get_fast(VM &vm, Value obj, Value start, Value stop, Value step, 
 }
 
 Value slice_container(VM &vm, Value obj, Slice *sl) {
-    // 切片边界转换会跑 __index__：期间 obj 不得搬迁（items/n 在下面按值使用）
-    MoveFreeze mf(vm);
     if (v_is_byteslike(obj)) { // 字节级切片（无码点表）→ 同型返回；先计数一次分配
         uint32_t n = v_bl_len(obj);
         int64_t lo, hi, st;
@@ -481,7 +476,6 @@ Value slice_container(VM &vm, Value obj, Slice *sl) {
         // 顺手填值：结果的码点数 = 实际拷入的码点个数
         return v_ptrv(pyl_str_finalize(vm, out, w, str_bytes_are_ascii(out->data, w), ncp));
     }
-    Root<Value> pobj(vm, obj);
     auto seq_of = [&](const Value &v, Value **items, uint32_t *len) -> bool {
         if (!v_is_ptr(v))
             return false;
@@ -502,15 +496,11 @@ Value slice_container(VM &vm, Value obj, Slice *sl) {
     };
     Value *items = nullptr; // R12：规范 §8 创建即 nullptr
     uint32_t n = 0;
-    if (!seq_of(pobj.get(), &items, &n))
-        pyl_error(vm, EXC_TYPE, "'%s' object is not sliceable", pyl_type_name(vm, pobj.get()));
-    const bool is_tuple = v_ptr(pobj.get())->tt == T_TUPLE;
+    if (!seq_of(obj, &items, &n))
+        pyl_error(vm, EXC_TYPE, "'%s' object is not sliceable", pyl_type_name(vm, obj));
+    const bool is_tuple = v_ptr(obj)->tt == T_TUPLE;
     int64_t lo, hi, st;
     slice_bounds(vm, (int64_t)n, ::pyl::root_arg(vm, sl), &lo, &hi, &st);
-    // slice_bounds 可跑分量 __index__（用户代码/GC），重新取序列载荷与当前长度
-    items = nullptr;
-    if (!seq_of(pobj.get(), &items, &n))
-        pyl_error(vm, EXC_TYPE, "'%s' object is not sliceable", pyl_type_name(vm, pobj.get()));
     if (st > 0) {
         if (lo < 0)
             lo = 0;
@@ -554,28 +544,26 @@ Value slice_container(VM &vm, Value obj, Slice *sl) {
         return v_ptrv(t);
     }
     List *out = pyl_new_list_n(vm, scnt);
-    Root<List> pout(vm, out);
     if (scnt) {
         if (st == 1) {
             // 上面已把 lo/hi 钳到 [0,n]；scnt = hi-lo
-            memcpy(pout->items, items + lo, (size_t)scnt * sizeof(Value));
+            memcpy(out->items, items + lo, (size_t)scnt * sizeof(Value));
             wrote = scnt;
         } else {
             for (uint32_t k = 0; k < scnt; k++) {
                 int64_t i = lo + (int64_t)((__int128)k * (__int128)st);
                 if (i < 0 || i >= (int64_t)n)
                     break;
-                pout->items[wrote++] = items[i];
+                out->items[wrote++] = items[i];
             }
         }
-        pout->size = wrote;
+        out->size = wrote;
         if (wrote) {
-            List *ol = (List *)v_ptr(pout.value());
             for (uint32_t k = 0; k < wrote; k++)
-                gc_barrier_chunk(vm, (GCObject *)ol, k >> 6, ol->items[k]);
+                gc_barrier_chunk(vm, (GCObject *)out, k >> 6, out->items[k]);
         }
     }
-    return pout.value();
+    return v_ptrv(out);
 }
 
 static inline void slice_reclamp(int64_t n, int64_t *lo, int64_t *hi, int64_t st) {
@@ -602,7 +590,7 @@ static inline void slice_reclamp(int64_t n, int64_t *lo, int64_t *hi, int64_t st
 
 // ---------------- 切片赋值/删除（list） ----
 void list_assign_slice(VM &vm, List *l, Slice *sl, Value val) {
-    // 跨迭代/切片转换的裸指针窗口：本段只收集不搬迁（值物化与 __index__ 都可能 GC）
+    // 跨迭代的裸指针窗口：本段只收集不搬迁（值物化里的 __iter__/__next__ 可重入并 GC）
     MoveFreeze mf(vm);
     // sl 可能只被宿主的临时 Value 持有：迭代器回调里 gc.collect() 仍可回收（MoveFreeze 只禁
     // 搬迁不禁回收），故挂根；同族 bytearray_assign_slice / arr_assign_slice_impl 同款。
@@ -659,10 +647,8 @@ void list_assign_slice(VM &vm, List *l, Slice *sl, Value val) {
 }
 
 void list_del_slice(VM &vm, List *l, Slice *sl) {
-    MoveFreeze mf(vm); // slice_bounds 的 __index__ 可能 GC：本段只收集不搬迁
-    Root<Slice> rsl(vm, sl);
     int64_t lo, hi, st;
-    slice_bounds(vm, (int64_t)l->size, ::pyl::root_arg(vm, rsl), &lo, &hi, &st);
+    slice_bounds(vm, (int64_t)l->size, ::pyl::root_arg(vm, sl), &lo, &hi, &st);
     uint32_t n = l->size;
     slice_reclamp((int64_t)n, &lo, &hi, st);
     if (st == 1) { // 连续区间删除
@@ -695,10 +681,9 @@ void list_del_slice(VM &vm, List *l, Slice *sl) {
 // ---------------- bytearray 切片赋值/删除 ----
 // 赋值源：bytes 族整段快路径 / int 迭代（元素 0..255；跨迭代挂根）
 void bytearray_assign_slice(VM &vm, Value selfv, Handle<Slice> hsl, Value val) {
-    Root<Slice> sl(vm, hsl.value());
     Root<Value> pb(vm, selfv); // bytearray 可搬：迭代/取值回调里会跑 GC
     Root<Value> rval(vm, val);
-    Root<Slice> rsl(vm, sl.value());
+    Root<Slice> rsl(vm, hsl.value());
     auto B = [&]() -> ByteArray * { return (ByteArray *)v_ptr(pb.get()); };
     uint32_t vlen;
     ByteArray *tmp = nullptr; // 迭代物化（bytes 族路径为 null，直读源）
@@ -764,19 +749,17 @@ void bytearray_assign_slice(VM &vm, Value selfv, Handle<Slice> hsl, Value val) {
 }
 
 void bytearray_del_slice(VM &vm, Value selfv, Slice *sl) {
-    Root<Value> pb(vm, selfv); // bytearray 可搬：slice_bounds 的 __index__ 可搬走接收者
-    Root<Slice> rsl(vm, sl);
-    auto B = [&]() -> ByteArray * { return (ByteArray *)v_ptr(pb.get()); };
+    ByteArray *b = (ByteArray *)v_ptr(selfv);
     int64_t lo, hi, st;
-    slice_bounds(vm, (int64_t)B()->size, ::pyl::root_arg(vm, rsl), &lo, &hi, &st);
-    uint32_t n = B()->size;
+    slice_bounds(vm, (int64_t)b->size, ::pyl::root_arg(vm, sl), &lo, &hi, &st);
+    uint32_t n = b->size;
     slice_reclamp((int64_t)n, &lo, &hi, st);
     if (st == 1) { // 连续区间删除
         if (lo >= hi)
             return;
-        bytearray_check_resize(vm, B()); // 本轮：删非空区间=变长（导出期禁）
-        memmove(B()->data + lo, B()->data + hi, (size_t)(n - (uint32_t)hi));
-        B()->size = n - (uint32_t)(hi - lo);
+        bytearray_check_resize(vm, b); // 本轮：删非空区间=变长（导出期禁）
+        memmove(b->data + lo, b->data + hi, (size_t)(n - (uint32_t)hi));
+        b->size = n - (uint32_t)(hi - lo);
         return;
     }
     // 步长路径：先数在界内将被删的槽数，有删才设门禁（全越界=无变化，放行）
@@ -788,7 +771,7 @@ void bytearray_del_slice(VM &vm, Value selfv, Slice *sl) {
             hit0++;
     }
     if (hit0)
-        bytearray_check_resize(vm, B());
+        bytearray_check_resize(vm, b);
     bool *drop = (bool *)gc_block_alloc_checked(vm, n ? n : 1);
     memset(drop, 0, n ? n : 1);
     uint32_t scnt = slice_count(lo, hi, st);
@@ -800,8 +783,8 @@ void bytearray_del_slice(VM &vm, Value selfv, Slice *sl) {
     uint32_t w = 0;
     for (uint32_t i = 0; i < n; i++)
         if (!drop[i])
-            B()->data[w++] = B()->data[i];
-    B()->size = w;
+            b->data[w++] = b->data[i];
+    b->size = w;
     gc_block_free(vm, drop, n ? n : 1);
 }
 

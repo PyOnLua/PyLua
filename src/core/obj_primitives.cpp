@@ -44,18 +44,20 @@ bool v_is_int_kind(VM &vm, Value v) {
     int64_t t;
     return v_as_int64(vm, v, &t);
 }
-double v_as_double(VM &vm, Value v) {
-    if (v_is_double(v))
-        return v_dbl(v);
-    int64_t i;
-    if (v_as_int64(vm, v, &i))
-        return (double)i;
-    if (v_is_bigint(v))
-        return bi_to_double(vm, (BigInt *)v_ptr(v)); // 超界抛 OverflowError
-    return 0.0;
+// 数值 → double：纯数值判断，不调用 __index__、不抛异常、不重入；
+// 非数值或 BigInt 超出 double 有限范围返回 false（不写 out）。
+static bool bigint_to_double_nothrow(BigInt *b, double *out) {
+    double r = 0.0;
+    for (uint32_t i = b->len; i-- > 0;) {
+        r = r * 1073741824.0 + (double)b->limbs[i];
+        if (r == HUGE_VAL || r == -HUGE_VAL)
+            return false;
+    }
+    *out = b->neg ? -r : r;
+    return true;
 }
-// 受检版：非数值返回 false、不写 out。
-bool v_as_double_chk(VM &vm, Value v, double *out) {
+bool v_as_double(VM &vm, Value v, double *out) {
+    (void)vm;
     if (v_is_double(v)) {
         *out = v_dbl(v);
         return true;
@@ -65,10 +67,8 @@ bool v_as_double_chk(VM &vm, Value v, double *out) {
         *out = (double)i;
         return true;
     }
-    if (v_is_bigint(v)) {
-        *out = bi_to_double(vm, (BigInt *)v_ptr(v));
-        return true;
-    } // 超界抛 OverflowError
+    if (v_is_bigint(v))
+        return bigint_to_double_nothrow((BigInt *)v_ptr(v), out);
     return false;
 }
 bool v_is_num(Value v) {

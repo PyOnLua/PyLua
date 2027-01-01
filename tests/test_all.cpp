@@ -6087,20 +6087,20 @@ static void test_audit16_p1() {
               "    x = 5\n"
               "c17 = C17()\n"
               "c17.__dict__\n"
+              "hits17 = [0]\n"
               "class K17:\n"
               "    def __hash__(self):\n"
-              "        return 1  # 与 hash('x') 同桶，确保触发 dict_get_slow 比较\n"
+              "        return 1  # 与 hash('x') 同桶\n"
               "    def __eq__(self, other):\n"
+              "        hits17[0] += 1\n"
               "        if hasattr(C17, 'x'):\n"
               "            del C17.x\n"
               "        return False\n"
               "c17.__dict__[K17()] = 1\n"
-              "got17 = False\n"
-              "try:\n"
-              "    c17.x\n"
-              "except AttributeError:\n"
-              "    got17 = True\n"
-              "assert got17\n"
+              // 按名属性查找走 dict_*_str_internal：只比对 T_STR 键，不调用用户 __eq__，
+              // 非 str 实例键既不命中也不干扰类属性解析。
+              "assert c17.x == 5\n"
+              "assert hits17[0] == 0\n"
               "class D17:\n"
               "    x = 5\n"
               "    def __getattr__(self, name):\n"
@@ -6115,7 +6115,7 @@ static void test_audit16_p1() {
               "            del D17.x\n"
               "        return False\n"
               "d17.__dict__[K17b()] = 1\n"
-              "assert d17.x == 'fallback:x'\n") == 0);
+              "assert d17.x == 5\n") == 0);
   }
   {
     pylua::Engine eng;

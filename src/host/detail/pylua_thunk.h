@@ -97,8 +97,8 @@ template <typename... Args> struct HostCallArgs {
     HostCallArgs &operator=(const HostCallArgs &) = delete;
 
     template <size_t I> void conv(Value v) { std::get<I>(tup).convert(vm, roots, v); }
-    // 顺序展开（逗号折叠保证从左到右）。每次转换现读 vm.co->vs.slots：前一个实参的 __index__/
-    // __str__ 等用户钩子可触发搬迁 GC（栈槽就地更新），提前拷进局部 av[] 的后续实参即成悬垂。
+    // 顺序展开（逗号折叠保证从左到右）。每次转换现读 vm.co->vs.slots：前一个实参的 __str__/__float__
+    // 等用户钩子可触发搬迁 GC（栈槽就地更新），提前拷进局部 av[] 的后续实参即成悬垂。
     template <size_t Off, size_t... I> void conv_all(uint32_t ab, std::index_sequence<I...>) {
         (conv<I>(vm.co->vs.slots[ab + Off + I]), ...);
     }

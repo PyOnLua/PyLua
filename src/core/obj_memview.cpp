@@ -426,8 +426,11 @@ void mv_pack_one(VM &vm, uint8_t *p, uint8_t fmt, uint32_t itemsize, Value v) {
     case 'f':
     case 'd': {
         double d;
-        if (!v_as_double_chk(vm, v, &d))
+        if (!v_as_double(vm, v, &d)) {
+            if (v_is_bigint(v))
+                pyl_error(vm, EXC_OVERFLOW, "int too large to convert to float");
             pyl_error(vm, EXC_TYPE, "memoryview: invalid type for format '%c'", (char)fmt);
+        }
         if (fmt == 'd')
             memcpy(p, &d, 8);
         else {
@@ -438,8 +441,11 @@ void mv_pack_one(VM &vm, uint8_t *p, uint8_t fmt, uint32_t itemsize, Value v) {
     }
     case 'e': {
         double d;
-        if (!v_as_double_chk(vm, v, &d))
+        if (!v_as_double(vm, v, &d)) {
+            if (v_is_bigint(v))
+                pyl_error(vm, EXC_OVERFLOW, "int too large to convert to float");
             pyl_error(vm, EXC_TYPE, "memoryview: invalid type for format 'e'");
+        }
         bool ovf;
         uint16_t h = mv_double_to_half(d, &ovf);
         if (ovf)
@@ -463,13 +469,9 @@ void mv_setitem_pack(VM &vm, Value mv_val, ptrdiff_t off, Value v) {
         *((uint8_t *)m->data + off) = b ? 1 : 0;
         return;
     }
-    // 非 '?' 格式的值转换（__index__/__float__）同样会重入脚本并触发搬迁/释放。
-    // 先写进栈上临时区，转换完成后再重取 m 并校验，避免沿旧 data 指针写已释放缓冲。
-    Root<Value> lpm(RootLocalTag{}, vm, mv_val);
+    // 非 '?' 格式的值转换只做数值判断（不重入）；先写进栈上临时区，编码抛错时不破坏目标字节。
     alignas(16) uint8_t tmp[16] = {};
     mv_pack_one(vm, tmp, m->fmt, m->itemsize, v);
-    m = (MemView *)v_ptr(mv_val);
-    mv_check_live(vm, m);
     memcpy((uint8_t *)m->data + off, tmp, m->itemsize);
 }
 

@@ -11,7 +11,6 @@ Native *reg_method(VM &vm, PrimKind k, const char *name, NativeFn fn) {
 
 // 建 Native 并登记进任意 Dict 的唯一实身
 Native *pyl_reg_native(VM &vm, Handle<Dict> htarget, const char *name, NativeFn fn, void *user) {
-    Root<Dict> target(vm, htarget.value());
     Native *n = (Native *)gc_alloc(vm, T_NATIVE, sizeof(Native));
     n->name = nullptr;
     n->owner = VAL_NONE;
@@ -25,7 +24,7 @@ Native *pyl_reg_native(VM &vm, Handle<Dict> htarget, const char *name, NativeFn 
     n->mode = NATIVE_SYNC;
     n->fast_id = NAT_FAST_NONE;
     n->block_fn = nullptr;
-    dict_set_str_internal(vm, ::pyl::root_arg(vm, target), n->name, v_ptrv(n));
+    dict_set_str_internal(vm, htarget, n->name, v_ptrv(n));
     return n; // n 已由 target 生根
 }
 
@@ -157,11 +156,8 @@ static Value m_int_to_bytes(VM &vm, uint32_t args_base, int nargs, Handle<Dict> 
             }
         }
     }
-    Root<Value> pkw(vm, kw.value());
     auto KW = [&]() -> Handle<Dict> { return kw; };
     Value lengthv = VAL_UNDEF, byteorderv = VAL_UNDEF, signedv = VAL_UNDEF, kv;
-    Root<Value> lplen(RootLocalTag{}, vm, lengthv), lpbo(RootLocalTag{}, vm, byteorderv),
-        lpsign(RootLocalTag{}, vm, signedv);
     if (nargs >= 2)
         lengthv = ARG(1);
     if (nargs >= 3)
@@ -208,7 +204,6 @@ static Value m_int_to_bytes(VM &vm, uint32_t args_base, int nargs, Handle<Dict> 
     Bytes *out = (Bytes *)gc_alloc(vm, T_BYTES, sizeof(Bytes) + (size_t)length);
     out->len = (uint32_t)length;
     out->hash = 0;
-    Root<Value> pg(vm, v_ptrv(out));
     if (!bi_fill_be(vm, b, (uint8_t *)out->data, (uint32_t)length))
         pyl_error(vm, EXC_OVERFLOW, "int too big to convert");
     if (signed_ && length > 0) {
@@ -279,11 +274,8 @@ static Value m_int_from_bytes(VM &vm, uint32_t args_base, int nargs, Handle<Dict
             }
         }
     }
-    Root<Value> pkw(vm, kw.value());
     auto KW = [&]() -> Handle<Dict> { return kw; };
     Value datav = ARG(1), byteorderv = VAL_UNDEF, signedv = VAL_UNDEF, kv;
-    Root<Value> lpdata(RootLocalTag{}, vm, datav), lpbo(RootLocalTag{}, vm, byteorderv),
-        lpsign(RootLocalTag{}, vm, signedv);
     if (nargs >= 3)
         byteorderv = ARG(2);
     if (KW()) {
@@ -299,7 +291,6 @@ static Value m_int_from_bytes(VM &vm, uint32_t args_base, int nargs, Handle<Dict
     bool signed_ = signedv != VAL_UNDEF && v_truthy_raw(signedv);
     const uint8_t *p = nullptr;
     uint32_t n = 0;
-    Value pinv = VAL_NONE;
     if (v_is_byteslike(datav)) {
         p = v_bl_data(datav);
         n = v_bl_len(datav);
@@ -307,13 +298,11 @@ static Value m_int_from_bytes(VM &vm, uint32_t args_base, int nargs, Handle<Dict
         MemView *m = (MemView *)v_ptr(datav);
         mv_check_live(vm, m);
         Bytes *flat = mv_to_bytes_flat(vm, m, false);
-        pinv = v_ptrv(flat);
         p = (const uint8_t *)flat->data;
         n = flat->len;
     } else {
         pyl_error(vm, EXC_TYPE, "cannot convert '%s' object to bytes", pyl_type_name(vm, datav));
     }
-    Root<Value> pg(vm, pinv);
     Value r;
     bool fast_done = false;
     if (n < 8 || (n == 8 && (signed_ || (p[little ? 7 : 0] & 0x80) == 0))) {
@@ -391,13 +380,12 @@ Value m_ba_append(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
         bytearray_push(vm, b, (uint8_t)v);
         return VAL_NONE;
     }
-    Root<Value> pb(vm, MSELF); // bytearray 可搬：__index__/v_as_int64 可跑用户代码
     int64_t v;
     if (!v_as_int64(vm, av, &v))
         pyl_error(vm, EXC_TYPE, "'%s' object cannot be interpreted as an integer", pyl_type_name(vm, av));
     if (v < 0 || v > 255)
         pyl_error(vm, EXC_VALUE, "byte must be in range(0, 256)");
-    bytearray_push(vm, (ByteArray *)v_ptr(pb.get()), (uint8_t)v);
+    bytearray_push(vm, (ByteArray *)v_ptr(MSELF), (uint8_t)v);
     return VAL_NONE;
 }
 Value m_ba_extend(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {

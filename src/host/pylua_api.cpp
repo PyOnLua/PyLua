@@ -29,19 +29,18 @@ Engine::~Engine() {
 Dict *Engine::env() {
     if (!env_) {
         return host_guard_call([&]() -> Dict * {
-            // dict_set_str_internal 不重入（generic 的 modules 表也只按 str 键探测）；d 与 m 仍挂根，
-            // 中途 OOM 长跳时不得留下指向未挂根对象的缓存
-            Root<Dict> rd(*vm_, pyl_new_dict_old(*vm_)); // 非移动：Engine 长期缓存裸 Dict*
+            // 本段只有分配与 dict_set_str_internal（无重入/GC 点）：裸对象指针可直接使用。
+            Dict *rd = pyl_new_dict_old(*vm_); // 非移动：Engine 长期缓存裸 Dict*
             dict_set_str_internal(*vm_, ::pyl::root_arg(*vm_, rd), pyl_str_c(*vm_, "__name__"),
                          v_ptrv(pyl_str_c(*vm_, "__main__")));
-            Root<Module> rm(*vm_, (Module *)gc_alloc(*vm_, T_MODULE, sizeof(Module)));
+            Module *rm = (Module *)gc_alloc(*vm_, T_MODULE, sizeof(Module));
             rm->name = pyl_str_c(*vm_, "__main__");
-            gc_barrier(*vm_, (GCObject *)v_ptr(rm.value()), v_ptrv(rm->name));
-            rm->globals = (Dict *)v_ptr(rd.value());
-            gc_barrier(*vm_, (GCObject *)v_ptr(rm.value()), rd.value());
-            dict_set_str_internal(*vm_, ::pyl::root_arg(*vm_, vm_->modules), rm->name, rm.value());
-            env_perm_ = abi_handle_perm(*vm_, rd.value()); // 持久根：不受脚本删 sys.modules["__main__"] 影响
-            env_ = (Dict *)v_ptr(rd.value()); // 全部可抛点之后才缓存：中途 OOM 长跳时缓存不指向未挂根的 dict
+            gc_barrier(*vm_, (GCObject *)rm, v_ptrv(rm->name));
+            rm->globals = rd;
+            gc_barrier(*vm_, (GCObject *)rm, v_ptrv(rd));
+            dict_set_str_internal(*vm_, ::pyl::root_arg(*vm_, vm_->modules), rm->name, v_ptrv(rm));
+            env_perm_ = abi_handle_perm(*vm_, v_ptrv(rd)); // 持久根：不受脚本删 sys.modules["__main__"] 影响
+            env_ = rd; // 全部可抛点之后才缓存：中途 OOM 长跳时缓存不指向未挂根的 dict
             return env_;
         });
     }
@@ -174,12 +173,11 @@ void Engine::reg_on(Dict *d, const char *name, NativeFn fn, void *user, void (*u
     Native *n = (Native *)gc_alloc(*vm_, T_NATIVE, sizeof(Native));
     n->owner = VAL_NONE; // gc_trav_native 会读取该槽
     n->fn = fn;
-    Root<Native> rn(*vm_, n);
-    rn->name = pyl_str_c(*vm_, name);
-    gc_barrier(*vm_, (GCObject *)v_ptr(rn.value()), v_ptrv(rn->name));
-    dict_set_str_internal(*vm_, ::pyl::root_arg(*vm_, d), rn->name, rn.value());
-    rn->user = user;
-    rn->user_free = user_free; // 仅在入字典成功后挂接 user_free，避免异常路径二次释放 CtorBox
+    n->name = pyl_str_c(*vm_, name);
+    gc_barrier(*vm_, (GCObject *)n, v_ptrv(n->name));
+    dict_set_str_internal(*vm_, ::pyl::root_arg(*vm_, d), n->name, v_ptrv(n));
+    n->user = user;
+    n->user_free = user_free; // 仅在入字典成功后挂接 user_free，避免异常路径二次释放 CtorBox
     vm_->type_dict_epoch++; // 类字典变更：使旧描述符/属性缓存失效（M14）
 }
 

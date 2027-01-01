@@ -357,9 +357,8 @@ static Module *import_pil_module(VM &vm, Str *name, const std::string &path) {
         rollback_ph();
         pyl_error(vm, EXC_IMPORT, "entry '%s' of library '%s' did not return a module", sym.c_str(), path.c_str());
     }
-    Root<Value> rout(vm, out);
-    Module *m = (Module *)v_ptr(rout.get());
-    dict_set_str_internal(vm, ::pyl::root_arg(vm, vm.modules), NAME(), rout.get()); // 先挂根（后续 ensure_package 分配的安全点）
+    Module *m = (Module *)v_ptr(out);
+    dict_set_str_internal(vm, ::pyl::root_arg(vm, vm.modules), NAME(), out); // 注册进 modules 即生根（后续 ensure_package 分配的安全点）
     {
         // __file__ = 插件库路径（CPython 扩展模块同型；.plz 内条目为解包缓存的真实路径）；入口自设的不覆盖
         Value have;
@@ -665,7 +664,6 @@ Module *pyl_import_module(VM &vm, Str *name) {
         if (dot != std::string::npos && dot > 0) {
             std::string parent = full.substr(0, dot);
             Str *pkey = pyl_str_new(vm, parent.data(), (uint32_t)parent.size(), false);
-            Root<Value> pp(vm, v_ptrv(pkey)); // 递归内多分配点，钉住父名
             Value pv;
             bool cached = dict_get_str_internal(vm, ::pyl::root_arg(vm, vm.modules), pkey, &pv) && v_is_ptr(pv) &&
                           v_ptr(pv)->tt == T_MODULE;
@@ -884,8 +882,7 @@ static void frame_module(VM &vm, std::string &mod, bool &is_pkg) {
     if (ci->func && v_is_ptr(*ci->func) && v_ptr(*ci->func)->tt == T_FUNCTION) {
         Function *fn = (Function *)v_ptr(*ci->func);
         if (fn->nupvals > 0 && fn->upvals[0]) {
-            Value ev = *fn->upvals[0]->slot; // 帧函数/env 经调用栈为根；下面两次查表可能经 generic 键重入搬迁
-            Root<Value> lev(RootLocalTag{}, vm, ev);
+            Value ev = *fn->upvals[0]->slot; // 帧函数/env 经调用栈为根
             if (v_is_ptr(ev) && v_ptr(ev)->tt == T_DICT) {
                 Value nv;
                 if (dict_get_str_internal(vm, ::pyl::root_arg(vm, (Dict *)v_ptr(ev)), k_name, &nv) && v_is_ptr(nv) &&
@@ -956,12 +953,10 @@ static Value n_import_rel(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
     di.append(ITEM()->data, ITEM()->len);
     Str *rel = pyl_str_new(vm, di.data(), (uint32_t)di.size(), false);
     Value full_v = v_ptrv(pyl_resolve_import(vm, rel));
-    Root<Value> lp_full(RootLocalTag{}, vm, full_v);
-    auto FULL = [&]() -> Str * { return (Str *)v_ptr(full_v); };
     // 尝试一：full 作模块导入（失败/非模块 → 回落）
     Value fnv;
     if (dict_get_str_internal(vm, ::pyl::root_arg(vm, vm.builtins), pyl_str_c(vm, "__import__"), &fnv)) {
-        Value args[1] = {v_ptrv(FULL())};
+        Value args[1] = {full_v};
         Value out;
         int rc = pyl_pcall(vm, fnv, args, 1, &out);
         if (rc == 0 && v_is_ptr(out) && v_ptr(out)->tt == T_MODULE) {
@@ -1054,9 +1049,7 @@ static Value n_import_from(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) 
     // 相对名定基的新串只在本块内拷字节（无 GC 点），无需钉
     std::string full;
     {
-        Value base_v = v_ptrv(pyl_resolve_import(vm, MODNAME()));
-        Root<Value> lp_base(RootLocalTag{}, vm, base_v);
-        Str *base = (Str *)v_ptr(base_v);
+        Str *base = pyl_resolve_import(vm, MODNAME());
         full.assign(base->data, base->len);
         full += '.';
         full.append(NAME()->data, NAME()->len);

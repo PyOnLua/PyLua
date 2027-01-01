@@ -29,7 +29,7 @@ template <> struct Conv<double> {
     // 非数值抛 TypeError：此前 v_as_double 静默给 0.0——脚本返回字符串 / None 时宿主拿到 0.0 而不是错误。
     static double from(VM &vm, Value v) {
         double d;
-        if (!v_as_double_chk(vm, v, &d))
+        if (!v_as_double(vm, v, &d))
             pyl_error(vm, EXC_TYPE, "expected float");
         return d;
     }

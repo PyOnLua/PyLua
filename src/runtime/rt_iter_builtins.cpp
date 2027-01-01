@@ -628,15 +628,12 @@ Value n_enumerate(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
     NARGC(nargs, 1);
     if (nargs > 2)
         pyl_error(vm, EXC_TYPE, "enumerate() takes at most 2 arguments (%d given)", nargs);
-    Root<Value> pkw(vm, kw.value());
     auto KW = [&]() -> Handle<Dict> { return kw; };
     int64_t start = 0;
     bool have_sv = nargs >= 2;
     Value sv = nargs >= 2 ? ARG(1) : VAL_NONE;
-    Root<Value> lpsv(RootLocalTag{}, vm, sv); // kw 查询可重入搬迁：位置实参随 Root<Value> 更新（H24）
     if (KW()) {
         Value kv = VAL_UNDEF;
-        Root<Value> lpkv(RootLocalTag{}, vm, kv);
         Str *skey = pyl_str_c(vm, "start");
         bool kw_start = dict_get_str_internal(vm, ::pyl::root_arg(vm, KW()), skey, &kv);
         for (uint32_t i = 0; i < KW()->esize; i++) {
@@ -740,7 +737,6 @@ static Value minmax_impl(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw,
     const char *fname = is_max ? "max" : "min";
     if (nargs == 0)
         pyl_error(vm, EXC_TYPE, "%s expected at least 1 argument", fname);
-    Root<Value> pkw(vm, kw.value());
     auto KW = [&]() -> Handle<Dict> { return kw; };
     RootScope scope(vm);
     Value keyf = VAL_NONE;
@@ -902,13 +898,11 @@ Value n_sum(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
         }
     }
     RootScope scope(vm);
-    Root<Value> pkw(vm, kw.value());
     auto KW = [&]() -> Handle<Dict> { return kw; };
     Value acc = nargs >= 2 ? ARG(1) : v_int48(0);
-    Root<Value> lpacc(RootLocalTag{}, vm, acc); // kw 查询与 getiter 可重入搬迁：累加器随 Root<Value> 更新（H24）
+    Root<Value> lpacc(RootLocalTag{}, vm, acc); // getiter/iternext/加法回调可重入搬迁：累加器随 Root<Value> 更新
     if (KW()) {
         Value kv = VAL_UNDEF;
-        Root<Value> lpkv(RootLocalTag{}, vm, kv);
         Str *skey = pyl_str_c(vm, "start");
         bool kw_start = dict_get_str_internal(vm, ::pyl::root_arg(vm, KW()), skey, &kv);
         for (uint32_t i = 0; i < KW()->esize; i++) {
@@ -1008,8 +1002,10 @@ Value n_sum(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
                 x = 1.0;
             else if (v == VAL_FALSE)
                 x = 0.0;
-            else if (v_is_bigint(v) || (v_is_ptr(v) && v_ptr(v)->tt == T_INT64))
-                x = v_as_double(vm, v); // CPython PyLong_Check：整数一律转 double 入补偿累加（超界抛 OverflowError）
+            else if (v_is_bigint(v) || (v_is_ptr(v) && v_ptr(v)->tt == T_INT64)) {
+                if (!v_as_double(vm, v, &x)) // CPython PyLong_Check：整数转 double（超界抛 OverflowError）
+                    pyl_error(vm, EXC_OVERFLOW, "int too large to convert to float");
+            }
             else
                 x = 0.0, mode = 0; // 其它类型：回落通用（pyl_arith 做运算符分派）
             if (mode == 2) {

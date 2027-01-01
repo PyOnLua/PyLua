@@ -7,8 +7,12 @@ namespace pyl {
 // ---------------- math ----
 double stdlib_argd(VM &vm, uint32_t args_base, int i) {
     double d;
-    if (!v_as_double_chk(vm, vm.co->vs.slots[args_base + i], &d))
-        pyl_error(vm, EXC_TYPE, "must be real number, not %s", pyl_type_name(vm, vm.co->vs.slots[args_base + i]));
+    Value v = vm.co->vs.slots[args_base + i];
+    if (!v_as_double(vm, v, &d)) {
+        if (v_is_bigint(v))
+            pyl_error(vm, EXC_OVERFLOW, "int too large to convert to float");
+        pyl_error(vm, EXC_TYPE, "must be real number, not %s", pyl_type_name(vm, v));
+    }
     return d;
 }
 static inline double argd(VM &vm, uint32_t args_base, int i) { return stdlib_argd(vm, args_base, i); }
@@ -257,8 +261,11 @@ static bool mm_kw_double(VM &vm, Handle<Dict> kw, const char *name, double *out)
     Value v;
     if (!dict_get_str_internal(vm, ::pyl::root_arg(vm, kw), pyl_str_c(vm, name), &v))
         return false;
-    if (!v_as_double_chk(vm, v, out))
+    if (!v_as_double(vm, v, out)) {
+        if (v_is_bigint(v))
+            pyl_error(vm, EXC_OVERFLOW, "int too large to convert to float");
         pyl_error(vm, EXC_TYPE, "%s must be real number, not %s", name, pyl_type_name(vm, v));
+    }
     return true;
 }
 static bool mm_kw_value(VM &vm, Handle<Dict> kw, const char *name, Value *out) {
@@ -443,10 +450,17 @@ static Value mm_dist(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
         v1 = scope.get(s1); // 第二次 iternext 可能搬迁刚刚取出的 v1
         scope.set(s2, v2);
         double d1, d2;
-        if (!v_as_double_chk(vm, v1, &d1)) // __float__ 回调里也可能搬迁
+        if (!v_as_double(vm, v1, &d1)) {
+            if (v_is_bigint(v1))
+                pyl_error(vm, EXC_OVERFLOW, "int too large to convert to float");
             pyl_error(vm, EXC_TYPE, "dist() requires real numbers");
-        if (!v_as_double_chk(vm, scope.get(s2), &d2))
+        }
+        v2 = scope.get(s2);
+        if (!v_as_double(vm, v2, &d2)) {
+            if (v_is_bigint(v2))
+                pyl_error(vm, EXC_OVERFLOW, "int too large to convert to float");
             pyl_error(vm, EXC_TYPE, "dist() requires real numbers");
+        }
         acc = std::hypot(acc, d1 - d2);
     }
     return v_dblv(acc);
@@ -463,8 +477,11 @@ static Value mm_fsum(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
         if (!pyl_iternext(vm, it, &v))
             break;
         double x;
-        if (!v_as_double_chk(vm, v, &x))
+        if (!v_as_double(vm, v, &x)) {
+            if (v_is_bigint(v))
+                pyl_error(vm, EXC_OVERFLOW, "int too large to convert to float");
             pyl_error(vm, EXC_TYPE, "fsum() requires real numbers");
+        }
         if (std::isnan(x)) {
             has_nan = true;
             continue;

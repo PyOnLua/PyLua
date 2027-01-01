@@ -116,7 +116,7 @@ Value dm_finish(VM &vm, DecCtx *c, mpd_t *r, uint32_t status) {
     Value rv = dec_wrap(vm, r);
     Root<Value> p(vm, rv);
     dec_signal_check(vm, c, status);
-    return rv;
+    return p.get();
 }
 
 struct OpSlots {
@@ -544,7 +544,7 @@ static Value dm_from_float(VM &vm, uint32_t ab, int na, Handle<Dict>) {
         Value r = dec_from_double_exact(vm, v_dbl(v));
         Root<Value> p(vm, r);
         dec_signal_check(vm, nullptr, kSigBits[DEC_S_FLOATOP]);
-        return r;
+        return p.get();
     }
     if (v_is_int(v) || (v_is_ptr(v) && (v_ptr(v)->tt == T_INT64 || v_ptr(v)->tt == T_BIGINT)))
         return dec_construct(vm, v, nullptr);

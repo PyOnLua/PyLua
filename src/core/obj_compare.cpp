@@ -1495,7 +1495,9 @@ int pyl_cmp(VM &vm, Value a, Value b, uint8_t cmpop) {
             v_as_int64(vm, a, &ia);
             return -bi_cmp_i64(y, ia);
         }
-        double da = v_as_double(vm, a), db = v_as_double(vm, b);
+        double da = 0.0, db = 0.0; // 此支已排除 BigInt/非数值：v_as_double 纯数值判断恒成功
+        (void)v_as_double(vm, a, &da);
+        (void)v_as_double(vm, b, &db);
         int64_t ia, ib;
         if (v_is_double(a)) { // a=float, b=int：比较 (double)a 与 (int)b
             v_as_int64(vm, b, &ib);

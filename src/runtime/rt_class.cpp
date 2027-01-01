@@ -695,15 +695,13 @@ static Value create_class_impl(VM &vm, uint32_t args_base, int nargs, Handle<Dic
     // 拷出 str 键（非 str 键对属性查找不可见，CPython 也只把它们留在 __dict__ 侧）。
     if (D()->generic) {
         Dict *src = D();
-        Value clean_v = v_ptrv(pyl_new_dict(vm));
-        Root<Value> lp_clean(RootLocalTag{}, vm, clean_v);
+        dict_v = v_ptrv(pyl_new_dict(vm)); // lp_dict 地址锚根跟踪：后续 D() 全部走净化后的字典
         for (uint32_t i = src->head; i < src->esize; i++) {
             Entry &e = src->entries[i];
             if (!v_is_ptr(e.k) || v_ptr(e.k)->tt != T_STR)
                 continue;
-            dict_set_str_internal(vm, ::pyl::root_arg(vm, (Dict *)v_ptr(clean_v)), (Str *)v_ptr(e.k), e.v);
+            dict_set_str_internal(vm, ::pyl::root_arg(vm, (Dict *)v_ptr(dict_v)), (Str *)v_ptr(e.k), e.v);
         }
-        dict_v = clean_v; // lp_dict 地址锚根跟踪：后续 D() 全部走净化后的字典
     }
     // ① __mro_entries__
     Value orig_bases_v = VAL_NONE;
@@ -782,13 +780,10 @@ static Value create_class_impl(VM &vm, uint32_t args_base, int nargs, Handle<Dic
         Value *cands = (Value *)candm.get(vm, ((size_t)B()->len + 3) * sizeof(Value));
         uint32_t ncands = 0;
         Value nonclass = VAL_UNDEF;
-        Root<Value> lp_nonclass(RootLocalTag{}, vm, nonclass); // 错误文案用；基类检查全程持根（防御）
         bool any_conflict = false;
         uint8_t layout = 0xFF; // 类基类带来的内建布局（已带载荷的脚本类照搬；内建类型取其种类）
         for (uint32_t i = 0; i < B()->len; i++) {
             Value bi = B()->items[i];
-            Root<Value> lp_bi(RootLocalTag{}, vm,
-                              bi); // 后续 pyl_type_of/error 一律用根槽当前地址（防御）
             bool is_cls = v_is_ptr(bi) && v_ptr(bi)->tt == T_TYPE;
             if (is_cls) {
                 Type *b = (Type *)v_ptr(bi);
@@ -850,7 +845,6 @@ static Value create_class_impl(VM &vm, uint32_t args_base, int nargs, Handle<Dic
             kwds0_v = arg4_v;
         Root<Value> lpk0(RootLocalTag{}, vm, kwds0_v); // 源字典跨键 __hash__/__eq__ 重入：每轮重取
         Value mk = VAL_UNDEF;
-        Root<Value> lp_mk(RootLocalTag{}, vm, mk); // 元类候选跨 kwds 副本的键 __hash__/__eq__ 重入
         bool has_meta_kw = v_is_ptr(kwds0_v) && dict_get_str_internal(vm, ::pyl::root_arg(vm, (Dict *)v_ptr(kwds0_v)),
                                                              pyl_str_c(vm, "metaclass"), &mk);
         if (has_meta_kw) {
@@ -1139,7 +1133,6 @@ static Value create_class_impl(VM &vm, uint32_t args_base, int nargs, Handle<Dic
     // 限定名槽位（__qualname__）：class 语句经第 4 参传入（编译期算出的 Outer.<locals>.C）
     {
         Value q = arg3_v;
-        Root<Value> lpq(RootLocalTag{}, vm, q); // __qualname__ 从字典取走后只存 C 局部，跨 dict_del 重入须保活
         if (!(v_is_ptr(q) && v_ptr(q)->tt == T_STR)) {
             q = VAL_UNDEF;
             Value qd;
@@ -1506,11 +1499,9 @@ static Value n_delglobal(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
         return VAL_NONE;
     Value envv = *fn->upvals[0]->slot;
     if (v_is_ptr(envv) && v_ptr(envv)->tt == T_DICT) {
-        Value nm_v = ARG(0);
-        Root<Value> pnm(RootLocalTag{}, vm, nm_v);
-        auto NM = [&]() -> Str * { return (Str *)v_ptr(nm_v); };
-        if (!dict_del_str_internal(vm, ::pyl::root_arg(vm, (Dict *)v_ptr(envv)), NM()))
-            pyl_error(vm, EXC_NAME, "name '%s' is not defined", NM()->data); // CPython del 缺失即 NameError
+        Str *nm = (Str *)v_ptr(ARG(0));
+        if (!dict_del_str_internal(vm, ::pyl::root_arg(vm, (Dict *)v_ptr(envv)), nm))
+            pyl_error(vm, EXC_NAME, "name '%s' is not defined", nm->data); // CPython del 缺失即 NameError
     }
     return VAL_NONE;
 }

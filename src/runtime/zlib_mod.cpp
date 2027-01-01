@@ -567,8 +567,7 @@ void rt_register_zlib(VM &vm) {
             Root<Value> pdict(vm, v_ptrv(pyl_new_dict(vm)));
             Value args[3] = {pname.get(), pbases.get(), pdict.get()};
             Value cls = pyl_call(vm, cc, args, 3); // 实参在 pyl_call 入口复制入栈即成根
-            Root<Value> pcls(vm, cls);
-            dict_set_str_internal(vm, ::pyl::root_arg(vm, m->globals), pyl_str_c(vm, "error"), pcls.get());
+            dict_set_str_internal(vm, ::pyl::root_arg(vm, m->globals), pyl_str_c(vm, "error"), cls);
         }
     }
 
