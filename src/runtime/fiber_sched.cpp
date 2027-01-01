@@ -92,7 +92,7 @@ Module *green_context_module(VM &vm) {
     if (!vm.modules->generic)
         hit = dict_get_str_view(vm, ::pyl::root_arg<Dict>(vm, vm.modules), "contextvars", 11, &mv);
     else
-        hit = dict_get_str(vm, ::pyl::root_arg<Dict>(vm, vm.modules), pyl_str_c(vm, "contextvars"), &mv);
+        hit = dict_get_str_internal(vm, ::pyl::root_arg<Dict>(vm, vm.modules), pyl_str_c(vm, "contextvars"), &mv);
     if (!hit)
         return nullptr;
     if (!(v_is_ptr(mv) && v_ptr(mv)->tt == T_MODULE))
@@ -109,7 +109,7 @@ Value green_context_capture(VM &vm) {
     if (!m->globals->generic)
         hit = dict_get_str_view(vm, ::pyl::root_arg<Dict>(vm, m->globals), "_current", 8, &cur);
     else
-        hit = dict_get_str(vm, ::pyl::root_arg<Dict>(vm, m->globals), pyl_str_c(vm, "_current"), &cur);
+        hit = dict_get_str_internal(vm, ::pyl::root_arg<Dict>(vm, m->globals), pyl_str_c(vm, "_current"), &cur);
     if (!hit)
         return VAL_NONE;
     return cur;
@@ -121,12 +121,12 @@ void green_context_set_current(VM &vm, Value ctx) {
     Module *m = green_context_module(vm);
     if (!m)
         return;
-    dict_set_str(vm, ::pyl::root_arg<Dict>(vm, m->globals), pyl_str_c(vm, "_current"), ctx);
+    dict_set_str_internal(vm, ::pyl::root_arg<Dict>(vm, m->globals), pyl_str_c(vm, "_current"), ctx);
 }
 
 Module *green_fiber_module(VM &vm) {
     Value mv;
-    if (!dict_get_str(vm, ::pyl::root_arg<Dict>(vm, vm.modules), pyl_str_c(vm, "fiber"), &mv))
+    if (!dict_get_str_internal(vm, ::pyl::root_arg<Dict>(vm, vm.modules), pyl_str_c(vm, "fiber"), &mv))
         return nullptr;
     if (!(v_is_ptr(mv) && v_ptr(mv)->tt == T_MODULE))
         return nullptr;
@@ -141,12 +141,12 @@ Value green_timer_roots(VM &vm, bool create) {
         return VAL_NONE;
     Root<Dict> rg(vm, m->globals);
     Value rv = VAL_NONE;
-    if (!dict_get_str(vm, rg.handle(), pyl_str_c(vm, "_timer_roots"), &rv) ||
+    if (!dict_get_str_internal(vm, rg.handle(), pyl_str_c(vm, "_timer_roots"), &rv) ||
         !(v_is_ptr(rv) && v_ptr(rv)->tt == T_LIST)) {
         if (!create)
             return VAL_NONE;
         Root<List> rl(vm, pyl_new_list(vm));
-        dict_set_str(vm, rg.handle(), pyl_str_c(vm, "_timer_roots"), v_ptrv(rl));
+        dict_set_str_internal(vm, rg.handle(), pyl_str_c(vm, "_timer_roots"), v_ptrv(rl));
         return v_ptrv(rl);
     }
     return rv;

@@ -25,7 +25,7 @@ Native *pyl_reg_native(VM &vm, Handle<Dict> htarget, const char *name, NativeFn 
     n->mode = NATIVE_SYNC;
     n->fast_id = NAT_FAST_NONE;
     n->block_fn = nullptr;
-    dict_set_str(vm, ::pyl::root_arg(vm, target), n->name, v_ptrv(n));
+    dict_set_str_internal(vm, ::pyl::root_arg(vm, target), n->name, v_ptrv(n));
     return n; // n 已由 target 生根
 }
 
@@ -33,9 +33,9 @@ Native *pyl_reg_native(VM &vm, Handle<Dict> htarget, const char *name, NativeFn 
 [[noreturn]] void pyl_throw_module_exc(VM &vm, const char *mod, const char *cls, const char *fallback_fmt,
                                        const char *msg, const char *exc_msg) {
     Value mv, c;
-    if (dict_get_str(vm, ::pyl::root_arg(vm, vm.modules), pyl_str_c(vm, mod), &mv) && v_is_ptr(mv) &&
+    if (dict_get_str_internal(vm, ::pyl::root_arg(vm, vm.modules), pyl_str_c(vm, mod), &mv) && v_is_ptr(mv) &&
         v_ptr(mv)->tt == T_MODULE &&
-        dict_get_str(vm, ::pyl::root_arg(vm, ((Module *)v_ptr(mv))->globals), pyl_str_c(vm, cls), &c) && v_is_ptr(c) &&
+        dict_get_str_internal(vm, ::pyl::root_arg(vm, ((Module *)v_ptr(mv))->globals), pyl_str_c(vm, cls), &c) && v_is_ptr(c) &&
         v_ptr(c)->tt == T_TYPE) {
         const char *m = exc_msg ? exc_msg : msg;
         Value args[1] = {v_ptrv(pyl_str_new(vm, m, (uint32_t)strlen(m), false))};
@@ -167,17 +167,17 @@ static Value m_int_to_bytes(VM &vm, uint32_t args_base, int nargs, Handle<Dict> 
     if (nargs >= 3)
         byteorderv = ARG(2);
     if (KW()) {
-        if (dict_get_str(vm, ::pyl::root_arg(vm, KW()), pyl_str_c(vm, "length"), &kv)) {
+        if (dict_get_str_internal(vm, ::pyl::root_arg(vm, KW()), pyl_str_c(vm, "length"), &kv)) {
             if (lengthv != VAL_UNDEF)
                 pyl_error(vm, EXC_TYPE, "to_bytes() got multiple values for argument 'length'");
             lengthv = kv;
         }
-        if (dict_get_str(vm, ::pyl::root_arg(vm, KW()), pyl_str_c(vm, "byteorder"), &kv)) {
+        if (dict_get_str_internal(vm, ::pyl::root_arg(vm, KW()), pyl_str_c(vm, "byteorder"), &kv)) {
             if (byteorderv != VAL_UNDEF)
                 pyl_error(vm, EXC_TYPE, "to_bytes() got multiple values for argument 'byteorder'");
             byteorderv = kv;
         }
-        if (dict_get_str(vm, ::pyl::root_arg(vm, KW()), pyl_str_c(vm, "signed"), &kv))
+        if (dict_get_str_internal(vm, ::pyl::root_arg(vm, KW()), pyl_str_c(vm, "signed"), &kv))
             signedv = kv;
     }
     int64_t length = 1;
@@ -287,12 +287,12 @@ static Value m_int_from_bytes(VM &vm, uint32_t args_base, int nargs, Handle<Dict
     if (nargs >= 3)
         byteorderv = ARG(2);
     if (KW()) {
-        if (dict_get_str(vm, ::pyl::root_arg(vm, KW()), pyl_str_c(vm, "byteorder"), &kv)) {
+        if (dict_get_str_internal(vm, ::pyl::root_arg(vm, KW()), pyl_str_c(vm, "byteorder"), &kv)) {
             if (byteorderv != VAL_UNDEF)
                 pyl_error(vm, EXC_TYPE, "from_bytes() got multiple values for argument 'byteorder'");
             byteorderv = kv;
         }
-        if (dict_get_str(vm, ::pyl::root_arg(vm, KW()), pyl_str_c(vm, "signed"), &kv))
+        if (dict_get_str_internal(vm, ::pyl::root_arg(vm, KW()), pyl_str_c(vm, "signed"), &kv))
             signedv = kv;
     }
     bool little = byteorderv != VAL_UNDEF ? int_byteorder_little(vm, byteorderv, "from_bytes") : false;
@@ -755,7 +755,7 @@ static Value method_trampoline(VM &vm, uint32_t args_base, int nargs, Handle<Dic
     Value self = ARG(0);
     Value p = payload_self(vm, self, kind, NM());
     Value mv = VAL_UNDEF;
-    if (!dict_get_str(vm, ::pyl::root_arg(vm, vm.method_tables[kind]), n->name, &mv) || !v_is_ptr(mv) ||
+    if (!dict_get_str_internal(vm, ::pyl::root_arg(vm, vm.method_tables[kind]), n->name, &mv) || !v_is_ptr(mv) ||
         v_ptr(mv)->tt != T_NATIVE)
         pyl_error(vm, EXC_TYPE, "descriptor '%s' of '%s' object is not bound", NM(), payload_owner(vm, kind));
     Root<Value> pi(vm, self);
@@ -915,7 +915,7 @@ static void rt_register_payload_types(VM &vm) {
     // dict / list / set 不可哈希（CPython：类型上的 __hash__ 是 None）
     static const PrimKind NO_HASH[] = {PK_DICT, PK_LIST, PK_SET};
     for (PrimKind k : NO_HASH)
-        dict_set_str(vm, ::pyl::root_arg(vm, vm.prim_types[k]->dict), pyl_str_c(vm, "__hash__"), VAL_NONE);
+        dict_set_str_internal(vm, ::pyl::root_arg(vm, vm.prim_types[k]->dict), pyl_str_c(vm, "__hash__"), VAL_NONE);
     // frozenset 的只读方法族 + __hash__（可哈希）——kind 复用 PK_SET（frozenset 与 set 同种类，但不可继承）
     static const SlotDesc FSET[] = {{FW_LEN, PK_SET, 0, "__len__"},         {FW_CONTAINS, PK_SET, 0, "__contains__"},
                                     {FW_ITER, PK_SET, 0, "__iter__"},       {FW_REPR, PK_SET, 0, "__repr__"},
@@ -943,7 +943,7 @@ static void rt_register_payload_types(VM &vm) {
             n->fn = method_trampoline;
             n->user = (void *)(uintptr_t)((uint8_t)k + 1);
             n->user_free = nullptr;
-            dict_set_str(vm, ::pyl::root_arg(vm, vm.prim_types[k]->dict), n->name, v_ptrv(n));
+            dict_set_str_internal(vm, ::pyl::root_arg(vm, vm.prim_types[k]->dict), n->name, v_ptrv(n));
         }
     }
     { // dict.fromkeys：类方法
@@ -960,7 +960,7 @@ static void rt_register_payload_types(VM &vm) {
         w->b = VAL_NONE;
         w->c = VAL_NONE; // gc_alloc 不清零：四槽逐一写全（真类型化轮扩槽）
         w->d = VAL_NONE;
-        dict_set_str(vm, ::pyl::root_arg(vm, vm.prim_types[PK_DICT]->dict), n->name, v_ptrv(w));
+        dict_set_str_internal(vm, ::pyl::root_arg(vm, vm.prim_types[PK_DICT]->dict), n->name, v_ptrv(w));
     }
 }
 
@@ -1198,7 +1198,7 @@ void reg_static_native(VM &vm, Type *t, const char *name, NativeFn fn) {
     w->b = VAL_NONE;
     w->c = VAL_NONE;
     w->d = VAL_NONE;
-    dict_set_str(vm, ::pyl::root_arg(vm, t->dict), n->name, v_ptrv(w));
+    dict_set_str_internal(vm, ::pyl::root_arg(vm, t->dict), n->name, v_ptrv(w));
 }
 
 void rt_register_collections_native(VM &vm);
@@ -1232,8 +1232,8 @@ void rt_register_methods(VM &vm) {
         w->b = VAL_NONE;
         w->c = VAL_NONE;
         w->d = VAL_NONE;
-        dict_set_str(vm, ::pyl::root_arg(vm, vm.prim_types[PK_INT]->dict), n->name, v_ptrv(w));
-        dict_set_str(vm, ::pyl::root_arg(vm, vm.prim_types[PK_BOOL]->dict), n->name, v_ptrv(w));
+        dict_set_str_internal(vm, ::pyl::root_arg(vm, vm.prim_types[PK_INT]->dict), n->name, v_ptrv(w));
+        dict_set_str_internal(vm, ::pyl::root_arg(vm, vm.prim_types[PK_BOOL]->dict), n->name, v_ptrv(w));
     }
     // thread_shared Block 方法表（thread_shared.cpp）
     rt_register_thread_shared_methods(vm);

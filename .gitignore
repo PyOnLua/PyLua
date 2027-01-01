@@ -23,6 +23,7 @@ build-*/
 .cache/
 .mimosa/
 /nul
+/r.sh
 
 src/runtime/prelude_src.inc
 __pycache__/

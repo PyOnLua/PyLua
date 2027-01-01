@@ -1,6 +1,7 @@
-# 719_func_attrs_generic — 函数 __dict__ 可被非 str 键变为 generic；getattr/hasattr/setattr
-# 的 str 探测只有哈希命中才会跑用户 __eq__。本例用 mix64 的逆把自定义键的哈希调到
-# hash('x')，从而让 str 查询真正进入 __eq__（内含两次 gc.collect，搬迁函数对象）。
+# 719_func_attrs_generic — 函数属性字典可被非 str 键变为 generic；getattr/hasattr/setattr
+# 等 VM 内部按名查找走 dict_*_str_internal，只按 T_STR 键探测，不调用用户 __hash__/__eq__。
+# 本例用 mix64 的逆把自定义键的哈希调到 hash('x')：属性名查找不再命中该实例键、也不跑其 __eq__；
+# 通用字典下标（f.__dict__[...]）仍走通用路径，__eq__ 内的 gc.collect 搬迁函数对象由通用路径的根保护兜住。
 import gc
 
 M = (1 << 64) - 1
@@ -28,6 +29,8 @@ TARGET = unmix(hash('x') & M)
 if TARGET >= (1 << 63):
     TARGET -= (1 << 64)
 
+eqcalls = [0]
+
 
 class EvilKey:
     def __init__(self, tag):
@@ -37,6 +40,7 @@ class EvilKey:
         return TARGET
 
     def __eq__(self, other):
+        eqcalls[0] += 1
         gc.collect()
         gc.collect()
         return other == self.tag
@@ -47,12 +51,15 @@ def f():
 
 
 f.__dict__[EvilKey('x')] = 11
-print(getattr(f, 'x'))
+print(getattr(f, 'x', 'miss'))  # 只认 T_STR 键：不命中
 print(hasattr(f, 'x'))
-f.x = 22
-print(f.__dict__[EvilKey('x')])
+print(eqcalls[0])               # 属性查找未调用用户 __eq__
+f.x = 22                        # 写入 T_STR 键 'x'（不与实例键合并）
 print(f.x)
+print(f.__dict__['x'])          # 通用下标：探测链先遇实例键（其 __eq__ 认等于 'x'）→ 11
+print(f.__dict__[EvilKey('x')]) # 通用下标命中实例键 → 11（触发 __eq__ + gc.collect）
+print(eqcalls[0])
 del f.__dict__[EvilKey('x')]
-print(hasattr(f, 'x'))
-print(f())
+print(hasattr(f, 'x'))          # T_STR 键 'x' 仍在
+print(f.x, f())
 print('719 ok')

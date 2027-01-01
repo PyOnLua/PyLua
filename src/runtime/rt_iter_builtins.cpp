@@ -638,7 +638,7 @@ Value n_enumerate(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
         Value kv = VAL_UNDEF;
         Root<Value> lpkv(RootLocalTag{}, vm, kv);
         Str *skey = pyl_str_c(vm, "start");
-        bool kw_start = dict_get_str(vm, ::pyl::root_arg(vm, KW()), skey, &kv);
+        bool kw_start = dict_get_str_internal(vm, ::pyl::root_arg(vm, KW()), skey, &kv);
         for (uint32_t i = 0; i < KW()->esize; i++) {
             Value kk;
             {
@@ -749,9 +749,9 @@ static Value minmax_impl(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw,
     bool has_def = false;
     if (KW()) {
         Value v;
-        if (dict_get_str(vm, ::pyl::root_arg(vm, KW()), pyl_str_c(vm, "key"), &v))
+        if (dict_get_str_internal(vm, ::pyl::root_arg(vm, KW()), pyl_str_c(vm, "key"), &v))
             keyf = v;
-        if (dict_get_str(vm, ::pyl::root_arg(vm, KW()), pyl_str_c(vm, "default"), &v)) {
+        if (dict_get_str_internal(vm, ::pyl::root_arg(vm, KW()), pyl_str_c(vm, "default"), &v)) {
             scope.set(pin_def, v);
             has_def = true;
         }
@@ -910,7 +910,7 @@ Value n_sum(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
         Value kv = VAL_UNDEF;
         Root<Value> lpkv(RootLocalTag{}, vm, kv);
         Str *skey = pyl_str_c(vm, "start");
-        bool kw_start = dict_get_str(vm, ::pyl::root_arg(vm, KW()), skey, &kv);
+        bool kw_start = dict_get_str_internal(vm, ::pyl::root_arg(vm, KW()), skey, &kv);
         for (uint32_t i = 0; i < KW()->esize; i++) {
             Value kk;
             {
@@ -1222,7 +1222,7 @@ Value n_super(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
                     for (uint32_t i = 0; i < scope->nmro; i++) {
                         Dict *d = scope->mro[i]->dict;
                         Value v;
-                        if (d && dict_get_str(vm, ::pyl::root_arg(vm, d), mname, &v)) {
+                        if (d && dict_get_str_internal(vm, ::pyl::root_arg(vm, d), mname, &v)) {
                             bool same = v == curfn;
                             if (!same && v_is_ptr(v) && v_ptr(v)->tt == T_WRAPPER)
                                 same = ((Wrapper *)v_ptr(v))->a == curfn;

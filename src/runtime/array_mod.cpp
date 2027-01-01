@@ -627,8 +627,8 @@ void rt_register_array_core(VM &vm) {
     // typecode/itemsize 是数据属性（object.cpp lookup/getattr 双路拦截），不作方法登记
 
     Module *m = (Module *)v_ptr(native_register_module(vm, "array"));
-    dict_set_str(vm, ::pyl::root_arg(vm, m->globals), pyl_str_c(vm, "array"), v_ptrv(vm.prim_types[PK_ARRAY]));
-    dict_set_str(vm, ::pyl::root_arg(vm, m->globals), pyl_str_c(vm, "typecodes"),
+    dict_set_str_internal(vm, ::pyl::root_arg(vm, m->globals), pyl_str_c(vm, "array"), v_ptrv(vm.prim_types[PK_ARRAY]));
+    dict_set_str_internal(vm, ::pyl::root_arg(vm, m->globals), pyl_str_c(vm, "typecodes"),
                  v_ptrv(pyl_str_new(vm, "bBhHiIlLqQfd", 12, true)));
 }
 

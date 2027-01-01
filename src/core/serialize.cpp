@@ -20,7 +20,7 @@ static bool type_qual_parts(VM &vm, Type *t, Str **mod, Str **qn) {
     if (!t || !t->dict)
         return false;
     Value mv;
-    if (!dict_get_str(vm, ::pyl::root_arg(vm, t->dict), pyl_str_c(vm, "__module__"), &mv))
+    if (!dict_get_str_internal(vm, ::pyl::root_arg(vm, t->dict), pyl_str_c(vm, "__module__"), &mv))
         return false;
     if (!v_is_ptr(mv) || v_ptr(mv)->tt != T_STR)
         return false;
@@ -522,7 +522,7 @@ struct SerEnc {
                 // 类自定义 __getstate__，否则任意实例都会变得可序列化（185 回归）。
                 if (g != VAL_UNDEF) {
                     Value obj_gs;
-                    if (dict_get_str(vm, ::pyl::root_arg(vm, vm.object_type->dict), pyl_str_c(vm, "__getstate__"),
+                    if (dict_get_str_internal(vm, ::pyl::root_arg(vm, vm.object_type->dict), pyl_str_c(vm, "__getstate__"),
                                      &obj_gs) &&
                         g == obj_gs)
                         g = VAL_UNDEF;
@@ -1226,11 +1226,11 @@ bool pyl_ser_dumps_buf(VM &vm, Value v, char **out_p, uint32_t *out_n) {
 // ---- VM 级全局注册表（键 = <__module__>.<__qualname__>；不支持裸名键） ----
 static Dict *ser_registry(VM &vm) {
     Value v;
-    if (dict_get_str(vm, ::pyl::root_arg(vm, vm.builtins), pyl_str_c(vm, "__ser_reg"), &v) && v_is_ptr(v) &&
+    if (dict_get_str_internal(vm, ::pyl::root_arg(vm, vm.builtins), pyl_str_c(vm, "__ser_reg"), &v) && v_is_ptr(v) &&
         v_ptr(v)->tt == T_DICT)
         return (Dict *)v_ptr(v);
     Dict *d = pyl_new_dict(vm);
-    dict_set_str(vm, ::pyl::root_arg(vm, vm.builtins), pyl_str_c(vm, "__ser_reg"), v_ptrv(d));
+    dict_set_str_internal(vm, ::pyl::root_arg(vm, vm.builtins), pyl_str_c(vm, "__ser_reg"), v_ptrv(d));
     return d;
 }
 
@@ -1256,14 +1256,14 @@ Value pyl_ser_register(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
         Str *key = pyl_str_new(vm, kbuf.data(), (uint32_t)kbuf.size(), false);
         Root<Value> pkey(vm, v_ptrv(key));
         Value old;
-        if (dict_get_str(vm, ::pyl::root_arg(vm, reg), (Str *)v_ptr(pkey.get()), &old)) {
+        if (dict_get_str_internal(vm, ::pyl::root_arg(vm, reg), (Str *)v_ptr(pkey.get()), &old)) {
             if (old == c)
                 continue; // 同一类重复登记 = 幂等
             key = (Str *)v_ptr(pkey.get());
             pyl_error(vm, EXC_VALUE, "duplicate class registration: %.*s", (int)key->len, key->data);
         }
         key = (Str *)v_ptr(pkey.get());
-        dict_set_str(vm, ::pyl::root_arg(vm, reg), key, c);
+        dict_set_str_internal(vm, ::pyl::root_arg(vm, reg), key, c);
     }
     return VAL_NONE;
 }

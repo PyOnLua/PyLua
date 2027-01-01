@@ -252,7 +252,7 @@ static void str_maxargs(VM& vm, uint32_t args_base, int nargs, int maxargs, Hand
 }
 static Value str_kw_get(VM& vm, Handle<Dict> kw, const char* key) {
   Value out = VAL_UNDEF;
-  if (kw && kw->elive && dict_get_str(vm, ::pyl::root_arg(vm, kw), pyl_str_c(vm, key), &out)) return out;
+  if (kw && kw->elive && dict_get_str_internal(vm, ::pyl::root_arg(vm, kw), pyl_str_c(vm, key), &out)) return out;
   return VAL_UNDEF;
 }
 static void str_kw_reject_other(VM& vm, Handle<Dict> kw, const char* k1, const char* k2,
@@ -1713,7 +1713,7 @@ static Str* str_format_core(VM& vm, Str* s, uint32_t args_base, int nargs, Handl
           v = ARG((uint32_t)idx + 1);
         } else {
           Dict* kwd = v_is_ptr(pkw.get()) ? (Dict*)v_ptr(pkw.get()) : nullptr;
-          if (!kwd || !dict_get_str(vm, ::pyl::root_arg(vm, kwd), pyl_str_new(vm, base.data(), (uint32_t)base.size(), true), &v))
+          if (!kwd || !dict_get_str_internal(vm, ::pyl::root_arg(vm, kwd), pyl_str_new(vm, base.data(), (uint32_t)base.size(), true), &v))
             pyl_error(vm, EXC_KEY, "'%s'", base.c_str());
         }
       }
@@ -1760,7 +1760,7 @@ static Str* str_format_core(VM& vm, Str* s, uint32_t args_base, int nargs, Handl
             v = v_ptrv(pyl_repr(vm, v));
           } else {
             Value cfn;
-            if (!dict_get_str(vm, ::pyl::root_arg(vm, vm.builtins), pyl_str_c(vm, conv == 's' ? "str" : "ascii"), &cfn))
+            if (!dict_get_str_internal(vm, ::pyl::root_arg(vm, vm.builtins), pyl_str_c(vm, conv == 's' ? "str" : "ascii"), &cfn))
               pyl_error(vm, EXC_NAME, "name '%s' is not defined", conv == 's' ? "str" : "ascii");
             Value cargs[1] = {v};
             v = pyl_call(vm, cfn, cargs, 1);

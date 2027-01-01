@@ -18,21 +18,21 @@ static Value n_print(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
     bool flush = false;
     if (KW()) {
         Value v;
-        if (dict_get_str(vm, ::pyl::root_arg(vm, KW()), pyl_str_c(vm, "sep"), &v)) {
+        if (dict_get_str_internal(vm, ::pyl::root_arg(vm, KW()), pyl_str_c(vm, "sep"), &v)) {
             if (v_is_ptr(v) && v_ptr(v)->tt == T_STR) {
                 rsep.rebind((Str *)v_ptr(v));
             } else if (!v_is_none(v)) {
                 pyl_error(vm, EXC_TYPE, "sep must be None or a string, not %s", pyl_type_name(vm, v));
             }
         }
-        if (dict_get_str(vm, ::pyl::root_arg(vm, KW()), pyl_str_c(vm, "end"), &v)) {
+        if (dict_get_str_internal(vm, ::pyl::root_arg(vm, KW()), pyl_str_c(vm, "end"), &v)) {
             if (v_is_ptr(v) && v_ptr(v)->tt == T_STR) {
                 rend.rebind((Str *)v_ptr(v));
             } else if (!v_is_none(v)) {
                 pyl_error(vm, EXC_TYPE, "end must be None or a string, not %s", pyl_type_name(vm, v));
             }
         }
-        if (dict_get_str(vm, ::pyl::root_arg(vm, KW()), pyl_str_c(vm, "file"), &v)) {
+        if (dict_get_str_internal(vm, ::pyl::root_arg(vm, KW()), pyl_str_c(vm, "file"), &v)) {
             if (v_is_ptr(v) && v_ptr(v)->tt == T_FILE) {
                 outf = (File *)v_ptr(v);
                 poutf.rebind(v);
@@ -43,7 +43,7 @@ static Value n_print(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
             } else if (!v_is_none(v))
                 pyl_error(vm, EXC_TYPE, "file must be a file object");
         }
-        if (dict_get_str(vm, ::pyl::root_arg(vm, KW()), pyl_str_c(vm, "flush"), &v))
+        if (dict_get_str_internal(vm, ::pyl::root_arg(vm, KW()), pyl_str_c(vm, "flush"), &v))
             flush = pyl_truthy(vm, v);
         for (uint32_t i = 0; i < KW()->esize; i++) {
             Value kk;
@@ -241,11 +241,11 @@ static bool is_union_value(VM &vm, Value v) {
     if (!vm.modules)
         return false;
     Value tmv;
-    if (!dict_get_str(vm, ::pyl::root_arg(vm, vm.modules), pyl_str_c(vm, "types"), &tmv) ||
+    if (!dict_get_str_internal(vm, ::pyl::root_arg(vm, vm.modules), pyl_str_c(vm, "types"), &tmv) ||
         !(v_is_ptr(tmv) && v_ptr(tmv)->tt == T_MODULE) || !((Module *)v_ptr(tmv))->globals)
         return false;
     Value ut;
-    if (!dict_get_str(vm, ::pyl::root_arg(vm, ((Module *)v_ptr(tmv))->globals), pyl_str_c(vm, "UnionType"), &ut))
+    if (!dict_get_str_internal(vm, ::pyl::root_arg(vm, ((Module *)v_ptr(tmv))->globals), pyl_str_c(vm, "UnionType"), &ut))
         return false;
     return v_is_ptr(ut) && v_ptr(ut) == (GCObject *)((Instance *)v_ptr(v))->type;
 }
@@ -584,7 +584,7 @@ static Value n_open(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
         Value mkv = VAL_UNDEF;
         Root<Value> lpmkv(RootLocalTag{}, vm, mkv);
         Str *mkey = pyl_str_c(vm, "mode");
-        if (dict_get_str(vm, ::pyl::root_arg(vm, KW()), mkey, &mkv)) {
+        if (dict_get_str_internal(vm, ::pyl::root_arg(vm, KW()), mkey, &mkv)) {
             if (have_mode)
                 pyl_error(vm, EXC_TYPE, "open() got multiple values for argument 'mode'");
             modev = mkv;
@@ -653,7 +653,7 @@ static Value n_open(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
     bool nl_empty = false;
     if (KW()) {
         Value enc;
-        if (dict_get_str(vm, ::pyl::root_arg(vm, KW()), pyl_str_c(vm, "encoding"), &enc)) {
+        if (dict_get_str_internal(vm, ::pyl::root_arg(vm, KW()), pyl_str_c(vm, "encoding"), &enc)) {
             if (v_is_ptr(enc) && v_ptr(enc)->tt == T_STR) {
                 Str *e = (Str *)v_ptr(enc);
                 // 先查二进制模式：utf-8 快路径也不能绕过（CPython 对任何 encoding=str 都报）
@@ -668,13 +668,13 @@ static Value n_open(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
                 pyl_error(vm, EXC_TYPE, "open() encoding must be str or None");
             }
         }
-        if (dict_get_str(vm, ::pyl::root_arg(vm, KW()), pyl_str_c(vm, "errors"), &enc)) {
+        if (dict_get_str_internal(vm, ::pyl::root_arg(vm, KW()), pyl_str_c(vm, "errors"), &enc)) {
             if (v_is_ptr(enc) && v_ptr(enc)->tt == T_STR)
                 errs_v = enc;
             else if (!v_is_none(enc))
                 pyl_error(vm, EXC_TYPE, "open() errors must be str or None");
         }
-        if (dict_get_str(vm, ::pyl::root_arg(vm, KW()), pyl_str_c(vm, "buffering"), &enc)) {
+        if (dict_get_str_internal(vm, ::pyl::root_arg(vm, KW()), pyl_str_c(vm, "buffering"), &enc)) {
             int64_t bval = 0;
             // L17：buffering 必须是整数（含 bool/Int64）；拒绝任意堆对象/None
             if (!v_as_int64(vm, enc, &bval))
@@ -682,7 +682,7 @@ static Value n_open(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
             if (bval < -1)
                 pyl_error(vm, EXC_VALUE, "invalid buffering size");
         }
-        if (dict_get_str(vm, ::pyl::root_arg(vm, KW()), pyl_str_c(vm, "newline"), &enc)) {
+        if (dict_get_str_internal(vm, ::pyl::root_arg(vm, KW()), pyl_str_c(vm, "newline"), &enc)) {
             if (!(v_is_none(enc) || (v_is_ptr(enc) && v_ptr(enc)->tt == T_STR)))
                 pyl_error(vm, EXC_TYPE, "newline must be str or None");
             else if (v_is_ptr(enc) && v_ptr(enc)->tt == T_STR) {
@@ -693,11 +693,11 @@ static Value n_open(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
                 nl_empty = nl->len == 0;
             }
         }
-        if (dict_get_str(vm, ::pyl::root_arg(vm, KW()), pyl_str_c(vm, "closefd"), &enc)) {
+        if (dict_get_str_internal(vm, ::pyl::root_arg(vm, KW()), pyl_str_c(vm, "closefd"), &enc)) {
             if (enc == VAL_FALSE)
                 pyl_error(vm, EXC_VALUE, "can't use a file path and closefd=False");
         }
-        if (dict_get_str(vm, ::pyl::root_arg(vm, KW()), pyl_str_c(vm, "opener"), &enc) && !v_is_none(enc))
+        if (dict_get_str_internal(vm, ::pyl::root_arg(vm, KW()), pyl_str_c(vm, "opener"), &enc) && !v_is_none(enc))
             pyl_error(vm, EXC_TYPE, "opener is not supported");
         // 未知关键字不得静默：CPython 对拼写错误报 TypeError。
         for (uint32_t i = 0; i < KW()->esize; i++) {

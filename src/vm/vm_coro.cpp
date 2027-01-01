@@ -1089,10 +1089,10 @@ static void register_main_module(VM &vm, Handle<Dict> henv) {
     auto ks = scope.slot(v_ptrv(pyl_str_c(vm, "__main__")));
     auto KMAIN = [&]() -> Str * { return (Str *)v_ptr(scope.get(ks)); };
     Value nm = VAL_UNDEF;
-    if (!dict_get_str(vm, ::pyl::root_arg(vm, ENV()), pyl_str_c(vm, "__name__"), &nm) || nm != scope.get(ks))
+    if (!dict_get_str_internal(vm, ::pyl::root_arg(vm, ENV()), pyl_str_c(vm, "__name__"), &nm) || nm != scope.get(ks))
         return; // 不是主脚本环境（宿主自带的 env 另有模块名）
     Value cur = VAL_UNDEF;
-    if (dict_get_str(vm, ::pyl::root_arg(vm, vm.modules), KMAIN(), &cur) && v_is_ptr(cur) && v_ptr(cur)->tt == T_MODULE &&
+    if (dict_get_str_internal(vm, ::pyl::root_arg(vm, vm.modules), KMAIN(), &cur) && v_is_ptr(cur) && v_ptr(cur)->tt == T_MODULE &&
         ((Module *)v_ptr(cur))->globals == ENV())
         return;
     // 构造到登记之间只有分配——不是 GC 点；字段先清（gc_alloc 已清零，半建对象被回收扫到时不读垃圾）
@@ -1104,7 +1104,7 @@ static void register_main_module(VM &vm, Handle<Dict> henv) {
     m->globals = e;
     gc_barrier(vm, (GCObject *)m, v_ptrv(m->name));                      // 清扫期 Module 出生即 OLD、name 可为幼年 Str
     gc_barrier(vm, (GCObject *)m, v_ptrv(ENV()));                        // 清扫期 Module 出生即 OLD、env 可为幼年
-    dict_set_str(vm, ::pyl::root_arg(vm, vm.modules), KMAIN(), v_ptrv(m)); // 登记（m 转 modules 生根）
+    dict_set_str_internal(vm, ::pyl::root_arg(vm, vm.modules), KMAIN(), v_ptrv(m)); // 登记（m 转 modules 生根）
 }
 
 // 脚本文件入口的 __file__ 注入：file 非空 → 绝对路径写入 env（每次调用按 file 覆写；file 为空不设）
@@ -1117,7 +1117,7 @@ static void set_main_file(VM &vm, Handle<Dict> henv, const char *file) {
     if (!f)
         return;
     auto fs = scope.slot(v_ptrv(f));
-    dict_set_str(vm, ::pyl::root_arg(vm, (Dict *)v_ptr(scope.get(es))), pyl_str_c(vm, "__file__"), scope.get(fs));
+    dict_set_str_internal(vm, ::pyl::root_arg(vm, (Dict *)v_ptr(scope.get(es))), pyl_str_c(vm, "__file__"), scope.get(fs));
 }
 
 // 执行已编译 Proto（.plc 加载路径；env 为空时新建模块环境）
@@ -1128,7 +1128,7 @@ int pyl_run_proto(VM &vm, Proto *p, Handle<Dict> henv, const char *file) {
     if (!henv) {
         Dict *ne = pyl_new_dict(vm);
         scope.set(es, v_ptrv(ne));
-        dict_set_str(vm, ::pyl::root_arg(vm, ne), pyl_str_c(vm, "__name__"), v_ptrv(pyl_str_c(vm, "__main__")));
+        dict_set_str_internal(vm, ::pyl::root_arg(vm, ne), pyl_str_c(vm, "__name__"), v_ptrv(pyl_str_c(vm, "__main__")));
     }
     // v8：env 可搬迁；每次可能触发 GC 的调用前后从根槽重取。
     Dict *env = (Dict *)v_ptr(scope.get(es));
@@ -1152,8 +1152,8 @@ int pyl_run_source_env(VM &vm, const char *src, uint32_t len, const char *chunkn
     scope.pin(v_ptrv(p));
     Dict *env = (Dict *)v_ptr(scope.get(es));
     Value have;
-    if (!dict_get_str(vm, ::pyl::root_arg(vm, env), pyl_str_c(vm, "__name__"), &have))
-        dict_set_str(vm, ::pyl::root_arg(vm, env), pyl_str_c(vm, "__name__"), v_ptrv(pyl_str_c(vm, "__main__")));
+    if (!dict_get_str_internal(vm, ::pyl::root_arg(vm, env), pyl_str_c(vm, "__name__"), &have))
+        dict_set_str_internal(vm, ::pyl::root_arg(vm, env), pyl_str_c(vm, "__name__"), v_ptrv(pyl_str_c(vm, "__main__")));
     env = (Dict *)v_ptr(scope.get(es));
     set_main_file(vm, ::pyl::root_arg(vm, env), file);
     env = (Dict *)v_ptr(scope.get(es));
@@ -1176,7 +1176,7 @@ int pyl_run_source(VM &vm, const char *src, uint32_t len, const char *chunkname,
     Dict *env = pyl_new_dict(vm);
     auto es = scope.slot(v_ptrv(env));
     env = (Dict *)v_ptr(scope.get(es));
-    dict_set_str(vm, ::pyl::root_arg(vm, env), pyl_str_c(vm, "__name__"), v_ptrv(pyl_str_c(vm, "__main__")));
+    dict_set_str_internal(vm, ::pyl::root_arg(vm, env), pyl_str_c(vm, "__name__"), v_ptrv(pyl_str_c(vm, "__main__")));
     env = (Dict *)v_ptr(scope.get(es));
     set_main_file(vm, ::pyl::root_arg(vm, env), file);
     env = (Dict *)v_ptr(scope.get(es));

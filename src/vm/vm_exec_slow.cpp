@@ -156,13 +156,13 @@ PYL_MM_NOINLINE Value vm_get_global_slow(VM &vm, Frame *&ci, Value *&base, Proto
     bool env_generic = env && env->generic;
     int32_t ei = -1;
     if (env_generic) {
-        bool got = dict_get_str(vm, ::pyl::root_arg(vm, env), name, &out);
+        bool got = dict_get_str_internal(vm, ::pyl::root_arg(vm, env), name, &out);
         base = ci->base;
         name = kname(vm, proto, bx);
         if (got)
             return out;
     } else if (env) {
-        ei = dict_find_index_str(vm, ::pyl::root_arg(vm, env), name);
+        ei = dict_find_index_str_internal(vm, ::pyl::root_arg(vm, env), name);
     }
     base = ci->base;
     env = (Dict *)v_ptr(*((Function *)v_ptr(*ci->func))->upvals[0]->slot);
@@ -185,7 +185,7 @@ PYL_MM_NOINLINE Value vm_get_global_slow(VM &vm, Frame *&ci, Value *&base, Proto
             ic_fill(vm, ic);
             gc_barrier(vm, (GCObject *)proto, out);
         }
-    } else if (dict_get_str(vm, ::pyl::root_arg(vm, vm.builtins), name, &out)) {
+    } else if (dict_get_str_internal(vm, ::pyl::root_arg(vm, vm.builtins), name, &out)) {
         base = vm.co->ci->base;
         name = kname(vm, proto, bx);
         env = (Dict *)v_ptr(*((Function *)v_ptr(*ci->func))->upvals[0]->slot);
@@ -249,7 +249,7 @@ __attribute__((noinline)) void vm_op_setfield_inst_slow(VM &vm, Value obj, Str *
         Value ta = type_find_attr(vm, INST()->type, NAME());
         if (!str_eq(NAME(), pyl_rstr(vm, RID_DICT)) && !str_eq(NAME(), pyl_rstr(vm, RID_CLASS)) &&
             pyl_descr_kind(vm, ta) == 0 && !pyl_type_has_custom_setattr(vm, INST()->type)) {
-            int32_t ei = INST()->attrs ? dict_find_index_str(vm, ::pyl::root_arg(vm, INST()->attrs), NAME()) : -1;
+            int32_t ei = INST()->attrs ? dict_find_index_str_internal(vm, ::pyl::root_arg(vm, INST()->attrs), NAME()) : -1;
             Instance *in = INST();
             if (ei >= 0 && in->attrs) {
                 ic->key1 = ic_ptr_key((GCObject *)in);

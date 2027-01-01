@@ -23,7 +23,7 @@ static bool kw_get(VM &vm, Handle<Dict> kw, const char *name, Value *out) {
     if (!kw || !kw->elive)
         return false;
     Str *k = pyl_str_c(vm, name);
-    return dict_get_str(vm, ::pyl::root_arg(vm, kw), k, out);
+    return dict_get_str_internal(vm, ::pyl::root_arg(vm, kw), k, out);
 }
 
 static Value seq_get(VM &vm, Root<Value> &pa, int64_t mid) {

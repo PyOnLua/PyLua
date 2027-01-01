@@ -288,7 +288,7 @@ static pyl_value x_dict_get_cstr(pyl_vm *v, pyl_value dict, const char *key, int
             }
         }
         if (!hit && ((Dict *)v_ptr(pd.value()))->generic)
-            hit = dict_get_str(vm, ::pyl::root_arg(vm, pd), pyl_str_c(vm, key), &out);
+            hit = dict_get_str_internal(vm, ::pyl::root_arg(vm, pd), pyl_str_c(vm, key), &out);
         if (hit) {
             if (found)
                 *found = 1;
@@ -584,14 +584,14 @@ static pyl_value x_new_exception_type(pyl_vm *v, const char *module, const char 
     ExtSelfGuard esg(vm);
     try {
         Value cc = VAL_NONE;
-        if (!dict_get_str(vm, ::pyl::root_arg(vm, vm.builtins), pyl_str_c(vm, "__create_class__"), &cc)) {
+        if (!dict_get_str_internal(vm, ::pyl::root_arg(vm, vm.builtins), pyl_str_c(vm, "__create_class__"), &cc)) {
             abi_slot_error(vm, EXC_RUNTIME, "__create_class__ missing");
             return PYL_UNDEF;
         }
         Root<Value> pcc(vm, cc);
         Value bv = VAL_NONE;
         if (base == PYL_NONE || base == PYL_UNDEF) {
-            if (!dict_get_str(vm, ::pyl::root_arg(vm, vm.builtins), pyl_str_c(vm, "Exception"), &bv)) {
+            if (!dict_get_str_internal(vm, ::pyl::root_arg(vm, vm.builtins), pyl_str_c(vm, "Exception"), &bv)) {
                 abi_slot_error(vm, EXC_RUNTIME, "builtins.Exception missing");
                 return PYL_UNDEF;
             }
@@ -609,7 +609,7 @@ static pyl_value x_new_exception_type(pyl_vm *v, const char *module, const char 
         Root<Value> pbases(vm, v_ptrv(pyl_new_tuple(vm, &bval, 1)));
         Root<Dict> pns(vm, pyl_new_dict(vm));
         if (module && module[0])
-            dict_set_str(vm, ::pyl::root_arg(vm, pns), pyl_str_c(vm, "__module__"), v_ptrv(pyl_str_c(vm, module)));
+            dict_set_str_internal(vm, ::pyl::root_arg(vm, pns), pyl_str_c(vm, "__module__"), v_ptrv(pyl_str_c(vm, module)));
         Root<Value> pname(vm, v_ptrv(pyl_str_c(vm, name)));
         Value args[3] = {pname.get(), pbases.get(), pns.value()};
         Value cls = pyl_call(vm, pcc.get(), args, 3);

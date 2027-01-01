@@ -438,9 +438,9 @@ Value prim_type_call(VM &vm, Type *t, uint32_t args_base, int nargs, Handle<Dict
         // 承接——原 reg_native("range") 后注册覆盖 prim_type，致 isinstance(x, range)不可用
         Value ks = VAL_UNDEF, kst = VAL_UNDEF, kp = VAL_UNDEF;
         if (kw) {
-            dict_get_str(vm, ::pyl::root_arg(vm, kw), pyl_str_c(vm, "start"), &ks);
-            dict_get_str(vm, ::pyl::root_arg(vm, kw), pyl_str_c(vm, "stop"), &kst);
-            dict_get_str(vm, ::pyl::root_arg(vm, kw), pyl_str_c(vm, "step"), &kp);
+            dict_get_str_internal(vm, ::pyl::root_arg(vm, kw), pyl_str_c(vm, "start"), &ks);
+            dict_get_str_internal(vm, ::pyl::root_arg(vm, kw), pyl_str_c(vm, "stop"), &kst);
+            dict_get_str_internal(vm, ::pyl::root_arg(vm, kw), pyl_str_c(vm, "step"), &kp);
         }
         if (nargs > 3)
             pyl_error(vm, EXC_TYPE, "range() takes at most 3 arguments");
@@ -484,7 +484,7 @@ Value prim_type_call(VM &vm, Type *t, uint32_t args_base, int nargs, Handle<Dict
     case PK_INT: {
         Value base_kw = VAL_UNDEF;
         if (kw)
-            dict_get_str(vm, ::pyl::root_arg(vm, kw), pyl_str_c(vm, "base"), &base_kw);
+            dict_get_str_internal(vm, ::pyl::root_arg(vm, kw), pyl_str_c(vm, "base"), &base_kw);
         if (nargs == 0 && base_kw == VAL_UNDEF)
             return pyl_int(vm, 0);
         if (nargs >= 2 || base_kw != VAL_UNDEF) { // int(str, base=)
@@ -987,7 +987,7 @@ Value prim_type_call(VM &vm, Type *t, uint32_t args_base, int nargs, Handle<Dict
         m->globals = pyl_new_dict(vm);
         gc_barrier(vm, (GCObject *)m, v_ptrv(m->name));    // 清扫期 Module 出生即 OLD、name 可为幼年 Str
         gc_barrier(vm, (GCObject *)m, v_ptrv(m->globals)); // 清扫期 Module 出生即 OLD
-        dict_set_str(vm, ::pyl::root_arg(vm, m->globals), pyl_str_c(vm, "__name__"), a0);
+        dict_set_str_internal(vm, ::pyl::root_arg(vm, m->globals), pyl_str_c(vm, "__name__"), a0);
         return v_ptrv(m);
     }
     case PK_NONE: {

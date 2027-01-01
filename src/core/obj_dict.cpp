@@ -1334,11 +1334,11 @@ bool dict_fill_keys_plain(VM &vm, Value dst, Value src, Value fill) {
     return true;
 }
 
-// 公共入口：非 generic 表 + 非重入键走快路径；字符串键直接走专用变体。
+// 公共入口：非 generic 表 + 非重入键走快路径；字符串键走 str 键专用探测（_internal 变体）。
 bool dict_get(VM &vm, Handle<Dict> hd, Value k, Value *out) {
     if (!hd->generic) {
         if (v_is_ptr(k) && v_ptr(k)->tt == T_STR)
-            return dict_get_str(vm, hd, (Str *)v_ptr(k), out);
+            return dict_get_str_internal(vm, hd, (Str *)v_ptr(k), out);
         if (dict_key_plain(k)) {
             bool applied = false;
             bool r = dict_get_plain(vm, hd, k, out, &applied);
@@ -1360,7 +1360,7 @@ bool dict_add_if_absent(VM &vm, Handle<Dict> hd, Value k, Value v) {
 void dict_set(VM &vm, Handle<Dict> hd, Value k, Value v) {
     if (!hd->generic) {
         if (v_is_ptr(k) && v_ptr(k)->tt == T_STR) {
-            dict_set_str(vm, hd, (Str *)v_ptr(k), v);
+            dict_set_str_internal(vm, hd, (Str *)v_ptr(k), v);
             return;
         }
         if (dict_key_plain(k)) {
@@ -1375,7 +1375,7 @@ void dict_set(VM &vm, Handle<Dict> hd, Value k, Value v) {
 int32_t dict_find_index(VM &vm, Handle<Dict> hd, Value k) {
     if (!hd->generic) {
         if (v_is_ptr(k) && v_ptr(k)->tt == T_STR)
-            return dict_find_index_str(vm, hd, (Str *)v_ptr(k));
+            return dict_find_index_str_internal(vm, hd, (Str *)v_ptr(k));
         if (dict_key_plain(k)) {
             bool applied = false;
             int32_t ei = dict_find_index_plain(vm, hd, k, &applied);
@@ -1388,7 +1388,7 @@ int32_t dict_find_index(VM &vm, Handle<Dict> hd, Value k) {
 bool dict_del(VM &vm, Handle<Dict> hd, Value k) {
     if (!hd->generic) {
         if (v_is_ptr(k) && v_ptr(k)->tt == T_STR)
-            return dict_del_str(vm, hd, (Str *)v_ptr(k));
+            return dict_del_str_internal(vm, hd, (Str *)v_ptr(k));
         if (dict_key_plain(k)) {
             bool applied = false;
             bool r = dict_del_plain(vm, hd, k, &applied);
@@ -1450,6 +1450,8 @@ static int32_t dict_probe_str(VM &vm, Dict *d, Str *k, uint32_t *slot) {
     }
     return -1;
 }
+// 仅保留兼容（无内部调用方）：generic 表回退通用路径（可重入 __hash__/__eq__）。
+// 内部一律使用 dict_get_str_internal（只按 str 键探测，不重入）。
 bool dict_get_str(VM &vm, Handle<Dict> hd, Str *k, Value *out) {
     if (hd->generic)
         return dict_get(vm, hd, v_ptrv(k), out);
@@ -1462,8 +1464,9 @@ bool dict_get_str(VM &vm, Handle<Dict> hd, Str *k, Value *out) {
     *out = d->entries[ei].v;
     return true;
 }
-// VM 内部元数据/属性读：即使表因用户塞入非 str 键而置 generic，也只按 str 键探测，
-// 不走 dict_get_slow 的 __hash__/__eq__。异常 __context__/__traceback__ 等路径必须用它。
+// 不重入：VM 内部按名读（属性字典 / 模块全局 / 类字典 / 方法表 / kwargs / 注册表）。即使表因用户塞入
+// 非 str 键而置 generic，也只按 str 键探测，不走 dict_get_slow 的 __hash__/__eq__（开放寻址不变式
+// 保证 str 键必在其哈希链上，只比对 T_STR 键即可命中）。异常 __context__/__traceback__ 等路径必须用它。
 bool dict_get_str_internal(VM &vm, Handle<Dict> hd, Str *k, Value *out) {
     NoGCGuard ng(vm);
     Dict *d = hd.raw(ng);
@@ -1556,14 +1559,22 @@ bool dict_get_str_view(VM &vm, Handle<Dict> hd, const char *p, uint32_t n, Value
     NoGCGuard ng(vm);
     return dict_probe_str_parts(hd.raw(ng), p, n, false, 0, nullptr, 0, out);
 }
-int32_t dict_find_index_str(VM &vm, Handle<Dict> hd, Str *k) {
-    if (hd->generic)
-        return dict_find_index(vm, hd, v_ptrv(k));
+static int32_t dict_find_index_str_impl(VM &vm, Handle<Dict> hd, Str *k) {
     NoGCGuard ng(vm);
     Dict *d = hd.raw(ng);
     uint32_t slot;
     return dict_probe_str(vm, d, k, &slot);
 }
+// 仅保留兼容（无内部调用方）：generic 表回退通用路径（可重入 __hash__/__eq__）。
+// 内部一律使用 dict_find_index_str_internal。
+int32_t dict_find_index_str(VM &vm, Handle<Dict> hd, Str *k) {
+    if (hd->generic)
+        return dict_find_index(vm, hd, v_ptrv(k));
+    return dict_find_index_str_impl(vm, hd, k);
+}
+// 不重入：内部 str 键定位（VM 内部按名访问，口径同 dict_get_str_internal）：generic 表也只走字符串探测，
+// 不调用用户 __hash__/__eq__。不带 _internal 的 dict_find_index_str 在 generic 表上回退通用路径。
+int32_t dict_find_index_str_internal(VM &vm, Handle<Dict> hd, Str *k) { return dict_find_index_str_impl(vm, hd, k); }
 static void dict_set_str_impl(VM &vm, Handle<Dict> hd, Str *k, Value v) {
     NoGCGuard ng(vm);
     Dict *d = hd.raw(ng);
@@ -1602,6 +1613,8 @@ static void dict_set_str_impl(VM &vm, Handle<Dict> hd, Str *k, Value v) {
         gc_barrier_chunk(vm, (GCObject *)d, chunk, v);
     }
 }
+// 仅保留兼容（无内部调用方）：generic 表回退通用路径（可重入 __hash__/__eq__）。
+// 内部一律使用 dict_set_str_internal。
 void dict_set_str(VM &vm, Handle<Dict> hd, Str *k, Value v) {
     if (hd->generic) {
         dict_set(vm, hd, v_ptrv(k), v);
@@ -1609,12 +1622,11 @@ void dict_set_str(VM &vm, Handle<Dict> hd, Str *k, Value v) {
     }
     dict_set_str_impl(vm, hd, k, v);
 }
-// 内部 str 键写：generic 表也只走字符串探测/落位，不调用用户 __hash__/__eq__。
-// 仅用于 VM 自有的内部属性（异常 __context__/__traceback__、类元数据等）。
+// 不重入：内部 str 键写（VM 内部按名访问，口径同 dict_get_str_internal）：generic 表也只走字符串探测/落位，
+// 不调用用户 __hash__/__eq__；触发的 rehash 只用备注哈希与 hash_plain。不带 _internal 的 dict_set_str 在
+// generic 表上回退通用路径。
 void dict_set_str_internal(VM &vm, Handle<Dict> hd, Str *k, Value v) { dict_set_str_impl(vm, hd, k, v); }
-bool dict_del_str(VM &vm, Handle<Dict> hd, Str *k) {
-    if (hd->generic)
-        return dict_del(vm, hd, v_ptrv(k));
+static bool dict_del_str_impl(VM &vm, Handle<Dict> hd, Str *k) {
     NoGCGuard ng(vm);
     Dict *d = hd.raw(ng);
     uint32_t slot = 0;
@@ -1631,6 +1643,16 @@ bool dict_del_str(VM &vm, Handle<Dict> hd, Str *k) {
     dict_after_delete(vm, d, (uint32_t)ei);
     return true;
 }
+// 仅保留兼容（无内部调用方）：generic 表回退通用路径（可重入 __hash__/__eq__）。
+// 内部一律使用 dict_del_str_internal。
+bool dict_del_str(VM &vm, Handle<Dict> hd, Str *k) {
+    if (hd->generic)
+        return dict_del(vm, hd, v_ptrv(k));
+    return dict_del_str_impl(vm, hd, k);
+}
+// 不重入：内部 str 键删（VM 内部按名访问，口径同 dict_get_str_internal）：generic 表也只走字符串探测，
+// 不调用用户 __hash__/__eq__。不带 _internal 的 dict_del_str 在 generic 表上回退通用路径。
+bool dict_del_str_internal(VM &vm, Handle<Dict> hd, Str *k) { return dict_del_str_impl(vm, hd, k); }
 // 清扫窗口/析构路径专用：删 int 键但【不做删除后整理】——dict_after_delete 的 rehash 会
 // 分配，OOM 异常会打断 sweep。墓碑按正常语义保留，后续插入/删除的守护会整理。
 // 键恒为 int（Python 侧 int48 立即数）时哈希是纯计算，无用户代码、无分配。

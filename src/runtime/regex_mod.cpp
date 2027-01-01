@@ -30,7 +30,7 @@ static int64_t opt_int(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw, i
     if (nargs > idx)
         return v_as_int64(vm, vm.co->vs.slots[args_base + idx], &v) ? v : 0;
     Value kv;
-    if (kw && dict_get_str(vm, ::pyl::root_arg(vm, kw), pyl_str_c(vm, name), &kv) && v_as_int64(vm, kv, &v))
+    if (kw && dict_get_str_internal(vm, ::pyl::root_arg(vm, kw), pyl_str_c(vm, name), &kv) && v_as_int64(vm, kv, &v))
         return v;
     return 0;
 }
@@ -424,7 +424,7 @@ static bool re_bounds(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw, co
             return true;
         }
         Value kv;
-        if (kw && dict_get_str(vm, ::pyl::root_arg(vm, kw), pyl_str_c(vm, name), &kv)) {
+        if (kw && dict_get_str_internal(vm, ::pyl::root_arg(vm, kw), pyl_str_c(vm, name), &kv)) {
             if (!v_as_int64(vm, kv, out))
                 pyl_error(vm, EXC_TYPE, "%s must be an integer", name);
             return true;
@@ -538,7 +538,7 @@ static Value rm_groupindex(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) 
     Dict *d = pyl_new_dict(vm);
     for (auto &np : prog->names) {
         Str *name = pyl_str_new(vm, np.first.data(), (uint32_t)np.first.size(), true);
-        dict_set_str(vm, ::pyl::root_arg(vm, d), name, pyl_int(vm, (int64_t)np.second));
+        dict_set_str_internal(vm, ::pyl::root_arg(vm, d), name, pyl_int(vm, (int64_t)np.second));
     }
     return v_ptrv(d);
 }
@@ -572,7 +572,7 @@ static Value mm_groupdict(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
     for (auto &np : prog->names) {
         Str *name = pyl_str_new(vm, np.first.data(), (uint32_t)np.first.size(), true);
         Value gs = match_group_val(vm, m, np.second);
-        dict_set_str(vm, ::pyl::root_arg(vm, d), name, gs == VAL_UNDEF ? VAL_NONE : gs);
+        dict_set_str_internal(vm, ::pyl::root_arg(vm, d), name, gs == VAL_UNDEF ? VAL_NONE : gs);
     }
     return v_ptrv(d);
 }
@@ -653,7 +653,7 @@ void rt_register_re(VM &vm) {
     // re.error（继承 Exception；编译错误抛其实例）
     {
         Value cc;
-        if (dict_get_str(vm, ::pyl::root_arg(vm, vm.builtins), pyl_str_c(vm, "__create_class__"), &cc) &&
+        if (dict_get_str_internal(vm, ::pyl::root_arg(vm, vm.builtins), pyl_str_c(vm, "__create_class__"), &cc) &&
             vm.exc_types[EXC_EXCEPTION]) {
             // 惰性注册期 GC 已开启：实参须挂根（bootstrap 冻结窗内无此风险）
             Root<Value> pname(vm, v_ptrv(pyl_str_c(vm, "error")));
@@ -663,19 +663,19 @@ void rt_register_re(VM &vm) {
             Value args[3] = {pname.get(), pbases.get(), pdict.get()};
             Value cls = pyl_call(vm, cc, args, 3);
             Root<Value> pcls(vm, cls);
-            dict_set_str(vm, ::pyl::root_arg(vm, m->globals), pyl_str_c(vm, "error"), pcls.get());
+            dict_set_str_internal(vm, ::pyl::root_arg(vm, m->globals), pyl_str_c(vm, "error"), pcls.get());
         }
     }
 
     // 模块名 _re（单下划线=原生内核）：只挂编译、转义与 error 类
     re_mod_fn(vm, m, "compile", rn_compile);
     re_mod_fn(vm, m, "escape", rn_escape);
-    dict_set_str(vm, ::pyl::root_arg(vm, m->globals), pyl_str_c(vm, "I"), pyl_int(vm, RE_I));
-    dict_set_str(vm, ::pyl::root_arg(vm, m->globals), pyl_str_c(vm, "IGNORECASE"), pyl_int(vm, RE_I));
-    dict_set_str(vm, ::pyl::root_arg(vm, m->globals), pyl_str_c(vm, "S"), pyl_int(vm, RE_S));
-    dict_set_str(vm, ::pyl::root_arg(vm, m->globals), pyl_str_c(vm, "DOTALL"), pyl_int(vm, RE_S));
-    dict_set_str(vm, ::pyl::root_arg(vm, m->globals), pyl_str_c(vm, "M"), pyl_int(vm, RE_M));
-    dict_set_str(vm, ::pyl::root_arg(vm, m->globals), pyl_str_c(vm, "MULTILINE"), pyl_int(vm, RE_M));
+    dict_set_str_internal(vm, ::pyl::root_arg(vm, m->globals), pyl_str_c(vm, "I"), pyl_int(vm, RE_I));
+    dict_set_str_internal(vm, ::pyl::root_arg(vm, m->globals), pyl_str_c(vm, "IGNORECASE"), pyl_int(vm, RE_I));
+    dict_set_str_internal(vm, ::pyl::root_arg(vm, m->globals), pyl_str_c(vm, "S"), pyl_int(vm, RE_S));
+    dict_set_str_internal(vm, ::pyl::root_arg(vm, m->globals), pyl_str_c(vm, "DOTALL"), pyl_int(vm, RE_S));
+    dict_set_str_internal(vm, ::pyl::root_arg(vm, m->globals), pyl_str_c(vm, "M"), pyl_int(vm, RE_M));
+    dict_set_str_internal(vm, ::pyl::root_arg(vm, m->globals), pyl_str_c(vm, "MULTILINE"), pyl_int(vm, RE_M));
 
     re_method(vm, PK_REGEX, "match", rm_match);
     re_method(vm, PK_REGEX, "search", rm_search);

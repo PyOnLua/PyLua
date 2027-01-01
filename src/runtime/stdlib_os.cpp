@@ -316,13 +316,13 @@ static Value os_makedirs(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw)
         exist_ok = v_truthy_raw(ARG(2));
     if (KW()) {
         Value kv;
-        if (dict_get_str(vm, ::pyl::root_arg(vm, KW()), pyl_str_c(vm, "mode"), &kv) && !v_is_none(kv)) {
+        if (dict_get_str_internal(vm, ::pyl::root_arg(vm, KW()), pyl_str_c(vm, "mode"), &kv) && !v_is_none(kv)) {
             if (nargs >= 2)
                 pyl_error(vm, EXC_TYPE, "makedirs() got multiple values for argument 'mode'");
             if (!v_as_int64(vm, kv, &mode))
                 pyl_error(vm, EXC_TYPE, "makedirs: mode must be int, not %s", pyl_type_name(vm, kv));
         }
-        if (dict_get_str(vm, ::pyl::root_arg(vm, KW()), pyl_str_c(vm, "exist_ok"), &kv)) {
+        if (dict_get_str_internal(vm, ::pyl::root_arg(vm, KW()), pyl_str_c(vm, "exist_ok"), &kv)) {
             if (nargs >= 3)
                 pyl_error(vm, EXC_TYPE, "makedirs() got multiple values for argument 'exist_ok'");
             exist_ok = v_truthy_raw(kv);
@@ -763,7 +763,7 @@ static Dict *make_environ(VM &vm) {
                 Str *v = pyl_str_new(vm, vo.p ? vo.p : "", vo.p ? (uint32_t)strlen(vo.p) : 0, false);
                 free(vo.p);
                 vo.p = nullptr;
-                dict_set_str(vm, ::pyl::root_arg(vm, d), k, v_ptrv(v));
+                dict_set_str_internal(vm, ::pyl::root_arg(vm, d), k, v_ptrv(v));
             }
         }
         FreeEnvironmentStringsW(env);
@@ -782,7 +782,7 @@ static Dict *make_environ(VM &vm) {
             Str *v = pyl_str_new(vm, fv, (uint32_t)(ro.p ? strlen(ro.p) : rn), false);
             free(ro.p);
             ro.p = nullptr;
-            dict_set_str(vm, ::pyl::root_arg(vm, d), k, v_ptrv(v));
+            dict_set_str_internal(vm, ::pyl::root_arg(vm, d), k, v_ptrv(v));
         }
     }
 #endif
@@ -838,7 +838,7 @@ void stdlib_reg_os(VM &vm) {
     stdlib_mod_fn(vm, os, "unsetenv", os_unsetenv);
     {
         Value sep = os_sep(vm, 0, 0, Handle<Dict>());
-        dict_set_str(vm, ::pyl::root_arg(vm, os->globals), pyl_str_c(vm, "sep"), sep);
+        dict_set_str_internal(vm, ::pyl::root_arg(vm, os->globals), pyl_str_c(vm, "sep"), sep);
     }
     stdlib_mod_fn(vm, os, "system", os_system);
     stdlib_mod_fn(vm, os, "remove", os_remove);
@@ -862,10 +862,10 @@ void stdlib_reg_os(VM &vm) {
     stdlib_mod_fn(vm, os, "lseek", os_lseek_fd);
     stdlib_mod_fn(vm, os, "fdopen", os_fdopen_fd);
     {
-        dict_set_str(vm, ::pyl::root_arg(vm, os->globals), pyl_str_c(vm, "F_OK"), pyl_int(vm, 0));
-        dict_set_str(vm, ::pyl::root_arg(vm, os->globals), pyl_str_c(vm, "X_OK"), pyl_int(vm, 1));
-        dict_set_str(vm, ::pyl::root_arg(vm, os->globals), pyl_str_c(vm, "W_OK"), pyl_int(vm, 2));
-        dict_set_str(vm, ::pyl::root_arg(vm, os->globals), pyl_str_c(vm, "R_OK"), pyl_int(vm, 4));
+        dict_set_str_internal(vm, ::pyl::root_arg(vm, os->globals), pyl_str_c(vm, "F_OK"), pyl_int(vm, 0));
+        dict_set_str_internal(vm, ::pyl::root_arg(vm, os->globals), pyl_str_c(vm, "X_OK"), pyl_int(vm, 1));
+        dict_set_str_internal(vm, ::pyl::root_arg(vm, os->globals), pyl_str_c(vm, "W_OK"), pyl_int(vm, 2));
+        dict_set_str_internal(vm, ::pyl::root_arg(vm, os->globals), pyl_str_c(vm, "R_OK"), pyl_int(vm, 4));
     }
     stdlib_mod_fn(vm, os, "getpid", os_getpid);
     stdlib_mod_fn(vm, os, "islink", os_islink);
@@ -873,7 +873,7 @@ void stdlib_reg_os(VM &vm) {
     {
         // stat_result 原生类：_fields 供 __pyl_nt_new 建实例，__getitem__/__len__ 原生实现。
         Value cc;
-        if (dict_get_str(vm, ::pyl::root_arg(vm, vm.builtins), pyl_str_c(vm, "__create_class__"), &cc)) {
+        if (dict_get_str_internal(vm, ::pyl::root_arg(vm, vm.builtins), pyl_str_c(vm, "__create_class__"), &cc)) {
             RootScope scope(vm);
             RootScope::Slot scc = scope.slot(cc);
             RootScope::Slot sname = scope.slot(v_ptrv(pyl_str_c(vm, "stat_result")));
@@ -890,55 +890,55 @@ void stdlib_reg_os(VM &vm) {
                 fv[i] = scope.get(sf[i]);
             RootScope::Slot sfields = scope.slot(v_ptrv(pyl_new_tuple(vm, fv, 10)));
             Dict *d = (Dict *)v_ptr(scope.get(sdict));
-            dict_set_str(vm, ::pyl::root_arg(vm, d), pyl_str_c(vm, "_fields"), scope.get(sfields));
+            dict_set_str_internal(vm, ::pyl::root_arg(vm, d), pyl_str_c(vm, "_fields"), scope.get(sfields));
             pyl_reg_native(vm, ::pyl::root_arg<Dict>(vm, d), "__getitem__", stat_result_getitem);
             pyl_reg_native(vm, ::pyl::root_arg<Dict>(vm, d), "__len__", stat_result_len);
             Value args[3] = {scope.get(sname), scope.get(sbases), scope.get(sdict)};
             Value cls = pyl_call(vm, scope.get(scc), args, 3);
             RootScope::Slot scls = scope.slot(cls);
-            dict_set_str(vm, ::pyl::root_arg(vm, os->globals), pyl_str_c(vm, "stat_result"), scope.get(scls));
+            dict_set_str_internal(vm, ::pyl::root_arg(vm, os->globals), pyl_str_c(vm, "stat_result"), scope.get(scls));
         }
     }
     stdlib_mod_fn(vm, os, "_os_stat", os_raw_stat);
     stdlib_mod_fn(vm, os, "stat", os_stat);
     stdlib_mod_fn(vm, os, "utime", os_utime);
     {
-        dict_set_str(vm, ::pyl::root_arg(vm, os->globals), pyl_str_c(vm, "SEEK_SET"), pyl_int(vm, 0));
-        dict_set_str(vm, ::pyl::root_arg(vm, os->globals), pyl_str_c(vm, "SEEK_CUR"), pyl_int(vm, 1));
-        dict_set_str(vm, ::pyl::root_arg(vm, os->globals), pyl_str_c(vm, "SEEK_END"), pyl_int(vm, 2));
+        dict_set_str_internal(vm, ::pyl::root_arg(vm, os->globals), pyl_str_c(vm, "SEEK_SET"), pyl_int(vm, 0));
+        dict_set_str_internal(vm, ::pyl::root_arg(vm, os->globals), pyl_str_c(vm, "SEEK_CUR"), pyl_int(vm, 1));
+        dict_set_str_internal(vm, ::pyl::root_arg(vm, os->globals), pyl_str_c(vm, "SEEK_END"), pyl_int(vm, 2));
 #ifdef _WIN32
-        dict_set_str(vm, ::pyl::root_arg(vm, os->globals), pyl_str_c(vm, "O_RDONLY"), pyl_int(vm, _O_RDONLY));
-        dict_set_str(vm, ::pyl::root_arg(vm, os->globals), pyl_str_c(vm, "O_WRONLY"), pyl_int(vm, _O_WRONLY));
-        dict_set_str(vm, ::pyl::root_arg(vm, os->globals), pyl_str_c(vm, "O_RDWR"), pyl_int(vm, _O_RDWR));
-        dict_set_str(vm, ::pyl::root_arg(vm, os->globals), pyl_str_c(vm, "O_APPEND"), pyl_int(vm, _O_APPEND));
-        dict_set_str(vm, ::pyl::root_arg(vm, os->globals), pyl_str_c(vm, "O_CREAT"), pyl_int(vm, _O_CREAT));
-        dict_set_str(vm, ::pyl::root_arg(vm, os->globals), pyl_str_c(vm, "O_TRUNC"), pyl_int(vm, _O_TRUNC));
-        dict_set_str(vm, ::pyl::root_arg(vm, os->globals), pyl_str_c(vm, "O_EXCL"), pyl_int(vm, _O_EXCL));
-        dict_set_str(vm, ::pyl::root_arg(vm, os->globals), pyl_str_c(vm, "O_BINARY"), pyl_int(vm, _O_BINARY));
-        dict_set_str(vm, ::pyl::root_arg(vm, os->globals), pyl_str_c(vm, "O_TEXT"), pyl_int(vm, _O_TEXT));
+        dict_set_str_internal(vm, ::pyl::root_arg(vm, os->globals), pyl_str_c(vm, "O_RDONLY"), pyl_int(vm, _O_RDONLY));
+        dict_set_str_internal(vm, ::pyl::root_arg(vm, os->globals), pyl_str_c(vm, "O_WRONLY"), pyl_int(vm, _O_WRONLY));
+        dict_set_str_internal(vm, ::pyl::root_arg(vm, os->globals), pyl_str_c(vm, "O_RDWR"), pyl_int(vm, _O_RDWR));
+        dict_set_str_internal(vm, ::pyl::root_arg(vm, os->globals), pyl_str_c(vm, "O_APPEND"), pyl_int(vm, _O_APPEND));
+        dict_set_str_internal(vm, ::pyl::root_arg(vm, os->globals), pyl_str_c(vm, "O_CREAT"), pyl_int(vm, _O_CREAT));
+        dict_set_str_internal(vm, ::pyl::root_arg(vm, os->globals), pyl_str_c(vm, "O_TRUNC"), pyl_int(vm, _O_TRUNC));
+        dict_set_str_internal(vm, ::pyl::root_arg(vm, os->globals), pyl_str_c(vm, "O_EXCL"), pyl_int(vm, _O_EXCL));
+        dict_set_str_internal(vm, ::pyl::root_arg(vm, os->globals), pyl_str_c(vm, "O_BINARY"), pyl_int(vm, _O_BINARY));
+        dict_set_str_internal(vm, ::pyl::root_arg(vm, os->globals), pyl_str_c(vm, "O_TEXT"), pyl_int(vm, _O_TEXT));
 #else
-        dict_set_str(vm, ::pyl::root_arg(vm, os->globals), pyl_str_c(vm, "O_RDONLY"), pyl_int(vm, O_RDONLY));
-        dict_set_str(vm, ::pyl::root_arg(vm, os->globals), pyl_str_c(vm, "O_WRONLY"), pyl_int(vm, O_WRONLY));
-        dict_set_str(vm, ::pyl::root_arg(vm, os->globals), pyl_str_c(vm, "O_RDWR"), pyl_int(vm, O_RDWR));
-        dict_set_str(vm, ::pyl::root_arg(vm, os->globals), pyl_str_c(vm, "O_APPEND"), pyl_int(vm, O_APPEND));
-        dict_set_str(vm, ::pyl::root_arg(vm, os->globals), pyl_str_c(vm, "O_CREAT"), pyl_int(vm, O_CREAT));
-        dict_set_str(vm, ::pyl::root_arg(vm, os->globals), pyl_str_c(vm, "O_TRUNC"), pyl_int(vm, O_TRUNC));
-        dict_set_str(vm, ::pyl::root_arg(vm, os->globals), pyl_str_c(vm, "O_EXCL"), pyl_int(vm, O_EXCL));
-        dict_set_str(vm, ::pyl::root_arg(vm, os->globals), pyl_str_c(vm, "O_BINARY"), pyl_int(vm, 0));
-        dict_set_str(vm, ::pyl::root_arg(vm, os->globals), pyl_str_c(vm, "O_TEXT"), pyl_int(vm, 0));
+        dict_set_str_internal(vm, ::pyl::root_arg(vm, os->globals), pyl_str_c(vm, "O_RDONLY"), pyl_int(vm, O_RDONLY));
+        dict_set_str_internal(vm, ::pyl::root_arg(vm, os->globals), pyl_str_c(vm, "O_WRONLY"), pyl_int(vm, O_WRONLY));
+        dict_set_str_internal(vm, ::pyl::root_arg(vm, os->globals), pyl_str_c(vm, "O_RDWR"), pyl_int(vm, O_RDWR));
+        dict_set_str_internal(vm, ::pyl::root_arg(vm, os->globals), pyl_str_c(vm, "O_APPEND"), pyl_int(vm, O_APPEND));
+        dict_set_str_internal(vm, ::pyl::root_arg(vm, os->globals), pyl_str_c(vm, "O_CREAT"), pyl_int(vm, O_CREAT));
+        dict_set_str_internal(vm, ::pyl::root_arg(vm, os->globals), pyl_str_c(vm, "O_TRUNC"), pyl_int(vm, O_TRUNC));
+        dict_set_str_internal(vm, ::pyl::root_arg(vm, os->globals), pyl_str_c(vm, "O_EXCL"), pyl_int(vm, O_EXCL));
+        dict_set_str_internal(vm, ::pyl::root_arg(vm, os->globals), pyl_str_c(vm, "O_BINARY"), pyl_int(vm, 0));
+        dict_set_str_internal(vm, ::pyl::root_arg(vm, os->globals), pyl_str_c(vm, "O_TEXT"), pyl_int(vm, 0));
 #endif
     }
-    dict_set_str(vm, ::pyl::root_arg(vm, os->globals), pyl_str_c(vm, "environ"), v_ptrv(make_environ(vm)));
+    dict_set_str_internal(vm, ::pyl::root_arg(vm, os->globals), pyl_str_c(vm, "environ"), v_ptrv(make_environ(vm)));
 #ifdef _WIN32
-    dict_set_str(vm, ::pyl::root_arg(vm, os->globals), pyl_str_c(vm, "name"), v_ptrv(pyl_str_new(vm, "nt", 2, true)));
-    dict_set_str(vm, ::pyl::root_arg(vm, os->globals), pyl_str_c(vm, "pathsep"), v_ptrv(pyl_str_new(vm, ";", 1, true)));
+    dict_set_str_internal(vm, ::pyl::root_arg(vm, os->globals), pyl_str_c(vm, "name"), v_ptrv(pyl_str_new(vm, "nt", 2, true)));
+    dict_set_str_internal(vm, ::pyl::root_arg(vm, os->globals), pyl_str_c(vm, "pathsep"), v_ptrv(pyl_str_new(vm, ";", 1, true)));
 #else
-    dict_set_str(vm, ::pyl::root_arg(vm, os->globals), pyl_str_c(vm, "name"),
+    dict_set_str_internal(vm, ::pyl::root_arg(vm, os->globals), pyl_str_c(vm, "name"),
                  v_ptrv(pyl_str_new(vm, "posix", 5, true)));
-    dict_set_str(vm, ::pyl::root_arg(vm, os->globals), pyl_str_c(vm, "pathsep"), v_ptrv(pyl_str_new(vm, ":", 1, true)));
+    dict_set_str_internal(vm, ::pyl::root_arg(vm, os->globals), pyl_str_c(vm, "pathsep"), v_ptrv(pyl_str_new(vm, ":", 1, true)));
 #endif
-    dict_set_str(vm, ::pyl::root_arg(vm, os->globals), pyl_str_c(vm, "curdir"), v_ptrv(pyl_str_new(vm, ".", 1, true)));
-    dict_set_str(vm, ::pyl::root_arg(vm, os->globals), pyl_str_c(vm, "pardir"), v_ptrv(pyl_str_new(vm, "..", 2, true)));
+    dict_set_str_internal(vm, ::pyl::root_arg(vm, os->globals), pyl_str_c(vm, "curdir"), v_ptrv(pyl_str_new(vm, ".", 1, true)));
+    dict_set_str_internal(vm, ::pyl::root_arg(vm, os->globals), pyl_str_c(vm, "pardir"), v_ptrv(pyl_str_new(vm, "..", 2, true)));
     { // os.path：Module 子对象（挂 os 模块 globals）
         Module *osp = (Module *)gc_alloc(vm, T_MODULE, sizeof(Module));
         // 不经 new_module（不进 modules 注册）：挂进 os->globals 之前只有分配（mod_fn 登记全是不重入的构造）——不是 GC
@@ -948,7 +948,7 @@ void stdlib_reg_os(VM &vm) {
         osp->name = pyl_str_c(vm, "_os.path");
         osp->globals = pyl_new_dict(vm);
         gc_barrier(vm, (GCObject *)osp, v_ptrv(osp->globals)); // 清扫期 Module 出生即 OLD
-        dict_set_str(vm, ::pyl::root_arg(vm, osp->globals), pyl_str_c(vm, "__name__"), v_ptrv(osp->name));
+        dict_set_str_internal(vm, ::pyl::root_arg(vm, osp->globals), pyl_str_c(vm, "__name__"), v_ptrv(osp->name));
         // 热小函数（join/basename/dirname/splitext/abspath）与访问文件系统的谓词都在此
         stdlib_mod_fn(vm, osp, "exists", osp_exists);
         stdlib_mod_fn(vm, osp, "isfile", osp_isfile);
@@ -959,7 +959,7 @@ void stdlib_reg_os(VM &vm) {
         stdlib_mod_fn(vm, osp, "splitext", osp_splitext);
         stdlib_mod_fn(vm, osp, "getsize", osp_getsize);
         stdlib_mod_fn(vm, osp, "abspath", osp_abspath);
-        dict_set_str(vm, ::pyl::root_arg(vm, os->globals), pyl_str_c(vm, "path"), v_ptrv(osp));
+        dict_set_str_internal(vm, ::pyl::root_arg(vm, os->globals), pyl_str_c(vm, "path"), v_ptrv(osp));
     }
 
     // subprocess 底座入 builtins

@@ -109,9 +109,9 @@ void pyl_inst_setattr_generic(VM &vm, Value obj, Str *name, Value v) {
         pyl_inst_materialize(vm, robj.value());
         in = IN();
     }
-    // attrs 是裸 Dict*：dict_find_index_str 在 generic 字典上会跑用户 __eq__，期间脚本可
-    // 把 __dict__ 整体替换。旧实现拿旧下标直接写 in->attrs，新字典可能 entries==nullptr。
-    // 这里 pin 住探测时的字典，探测后复核仍是同一字典/同一条目；变化则重试或走原子 set。
+    // attrs 是裸 Dict*：dict_find_index_str_internal 只按 str 键探测、不跑用户代码。仍 pin 住
+    // 探测时的字典，探测后复核仍是同一字典/同一条目（防御：旧实现拿旧下标直接写 in->attrs，
+    // 字典若已不是原先那个，新字典可能 entries==nullptr）；变化则重试或走原子 set。
     for (uint32_t tries = 0; tries < 64; tries++) {
         in = IN();
         name = NAME();
@@ -123,7 +123,7 @@ void pyl_inst_setattr_generic(VM &vm, Value obj, Str *name, Value v) {
         }
         Dict *d0 = in->attrs;
         Root<Value> pd(vm, v_ptrv(d0));
-        int32_t ei = dict_find_index_str(vm, ::pyl::root_arg(vm, d0), name);
+        int32_t ei = dict_find_index_str_internal(vm, ::pyl::root_arg(vm, d0), name);
         in = IN();
         name = NAME();
         v = lpv.get();
@@ -137,7 +137,7 @@ void pyl_inst_setattr_generic(VM &vm, Value obj, Str *name, Value v) {
             gc_barrier_chunk(vm, (GCObject *)dnow, (uint32_t)ei >> 6, v); // 仅标该条目所在脏块
             return;
         }
-        dict_set_str(vm, ::pyl::root_arg(vm, dnow), name, v);
+        dict_set_str_internal(vm, ::pyl::root_arg(vm, dnow), name, v);
         in = IN();
         dnow = (Dict *)v_ptr(pd.get());
         if (in->attrs == dnow) {
@@ -241,7 +241,7 @@ void pyl_setattr(VM &vm, Value obj, Str *name, Value v) {
                     pyl_error(vm, EXC_TYPE, "__class__ must be set to a class, not '%s' object", pyl_type_name(vm, v));
                 pyl_error(vm, EXC_TYPE, "__class__ assignment is not supported");
             }
-            // generic attrs 的 dict_set_str 会跑用户 __hash__/__eq__：函数可能被搬迁。
+            // dict_set_str_internal 只按 str 键探测/落位，不跑用户代码；Root 保留为防御（函数不跨裸指针缓存）。
             Root<Value> pfn(vm, obj);
             Function *fn = (Function *)v_ptr(pfn.get());
             Dict **slotp = func_slot_attr(vm, NAME()) ? &fn->slots : &fn->attrs;
@@ -249,11 +249,11 @@ void pyl_setattr(VM &vm, Value obj, Str *name, Value v) {
                 *slotp = pyl_new_dict(vm);
                 gc_barrier(vm, o, v_ptrv(*slotp)); // 首建边屏障（同实例 attrs 的 B2）
             }
-            dict_set_str(vm, ::pyl::root_arg(vm, *slotp), NAME(), v);
+            dict_set_str_internal(vm, ::pyl::root_arg(vm, *slotp), NAME(), v);
             name = NAME();
             if (str_eq(name, pyl_str_c(vm, "__annotations__"))) { // 赋值即缓存；__annotate__ 置 None（CPython 同）
-                Function *fn2 = (Function *)v_ptr(pfn.get());     // dict_set_str 可重入（generic 键哈希）→ 重取
-                dict_set_str(vm, ::pyl::root_arg(vm, fn2->slots), pyl_str_c(vm, "__annotate__"), VAL_NONE);
+                Function *fn2 = (Function *)v_ptr(pfn.get());     // 防御性重取（dict_set_str_internal 不重入）
+                dict_set_str_internal(vm, ::pyl::root_arg(vm, fn2->slots), pyl_str_c(vm, "__annotate__"), VAL_NONE);
             }
             return;
         }
@@ -263,10 +263,10 @@ void pyl_setattr(VM &vm, Value obj, Str *name, Value v) {
                 m->globals = pyl_new_dict(vm);
                 gc_barrier(vm, (GCObject *)m, v_ptrv(m->globals));
             }
-            dict_set_str(vm, ::pyl::root_arg(vm, m->globals), NAME(), v);
+            dict_set_str_internal(vm, ::pyl::root_arg(vm, m->globals), NAME(), v);
             name = NAME();
             if (str_eq(name, pyl_str_c(vm, "__annotations__"))) // 赋值即缓存；__annotate__ 置 None（CPython 同）
-                dict_set_str(vm, ::pyl::root_arg(vm, m->globals), pyl_str_c(vm, "__annotate__"), VAL_NONE);
+                dict_set_str_internal(vm, ::pyl::root_arg(vm, m->globals), pyl_str_c(vm, "__annotate__"), VAL_NONE);
             return;
         }
         if (o->tt == T_PLUGIN) {
@@ -292,7 +292,7 @@ void pyl_setattr(VM &vm, Value obj, Str *name, Value v) {
                 po->attrs = pyl_new_dict(vm);
                 gc_barrier(vm, o, v_ptrv(po->attrs)); // 首建边屏障
             }
-            dict_set_str(vm, ::pyl::root_arg(vm, po->attrs), NAME(), pval.get());
+            dict_set_str_internal(vm, ::pyl::root_arg(vm, po->attrs), NAME(), pval.get());
             return;
         }
         if (o->tt == T_TYPE) {
@@ -385,7 +385,7 @@ void pyl_inst_delattr_generic(VM &vm, Value obj, Str *name) {
             break;
         Dict *d0 = in->attrs;
         Root<Value> pd(vm, v_ptrv(d0));
-        bool deleted = dict_del_str(vm, ::pyl::root_arg(vm, d0), name);
+        bool deleted = dict_del_str_internal(vm, ::pyl::root_arg(vm, d0), name);
         in = IN();
         name = NAME();
         d0 = (Dict *)v_ptr(pd.get());
@@ -439,18 +439,18 @@ void pyl_delattr(VM &vm, Value obj, Str *name) {
             // T_FUNCTION 可搬：generic 属性字典的 __eq__ 可重入 GC，两次删除之间须从根槽重取 fn
             Root<Value> pf(vm, obj);
             Function *fn = (Function *)v_ptr(pf.get());
-            bool deleted = fn->attrs && dict_del_str(vm, ::pyl::root_arg(vm, fn->attrs), NAME());
+            bool deleted = fn->attrs && dict_del_str_internal(vm, ::pyl::root_arg(vm, fn->attrs), NAME());
             fn = (Function *)v_ptr(pf.get());
             name = NAME();
             if (!deleted && fn->slots)
-                deleted = dict_del_str(vm, ::pyl::root_arg(vm, fn->slots), name);
+                deleted = dict_del_str_internal(vm, ::pyl::root_arg(vm, fn->slots), name);
             if (!deleted)
                 pyl_error(vm, EXC_ATTRIBUTE, "function has no attribute '%s'", NAME()->data);
             return;
         }
         if (o->tt == T_MODULE) { // 模块 globals；缺失属性报 AttributeError（旧版静默吞——CPython 同文案）
             Module *m = (Module *)o;
-            if (!m->globals || !dict_del_str(vm, ::pyl::root_arg(vm, m->globals), NAME()))
+            if (!m->globals || !dict_del_str_internal(vm, ::pyl::root_arg(vm, m->globals), NAME()))
                 pyl_error(vm, EXC_ATTRIBUTE, "'module' object has no attribute '%s'", NAME()->data);
             return;
         }
@@ -473,7 +473,7 @@ void pyl_delattr(VM &vm, Value obj, Str *name) {
                 hk = po->hooks;
             }
             if (plugin_allows_attrs(hk)) {
-                if (po->attrs && dict_del_str(vm, ::pyl::root_arg(vm, po->attrs), NAME()))
+                if (po->attrs && dict_del_str_internal(vm, ::pyl::root_arg(vm, po->attrs), NAME()))
                     return;
                 const char *tn = hk && hk->type_name ? hk->type_name
                                                      : (po->type && po->type->name ? po->type->name->data : "plugin");

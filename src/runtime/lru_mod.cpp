@@ -313,7 +313,7 @@ void rt_register_lru(VM &vm) {
     reg_method(vm, PK_LRU, "cache_clear", m_lru_cache_clear);
     // 类型对象在 runtime.cpp 建（new_prim_type 是那里的 static）
     Value fmv;
-    if (dict_get_str(vm, ::pyl::root_arg(vm, vm.modules), pyl_str_c(vm, "_functools"), &fmv) && v_is_ptr(fmv) &&
+    if (dict_get_str_internal(vm, ::pyl::root_arg(vm, vm.modules), pyl_str_c(vm, "_functools"), &fmv) && v_is_ptr(fmv) &&
         v_ptr(fmv)->tt == T_MODULE)
         pyl_reg_native(vm, ::pyl::root_arg<Dict>(vm, ((Module *)v_ptr(fmv))->globals), "lru_cache", n_lru_make);
 }

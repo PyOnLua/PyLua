@@ -29,16 +29,17 @@ Engine::~Engine() {
 Dict *Engine::env() {
     if (!env_) {
         return host_guard_call([&]() -> Dict * {
-            // 构造期间若 vm_->modules 为 generic 字典，dict_set_str 可重入触发 GC，需挂根保护 d 与 m
+            // dict_set_str_internal 不重入（generic 的 modules 表也只按 str 键探测）；d 与 m 仍挂根，
+            // 中途 OOM 长跳时不得留下指向未挂根对象的缓存
             Root<Dict> rd(*vm_, pyl_new_dict_old(*vm_)); // 非移动：Engine 长期缓存裸 Dict*
-            dict_set_str(*vm_, ::pyl::root_arg(*vm_, rd), pyl_str_c(*vm_, "__name__"),
+            dict_set_str_internal(*vm_, ::pyl::root_arg(*vm_, rd), pyl_str_c(*vm_, "__name__"),
                          v_ptrv(pyl_str_c(*vm_, "__main__")));
             Root<Module> rm(*vm_, (Module *)gc_alloc(*vm_, T_MODULE, sizeof(Module)));
             rm->name = pyl_str_c(*vm_, "__main__");
             gc_barrier(*vm_, (GCObject *)v_ptr(rm.value()), v_ptrv(rm->name));
             rm->globals = (Dict *)v_ptr(rd.value());
             gc_barrier(*vm_, (GCObject *)v_ptr(rm.value()), rd.value());
-            dict_set_str(*vm_, ::pyl::root_arg(*vm_, vm_->modules), rm->name, rm.value());
+            dict_set_str_internal(*vm_, ::pyl::root_arg(*vm_, vm_->modules), rm->name, rm.value());
             env_perm_ = abi_handle_perm(*vm_, rd.value()); // 持久根：不受脚本删 sys.modules["__main__"] 影响
             env_ = (Dict *)v_ptr(rd.value()); // 全部可抛点之后才缓存：中途 OOM 长跳时缓存不指向未挂根的 dict
             return env_;
@@ -102,7 +103,7 @@ Value Engine::global_of(const char *module, const char *name) {
             // 普通 str 键表走无临时 Str 的字节视图探测（免每次调用驻留查找/分配）；
             // generic 表含任意键 __eq__ 语义，回退原路径。
             bool hit = vm_->modules->generic
-                           ? dict_get_str(*vm_, ::pyl::root_arg(*vm_, vm_->modules), pyl_str_c(*vm_, module), &m)
+                           ? dict_get_str_internal(*vm_, ::pyl::root_arg(*vm_, vm_->modules), pyl_str_c(*vm_, module), &m)
                            : dict_get_str_view(*vm_, ::pyl::root_arg(*vm_, vm_->modules), module,
                                                (uint32_t)strlen(module), &m);
             if (!hit)
@@ -114,7 +115,7 @@ Value Engine::global_of(const char *module, const char *name) {
         if (!d)
             return VAL_NONE;
         Value out;
-        bool hit = d->generic ? dict_get_str(*vm_, ::pyl::root_arg(*vm_, d), pyl_str_c(*vm_, name), &out)
+        bool hit = d->generic ? dict_get_str_internal(*vm_, ::pyl::root_arg(*vm_, d), pyl_str_c(*vm_, name), &out)
                               : dict_get_str_view(*vm_, ::pyl::root_arg(*vm_, d), name, (uint32_t)strlen(name), &out);
         if (!hit)
             return VAL_NONE;
@@ -176,7 +177,7 @@ void Engine::reg_on(Dict *d, const char *name, NativeFn fn, void *user, void (*u
     Root<Native> rn(*vm_, n);
     rn->name = pyl_str_c(*vm_, name);
     gc_barrier(*vm_, (GCObject *)v_ptr(rn.value()), v_ptrv(rn->name));
-    dict_set_str(*vm_, ::pyl::root_arg(*vm_, d), rn->name, rn.value());
+    dict_set_str_internal(*vm_, ::pyl::root_arg(*vm_, d), rn->name, rn.value());
     rn->user = user;
     rn->user_free = user_free; // 仅在入字典成功后挂接 user_free，避免异常路径二次释放 CtorBox
     vm_->type_dict_epoch++; // 类字典变更：使旧描述符/属性缓存失效（M14）
@@ -248,10 +249,10 @@ void Engine::release_raw() {
 
 Value Engine::asyncio_run_fn() {
     Value m;
-    if (!dict_get_str(*vm_, ::pyl::root_arg(*vm_, vm_->modules), pyl_str_c(*vm_, "asyncio"), &m) ||
+    if (!dict_get_str_internal(*vm_, ::pyl::root_arg(*vm_, vm_->modules), pyl_str_c(*vm_, "asyncio"), &m) ||
         !(v_is_ptr(m) && v_ptr(m)->tt == T_MODULE)) {
         Value imp;
-        if (!dict_get_str(*vm_, ::pyl::root_arg(*vm_, vm_->builtins), pyl_str_c(*vm_, "__import__"), &imp))
+        if (!dict_get_str_internal(*vm_, ::pyl::root_arg(*vm_, vm_->builtins), pyl_str_c(*vm_, "__import__"), &imp))
             return VAL_NONE;
         Value name = v_ptrv(pyl_str_c(*vm_, "asyncio"));
         Root<Value> pname(*vm_, name); // 跨 pyl_pcall 保活实参（同下方 prun）
@@ -268,7 +269,7 @@ Value Engine::asyncio_run_fn() {
         m = r; // 导入成功即已登记 vm.modules（常驻根）
     }
     Value fn;
-    if (!dict_get_str(*vm_, ::pyl::root_arg(*vm_, ((Module *)v_ptr(m))->globals), pyl_str_c(*vm_, "run"), &fn))
+    if (!dict_get_str_internal(*vm_, ::pyl::root_arg(*vm_, ((Module *)v_ptr(m))->globals), pyl_str_c(*vm_, "run"), &fn))
         return VAL_NONE;
     return fn;
 }

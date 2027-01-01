@@ -724,7 +724,7 @@ static Value m_bio_exit(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw) 
 static bool kw_get_io(VM &vm, Handle<Dict> kw, const char *name, Value *out) {
     if (!kw || !kw->elive)
         return false;
-    return dict_get_str(vm, ::pyl::root_arg(vm, kw), pyl_str_c(vm, name), out);
+    return dict_get_str_internal(vm, ::pyl::root_arg(vm, kw), pyl_str_c(vm, name), out);
 }
 
 } // namespace

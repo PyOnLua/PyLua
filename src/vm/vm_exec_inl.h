@@ -291,14 +291,14 @@ static inline bool inst_attrs_miss_str(VM &vm, Value obj, Str *name) {
     uint64_t km = dict_key_bloom_bit(str_hash_lazy(name));
     if ((ad->key_bloom & km) != km) {
 #ifdef PYLUA_APICHECK
-        if (dict_find_index_str(vm, ::pyl::root_arg(vm, ad), name) >= 0) {
+        if (dict_find_index_str_internal(vm, ::pyl::root_arg(vm, ad), name) >= 0) {
             fprintf(stderr, "pylua apicheck: Dict::key_bloom false negative for '%s'\n", name->data);
             abort();
         }
 #endif
         return true;
     }
-    return dict_find_index_str(vm, ::pyl::root_arg(vm, ad), name) < 0;
+    return dict_find_index_str_internal(vm, ::pyl::root_arg(vm, ad), name) < 0;
 }
 
 static inline Str *kname(VM &vm, Proto *p, uint32_t idx) {

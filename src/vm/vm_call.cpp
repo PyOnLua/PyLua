@@ -75,7 +75,7 @@ static void bind_args_impl(VM &vm, uint32_t func_idx, Function *fn, uint32_t nar
                 continue;
             if (!(v_is_ptr(kk) && v_ptr(kk)->tt == T_STR))
                 pyl_error(vm, EXC_TYPE, "keywords must be strings");
-            dict_set_str(vm, kd.handle(), (Str *)v_ptr(kk), vv);
+            dict_set_str_internal(vm, kd.handle(), (Str *)v_ptr(kk), vv);
         }
         for (uint32_t i = 1; i < p->maxstack; i++)
             co->vs.slots[fb + i] = VAL_UNDEF;
@@ -205,7 +205,7 @@ static void bind_args_impl(VM &vm, uint32_t func_idx, Function *fn, uint32_t nar
             }
             if (!matched) {
                 if (p->has_kwargs) {
-                    dict_set_str(vm, ::pyl::root_arg(vm, (Dict *)v_ptr(co->vs.slots[fb + params + (p->is_vararg ? 1 : 0)])),
+                    dict_set_str_internal(vm, ::pyl::root_arg(vm, (Dict *)v_ptr(co->vs.slots[fb + params + (p->is_vararg ? 1 : 0)])),
                                  name, vv);
                 } else {
                     pyl_error(vm, EXC_TYPE, "%s() got an unexpected keyword argument '%s'",
@@ -600,7 +600,7 @@ int precall(VM &vm, uint32_t func_idx, uint32_t nargs, Handle<Dict> kw, uint32_t
             Type *definer = nullptr;
             for (uint32_t i = 0; i < mt->nmro; i++) {
                 if (mt->mro[i]->dict &&
-                    dict_get_str(vm, ::pyl::root_arg(vm, mt->mro[i]->dict), pyl_rstr(vm, RID_CALL), &cf)) {
+                    dict_get_str_internal(vm, ::pyl::root_arg(vm, mt->mro[i]->dict), pyl_rstr(vm, RID_CALL), &cf)) {
                     definer = mt->mro[i];
                     break;
                 }

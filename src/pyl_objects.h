@@ -441,7 +441,7 @@ struct Wrapper {
     Value a, b, c, d;
 };
 // per-Type 属性查找缓存槽（直接映射，name 指针 + epoch 双校验）：
-// name==nullptr=空槽；value==VAL_UNDEF 为负缓存（MRO 全未命中，免逐类 dict_get_str）。
+// name==nullptr=空槽；value==VAL_UNDEF 为负缓存（MRO 全未命中，免逐类 dict_get_str_internal）。
 // 失效：任何类字典写/删都会 ++vm.type_dict_epoch（type_setattr_default/type_delattr_default/
 // __annotations__ 缓存点）——全局代际一到，所有槽自然作废，无需逐 Type 清理。
 // 缓存值是 GC 引用：gc_trav_type 挂根；旧代际的残留值只会延迟一次回收，不会造成 UAF。

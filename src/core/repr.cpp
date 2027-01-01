@@ -489,7 +489,7 @@ static Str *repr_impl(VM &vm, Value v, int depth) {
                     Str *qn = mname;
                     Value qv;
                     if (meta->dict &&
-                        dict_get_str(vm, ::pyl::root_arg(vm, meta->dict), pyl_str_c(vm, "__qualname__"), &qv) &&
+                        dict_get_str_internal(vm, ::pyl::root_arg(vm, meta->dict), pyl_str_c(vm, "__qualname__"), &qv) &&
                         v_is_ptr(qv) && v_ptr(qv)->tt == T_STR)
                         qn = (Str *)v_ptr(qv);
                     else if (meta->qualname)
@@ -504,11 +504,11 @@ static Str *repr_impl(VM &vm, Value v, int depth) {
         Value mv, qv;
         Root<Value> pmv(vm, VAL_NONE), pqv(vm, VAL_NONE);
         if (ty->dict) {
-            if (dict_get_str(vm, ::pyl::root_arg(vm, ty->dict), pyl_rstr(vm, RID_MODULE), &mv) && v_is_ptr(mv) &&
+            if (dict_get_str_internal(vm, ::pyl::root_arg(vm, ty->dict), pyl_rstr(vm, RID_MODULE), &mv) && v_is_ptr(mv) &&
                 v_ptr(mv)->tt == T_STR && ((Str *)v_ptr(mv))->len)
                 pmv.rebind(mv);
             if (ty->prim_kind == 0xFF && ty != vm.object_type &&
-                dict_get_str(vm, ::pyl::root_arg(vm, ty->dict), pyl_str_c(vm, "__qualname__"), &qv) && v_is_ptr(qv) &&
+                dict_get_str_internal(vm, ::pyl::root_arg(vm, ty->dict), pyl_str_c(vm, "__qualname__"), &qv) && v_is_ptr(qv) &&
                 v_ptr(qv)->tt == T_STR)
                 pqv.rebind(qv);
         }

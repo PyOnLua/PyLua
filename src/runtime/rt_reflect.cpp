@@ -55,7 +55,7 @@ Value n_locals(VM &vm, uint32_t, int nargs, Handle<Dict>) {
         for (uint32_t i = 0; i < p->nparam_names && i < p->maxstack; i++) {
             Value v = ci->base[i];
             if (v != VAL_UNDEF)
-                dict_set_str(vm, ::pyl::root_arg(vm, d), p->param_names[i], v);
+                dict_set_str_internal(vm, ::pyl::root_arg(vm, d), p->param_names[i], v);
         }
     } else {
         for (uint32_t i = 0; i < p->nlocalvars; i++) {
@@ -69,7 +69,7 @@ Value n_locals(VM &vm, uint32_t, int nargs, Handle<Dict>) {
             Value v = ci->base[lv.reg];
             if (v == VAL_UNDEF)
                 continue;
-            dict_set_str(vm, ::pyl::root_arg(vm, d), p->varnames[lv.name], v);
+            dict_set_str_internal(vm, ::pyl::root_arg(vm, d), p->varnames[lv.name], v);
         }
     }
     return v_ptrv(pyl_new_mappingproxy(vm, d));
@@ -215,7 +215,7 @@ Value n_assert(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
         Value m = ARG(1);
         Value base;
         if (v_is_ptr(m) && v_ptr(m)->tt == T_INSTANCE &&
-            dict_get_str(vm, ::pyl::root_arg(vm, vm.builtins), pyl_str_c(vm, "BaseException"), &base) &&
+            dict_get_str_internal(vm, ::pyl::root_arg(vm, vm.builtins), pyl_str_c(vm, "BaseException"), &base) &&
             isinstance_impl(vm, m, base)) {
             pyl_throw(vm, m); // Lua：错误值原样上抛（m 驻调用方实参区=已生根）
         }
@@ -228,7 +228,7 @@ Value n_assert(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
 // 编译失败 → 脚本层 SyntaxError（_prelude 类；pyl_compile 已打 stderr 诊断，异常只携粗粒度消息）。
 static void raise_syntax(VM &vm, const char *chunk) {
     Value cls;
-    if (dict_get_str(vm, ::pyl::root_arg(vm, vm.builtins), pyl_str_c(vm, "SyntaxError"), &cls) && v_is_ptr(cls) &&
+    if (dict_get_str_internal(vm, ::pyl::root_arg(vm, vm.builtins), pyl_str_c(vm, "SyntaxError"), &cls) && v_is_ptr(cls) &&
         v_ptr(cls)->tt == T_TYPE) {
         char msg[96];
         snprintf(msg, sizeof msg, "invalid syntax (%s)", chunk);
@@ -337,11 +337,11 @@ Value n_breakpoint(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
     if (bp && strcmp(bp, "0") == 0)
         return VAL_NONE;
     Value sv;
-    if (!dict_get_str(vm, ::pyl::root_arg(vm, vm.modules), pyl_str_c(vm, "sys"), &sv) || !v_is_ptr(sv) ||
+    if (!dict_get_str_internal(vm, ::pyl::root_arg(vm, vm.modules), pyl_str_c(vm, "sys"), &sv) || !v_is_ptr(sv) ||
         v_ptr(sv)->tt != T_MODULE)
         return VAL_NONE;
     Value hook;
-    if (!dict_get_str(vm, ::pyl::root_arg(vm, ((Module *)v_ptr(sv))->globals), pyl_str_c(vm, "breakpointhook"), &hook))
+    if (!dict_get_str_internal(vm, ::pyl::root_arg(vm, ((Module *)v_ptr(sv))->globals), pyl_str_c(vm, "breakpointhook"), &hook))
         return VAL_NONE;
     Value *args = nargs > 0 ? &vm.co->vs.slots[args_base] : nullptr;
     return pyl_call_kw(vm, hook, args, (uint32_t)nargs, kw);
@@ -351,7 +351,7 @@ Value sy_breakpointhook(VM &vm, uint32_t, int, Handle<Dict>) {
     Root<Value> pmod(vm, v_ptrv(modname)); // import 全程可能跑脚本/GC
     Module *m = pyl_import_module(vm, modname);
     Value f;
-    if (!m || !dict_get_str(vm, ::pyl::root_arg(vm, m->globals), pyl_str_c(vm, "set_trace"), &f))
+    if (!m || !dict_get_str_internal(vm, ::pyl::root_arg(vm, m->globals), pyl_str_c(vm, "set_trace"), &f))
         return VAL_NONE;
     return pyl_call(vm, f, nullptr, 0);
 }

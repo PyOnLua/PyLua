@@ -55,7 +55,7 @@ static void z_opt_int(VM &vm, Handle<Dict> kw, int64_t *out, int nargs, int pos_
     if (kw) {
         // z_opt_int 会被同一调用连续使用多次；Handle 槽随 GC 自动更新。
         Value v;
-        if (dict_get_str(vm, ::pyl::root_arg(vm, kw), pyl_str_c(vm, name), &v)) {
+        if (dict_get_str_internal(vm, ::pyl::root_arg(vm, kw), pyl_str_c(vm, name), &v)) {
             if (!v_as_int64(vm, v, out))
                 pyl_error(vm, EXC_TYPE, "zlib: '%s' must be int", name);
         }
@@ -558,7 +558,7 @@ void rt_register_zlib(VM &vm) {
     // zlib.error（继承 Exception；压缩/解压失败抛其实例——仿 re.error）
     {
         Value cc;
-        if (dict_get_str(vm, ::pyl::root_arg(vm, vm.builtins), pyl_str_c(vm, "__create_class__"), &cc) &&
+        if (dict_get_str_internal(vm, ::pyl::root_arg(vm, vm.builtins), pyl_str_c(vm, "__create_class__"), &cc) &&
             vm.exc_types[EXC_EXCEPTION]) {
             // 惰性注册期 GC 已开启：实参须挂根（bootstrap 冻结窗内无此风险）
             Root<Value> pname(vm, v_ptrv(pyl_str_c(vm, "error")));
@@ -568,7 +568,7 @@ void rt_register_zlib(VM &vm) {
             Value args[3] = {pname.get(), pbases.get(), pdict.get()};
             Value cls = pyl_call(vm, cc, args, 3); // 实参在 pyl_call 入口复制入栈即成根
             Root<Value> pcls(vm, cls);
-            dict_set_str(vm, ::pyl::root_arg(vm, m->globals), pyl_str_c(vm, "error"), pcls.get());
+            dict_set_str_internal(vm, ::pyl::root_arg(vm, m->globals), pyl_str_c(vm, "error"), pcls.get());
         }
     }
 
@@ -577,7 +577,7 @@ void rt_register_zlib(VM &vm) {
     z_mod_fn(vm, m, "crc32", zn_crc32);
     z_mod_fn(vm, m, "adler32", zn_adler32);
     // 底座是 miniz（非官方 zlib）——版本串如实上报，quirk 记档
-    dict_set_str(vm, ::pyl::root_arg(vm, m->globals), pyl_str_c(vm, "ZLIB_VERSION"), v_ptrv(pyl_str_c(vm, "3.1.2")));
+    dict_set_str_internal(vm, ::pyl::root_arg(vm, m->globals), pyl_str_c(vm, "ZLIB_VERSION"), v_ptrv(pyl_str_c(vm, "3.1.2")));
 }
 
 } // namespace pyl

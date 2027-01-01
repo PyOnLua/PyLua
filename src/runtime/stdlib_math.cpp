@@ -255,7 +255,7 @@ static bool mm_kw_double(VM &vm, Handle<Dict> kw, const char *name, double *out)
     if (!kw)
         return false;
     Value v;
-    if (!dict_get_str(vm, ::pyl::root_arg(vm, kw), pyl_str_c(vm, name), &v))
+    if (!dict_get_str_internal(vm, ::pyl::root_arg(vm, kw), pyl_str_c(vm, name), &v))
         return false;
     if (!v_as_double_chk(vm, v, out))
         pyl_error(vm, EXC_TYPE, "%s must be real number, not %s", name, pyl_type_name(vm, v));
@@ -264,7 +264,7 @@ static bool mm_kw_double(VM &vm, Handle<Dict> kw, const char *name, double *out)
 static bool mm_kw_value(VM &vm, Handle<Dict> kw, const char *name, Value *out) {
     if (!kw)
         return false;
-    return dict_get_str(vm, ::pyl::root_arg(vm, kw), pyl_str_c(vm, name), out);
+    return dict_get_str_internal(vm, ::pyl::root_arg(vm, kw), pyl_str_c(vm, name), out);
 }
 
 static Value mm_log(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {

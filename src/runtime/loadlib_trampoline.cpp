@@ -465,8 +465,8 @@ Value native_register_module(VM &vm, const char *modname) {
         gc_barrier(vm, (GCObject *)m, v_ptrv(m->name));
     m->globals = pyl_new_dict(vm);
     gc_barrier(vm, (GCObject *)m, v_ptrv(m->globals)); // 清扫期 Module 出生即 OLD、globals 可为幼年
-    dict_set_str(vm, ::pyl::root_arg(vm, m->globals), pyl_str_c(vm, "__name__"), v_ptrv(m->name));
-    dict_set_str(vm, ::pyl::root_arg(vm, vm.modules), m->name, v_ptrv(m));
+    dict_set_str_internal(vm, ::pyl::root_arg(vm, m->globals), pyl_str_c(vm, "__name__"), v_ptrv(m->name));
+    dict_set_str_internal(vm, ::pyl::root_arg(vm, vm.modules), m->name, v_ptrv(m));
     return v_ptrv(m);
 }
 

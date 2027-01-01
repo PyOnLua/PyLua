@@ -258,7 +258,7 @@ static Value m_descr_isabstract(VM &vm, uint32_t args_base, int nargs, Handle<Di
         Value f = i == 0 ? w->a : i == 1 ? w->b : w->c;
         if (v_is_ptr(f) && v_ptr(f)->tt == T_FUNCTION && ((Function *)v_ptr(f))->attrs) {
             Value av;
-            if (dict_get_str(vm, ::pyl::root_arg(vm, ((Function *)v_ptr(f))->attrs),
+            if (dict_get_str_internal(vm, ::pyl::root_arg(vm, ((Function *)v_ptr(f))->attrs),
                              pyl_str_c(vm, "__isabstractmethod__"), &av) &&
                 v_truthy_raw(av))
                 return VAL_TRUE;
@@ -365,9 +365,9 @@ Value n_object_new(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
             Value v;
             if (!t->mro[i]->dict)
                 continue;
-            if (!has_new && dict_get_str(vm, ::pyl::root_arg(vm, t->mro[i]->dict), pyl_str_c(vm, "__new__"), &v))
+            if (!has_new && dict_get_str_internal(vm, ::pyl::root_arg(vm, t->mro[i]->dict), pyl_str_c(vm, "__new__"), &v))
                 has_new = t->mro[i] != vm.object_type;
-            if (!has_init && dict_get_str(vm, ::pyl::root_arg(vm, t->mro[i]->dict), pyl_str_c(vm, "__init__"), &v))
+            if (!has_init && dict_get_str_internal(vm, ::pyl::root_arg(vm, t->mro[i]->dict), pyl_str_c(vm, "__init__"), &v))
                 has_init = t->mro[i] != vm.object_type;
         }
         if (has_new)
@@ -701,7 +701,7 @@ static Value create_class_impl(VM &vm, uint32_t args_base, int nargs, Handle<Dic
             Entry &e = src->entries[i];
             if (!v_is_ptr(e.k) || v_ptr(e.k)->tt != T_STR)
                 continue;
-            dict_set_str(vm, ::pyl::root_arg(vm, (Dict *)v_ptr(clean_v)), (Str *)v_ptr(e.k), e.v);
+            dict_set_str_internal(vm, ::pyl::root_arg(vm, (Dict *)v_ptr(clean_v)), (Str *)v_ptr(e.k), e.v);
         }
         dict_v = clean_v; // lp_dict 地址锚根跟踪：后续 D() 全部走净化后的字典
     }
@@ -761,8 +761,8 @@ static Value create_class_impl(VM &vm, uint32_t args_base, int nargs, Handle<Dic
         // 类体含注解语句时解析器在类体开头置 __annotate__ = None（PEP 649）
         Value av;
         Str *kann = pyl_str_c(vm, "__annotate__");
-        if (dict_get_str(vm, ::pyl::root_arg(vm, D()), kann, &av) && av == VAL_NONE)
-            dict_del_str(vm, ::pyl::root_arg(vm, D()), kann);
+        if (dict_get_str_internal(vm, ::pyl::root_arg(vm, D()), kann, &av) && av == VAL_NONE)
+            dict_del_str_internal(vm, ::pyl::root_arg(vm, D()), kann);
     }
     // 基类校验 + 元类推导（CPython _calculate_meta 同型）：· 每个基类贡献一个"元类候选"——类基类取其元类
     Type *meta = nullptr;
@@ -782,13 +782,13 @@ static Value create_class_impl(VM &vm, uint32_t args_base, int nargs, Handle<Dic
         Value *cands = (Value *)candm.get(vm, ((size_t)B()->len + 3) * sizeof(Value));
         uint32_t ncands = 0;
         Value nonclass = VAL_UNDEF;
-        Root<Value> lp_nonclass(RootLocalTag{}, vm, nonclass); // 错误文案用；基类检查中的 dict_get_str 可重入
+        Root<Value> lp_nonclass(RootLocalTag{}, vm, nonclass); // 错误文案用；基类检查全程持根（防御）
         bool any_conflict = false;
         uint8_t layout = 0xFF; // 类基类带来的内建布局（已带载荷的脚本类照搬；内建类型取其种类）
         for (uint32_t i = 0; i < B()->len; i++) {
             Value bi = B()->items[i];
             Root<Value> lp_bi(RootLocalTag{}, vm,
-                              bi); // 基类检查里的 dict_get_str 可重入：后续 pyl_type_of/error 用当前地址
+                              bi); // 后续 pyl_type_of/error 一律用根槽当前地址（防御）
             bool is_cls = v_is_ptr(bi) && v_ptr(bi)->tt == T_TYPE;
             if (is_cls) {
                 Type *b = (Type *)v_ptr(bi);
@@ -799,7 +799,7 @@ static Value create_class_impl(VM &vm, uint32_t args_base, int nargs, Handle<Dic
                     // 全名（带所属模块）：CPython tp_name 含点（re.Pattern）
                     Str *mod = nullptr;
                     Value mv2;
-                    if (b->dict && dict_get_str(vm, ::pyl::root_arg(vm, b->dict), pyl_str_c(vm, "__module__"), &mv2) &&
+                    if (b->dict && dict_get_str_internal(vm, ::pyl::root_arg(vm, b->dict), pyl_str_c(vm, "__module__"), &mv2) &&
                         v_is_ptr(mv2) && v_ptr(mv2)->tt == T_STR &&
                         !str_eq((Str *)v_ptr(mv2), pyl_str_c(vm, "builtins")))
                         mod = (Str *)v_ptr(mv2); // builtins 模块的类型 CPython tp_name 无点 → 报裸名
@@ -851,7 +851,7 @@ static Value create_class_impl(VM &vm, uint32_t args_base, int nargs, Handle<Dic
         Root<Value> lpk0(RootLocalTag{}, vm, kwds0_v); // 源字典跨键 __hash__/__eq__ 重入：每轮重取
         Value mk = VAL_UNDEF;
         Root<Value> lp_mk(RootLocalTag{}, vm, mk); // 元类候选跨 kwds 副本的键 __hash__/__eq__ 重入
-        bool has_meta_kw = v_is_ptr(kwds0_v) && dict_get_str(vm, ::pyl::root_arg(vm, (Dict *)v_ptr(kwds0_v)),
+        bool has_meta_kw = v_is_ptr(kwds0_v) && dict_get_str_internal(vm, ::pyl::root_arg(vm, (Dict *)v_ptr(kwds0_v)),
                                                              pyl_str_c(vm, "metaclass"), &mk);
         if (has_meta_kw) {
             if (v_is_ptr(mk) && v_ptr(mk)->tt == T_TYPE)
@@ -878,7 +878,7 @@ static Value create_class_impl(VM &vm, uint32_t args_base, int nargs, Handle<Dic
                 Root<Value> pv(vm, vv);
                 dict_set(vm, ::pyl::root_arg(vm, rcopy), k, vv);
             }
-            dict_del_str(vm, ::pyl::root_arg(vm, rcopy), pyl_str_c(vm, "metaclass"));
+            dict_del_str_internal(vm, ::pyl::root_arg(vm, rcopy), pyl_str_c(vm, "metaclass"));
             scope.set(hook_slot, rcopy.value());
         }
         {
@@ -932,7 +932,7 @@ static Value create_class_impl(VM &vm, uint32_t args_base, int nargs, Handle<Dic
             Str *kd = pyl_str_c(vm, dn);
             for (uint32_t i = 0; i < meta->nmro; i++) {
                 Value v;
-                if (meta->mro[i]->dict && dict_get_str(vm, ::pyl::root_arg(vm, meta->mro[i]->dict), kd, &v)) {
+                if (meta->mro[i]->dict && dict_get_str_internal(vm, ::pyl::root_arg(vm, meta->mro[i]->dict), kd, &v)) {
                     if (meta->mro[i] != tp) { // 覆盖了：取未绑定的原函数（__new__ 隐式静态、__init__ 绑定 cls）
                         if (v_is_ptr(v) && v_ptr(v)->tt == T_WRAPPER)
                             v = ((Wrapper *)v_ptr(v))->a;
@@ -949,8 +949,8 @@ static Value create_class_impl(VM &vm, uint32_t args_base, int nargs, Handle<Dic
             // H-46：自定义元类收到的是已解析 bases；把原始基类 (Generic[T] 等别名) 注入命名空间，
             // 让 type.__new__ 生成 __orig_bases__，typing 的 _generic_init_subclass 才能收集参数。
             Value have;
-            if (!dict_get_str(vm, ::pyl::root_arg(vm, D()), pyl_str_c(vm, "__orig_bases__"), &have))
-                dict_set_str(vm, ::pyl::root_arg(vm, D()), pyl_str_c(vm, "__orig_bases__"), orig_bases_v);
+            if (!dict_get_str_internal(vm, ::pyl::root_arg(vm, D()), pyl_str_c(vm, "__orig_bases__"), &have))
+                dict_set_str_internal(vm, ::pyl::root_arg(vm, D()), pyl_str_c(vm, "__orig_bases__"), orig_bases_v);
         }
         if (newf != VAL_UNDEF) {
             // 实参 (meta, name, bases, ns) 压在 VM 栈上——跨钩子调用期间栈槽即根
@@ -971,9 +971,9 @@ static Value create_class_impl(VM &vm, uint32_t args_base, int nargs, Handle<Dic
     // H-47：CPython 建类规则——本类字典定义 __eq__ 但未定义 __hash__ ⇒ 自动置 __hash__=None。
     {
         Value hv;
-        if (dict_get_str(vm, ::pyl::root_arg(vm, D()), pyl_str_c(vm, "__eq__"), &hv) &&
-            !dict_get_str(vm, ::pyl::root_arg(vm, D()), pyl_str_c(vm, "__hash__"), &hv))
-            dict_set_str(vm, ::pyl::root_arg(vm, D()), pyl_str_c(vm, "__hash__"), VAL_NONE);
+        if (dict_get_str_internal(vm, ::pyl::root_arg(vm, D()), pyl_str_c(vm, "__eq__"), &hv) &&
+            !dict_get_str_internal(vm, ::pyl::root_arg(vm, D()), pyl_str_c(vm, "__hash__"), &hv))
+            dict_set_str_internal(vm, ::pyl::root_arg(vm, D()), pyl_str_c(vm, "__hash__"), VAL_NONE);
     }
     uint32_t nmros = B()->len;
     // object 根类注入：零基类视作继承 object——自定义类 MRO 尾恒 object（与 prim 类型 mro 尾接配套；显式 class A(object)
@@ -1090,17 +1090,17 @@ static Value create_class_impl(VM &vm, uint32_t args_base, int nargs, Handle<Dic
     }
     { // 类体带 __annotate__（PEP 649）：所属对象 = 这个类
         Value af;
-        if (dict_get_str(vm, ::pyl::root_arg(vm, D()), pyl_str_c(vm, "__annotate__"), &af) && v_is_ptr(af) &&
+        if (dict_get_str_internal(vm, ::pyl::root_arg(vm, D()), pyl_str_c(vm, "__annotate__"), &af) && v_is_ptr(af) &&
             v_ptr(af)->tt == T_FUNCTION)
             pyl_setattr(vm, af, pyl_str_c(vm, "__ann_owner__"), v_ptrv(t));
     }
     if (v_is_ptr(orig_bases_v)) // 替换过基类：原始基类表落类字典（CPython 同；未替换则不设该属性）
-        dict_set_str(vm, ::pyl::root_arg(vm, D()), pyl_str_c(vm, "__orig_bases__"), orig_bases_v);
+        dict_set_str_internal(vm, ::pyl::root_arg(vm, D()), pyl_str_c(vm, "__orig_bases__"), orig_bases_v);
     // __class_getitem__ / __init_subclass__
     for (const char *dn : {"__class_getitem__", "__init_subclass__"}) {
         Str *kd = pyl_str_c(vm, dn);
         Value fv;
-        if (dict_get_str(vm, ::pyl::root_arg(vm, D()), kd, &fv) && v_is_ptr(fv) && v_ptr(fv)->tt == T_FUNCTION) {
+        if (dict_get_str_internal(vm, ::pyl::root_arg(vm, D()), kd, &fv) && v_is_ptr(fv) && v_ptr(fv)->tt == T_FUNCTION) {
             Wrapper *w = (Wrapper *)gc_alloc(vm, T_WRAPPER, sizeof(Wrapper));
             w->kind = W_CLASSMETHOD;
             w->a = fv;
@@ -1108,7 +1108,7 @@ static Value create_class_impl(VM &vm, uint32_t args_base, int nargs, Handle<Dic
             w->c = VAL_NONE; // gc_alloc 不清零：四槽逐一写全（真类型化轮扩槽）
             w->d = VAL_NONE;
             gc_barrier(vm, (GCObject *)w, w->a);                       // 清扫窗口内 Wrapper 为 OLD、fv 可为幼年
-            dict_set_str(vm, ::pyl::root_arg(vm, D()), kd, v_ptrv(w)); // 新包装对象到手即写入已挂根的字典，其间无 GC 点
+            dict_set_str_internal(vm, ::pyl::root_arg(vm, D()), kd, v_ptrv(w)); // 新包装对象到手即写入已挂根的字典，其间无 GC 点
         }
     }
     // __new__：类体里按普通函数定义的，CPython 在建类时自动包成 staticmethod（隐式静态方法：以
@@ -1116,7 +1116,7 @@ static Value create_class_impl(VM &vm, uint32_t args_base, int nargs, Handle<Dic
     {
         Str *kn = pyl_str_c(vm, "__new__");
         Value fv;
-        if (dict_get_str(vm, ::pyl::root_arg(vm, D()), kn, &fv) && v_is_ptr(fv) && v_ptr(fv)->tt == T_FUNCTION) {
+        if (dict_get_str_internal(vm, ::pyl::root_arg(vm, D()), kn, &fv) && v_is_ptr(fv) && v_ptr(fv)->tt == T_FUNCTION) {
             Wrapper *w = (Wrapper *)gc_alloc(vm, T_WRAPPER, sizeof(Wrapper));
             w->kind = W_STATICMETHOD;
             w->a = fv;
@@ -1124,12 +1124,12 @@ static Value create_class_impl(VM &vm, uint32_t args_base, int nargs, Handle<Dic
             w->c = VAL_NONE; // 同上
             w->d = VAL_NONE;
             gc_barrier(vm, (GCObject *)w, w->a); // 清扫窗口内 Wrapper 为 OLD、fv 可为幼年
-            dict_set_str(vm, ::pyl::root_arg(vm, D()), kn, v_ptrv(w));
+            dict_set_str_internal(vm, ::pyl::root_arg(vm, D()), kn, v_ptrv(w));
         }
         for (uint32_t i = 0; i < t->nmro; i++) {
             Type *b = t->mro[i];
             Value v;
-            if (b->dict && dict_get_str(vm, ::pyl::root_arg(vm, b->dict), kn, &v)) {
+            if (b->dict && dict_get_str_internal(vm, ::pyl::root_arg(vm, b->dict), kn, &v)) {
                 if (b != vm.object_type)
                     t->vm_flags |= TF_HAS_NEW;
                 break;
@@ -1144,9 +1144,9 @@ static Value create_class_impl(VM &vm, uint32_t args_base, int nargs, Handle<Dic
             q = VAL_UNDEF;
             Value qd;
             Str *kqual = pyl_str_c(vm, "__qualname__");
-            if (dict_get_str(vm, ::pyl::root_arg(vm, D()), kqual, &qd) && v_is_ptr(qd) && v_ptr(qd)->tt == T_STR) {
+            if (dict_get_str_internal(vm, ::pyl::root_arg(vm, D()), kqual, &qd) && v_is_ptr(qd) && v_ptr(qd)->tt == T_STR) {
                 q = qd;
-                dict_del_str(vm, ::pyl::root_arg(vm, D()),
+                dict_del_str_internal(vm, ::pyl::root_arg(vm, D()),
                              kqual); // CPython type.__new__ 同型：取走作槽位，不留在类字典
             }
         }
@@ -1155,11 +1155,11 @@ static Value create_class_impl(VM &vm, uint32_t args_base, int nargs, Handle<Dic
         // 类字典缺 __module__ 时补调用方模块名（class 语句的类体首部已带 __module__ = __name__；这里兜住动态建类）。
         Value have;
         Str *kmod = pyl_str_c(vm, "__module__");
-        if (!dict_get_str(vm, ::pyl::root_arg(vm, D()), kmod, &have)) {
+        if (!dict_get_str_internal(vm, ::pyl::root_arg(vm, D()), kmod, &have)) {
             Dict *cenv = caller_env(vm);
             Value mn;
-            if (cenv && dict_get_str(vm, ::pyl::root_arg(vm, cenv), pyl_str_c(vm, "__name__"), &mn))
-                dict_set_str(vm, ::pyl::root_arg(vm, D()), kmod, mn);
+            if (cenv && dict_get_str_internal(vm, ::pyl::root_arg(vm, cenv), pyl_str_c(vm, "__name__"), &mn))
+                dict_set_str_internal(vm, ::pyl::root_arg(vm, D()), kmod, mn);
         }
     }
     // ③ __set_name__：本类字典中定义了 __set_name__ 的值按字典序回调（CPython type_new_set_names 同型）。
@@ -1209,7 +1209,7 @@ static Value create_class_impl(VM &vm, uint32_t args_base, int nargs, Handle<Dic
         if (v_is_ptr(kwds_v) && from_stmt) {
             // 类语句形态：建一份不含 metaclass 的副本（原字典是用户可见的实参对象，不就地改）
             Value mk;
-            if (dict_get_str(vm, ::pyl::root_arg(vm, (Dict *)v_ptr(kwds_v)), pyl_str_c(vm, "metaclass"), &mk)) {
+            if (dict_get_str_internal(vm, ::pyl::root_arg(vm, (Dict *)v_ptr(kwds_v)), pyl_str_c(vm, "metaclass"), &mk)) {
                 Root<Dict> rcopy(vm, pyl_new_dict(vm));
                 for (uint32_t i = 0; i < ((Dict *)v_ptr(kwds_v))->esize; i++) {
                     Dict *src =
@@ -1223,7 +1223,7 @@ static Value create_class_impl(VM &vm, uint32_t args_base, int nargs, Handle<Dic
                     Root<Value> pv(vm, vv);
                     dict_set(vm, ::pyl::root_arg(vm, rcopy), k, vv);
                 }
-                dict_del_str(vm, ::pyl::root_arg(vm, rcopy), pyl_str_c(vm, "metaclass"));
+                dict_del_str_internal(vm, ::pyl::root_arg(vm, rcopy), pyl_str_c(vm, "metaclass"));
                 kwds_v = rcopy->elive ? rcopy.value() : VAL_NONE;
             }
         }
@@ -1234,7 +1234,7 @@ static Value create_class_impl(VM &vm, uint32_t args_base, int nargs, Handle<Dic
         for (uint32_t i = 1; i < t->nmro && fn == VAL_UNDEF; i++) {
             Type *b = t->mro[i];
             Value v;
-            if (b->dict && dict_get_str(vm, ::pyl::root_arg(vm, b->dict), kisc, &v))
+            if (b->dict && dict_get_str_internal(vm, ::pyl::root_arg(vm, b->dict), kisc, &v))
                 fn = v;
         }
         if (fn == VAL_UNDEF) {
@@ -1387,7 +1387,7 @@ static Value n_import_star(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) 
     // pyl_str_c 可分配搬迁：字典指针在取名之后再取（Module 非移动，m->globals 恒为现态）
     Str *all_name = pyl_str_c(vm, "__all__");
     src = m->globals;
-    if (dict_get_str(vm, ::pyl::root_arg(vm, src), all_name, &allv)) {
+    if (dict_get_str_internal(vm, ::pyl::root_arg(vm, src), all_name, &allv)) {
         IterGuard ig(vm, allv);
         Value item;
         while (true) {
@@ -1400,12 +1400,12 @@ static Value n_import_star(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) 
             Root<Value> pk(vm, item);
             Value vv = pyl_getattr(vm, v_ptrv(m), k);
             k = (Str *)v_ptr(pk.get()); // __getattr__ 可重入搬迁：按根槽重取
-            dict_set_str(vm, ::pyl::root_arg(vm, (Dict *)v_ptr(envv)), k, vv); // 迭代/getattr 后 env 必须重取
+            dict_set_str_internal(vm, ::pyl::root_arg(vm, (Dict *)v_ptr(envv)), k, vv); // 迭代/getattr 后 env 必须重取
         }
         return VAL_NONE;
     }
     for (uint32_t i = 0;; i++) { // nogc: 每轮只调 dict_set（键恒为 str，不跑用户代码），本轮不产出对象
-        src = m->globals;        // 上轮 dict_set_str（generic env 的键 __eq__）可重入搬迁：每轮重取
+        src = m->globals;        // 每轮从 m 重取（防御；dict_set 对 str 键不跑用户代码）
         if (i >= src->esize)
             break;
         Value kv = src->entries[i].k, vv = src->entries[i].v; // 先按位拷出，再判型
@@ -1419,7 +1419,7 @@ static Value n_import_star(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) 
         Str *k = (Str *)v_ptr(kv);
         if (k->len == 0 || k->data[0] == '_')
             continue;
-        dict_set_str(vm, ::pyl::root_arg(vm, (Dict *)v_ptr(envv)), k, vv);
+        dict_set_str_internal(vm, ::pyl::root_arg(vm, (Dict *)v_ptr(envv)), k, vv);
     }
     return VAL_NONE;
 }
@@ -1509,7 +1509,7 @@ static Value n_delglobal(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
         Value nm_v = ARG(0);
         Root<Value> pnm(RootLocalTag{}, vm, nm_v);
         auto NM = [&]() -> Str * { return (Str *)v_ptr(nm_v); };
-        if (!dict_del_str(vm, ::pyl::root_arg(vm, (Dict *)v_ptr(envv)), NM()))
+        if (!dict_del_str_internal(vm, ::pyl::root_arg(vm, (Dict *)v_ptr(envv)), NM()))
             pyl_error(vm, EXC_NAME, "name '%s' is not defined", NM()->data); // CPython del 缺失即 NameError
     }
     return VAL_NONE;
@@ -1532,7 +1532,7 @@ void rt_init_type_methods(VM &vm, Type *tp) {
             tn->owner = VAL_NONE;
             tn->name = pyl_str_c(vm, e.name);
             tn->fn = e.fn;
-            dict_set_str(vm, ::pyl::root_arg(vm, tp->dict), tn->name, v_ptrv(tn));
+            dict_set_str_internal(vm, ::pyl::root_arg(vm, tp->dict), tn->name, v_ptrv(tn));
         }
     }
     {
@@ -1546,7 +1546,7 @@ void rt_init_type_methods(VM &vm, Type *tp) {
             n->name = pyl_str_c(vm, nm);
             n->fn = fn;
             n->user = user;
-            dict_set_str(vm, ::pyl::root_arg(vm, vm.prim_types[pk]->dict), n->name, v_ptrv(n));
+            dict_set_str_internal(vm, ::pyl::root_arg(vm, vm.prim_types[pk]->dict), n->name, v_ptrv(n));
         };
         hang_pk(PK_PROPERTY, "fget", m_prop_field, (void *)(uintptr_t)0);
         hang_pk(PK_PROPERTY, "fset", m_prop_field, (void *)(uintptr_t)1);
@@ -1587,7 +1587,7 @@ static Value n_pyl_nt_new(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
     for (uint32_t mi = 0; mi < t->nmro && names_v == VAL_UNDEF; mi++) {
         Dict *d = t->mro[mi]->dict;
         if (d)
-            dict_get_str(vm, ::pyl::root_arg(vm, d), pyl_str_c(vm, "_fields"), &names_v);
+            dict_get_str_internal(vm, ::pyl::root_arg(vm, d), pyl_str_c(vm, "_fields"), &names_v);
     }
     if (!v_is_ptr(names_v) || v_ptr(names_v)->tt != T_TUPLE)
         pyl_error(vm, EXC_TYPE, "__pyl_nt_new(): class has no _fields tuple");

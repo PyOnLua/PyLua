@@ -694,7 +694,7 @@ void rt_register_cachestore_core(VM &vm) {
     cs_mod_fn(vm, m, "clear", cs_clear);
     cs_mod_fn(vm, m, "purge_expired", cs_purge_expired);
     cs_mod_fn(vm, m, "info", cs_info);
-    dict_set_str(vm, ::pyl::root_arg(vm, m->globals), pyl_str_c(vm, "MISS"), v_ptrv(pyl_rstr(vm, RID_CS_MISS)));
+    dict_set_str_internal(vm, ::pyl::root_arg(vm, m->globals), pyl_str_c(vm, "MISS"), v_ptrv(pyl_rstr(vm, RID_CS_MISS)));
 }
 
 } // namespace pyl

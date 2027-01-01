@@ -66,12 +66,12 @@ void codec_args(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw, Str *sel
         perrs.rebind(v);
     }
     if (KW()) {
-        if (dict_get_str(vm, ::pyl::root_arg(vm, KW()), pyl_str_c(vm, "encoding"), &v) && !v_is_none(v)) {
+        if (dict_get_str_internal(vm, ::pyl::root_arg(vm, KW()), pyl_str_c(vm, "encoding"), &v) && !v_is_none(v)) {
             if (!(v_is_ptr(v) && v_ptr(v)->tt == T_STR))
                 pyl_error(vm, EXC_TYPE, "%s() encoding must be str", SELF_NAME()->data);
             penc.rebind(v);
         }
-        if (dict_get_str(vm, ::pyl::root_arg(vm, KW()), pyl_str_c(vm, "errors"), &v) && !v_is_none(v)) {
+        if (dict_get_str_internal(vm, ::pyl::root_arg(vm, KW()), pyl_str_c(vm, "errors"), &v) && !v_is_none(v)) {
             if (!(v_is_ptr(v) && v_ptr(v)->tt == T_STR))
                 pyl_error(vm, EXC_TYPE, "%s() errors must be str", SELF_NAME()->data);
             perrs.rebind(v);

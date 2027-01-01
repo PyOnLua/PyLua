@@ -159,7 +159,7 @@ static Value json_from_yy(VM &vm, yyjson_val *node) {
             continue;
         }
         if (ret_ready) {
-            dict_set_str(vm, ::pyl::root_arg(vm, fr.dict), fr.pending_key, ret);
+            dict_set_str_internal(vm, ::pyl::root_arg(vm, fr.dict), fr.pending_key, ret);
             ret_ready = false;
             fr.pending_key = nullptr;
         }
@@ -959,7 +959,7 @@ static Value js_dumps(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
     if (kw) {
         auto KWD = [&]() -> Handle<Dict> { return kw; };
         Value v;
-        if (dict_get_str(vm, ::pyl::root_arg(vm, KWD()), pyl_str_c(vm, "separators"), &v) && !v_is_none(v)) {
+        if (dict_get_str_internal(vm, ::pyl::root_arg(vm, KWD()), pyl_str_c(vm, "separators"), &v) && !v_is_none(v)) {
             uint32_t n = 0;
             Value *items = nullptr;
             if (v_is_ptr(v) && v_ptr(v)->tt == T_TUPLE) {
@@ -978,7 +978,7 @@ static Value js_dumps(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
             psep_item.rebind(items[0]);
             psep_key.rebind(items[1]);
         }
-        if (dict_get_str(vm, ::pyl::root_arg(vm, KWD()), pyl_str_c(vm, "default"), &v) && !v_is_none(v)) {
+        if (dict_get_str_internal(vm, ::pyl::root_arg(vm, KWD()), pyl_str_c(vm, "default"), &v) && !v_is_none(v)) {
             bool ok = false;
             if (v_is_ptr(v)) {
                 switch (v_ptr(v)->tt) {
@@ -1005,14 +1005,14 @@ static Value js_dumps(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
             ctx.has_default = true;
             pdef.rebind(v);
         }
-        if (dict_get_str(vm, ::pyl::root_arg(vm, KWD()), pyl_str_c(vm, "indent"), &v) && !v_is_none(v)) {
+        if (dict_get_str_internal(vm, ::pyl::root_arg(vm, KWD()), pyl_str_c(vm, "indent"), &v) && !v_is_none(v)) {
             int64_t n;
             if (!v_as_int64(vm, v, &n) || (n != 2 && n != 4))
                 pyl_error(vm, EXC_VALUE, "indent must be None, 2 or 4 (yyjson flag form)");
             wflg |= n == 2 ? YYJSON_WRITE_PRETTY_TWO_SPACES : YYJSON_WRITE_PRETTY;
             indented = true;
         }
-        if (dict_get_str(vm, ::pyl::root_arg(vm, KWD()), pyl_str_c(vm, "ensure_ascii"), &v)) {
+        if (dict_get_str_internal(vm, ::pyl::root_arg(vm, KWD()), pyl_str_c(vm, "ensure_ascii"), &v)) {
             // CPython 收 bool；此处宽松收 truthy——False/None 即关转义
             if (!v_truthy_raw(v))
                 wflg &= ~yyjson_write_flag(YYJSON_WRITE_ESCAPE_UNICODE);
@@ -1021,13 +1021,13 @@ static Value js_dumps(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
         } else {
             wflg |= YYJSON_WRITE_ESCAPE_UNICODE; // 默认 True（既有 UTF-16 转义口径）
         }
-        if (dict_get_str(vm, ::pyl::root_arg(vm, KWD()), pyl_str_c(vm, "sort_keys"), &v) && v_truthy_raw(v))
+        if (dict_get_str_internal(vm, ::pyl::root_arg(vm, KWD()), pyl_str_c(vm, "sort_keys"), &v) && v_truthy_raw(v))
             ctx.sort_keys = true;
-        if (dict_get_str(vm, ::pyl::root_arg(vm, KWD()), pyl_str_c(vm, "allow_nan"), &v) && !v_truthy_raw(v))
+        if (dict_get_str_internal(vm, ::pyl::root_arg(vm, KWD()), pyl_str_c(vm, "allow_nan"), &v) && !v_truthy_raw(v))
             ctx.allow_nan = false;
-        if (dict_get_str(vm, ::pyl::root_arg(vm, KWD()), pyl_str_c(vm, "skipkeys"), &v))
+        if (dict_get_str_internal(vm, ::pyl::root_arg(vm, KWD()), pyl_str_c(vm, "skipkeys"), &v))
             ctx.skipkeys = v_truthy_raw(v);
-        if (dict_get_str(vm, ::pyl::root_arg(vm, KWD()), pyl_str_c(vm, "check_circular"), &v))
+        if (dict_get_str_internal(vm, ::pyl::root_arg(vm, KWD()), pyl_str_c(vm, "check_circular"), &v))
             ctx.check_circular = v_truthy_raw(v);
         for (uint32_t i = 0; i < KWD()->esize; i++) {
             Value kk;

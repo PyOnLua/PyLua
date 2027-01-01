@@ -71,7 +71,7 @@ DecCtx *opt_ctx(VM &vm, uint32_t ab, int na, Handle<Dict> kw, int pos) {
         has = true;
     } else if (kw) {
         Str *kn = pyl_str_c(vm, "context");
-        has = dict_get_str(vm, ::pyl::root_arg(vm, kw), kn, &cv);
+        has = dict_get_str_internal(vm, ::pyl::root_arg(vm, kw), kn, &cv);
     }
     if (!has || v_is_none(cv))
         return dec_ctx_current(vm);
@@ -89,7 +89,7 @@ int opt_rounding(VM &vm, uint32_t ab, int na, Handle<Dict> kw, int pos) {
         has = true;
     } else if (kw) {
         Str *kn = pyl_str_c(vm, "rounding");
-        has = dict_get_str(vm, ::pyl::root_arg(vm, kw), kn, &rv);
+        has = dict_get_str_internal(vm, ::pyl::root_arg(vm, kw), kn, &rv);
     }
     if (!has || v_is_none(rv))
         return -1;
@@ -675,7 +675,7 @@ Value dec_ctx_construct(VM &vm, uint32_t ab, int na, Handle<Dict> kw) {
                 continue;
             Str *kn = pyl_str_c(vm, kNames[i]);
             Value v;
-            if (dict_get_str(vm, ::pyl::root_arg(vm, kw), kn, &v))
+            if (dict_get_str_internal(vm, ::pyl::root_arg(vm, kw), kn, &v))
                 scope.set(vs[i], v);
         }
     }
@@ -1141,7 +1141,7 @@ static Value mf_set_format_hook(VM &vm, uint32_t ab, int na, Handle<Dict>) {
     Type *t = vm.prim_types[PK_DECIMAL];
     if (!t || !t->dict)
         pyl_error(vm, EXC_RUNTIME, "Decimal type not initialized");
-    dict_set_str(vm, ::pyl::root_arg(vm, t->dict), pyl_rstr(vm, RID_FORMAT), fn);
+    dict_set_str_internal(vm, ::pyl::root_arg(vm, t->dict), pyl_rstr(vm, RID_FORMAT), fn);
     return VAL_NONE;
 }
 
@@ -1219,18 +1219,18 @@ void rt_register_decimal_core(VM &vm) {
     Module *m = (Module *)v_ptr(native_register_module(vm, "_decimal"));
 
     // Decimal/Context 类型对象（prim_types——type(d)/isinstance/构造器同源）
-    dict_set_str(vm, ::pyl::root_arg(vm, m->globals), pyl_str_c(vm, "Decimal"), v_ptrv(vm.prim_types[PK_DECIMAL]));
-    dict_set_str(vm, ::pyl::root_arg(vm, m->globals), pyl_str_c(vm, "Context"), v_ptrv(vm.prim_types[PK_DECCTX]));
+    dict_set_str_internal(vm, ::pyl::root_arg(vm, m->globals), pyl_str_c(vm, "Decimal"), v_ptrv(vm.prim_types[PK_DECIMAL]));
+    dict_set_str_internal(vm, ::pyl::root_arg(vm, m->globals), pyl_str_c(vm, "Context"), v_ptrv(vm.prim_types[PK_DECCTX]));
 
     // ROUND_*（= mpd 舍入模式序数；ctx.rounding 同域）ROUND_*：字符串常量（CPython decimal.py 传统形态——名字即值）
     for (auto &r : kRoundModes)
-        dict_set_str(vm, ::pyl::root_arg(vm, m->globals), pyl_str_c(vm, r.name), v_ptrv(pyl_str_c(vm, r.name)));
+        dict_set_str_internal(vm, ::pyl::root_arg(vm, m->globals), pyl_str_c(vm, r.name), v_ptrv(pyl_str_c(vm, r.name)));
 
     // 上界常量（bigint 域）
-    dict_set_str(vm, ::pyl::root_arg(vm, m->globals), pyl_str_c(vm, "MAX_PREC"), bigconst(vm, "999999999999999999"));
-    dict_set_str(vm, ::pyl::root_arg(vm, m->globals), pyl_str_c(vm, "MAX_EMAX"), bigconst(vm, "999999999999999999"));
-    dict_set_str(vm, ::pyl::root_arg(vm, m->globals), pyl_str_c(vm, "MIN_EMIN"), bigconst(vm, "-999999999999999999"));
-    dict_set_str(vm, ::pyl::root_arg(vm, m->globals), pyl_str_c(vm, "MIN_ETINY"), bigconst(vm, "-1999999999999999997"));
+    dict_set_str_internal(vm, ::pyl::root_arg(vm, m->globals), pyl_str_c(vm, "MAX_PREC"), bigconst(vm, "999999999999999999"));
+    dict_set_str_internal(vm, ::pyl::root_arg(vm, m->globals), pyl_str_c(vm, "MAX_EMAX"), bigconst(vm, "999999999999999999"));
+    dict_set_str_internal(vm, ::pyl::root_arg(vm, m->globals), pyl_str_c(vm, "MIN_EMIN"), bigconst(vm, "-999999999999999999"));
+    dict_set_str_internal(vm, ::pyl::root_arg(vm, m->globals), pyl_str_c(vm, "MIN_ETINY"), bigconst(vm, "-1999999999999999997"));
 
     // 模块函数
     dm_mod_fn(vm, m, "getcontext", mf_getcontext);
@@ -1382,7 +1382,7 @@ void rt_register_decimal_core(VM &vm) {
         w->b = VAL_NONE;
         w->c = VAL_NONE;
         w->d = VAL_NONE;
-        dict_set_str(vm, ::pyl::root_arg(vm, vm.prim_types[PK_DECIMAL]->dict), n->name, v_ptrv(w));
+        dict_set_str_internal(vm, ::pyl::root_arg(vm, vm.prim_types[PK_DECIMAL]->dict), n->name, v_ptrv(w));
     }
 }
 

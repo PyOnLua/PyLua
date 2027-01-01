@@ -265,7 +265,7 @@ const char *pyl_type_name(VM &vm, Value v) {
 
 // ---------------- 类属性查找 ----
 // per-Type 直接映射缓存（pyl.h TypeAttrCacheEntry）：name 指针 + type_dict_epoch 双校验。
-// 命中/负缓存都省掉 MRO 逐类 dict_get_str；epoch 由 type_setattr_default/type_delattr_default/
+// 命中/负缓存都省掉 MRO 逐类 dict_get_str_internal；epoch 由 type_setattr_default/type_delattr_default/
 // __annotations__ 缓存点全局递增，任何类字典变动都会让全部槽自然作废（无需逐 Type 清理）。
 // 注意：str_hash_lazy 只算字符串哈希，不跑用户代码——缓存填充无重入风险。
 static inline TypeAttrCacheEntry *type_attr_slot(Type *t, Str *name) {
@@ -283,7 +283,7 @@ static Value type_find_attr_cached(VM &vm, Type *t, Str *name, Type **owner_out)
             *owner_out = ce->owner;
         return ce->value;
     }
-    // 未命中：MRO 扫描跨 dict_get_str（可回查/分配），名字与结果按根槽保活
+    // 未命中：MRO 扫描走 dict_get_str_internal（不重入），名字与结果仍按根槽保活（防御）
     Root<Value> pname(vm, v_ptrv(name));
     auto NAME = [&]() -> Str * { return (Str *)v_ptr(pname.get()); };
     Value out = VAL_UNDEF;
@@ -293,7 +293,7 @@ static Value type_find_attr_cached(VM &vm, Type *t, Str *name, Type **owner_out)
         if (!d)
             continue;
         name = NAME();
-        if (dict_get_str(vm, ::pyl::root_arg(vm, d), name, &out)) {
+        if (dict_get_str_internal(vm, ::pyl::root_arg(vm, d), name, &out)) {
             owner = t->mro[i];
             break;
         }
@@ -514,8 +514,7 @@ static Value descr_native_payload(VM &vm, Value obj) {
 
 // getset 字段读取（CPython property.fget/fset/fdel/__doc__、classmethod/staticmethod.__func__、
 // 三者 __isabstractmethod__）：原生载荷直读，不绑定（数据描述符语义）。
-// 载荷 T_WRAPPER 可搬且函数 attrs 可为 generic 字典：键 __hash__/__eq__ 可重入搬迁，
-// 跨 dict_get_str 不得复用入口裸 Wrapper*（每次从 Root<Value> 重取）。
+// 载荷 T_WRAPPER 可搬；dict_get_str_internal 不重入，仍不得复用入口裸 Wrapper*（每次从 Root<Value> 重取，防御）。
 bool descr_field_get(VM &vm, Value obj, Str *name, Value *out) {
     Root<Value> pobj(vm, obj);
     Value wv = descr_native_payload(vm, pobj.get());
@@ -553,7 +552,7 @@ bool descr_field_get(VM &vm, Value obj, Str *name, Value *out) {
                 Root<Value> lpf(RootLocalTag{}, vm, f);
                 Function *fn = (Function *)v_ptr(lpf.get());
                 Value av;
-                if (dict_get_str(vm, ::pyl::root_arg(vm, fn->attrs), abl, &av) && pyl_truthy(vm, av)) {
+                if (dict_get_str_internal(vm, ::pyl::root_arg(vm, fn->attrs), abl, &av) && pyl_truthy(vm, av)) {
                     *out = VAL_TRUE;
                     return true;
                 }
@@ -576,7 +575,7 @@ static Value descr_dunder(VM &vm, Value descr, const char *name) {
         uint8_t pk = w->kind == W_PROPERTY ? PK_PROPERTY : w->kind == W_CLASSMETHOD ? PK_CLASSMETHOD : PK_STATICMETHOD;
         Type *pt = vm.prim_types[pk];
         Value out;
-        if (pt && pt->dict && dict_get_str(vm, ::pyl::root_arg(vm, pt->dict), pyl_str_c(vm, name), &out))
+        if (pt && pt->dict && dict_get_str_internal(vm, ::pyl::root_arg(vm, pt->dict), pyl_str_c(vm, name), &out))
             return out;
         return VAL_UNDEF;
     }
@@ -922,12 +921,12 @@ bool builtin_clsdict_lookup(VM &vm, PrimKind k, Str *name, Value *raw) {
         // datetime 原生类型以脚本 date 为基类：沿 MRO 继承 weekday/isocalendar 等
         for (uint32_t i = 0; i < t->nmro; i++) {
             Type *c = t->mro[i];
-            if (c && c->dict && dict_get_str(vm, ::pyl::root_arg(vm, c->dict), name, raw))
+            if (c && c->dict && dict_get_str_internal(vm, ::pyl::root_arg(vm, c->dict), name, raw))
                 return true;
         }
         return false;
     }
-    return t->dict && dict_get_str(vm, ::pyl::root_arg(vm, t->dict), name, raw);
+    return t->dict && dict_get_str_internal(vm, ::pyl::root_arg(vm, t->dict), name, raw);
 }
 
 // 内建值的类字典属性解析：描述符统一走 __get__（原生三件套含在内），普通函数绑 self。
@@ -959,7 +958,7 @@ bool inst_attr_get(VM &vm, Handle<Instance> hin, Str *name, Value *out) {
     name = (Str *)v_ptr(pname.get());
     Root<Instance> in(vm, hin.value());
     if (in->attrs)
-        return dict_get_str(vm, ::pyl::root_arg(vm, in->attrs), name, out);
+        return dict_get_str_internal(vm, ::pyl::root_arg(vm, in->attrs), name, out);
     if (!in->shape)
         return false;
     int32_t sl = shape_find_slot(in->shape, name);
@@ -1079,7 +1078,7 @@ int pyl_lookup_attr(VM &vm, Value obj, Str *name, Value *raw) {
         PrimKind k = prim_kind(vm, obj);
         if (vm.method_tables[k]) {
             Value out;
-            if (dict_get_str(vm, ::pyl::root_arg(vm, vm.method_tables[k]), name, &out)) {
+            if (dict_get_str_internal(vm, ::pyl::root_arg(vm, vm.method_tables[k]), name, &out)) {
                 *raw = out;
                 return 1; // bind self=obj
             }
@@ -1128,7 +1127,7 @@ bool pyl_super_method_lookup(VM &vm, Super *sp, Str *name, Value *fn_out, Value 
     for (uint32_t j = from; j < t->nmro; j++) {
         Dict *d = t->mro[j]->dict;
         Value out;
-        if (!(d && dict_get_str(vm, ::pyl::root_arg(vm, d), NAME(), &out)))
+        if (!(d && dict_get_str_internal(vm, ::pyl::root_arg(vm, d), NAME(), &out)))
             continue;
         if (v_is_ptr(out) && (v_ptr(out)->tt == T_FUNCTION || v_ptr(out)->tt == T_NATIVE)) {
             Value ob2 = SP()->obj; // 查找可重入搬迁：按根槽重取
@@ -1170,7 +1169,7 @@ Value super_getattr(VM &vm, Handle<Super> hsp, Str *name) {
     for (uint32_t j = from; j < t->nmro; j++) { // nogc: 命中即返回，至多产出一个绑定方法
         Dict *d = t->mro[j]->dict;
         name = NAME();
-        if (!(d && dict_get_str(vm, ::pyl::root_arg(vm, d), name, &out)))
+        if (!(d && dict_get_str_internal(vm, ::pyl::root_arg(vm, d), name, &out)))
             continue;
         name = NAME();
         Value self_v = v_is_ptr(sp->bind) ? sp->bind : sp->obj;
@@ -1211,7 +1210,7 @@ Value super_getattr(VM &vm, Handle<Super> hsp, Str *name) {
     // object.__init__ 空实现落点
     if (str_eq(name, pyl_rstr(vm, RID_INIT))) {
         Value f;
-        if (dict_get_str(vm, ::pyl::root_arg(vm, vm.builtins), pyl_str_c(vm, "__object_init__"), &f)) {
+        if (dict_get_str_internal(vm, ::pyl::root_arg(vm, vm.builtins), pyl_str_c(vm, "__object_init__"), &f)) {
             Bound *b = (Bound *)gc_alloc(vm, T_BOUND, sizeof(Bound));
             b->self = sp->obj;
             b->func = f;
@@ -1223,7 +1222,7 @@ Value super_getattr(VM &vm, Handle<Super> hsp, Str *name) {
     // super.__init_subclass__(**kw) 同型：MRO 中 cls 之后无人定义时的落点（object 的空实现）。
     if (str_eq(name, pyl_str_c(vm, "__init_subclass__"))) {
         Value f;
-        if (dict_get_str(vm, ::pyl::root_arg(vm, vm.builtins), pyl_str_c(vm, "__object_init_subclass__"), &f)) {
+        if (dict_get_str_internal(vm, ::pyl::root_arg(vm, vm.builtins), pyl_str_c(vm, "__object_init_subclass__"), &f)) {
             Bound *b = (Bound *)gc_alloc(vm, T_BOUND, sizeof(Bound));
             b->self = v_is_ptr(sp->bind) ? sp->bind : sp->obj;
             b->func = f;

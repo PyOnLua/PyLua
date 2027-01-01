@@ -43,7 +43,7 @@ inline void stdlib_mod_fn(VM &vm, Module *m, const char *name, NativeFn fn) {
 inline void stdlib_mod_num(VM &vm, Module *m, const char *name, double v) {
     bool as_int = v >= -9.2e18 && v <= 9.2e18 && v == (double)(int64_t)v;
     Value val = as_int ? pyl_int(vm, (int64_t)v) : v_dblv(v);
-    dict_set_str(vm, ::pyl::root_arg(vm, m->globals), pyl_str_c(vm, name), val);
+    dict_set_str_internal(vm, ::pyl::root_arg(vm, m->globals), pyl_str_c(vm, name), val);
 }
 inline int stdlib_ec_errno(const std::error_code &ec) {
     std::error_condition c = ec.default_error_condition();

@@ -61,7 +61,7 @@ Value m_mv_tobytes(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
     bool has_kw_order = false;
     if (KW() && KW()->elive) {
         Value kv;
-        if (dict_get_str(vm, ::pyl::root_arg(vm, KW()), pyl_str_c(vm, "order"), &kv)) {
+        if (dict_get_str_internal(vm, ::pyl::root_arg(vm, KW()), pyl_str_c(vm, "order"), &kv)) {
             if (nargs >= 2)
                 pyl_error(vm, EXC_TYPE, "argument for memoryview.tobytes() given by name and position");
             ov = kv;
@@ -288,7 +288,7 @@ Value m_mv_cast(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
     bool shp_from_kw = false;
     if (kw && kw->elive) {
         Value kv;
-        if (dict_get_str(vm, ::pyl::root_arg(vm, kw), pyl_str_c(vm, "shape"), &kv)) {
+        if (dict_get_str_internal(vm, ::pyl::root_arg(vm, kw), pyl_str_c(vm, "shape"), &kv)) {
             if (nargs >= 3)
                 pyl_error(vm, EXC_TYPE, "argument for memoryview.cast() given by name and position");
             shp = kv;

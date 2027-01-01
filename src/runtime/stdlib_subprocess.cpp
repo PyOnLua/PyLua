@@ -554,19 +554,19 @@ Value os_stat(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
     RootScope::Slot stup = scope.slot(tupv);
     RootScope::Slot k_os = scope.slot(v_ptrv(pyl_str_c(vm, "_os")));
     Value modv;
-    if (!dict_get_str(vm, ::pyl::root_arg(vm, vm.modules), (Str *)v_ptr(scope.get(k_os)), &modv) ||
+    if (!dict_get_str_internal(vm, ::pyl::root_arg(vm, vm.modules), (Str *)v_ptr(scope.get(k_os)), &modv) ||
         !(v_is_ptr(modv) && v_ptr(modv)->tt == T_MODULE))
         pyl_error(vm, EXC_RUNTIME, "_os module missing");
     RootScope::Slot smod = scope.slot(modv);
     RootScope::Slot k_sr = scope.slot(v_ptrv(pyl_str_c(vm, "stat_result")));
     Value clsv;
-    if (!dict_get_str(vm, ::pyl::root_arg(vm, ((Module *)v_ptr(scope.get(smod)))->globals),
+    if (!dict_get_str_internal(vm, ::pyl::root_arg(vm, ((Module *)v_ptr(scope.get(smod)))->globals),
                       (Str *)v_ptr(scope.get(k_sr)), &clsv))
         pyl_error(vm, EXC_RUNTIME, "_os.stat_result missing");
     RootScope::Slot scls = scope.slot(clsv);
     RootScope::Slot k_nt = scope.slot(v_ptrv(pyl_str_c(vm, "__pyl_nt_new")));
     Value ntv;
-    if (!dict_get_str(vm, ::pyl::root_arg(vm, vm.builtins), (Str *)v_ptr(scope.get(k_nt)), &ntv))
+    if (!dict_get_str_internal(vm, ::pyl::root_arg(vm, vm.builtins), (Str *)v_ptr(scope.get(k_nt)), &ntv))
         pyl_error(vm, EXC_RUNTIME, "__pyl_nt_new missing");
     RootScope::Slot snt = scope.slot(ntv);
     Tuple *t = (Tuple *)v_ptr(scope.get(stup));

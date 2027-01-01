@@ -242,7 +242,7 @@ Value ts_get_kw(VM &vm, Handle<Dict> kw, const char *key) {
     if (!kw || kw->elive == 0)
         return VAL_UNDEF;
     Value out = VAL_UNDEF;
-    if (dict_get_str(vm, ::pyl::root_arg(vm, kw), pyl_str_c(vm, key), &out))
+    if (dict_get_str_internal(vm, ::pyl::root_arg(vm, kw), pyl_str_c(vm, key), &out))
         return out;
     return VAL_UNDEF;
 }
@@ -558,12 +558,12 @@ Value n_ts_stats(VM &vm, uint32_t, int nargs, Handle<Dict>) {
     }
     Dict *d = pyl_new_dict(vm);
     Root<Dict> rd(vm, d);
-    dict_set_str(vm, ::pyl::root_arg(vm, d), pyl_str_c(vm, "regions"), pyl_int(vm, (int64_t)regions));
-    dict_set_str(vm, ::pyl::root_arg(vm, d), pyl_str_c(vm, "named"), pyl_int(vm, (int64_t)named));
-    dict_set_str(vm, ::pyl::root_arg(vm, d), pyl_str_c(vm, "allocated_bytes"),
+    dict_set_str_internal(vm, ::pyl::root_arg(vm, d), pyl_str_c(vm, "regions"), pyl_int(vm, (int64_t)regions));
+    dict_set_str_internal(vm, ::pyl::root_arg(vm, d), pyl_str_c(vm, "named"), pyl_int(vm, (int64_t)named));
+    dict_set_str_internal(vm, ::pyl::root_arg(vm, d), pyl_str_c(vm, "allocated_bytes"),
                  pyl_int(vm, (int64_t)total_alloc));
-    dict_set_str(vm, ::pyl::root_arg(vm, d), pyl_str_c(vm, "data_bytes"), pyl_int(vm, (int64_t)total_data));
-    dict_set_str(vm, ::pyl::root_arg(vm, d), pyl_str_c(vm, "overhead_bytes"),
+    dict_set_str_internal(vm, ::pyl::root_arg(vm, d), pyl_str_c(vm, "data_bytes"), pyl_int(vm, (int64_t)total_data));
+    dict_set_str_internal(vm, ::pyl::root_arg(vm, d), pyl_str_c(vm, "overhead_bytes"),
                  pyl_int(vm, (int64_t)(total_alloc - total_data)));
     Dict *by_kind = pyl_new_dict(vm);
     Root<Dict> rk(vm, by_kind);
@@ -573,14 +573,14 @@ Value n_ts_stats(VM &vm, uint32_t, int nargs, Handle<Dict>) {
             continue;
         Dict *e = pyl_new_dict(vm);
         Root<Dict> re(vm, e);
-        dict_set_str(vm, ::pyl::root_arg(vm, e), pyl_str_c(vm, "count"), pyl_int(vm, (int64_t)ka.count));
-        dict_set_str(vm, ::pyl::root_arg(vm, e), pyl_str_c(vm, "allocated_bytes"),
+        dict_set_str_internal(vm, ::pyl::root_arg(vm, e), pyl_str_c(vm, "count"), pyl_int(vm, (int64_t)ka.count));
+        dict_set_str_internal(vm, ::pyl::root_arg(vm, e), pyl_str_c(vm, "allocated_bytes"),
                      pyl_int(vm, (int64_t)ka.allocated));
-        dict_set_str(vm, ::pyl::root_arg(vm, e), pyl_str_c(vm, "data_bytes"),
+        dict_set_str_internal(vm, ::pyl::root_arg(vm, e), pyl_str_c(vm, "data_bytes"),
                      pyl_int(vm, (int64_t)ka.data));
-        dict_set_str(vm, ::pyl::root_arg(vm, by_kind), pyl_str_c(vm, ts_kind_name(k)), v_ptrv(e));
+        dict_set_str_internal(vm, ::pyl::root_arg(vm, by_kind), pyl_str_c(vm, ts_kind_name(k)), v_ptrv(e));
     }
-    dict_set_str(vm, ::pyl::root_arg(vm, d), pyl_str_c(vm, "by_kind"), v_ptrv(by_kind));
+    dict_set_str_internal(vm, ::pyl::root_arg(vm, d), pyl_str_c(vm, "by_kind"), v_ptrv(by_kind));
     return v_ptrv(d);
 }
 

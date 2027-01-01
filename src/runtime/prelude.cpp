@@ -60,11 +60,11 @@ static bool trusted_stdlib_root(const std::string &r) {
 
 static void stdlib_roots(VM &vm, std::vector<std::string> &roots) {
     Value sv;
-    if (dict_get_str(vm, ::pyl::root_arg(vm, vm.modules), pyl_str_c(vm, "sys"), &sv) && v_is_ptr(sv) &&
+    if (dict_get_str_internal(vm, ::pyl::root_arg(vm, vm.modules), pyl_str_c(vm, "sys"), &sv) && v_is_ptr(sv) &&
         v_ptr(sv)->tt == T_MODULE) {
         Value pv;
         Module *sm = (Module *)v_ptr(sv);
-        if (dict_get_str(vm, ::pyl::root_arg(vm, sm->globals), pyl_str_c(vm, "path"), &pv) && v_is_ptr(pv) &&
+        if (dict_get_str_internal(vm, ::pyl::root_arg(vm, sm->globals), pyl_str_c(vm, "path"), &pv) && v_is_ptr(pv) &&
             v_ptr(pv)->tt == T_LIST) {
             List *path = (List *)v_ptr(pv);
             for (uint32_t i = 0; i < path->size; i++) {
@@ -314,7 +314,7 @@ void rt_run_prelude(VM &vm) {
     };
     for (auto &e : EXC_MAP) {
         Value v;
-        if (dict_get_str(vm, ::pyl::root_arg(vm, vm.builtins), pyl_str_c(vm, e.name), &v) && v_is_ptr(v) &&
+        if (dict_get_str_internal(vm, ::pyl::root_arg(vm, vm.builtins), pyl_str_c(vm, e.name), &v) && v_is_ptr(v) &&
             v_ptr(v)->tt == T_TYPE) {
             vm.exc_types[e.k] = (Type *)v_ptr(v);
         } else {
@@ -325,7 +325,7 @@ void rt_run_prelude(VM &vm) {
     // 默认异常构造快路判据：BaseException.__init__（脚本层 def __init__(self,*args): self.args = args）
     if (vm.exc_types[EXC_BASE] && vm.exc_types[EXC_BASE]->dict) {
         Value di = VAL_UNDEF;
-        if (dict_get_str(vm, ::pyl::root_arg(vm, vm.exc_types[EXC_BASE]->dict), pyl_rstr(vm, RID_INIT), &di))
+        if (dict_get_str_internal(vm, ::pyl::root_arg(vm, vm.exc_types[EXC_BASE]->dict), pyl_rstr(vm, RID_INIT), &di))
             vm.exc_default_init = di;
     }
     // OSError errno→子类映射表：CPython errnomap 同表（CRT errno 键、prelude 类对象值）。
@@ -347,7 +347,7 @@ void rt_run_prelude(VM &vm) {
             if (t)
                 dict_set(vm, ::pyl::root_arg(vm, m), pyl_int(vm, e.eno), v_ptrv(t));
         }
-        dict_set_str(vm, ::pyl::root_arg(vm, vm.builtins), pyl_str_c(vm, "__os_errnomap__"), v_ptrv(m));
+        dict_set_str_internal(vm, ::pyl::root_arg(vm, vm.builtins), pyl_str_c(vm, "__os_errnomap__"), v_ptrv(m));
     }
     // 类型标志轮：内建异常类与 ellipsis 在 CPython 是静态类型
     {
@@ -371,10 +371,10 @@ void rt_run_prelude(VM &vm) {
         // ellipsis：类名在 prelude 里已 del——经 Ellipsis 单例反查其类型；
         // 另存内部 builtin 槽供 `...` 字面量使用（GETGLOBAL 查找，不惧全局 Ellipsis 遮蔽）。
         Value ev;
-        if (dict_get_str(vm, ::pyl::root_arg(vm, vm.builtins), pyl_str_c(vm, "Ellipsis"), &ev)) {
+        if (dict_get_str_internal(vm, ::pyl::root_arg(vm, vm.builtins), pyl_str_c(vm, "Ellipsis"), &ev)) {
             if (v_is_ptr(ev) && v_ptr(ev)->tt == T_INSTANCE)
                 ((Instance *)v_ptr(ev))->type->tp_flags = 4354;
-            dict_set_str(vm, ::pyl::root_arg(vm, vm.builtins), pyl_str_c(vm, "<ellipsis>"), ev);
+            dict_set_str_internal(vm, ::pyl::root_arg(vm, vm.builtins), pyl_str_c(vm, "<ellipsis>"), ev);
         }
     }
     // 预置 MemoryError 单例：分配器失败时零分配直抛（pyl_throw_oom）——现场构造异常在硬 OOM 下再分配即败。
@@ -382,7 +382,7 @@ void rt_run_prelude(VM &vm) {
         vm.mem_err = pyl_make_exc(vm, EXC_MEMORY, "out of memory");
     // NotImplemented 单例：prelude 以脚本类 NotImplementedType 的唯一实例落入builtins
     vm.not_impl = VAL_NONE;
-    dict_get_str(vm, ::pyl::root_arg(vm, vm.builtins), pyl_str_c(vm, "NotImplemented"), &vm.not_impl);
+    dict_get_str_internal(vm, ::pyl::root_arg(vm, vm.builtins), pyl_str_c(vm, "NotImplemented"), &vm.not_impl);
 
     // 注册 builtins 模块（sys.modules['builtins']；globals 指向 vm.builtins，属性写删只读）
     {
@@ -397,7 +397,7 @@ void rt_run_prelude(VM &vm) {
         gc_barrier(vm, (GCObject *)bm, v_ptrv(bname));
         bm->globals = vm.builtins;
         gc_barrier(vm, (GCObject *)bm, v_ptrv(vm.builtins));
-        dict_set_str(vm, ::pyl::root_arg(vm, vm.modules), bname, v_ptrv(bm));
+        dict_set_str_internal(vm, ::pyl::root_arg(vm, vm.modules), bname, v_ptrv(bm));
     }
 }
 
@@ -414,7 +414,7 @@ static Module *exec_std_module(VM &vm, const char *name, Proto *p, const char *f
     auto setg = [&](const char *kn, Value vv) { // 临时键进作用域
         Str *k = pyl_str_c(vm, kn);
         scope.pin(v_ptrv(k));
-        dict_set_str(vm, ::pyl::root_arg(vm, m->globals), k, vv);
+        dict_set_str_internal(vm, ::pyl::root_arg(vm, m->globals), k, vv);
     };
     m->name = pyl_str_c(vm, name);
     if (m->name)
@@ -436,7 +436,7 @@ static Module *exec_std_module(VM &vm, const char *name, Proto *p, const char *f
             setg("__path__", v_ptrv(pd));
         }
     }
-    dict_set_str(vm, ::pyl::root_arg(vm, vm.modules), m->name, v_ptrv(m)); // 注册先于执行（循环导入）
+    dict_set_str_internal(vm, ::pyl::root_arg(vm, vm.modules), m->name, v_ptrv(m)); // 注册先于执行（循环导入）
     struct StdModRollback {
         VM *vm = nullptr;
         Module *m = nullptr;
@@ -451,9 +451,9 @@ static Module *exec_std_module(VM &vm, const char *name, Proto *p, const char *f
             try {
                 Value cur;
                 Str *name = m->name;
-                if (name && dict_get_str(*vm, ::pyl::root_arg(*vm, vm->modules), name, &cur) && v_is_ptr(cur) &&
+                if (name && dict_get_str_internal(*vm, ::pyl::root_arg(*vm, vm->modules), name, &cur) && v_is_ptr(cur) &&
                     v_ptr(cur) == (GCObject *)m)
-                    dict_del_str(*vm, ::pyl::root_arg(*vm, vm->modules), name);
+                    dict_del_str_internal(*vm, ::pyl::root_arg(*vm, vm->modules), name);
                 if (rs && has_parent) {
                     // parent 与 pseg 从根槽每次重取（GC 搬迁/回收后裸指针可能失效；H25）。
                     Value pv = rs->get(parent_slot);
@@ -461,9 +461,9 @@ static Module *exec_std_module(VM &vm, const char *name, Proto *p, const char *f
                     if (v_is_ptr(pv) && v_ptr(pv)->tt == T_MODULE && v_is_ptr(segv) && v_ptr(segv)->tt == T_STR) {
                         Module *parent = (Module *)v_ptr(pv);
                         Str *pseg = (Str *)v_ptr(segv);
-                        if (dict_get_str(*vm, ::pyl::root_arg(*vm, parent->globals), pseg, &cur) && v_is_ptr(cur) &&
+                        if (dict_get_str_internal(*vm, ::pyl::root_arg(*vm, parent->globals), pseg, &cur) && v_is_ptr(cur) &&
                             v_ptr(cur) == (GCObject *)m)
-                            dict_del_str(*vm, ::pyl::root_arg(*vm, parent->globals), pseg);
+                            dict_del_str_internal(*vm, ::pyl::root_arg(*vm, parent->globals), pseg);
                     }
                 }
             } catch (...) {
@@ -481,7 +481,7 @@ static Module *exec_std_module(VM &vm, const char *name, Proto *p, const char *f
             std::string parent = full.substr(0, dot);
             std::string seg = full.substr(dot + 1);
             Value pv;
-            if (dict_get_str(vm, ::pyl::root_arg(vm, vm.modules), pyl_str_c(vm, parent.c_str()), &pv) && v_is_ptr(pv) &&
+            if (dict_get_str_internal(vm, ::pyl::root_arg(vm, vm.modules), pyl_str_c(vm, parent.c_str()), &pv) && v_is_ptr(pv) &&
                 v_ptr(pv)->tt == T_MODULE) {
                 Str *ps = pyl_str_c(vm, seg.c_str());
                 if (ps) {
@@ -545,7 +545,7 @@ Module *pyl_import_embedded(VM &vm, const char *stem) {
     // 已加载（重复 import / 父链递归）
     {
         Value cached;
-        if (dict_get_str(vm, ::pyl::root_arg(vm, vm.modules), pyl_str_c(vm, stem), &cached) && v_is_ptr(cached) &&
+        if (dict_get_str_internal(vm, ::pyl::root_arg(vm, vm.modules), pyl_str_c(vm, stem), &cached) && v_is_ptr(cached) &&
             v_ptr(cached)->tt == T_MODULE)
             return (Module *)v_ptr(cached);
     }
@@ -556,7 +556,7 @@ Module *pyl_import_embedded(VM &vm, const char *stem) {
         // 父包先行：import.cpp 的父包回退可能直接传 db.drivers（祖父包尚未导入）
         parent = full.substr(0, dot);
         Value pv;
-        if (!(dict_get_str(vm, ::pyl::root_arg(vm, vm.modules), pyl_str_c(vm, parent.c_str()), &pv) && v_is_ptr(pv) &&
+        if (!(dict_get_str_internal(vm, ::pyl::root_arg(vm, vm.modules), pyl_str_c(vm, parent.c_str()), &pv) && v_is_ptr(pv) &&
               v_ptr(pv)->tt == T_MODULE)) {
             if (!pyl_import_embedded(vm, parent.c_str()))
                 return nullptr;
@@ -607,7 +607,7 @@ void pyl_run_threads_module(VM &vm) {
     if (getenv("PYLUA_NO_PRELUDE"))
         return;
     Value mv;
-    if (dict_get_str(vm, ::pyl::root_arg(vm, vm.modules), pyl_str_c(vm, "threads"), &mv))
+    if (dict_get_str_internal(vm, ::pyl::root_arg(vm, vm.modules), pyl_str_c(vm, "threads"), &mv))
         return; // 已加载
     Module *m = run_script_module(vm, "threads");
     if (m)

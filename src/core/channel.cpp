@@ -301,9 +301,9 @@ static void worker_run(VM &vm, void *ud) {
     pyl_run_threads_module(vm);
     Value th_main = VAL_NONE;
     Value mv;
-    if (dict_get_str(vm, ::pyl::root_arg(vm, vm.modules), pyl_str_c(vm, "threads"), &mv) && v_is_ptr(mv) &&
+    if (dict_get_str_internal(vm, ::pyl::root_arg(vm, vm.modules), pyl_str_c(vm, "threads"), &mv) && v_is_ptr(mv) &&
         v_ptr(mv)->tt == T_MODULE)
-        dict_get_str(vm, ::pyl::root_arg(vm, ((Module *)v_ptr(mv))->globals), pyl_str_c(vm, "__th_main"), &th_main);
+        dict_get_str_internal(vm, ::pyl::root_arg(vm, ((Module *)v_ptr(mv))->globals), pyl_str_c(vm, "__th_main"), &th_main);
     if (!(v_is_ptr(th_main) && v_ptr(th_main)->tt == T_FUNCTION)) {
         c.fixed = "threads module unavailable in child VM";
         return;
@@ -534,11 +534,11 @@ static void snapshot_vm_baseline(VM &vm, std::unordered_set<std::string> &base_m
         }
     }
     Value sv;
-    if (vm.modules && dict_get_str(vm, ::pyl::root_arg(vm, vm.modules), pyl_str_c(vm, "sys"), &sv) &&
+    if (vm.modules && dict_get_str_internal(vm, ::pyl::root_arg(vm, vm.modules), pyl_str_c(vm, "sys"), &sv) &&
         v_is_ptr(sv) && v_ptr(sv)->tt == T_MODULE) {
         Value pv;
         Module *sm = (Module *)v_ptr(sv);
-        if (sm->globals && dict_get_str(vm, ::pyl::root_arg(vm, sm->globals), pyl_str_c(vm, "path"), &pv) &&
+        if (sm->globals && dict_get_str_internal(vm, ::pyl::root_arg(vm, sm->globals), pyl_str_c(vm, "path"), &pv) &&
             v_is_ptr(pv) && v_ptr(pv)->tt == T_LIST) {
             List *pl = (List *)v_ptr(pv);
             for (uint32_t i = 0; i < pl->size; i++) {
@@ -605,11 +605,11 @@ static void reset_vm_for_pool(VM *&vm, const std::unordered_set<std::string> &ba
                     (void)dict_del(v, ::pyl::root_arg(v, v.builtins), psrk.get());
                 }
                 Value sv;
-                if (v.modules && dict_get_str(v, ::pyl::root_arg(v, v.modules), pyl_str_c(v, "sys"), &sv) &&
+                if (v.modules && dict_get_str_internal(v, ::pyl::root_arg(v, v.modules), pyl_str_c(v, "sys"), &sv) &&
                     v_is_ptr(sv) && v_ptr(sv)->tt == T_MODULE) {
                     Value pv;
                     Module *sm = (Module *)v_ptr(sv);
-                    if (sm->globals && dict_get_str(v, ::pyl::root_arg(v, sm->globals), pyl_str_c(v, "path"), &pv) &&
+                    if (sm->globals && dict_get_str_internal(v, ::pyl::root_arg(v, sm->globals), pyl_str_c(v, "path"), &pv) &&
                         v_is_ptr(pv) && v_ptr(pv)->tt == T_LIST) {
                         Root<List> pl(v, (List *)v_ptr(pv));
                         {
@@ -1671,7 +1671,7 @@ void pyl_threads_shutdown(bool join_all) {
 // natives 注入 threads 模块（模块由 prelude THREADS_SRC 建立；PYLUA_NO_PRELUDE 时跳过）
 void rt_register_threads(VM &vm) {
     Value mv;
-    if (!dict_get_str(vm, ::pyl::root_arg(vm, vm.modules), pyl_str_c(vm, "threads"), &mv) || !v_is_ptr(mv) ||
+    if (!dict_get_str_internal(vm, ::pyl::root_arg(vm, vm.modules), pyl_str_c(vm, "threads"), &mv) || !v_is_ptr(mv) ||
         v_ptr(mv)->tt != T_MODULE)
         return;
     Module *m = (Module *)v_ptr(mv);

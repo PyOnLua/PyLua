@@ -133,7 +133,8 @@ try:
 except (RecursionError, RuntimeError):
     pass
 
-# 7. H10: str subclass key in obj.__dict__ stays unique with dict_*_str
+# 7. H10: 属性名查找（dict_*_str_internal）只按 T_STR 键探测：str 子类实例键留在 __dict__ 里
+#    但不参与 o.x 的属性名匹配（不调用其 __eq__）；o.x = 2 写入独立的 T_STR 键。
 class SubStr(str):
     pass
 
@@ -142,10 +143,11 @@ class Obj:
 
 o = Obj()
 o.__dict__[SubStr('x')] = 1
-assert o.x == 1
+assert not hasattr(o, 'x')
 o.x = 2
 assert o.x == 2
-assert len(o.__dict__) == 1
+assert len(o.__dict__) == 2
+assert o.__dict__[SubStr('x')] == 1
 
 # 8. H11: metaclass __getattr__ pinned across type_getattr_default_protected
 class Meta(type):

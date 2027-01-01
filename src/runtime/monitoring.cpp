@@ -465,7 +465,7 @@ static Value frame_locals(VM &vm, FrameObj *f) {
         for (uint32_t i = 0; i < p->nparam_names && i < p->maxstack; i++) {
             Value v = f->ci->base[i];
             if (v != VAL_UNDEF)
-                dict_set_str(vm, ::pyl::root_arg(vm, d), p->param_names[i], v);
+                dict_set_str_internal(vm, ::pyl::root_arg(vm, d), p->param_names[i], v);
         }
         return v_ptrv(d);
     }
@@ -481,7 +481,7 @@ static Value frame_locals(VM &vm, FrameObj *f) {
         Value v = f->ci->base[lv.reg];
         if (v == VAL_UNDEF)
             continue;
-        dict_set_str(vm, ::pyl::root_arg(vm, d), p->varnames[lv.name], v);
+        dict_set_str_internal(vm, ::pyl::root_arg(vm, d), p->varnames[lv.name], v);
     }
     return v_ptrv(d);
 }
@@ -1347,7 +1347,7 @@ static void mon_fn(VM &vm, Module *mod, const char *name, NativeFn fn) {
 }
 void rt_register_monitoring(VM &vm) {
     Value sv;
-    if (!dict_get_str(vm, ::pyl::root_arg(vm, vm.modules), pyl_str_c(vm, "sys"), &sv) || !v_is_ptr(sv) ||
+    if (!dict_get_str_internal(vm, ::pyl::root_arg(vm, vm.modules), pyl_str_c(vm, "sys"), &sv) || !v_is_ptr(sv) ||
         v_ptr(sv)->tt != T_MODULE)
         return;
     Module *sys = (Module *)v_ptr(sv);
@@ -1367,7 +1367,7 @@ void rt_register_monitoring(VM &vm) {
     mon->name = pyl_str_c(vm, "sys.monitoring");
     mon->globals = pyl_new_dict(vm);
     gc_barrier(vm, (GCObject *)mon, v_ptrv(mon->globals)); // 清扫期 Module 出生即 OLD
-    dict_set_str(vm, ::pyl::root_arg(vm, sys->globals), pyl_str_c(vm, "monitoring"), v_ptrv(mon));
+    dict_set_str_internal(vm, ::pyl::root_arg(vm, sys->globals), pyl_str_c(vm, "monitoring"), v_ptrv(mon));
     mon_fn(vm, mon, "use_tool_id", mo_use_tool);
     mon_fn(vm, mon, "free_tool_id", mo_free_tool);
     mon_fn(vm, mon, "get_tool", mo_get_tool);
@@ -1379,12 +1379,12 @@ void rt_register_monitoring(VM &vm) {
     mon_fn(vm, mon, "register_callback", mo_register_callback);
     mon_fn(vm, mon, "restart_events", mo_restart_events);
     mon_fn(vm, mon, "get_tool_name", mo_get_tool_name);
-    dict_set_str(vm, ::pyl::root_arg(vm, mon->globals), pyl_str_c(vm, "DEBUGGER_ID"), pyl_int(vm, 0));
-    dict_set_str(vm, ::pyl::root_arg(vm, mon->globals), pyl_str_c(vm, "COVERAGE_ID"), pyl_int(vm, 1));
-    dict_set_str(vm, ::pyl::root_arg(vm, mon->globals), pyl_str_c(vm, "PROFILER_ID"), pyl_int(vm, 2));
-    dict_set_str(vm, ::pyl::root_arg(vm, mon->globals), pyl_str_c(vm, "OPTIMIZER_ID"), pyl_int(vm, 5));
-    dict_set_str(vm, ::pyl::root_arg(vm, mon->globals), pyl_str_c(vm, "MISSING"), m->missing);
-    dict_set_str(vm, ::pyl::root_arg(vm, mon->globals), pyl_str_c(vm, "DISABLE"), m->disable);
+    dict_set_str_internal(vm, ::pyl::root_arg(vm, mon->globals), pyl_str_c(vm, "DEBUGGER_ID"), pyl_int(vm, 0));
+    dict_set_str_internal(vm, ::pyl::root_arg(vm, mon->globals), pyl_str_c(vm, "COVERAGE_ID"), pyl_int(vm, 1));
+    dict_set_str_internal(vm, ::pyl::root_arg(vm, mon->globals), pyl_str_c(vm, "PROFILER_ID"), pyl_int(vm, 2));
+    dict_set_str_internal(vm, ::pyl::root_arg(vm, mon->globals), pyl_str_c(vm, "OPTIMIZER_ID"), pyl_int(vm, 5));
+    dict_set_str_internal(vm, ::pyl::root_arg(vm, mon->globals), pyl_str_c(vm, "MISSING"), m->missing);
+    dict_set_str_internal(vm, ::pyl::root_arg(vm, mon->globals), pyl_str_c(vm, "DISABLE"), m->disable);
     // events 命名空间
     {
         Module *ev = (Module *)gc_alloc(vm, T_MODULE, sizeof(Module));
@@ -1392,7 +1392,7 @@ void rt_register_monitoring(VM &vm) {
         ev->name = pyl_str_c(vm, "sys.monitoring.events");
         ev->globals = pyl_new_dict(vm);
         gc_barrier(vm, (GCObject *)ev, v_ptrv(ev->globals)); // 同上：清扫期 Module 出生即 OLD
-        dict_set_str(vm, ::pyl::root_arg(vm, mon->globals), pyl_str_c(vm, "events"), v_ptrv(ev));
+        dict_set_str_internal(vm, ::pyl::root_arg(vm, mon->globals), pyl_str_c(vm, "events"), v_ptrv(ev));
         static const char *N[MON_EV_COUNT] = {"PY_START",
                                               "PY_RESUME",
                                               "PY_RETURN",
@@ -1413,7 +1413,7 @@ void rt_register_monitoring(VM &vm) {
                                               "C_RAISE",
                                               "BRANCH"};
         for (int e = 0; e < MON_EV_COUNT; e++)
-            dict_set_str(vm, ::pyl::root_arg(vm, ev->globals), pyl_str_c(vm, N[e]),
+            dict_set_str_internal(vm, ::pyl::root_arg(vm, ev->globals), pyl_str_c(vm, N[e]),
                          pyl_int(vm, (int64_t)mon_bit((MonEvent)e)));
     }
     // sys 接口

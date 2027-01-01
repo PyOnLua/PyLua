@@ -196,16 +196,16 @@ static Value n_delattr(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
         if (o->tt == T_FUNCTION) {
             Function *fn = (Function *)o;
             if (fn->slots) {
-                dict_del_str(vm, ::pyl::root_arg(vm, fn->slots), (Str *)v_ptr(ARG(1)));
-                dict_set_str(vm, ::pyl::root_arg(vm, fn->slots), pyl_str_c(vm, "__annotate__"), VAL_NONE);
+                dict_del_str_internal(vm, ::pyl::root_arg(vm, fn->slots), (Str *)v_ptr(ARG(1)));
+                dict_set_str_internal(vm, ::pyl::root_arg(vm, fn->slots), pyl_str_c(vm, "__annotate__"), VAL_NONE);
             }
             return VAL_NONE;
         }
         if (o->tt == T_MODULE) {
             Module *m = (Module *)o;
-            if (!m->globals || !dict_del_str(vm, ::pyl::root_arg(vm, m->globals), (Str *)v_ptr(ARG(1))))
+            if (!m->globals || !dict_del_str_internal(vm, ::pyl::root_arg(vm, m->globals), (Str *)v_ptr(ARG(1))))
                 pyl_error(vm, EXC_ATTRIBUTE, "__annotations__");
-            dict_set_str(vm, ::pyl::root_arg(vm, m->globals), pyl_str_c(vm, "__annotate__"), VAL_NONE);
+            dict_set_str_internal(vm, ::pyl::root_arg(vm, m->globals), pyl_str_c(vm, "__annotate__"), VAL_NONE);
             return VAL_NONE;
         }
     }
@@ -255,7 +255,7 @@ static Value n_object_getstate(VM &vm, uint32_t args_base, int nargs, Handle<Dic
         Instance *cur = (Instance *)v_ptr(sv);
         Value v = (cur->slots && slots[i - 1] < inst_cap(cur)) ? cur->slots[slots[i - 1]] : VAL_UNDEF;
         if (v != VAL_UNDEF)
-            dict_set_str(vm, ::pyl::root_arg(vm, d), keys[i - 1], v);
+            dict_set_str_internal(vm, ::pyl::root_arg(vm, d), keys[i - 1], v);
     }
     return d.value();
 }
@@ -574,7 +574,7 @@ static Value n_round(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
         Value ndkw = VAL_UNDEF;
         Root<Value> lpndkw(RootLocalTag{}, vm, ndkw);
         Str *ndkey = pyl_str_c(vm, "ndigits");
-        if (dict_get_str(vm, ::pyl::root_arg(vm, KW()), ndkey, &ndkw)) {
+        if (dict_get_str_internal(vm, ::pyl::root_arg(vm, KW()), ndkey, &ndkw)) {
             if (nargs >= 2)
                 pyl_error(vm, EXC_TYPE, "round() got multiple values for argument 'ndigits'");
             ndv = ndkw;
@@ -702,7 +702,7 @@ void rt_init_object_attrs(VM &vm, Type *obj) {
         on->owner = VAL_NONE;
         on->name = pyl_str_c(vm, e.name);
         on->fn = e.fn;
-        dict_set_str(vm, ::pyl::root_arg(vm, obj->dict), on->name, v_ptrv(on));
+        dict_set_str_internal(vm, ::pyl::root_arg(vm, obj->dict), on->name, v_ptrv(on));
     }
 }
 

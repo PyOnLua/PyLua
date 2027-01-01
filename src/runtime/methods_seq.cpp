@@ -362,9 +362,9 @@ static Value m_list_sort(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw)
     Root<Value> r_keyf(vm, VAL_NONE);
     if (kw) {
         Value v;
-        if (dict_get_str(vm, ::pyl::root_arg(vm, kw), pyl_str_c(vm, "reverse"), &v))
+        if (dict_get_str_internal(vm, ::pyl::root_arg(vm, kw), pyl_str_c(vm, "reverse"), &v))
             reverse = pyl_truthy(vm, v);
-        if (dict_get_str(vm, ::pyl::root_arg(vm, kw), pyl_str_c(vm, "key"), &v))
+        if (dict_get_str_internal(vm, ::pyl::root_arg(vm, kw), pyl_str_c(vm, "key"), &v))
             r_keyf.set(v);
         for (uint32_t i = 0; i < kw->esize; i++) {
             Value kk;
@@ -819,7 +819,7 @@ static Value m_tuple_count(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) 
 // 生成器辅助：从 builtins 取 GeneratorExit 类并构造实例
 static Value make_genexit(VM &vm) {
     Value cls;
-    if (!dict_get_str(vm, ::pyl::root_arg(vm, vm.builtins), pyl_str_c(vm, "GeneratorExit"), &cls) ||
+    if (!dict_get_str_internal(vm, ::pyl::root_arg(vm, vm.builtins), pyl_str_c(vm, "GeneratorExit"), &cls) ||
         !(v_is_ptr(cls) && v_ptr(cls)->tt == T_TYPE))
         pyl_error(vm, EXC_RUNTIME, "GeneratorExit class missing");
     return pyl_call(vm, cls, nullptr, 0);
@@ -828,7 +828,7 @@ static bool exc_is_genexit(VM &vm, Value exc) {
     if (!(v_is_ptr(exc) && v_ptr(exc)->tt == T_INSTANCE))
         return false;
     Value cls;
-    if (!dict_get_str(vm, ::pyl::root_arg(vm, vm.builtins), pyl_str_c(vm, "GeneratorExit"), &cls))
+    if (!dict_get_str_internal(vm, ::pyl::root_arg(vm, vm.builtins), pyl_str_c(vm, "GeneratorExit"), &cls))
         return false;
     Instance *in = (Instance *)v_ptr(exc);
     for (uint32_t i = 0; i < in->type->nmro; i++)
@@ -984,7 +984,7 @@ static Coroutine *as_asyncgen(VM &vm, Value self, const char *who) {
 }
 static Value agen_call_helper(VM &vm, const char *name, Value *args, int nargs) {
     Value fn;
-    if (!dict_get_str(vm, ::pyl::root_arg(vm, vm.builtins), pyl_str_c(vm, name), &fn) ||
+    if (!dict_get_str_internal(vm, ::pyl::root_arg(vm, vm.builtins), pyl_str_c(vm, name), &fn) ||
         !(v_is_ptr(fn) && v_ptr(fn)->tt == T_FUNCTION))
         pyl_error(vm, EXC_RUNTIME, "async generator helper missing: %s", name);
     Root<Value> lpf(RootLocalTag{}, vm, fn);

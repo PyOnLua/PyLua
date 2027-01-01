@@ -165,9 +165,9 @@ Type *pyl_plugin_type(VM &vm, const pyl_obj_hooks *hooks) {
         t->nbases = 1;
     }
     t->meta = vm.prim_types[PK_TYPE];
-    dict_set_str(vm, ::pyl::root_arg(vm, t->dict), pyl_str_c(vm, "__module__"),
+    dict_set_str_internal(vm, ::pyl::root_arg(vm, t->dict), pyl_str_c(vm, "__module__"),
                  v_ptrv(modstr ? modstr : pyl_str_c(vm, "builtins")));
-    dict_set_str(vm, ::pyl::root_arg(vm, t->dict), pyl_str_c(vm, "__qualname__"), v_ptrv(t->name));
+    dict_set_str_internal(vm, ::pyl::root_arg(vm, t->dict), pyl_str_c(vm, "__qualname__"), v_ptrv(t->name));
     // 缓存节点最后分配：此前若 OOM 长跳，Type 由 GC 回收、无裸内存泄漏
     PluginTypeNode *node = (PluginTypeNode *)malloc(sizeof(PluginTypeNode));
     if (!node)
@@ -310,7 +310,7 @@ void rt_register_core(VM &vm) {
     reg_native(vm, "__object_init__", n_object_init);
     reg_native(vm, "__object_init_subclass__", n_object_init_subclass);
     reg_native(vm, "__generic_base__", n_generic_base);
-    dict_set_str(vm, ::pyl::root_arg(vm, vm.builtins), pyl_str_c(vm, "type"), v_ptrv(vm.prim_types[PK_TYPE]));
+    dict_set_str_internal(vm, ::pyl::root_arg(vm, vm.builtins), pyl_str_c(vm, "type"), v_ptrv(vm.prim_types[PK_TYPE]));
     rt_reg_builtins(vm);
     rt_reg_async_match(vm);
     rt_reg_class(vm);
@@ -509,7 +509,7 @@ VM *vm_create(void *(*alloc_fn_param)(void *, void *, size_t, size_t), void *all
     vm->builtins_epoch = 0;
     vm->jit_epoch = 0;
     // builtins.__name__（CPython：内建命名空间是个名为 builtins 的模块）。
-    dict_set_str(*vm, ::pyl::root_arg(*vm, vm->builtins), pyl_str_c(*vm, "__name__"),
+    dict_set_str_internal(*vm, ::pyl::root_arg(*vm, vm->builtins), pyl_str_c(*vm, "__name__"),
                  v_ptrv(pyl_str_c(*vm, "builtins")));
     vm->compile_roots_n = 0; // 编译期常量挂根（pyl.h 注；数组内容只读 [0,n)）
     vm->modules = pyl_new_dict(*vm);
@@ -581,7 +581,7 @@ VM *vm_create(void *(*alloc_fn_param)(void *, void *, size_t, size_t), void *all
                  {PK_TIMEDELTA, "datetime"}, {PK_DATETIME, "datetime"}, {PK_STRINGIO, "io"},
                  {PK_BYTESIO, "io"}};
     for (const auto &e : OWNED)
-        dict_set_str(*vm, ::pyl::root_arg(*vm, vm->prim_types[e.k]->dict), pyl_str_c(*vm, "__module__"),
+        dict_set_str_internal(*vm, ::pyl::root_arg(*vm, vm->prim_types[e.k]->dict), pyl_str_c(*vm, "__module__"),
                      v_ptrv(pyl_str_c(*vm, e.mod)));
     vm->frozenset_type = new_prim_type(*vm, "frozenset", PK_SET);
     // bool <: int
@@ -611,7 +611,7 @@ VM *vm_create(void *(*alloc_fn_param)(void *, void *, size_t, size_t), void *all
         obj->mro[0] = obj;
         obj->nmro = 1;
         vm->object_type = obj;
-        dict_set_str(*vm, ::pyl::root_arg(*vm, vm->builtins), pyl_str_c(*vm, "object"), v_ptrv(obj));
+        dict_set_str_internal(*vm, ::pyl::root_arg(*vm, vm->builtins), pyl_str_c(*vm, "object"), v_ptrv(obj));
         for (int k = 0; k < PK_MAX; k++) {
             Type *t = vm->prim_types[k];
             if (!t)
@@ -675,7 +675,7 @@ VM *vm_create(void *(*alloc_fn_param)(void *, void *, size_t, size_t), void *all
                 n->fn = fn;
                 n->user = nullptr;
                 n->user_free = nullptr;
-                dict_set_str(*vm, ::pyl::root_arg(*vm, t->dict), n->name, v_ptrv(n));
+                dict_set_str_internal(*vm, ::pyl::root_arg(*vm, t->dict), n->name, v_ptrv(n));
             };
             for (int k = 0; k < PK_MAX; k++) {
                 Type *t = vm->prim_types[k];
@@ -704,7 +704,7 @@ VM *vm_create(void *(*alloc_fn_param)(void *, void *, size_t, size_t), void *all
             on->owner = VAL_NONE;
             on->name = pyl_str_c(*vm, "__new__");
             on->fn = n_object_new;
-            dict_set_str(*vm, ::pyl::root_arg(*vm, obj->dict), on->name, v_ptrv(on));
+            dict_set_str_internal(*vm, ::pyl::root_arg(*vm, obj->dict), on->name, v_ptrv(on));
         }
         // object.__setattr__ / __delattr__：通用属性写/删（CPython slot wrapper 同型）。
         // 同时是实例级钩子分派的"默认语义"锚点——MRO 上 owner==object 即视作无自定义；
@@ -720,7 +720,7 @@ VM *vm_create(void *(*alloc_fn_param)(void *, void *, size_t, size_t), void *all
             tn->owner = VAL_NONE;
             tn->name = pyl_str_c(*vm, "__subclasses__");
             tn->fn = n_type_subclasses;
-            dict_set_str(*vm, ::pyl::root_arg(*vm, tp->dict), tn->name, v_ptrv(tn));
+            dict_set_str_internal(*vm, ::pyl::root_arg(*vm, tp->dict), tn->name, v_ptrv(tn));
         }
     }
     // 基础类型作为可调用对象暴露到 builtins（list/int/str...）
@@ -748,8 +748,8 @@ VM *vm_create(void *(*alloc_fn_param)(void *, void *, size_t, size_t), void *all
             // 描述符三件套真类型化轮：类型对象暴露（构造走 prim_type_call）
         };
         for (auto &e : PT)
-            dict_set_str(*vm, ::pyl::root_arg(*vm, vm->builtins), pyl_str_c(*vm, e.name), v_ptrv(vm->prim_types[e.k]));
-        dict_set_str(*vm, ::pyl::root_arg(*vm, vm->builtins), pyl_str_c(*vm, "frozenset"), v_ptrv(vm->frozenset_type));
+            dict_set_str_internal(*vm, ::pyl::root_arg(*vm, vm->builtins), pyl_str_c(*vm, e.name), v_ptrv(vm->prim_types[e.k]));
+        dict_set_str_internal(*vm, ::pyl::root_arg(*vm, vm->builtins), pyl_str_c(*vm, "frozenset"), v_ptrv(vm->frozenset_type));
     }
     // 方法表（内容在各 methods/stdlib 文件填充）
     for (int k = 0; k < PK_MAX; k++)

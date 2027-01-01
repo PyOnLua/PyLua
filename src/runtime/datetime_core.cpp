@@ -354,7 +354,7 @@ static bool kw_get(VM &vm, Handle<Dict> kw, const char *name, Value *out) {
     if (!kw || !kw->elive)
         return false;
     Str *k = pyl_str_c(vm, name);
-    return dict_get_str(vm, ::pyl::root_arg(vm, kw), k, out);
+    return dict_get_str_internal(vm, ::pyl::root_arg(vm, kw), k, out);
 }
 
 static void kw_check_unknown(VM &vm, Handle<Dict> kw, const char *const *names, int nn, const char *who) {
@@ -1196,7 +1196,7 @@ static Value n_adopt_type(VM &vm, uint32_t ab, int nargs, Handle<Dict>) {
             continue;
         Root<Value> pk(vm, k), pv(vm, sd->entries[i].v);
         Value dummy;
-        if (nt->dict && dict_get_str(vm, ::pyl::root_arg(vm, nt->dict), (Str *)v_ptr(pk.get()), &dummy))
+        if (nt->dict && dict_get_str_internal(vm, ::pyl::root_arg(vm, nt->dict), (Str *)v_ptr(pk.get()), &dummy))
             continue;
         dict_set(vm, ::pyl::root_arg(vm, nt->dict), pk.get(), pv.get());
     }
@@ -1235,7 +1235,7 @@ static Value n_set_attr(VM &vm, uint32_t ab, int nargs, Handle<Dict>) {
         pyl_error(vm, EXC_TYPE, "_set_attr() expects type and str name");
     Root<Value> pv(vm, PARG(2));
     Type *t = (Type *)v_ptr(tv);
-    dict_set_str(vm, ::pyl::root_arg(vm, t->dict), (Str *)v_ptr(nv), pv.get());
+    dict_set_str_internal(vm, ::pyl::root_arg(vm, t->dict), (Str *)v_ptr(nv), pv.get());
     vm.type_dict_epoch++;
     return VAL_NONE;
 }
@@ -1329,7 +1329,7 @@ static void install_classmethod(VM &vm, Type *t, const char *name, NativeFn fn) 
     w->b = VAL_NONE;
     w->c = VAL_NONE;
     w->d = VAL_NONE;
-    dict_set_str(vm, ::pyl::root_arg(vm, t->dict), pyl_str_c(vm, name), v_ptrv(w));
+    dict_set_str_internal(vm, ::pyl::root_arg(vm, t->dict), pyl_str_c(vm, name), v_ptrv(w));
 }
 
 void rt_register_datetime_native(VM &vm) {
@@ -1351,9 +1351,9 @@ void rt_register_datetime_kernel(VM &vm) {
     stdlib_mod_fn(vm, m, "_adopt_type", n_adopt_type);
     stdlib_mod_fn(vm, m, "_bind_datetime", n_bind_datetime);
     stdlib_mod_fn(vm, m, "_set_attr", n_set_attr);
-    dict_set_str(vm, ::pyl::root_arg(vm, m->globals), pyl_str_c(vm, "timedelta"),
+    dict_set_str_internal(vm, ::pyl::root_arg(vm, m->globals), pyl_str_c(vm, "timedelta"),
                  v_ptrv(vm.prim_types[PK_TIMEDELTA]));
-    dict_set_str(vm, ::pyl::root_arg(vm, m->globals), pyl_str_c(vm, "datetime"),
+    dict_set_str_internal(vm, ::pyl::root_arg(vm, m->globals), pyl_str_c(vm, "datetime"),
                  v_ptrv(vm.prim_types[PK_DATETIME]));
     install_classmethod(vm, vm.prim_types[PK_DATETIME], "fromisoformat", m_dt_fromisoformat);
 }

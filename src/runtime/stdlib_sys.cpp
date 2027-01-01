@@ -32,7 +32,7 @@ static Value sy_getframemodulename(VM &vm, uint32_t args_base, int nargs, Handle
         return VAL_NONE;
     if (v_is_ptr(gv) && v_ptr(gv)->tt == T_DICT) {
         Value mn;
-        if (dict_get_str(vm, ::pyl::root_arg(vm, (Dict *)v_ptr(gv)), pyl_str_c(vm, "__name__"), &mn))
+        if (dict_get_str_internal(vm, ::pyl::root_arg(vm, (Dict *)v_ptr(gv)), pyl_str_c(vm, "__name__"), &mn))
             return mn;
     }
     return VAL_NONE;
@@ -67,7 +67,7 @@ static Value sy_getframeinfo(VM &vm, uint32_t args_base, int nargs, Handle<Dict>
     Value gv = VAL_NONE;
     Value mn = VAL_NONE;
     if (mon_frame_getattr(vm, f, pyl_str_c(vm, "f_globals"), &gv) && v_is_ptr(gv) && v_ptr(gv)->tt == T_DICT)
-        dict_get_str(vm, ::pyl::root_arg(vm, (Dict *)v_ptr(gv)), pyl_str_c(vm, "__name__"), &mn);
+        dict_get_str_internal(vm, ::pyl::root_arg(vm, (Dict *)v_ptr(gv)), pyl_str_c(vm, "__name__"), &mn);
     vals[3] = mn;
     return v_ptrv(pyl_new_tuple(vm, vals, 4));
 }
@@ -110,22 +110,22 @@ static Value sy_getdefaultencoding(VM &vm, uint32_t args_base, int nargs, Handle
 static Value sy_ic_stats(VM &vm, uint32_t, int, Handle<Dict>) {
     Dict *d = pyl_new_dict(vm);
     Root<Dict> rd(vm, d);
-    dict_set_str(vm, ::pyl::root_arg(vm, d), pyl_str_c(vm, "lookups"), pyl_int(vm, (int64_t)vm.ic_lookups));
-    dict_set_str(vm, ::pyl::root_arg(vm, d), pyl_str_c(vm, "hits"), pyl_int(vm, (int64_t)vm.ic_hits));
+    dict_set_str_internal(vm, ::pyl::root_arg(vm, d), pyl_str_c(vm, "lookups"), pyl_int(vm, (int64_t)vm.ic_lookups));
+    dict_set_str_internal(vm, ::pyl::root_arg(vm, d), pyl_str_c(vm, "hits"), pyl_int(vm, (int64_t)vm.ic_hits));
     const uint64_t misses = vm.ic_lookups >= vm.ic_hits ? vm.ic_lookups - vm.ic_hits : 0;
-    dict_set_str(vm, ::pyl::root_arg(vm, d), pyl_str_c(vm, "misses"), pyl_int(vm, (int64_t)misses));
-    dict_set_str(vm, ::pyl::root_arg(vm, d), pyl_str_c(vm, "hit_rate"),
+    dict_set_str_internal(vm, ::pyl::root_arg(vm, d), pyl_str_c(vm, "misses"), pyl_int(vm, (int64_t)misses));
+    dict_set_str_internal(vm, ::pyl::root_arg(vm, d), pyl_str_c(vm, "hit_rate"),
                  v_dblv(vm.ic_lookups ? (double)vm.ic_hits / (double)vm.ic_lookups : 0.0));
-    dict_set_str(vm, ::pyl::root_arg(vm, d), pyl_str_c(vm, "fills"), pyl_int(vm, (int64_t)vm.ic_fills));
-    dict_set_str(vm, ::pyl::root_arg(vm, d), pyl_str_c(vm, "alloc_failures"),
+    dict_set_str_internal(vm, ::pyl::root_arg(vm, d), pyl_str_c(vm, "fills"), pyl_int(vm, (int64_t)vm.ic_fills));
+    dict_set_str_internal(vm, ::pyl::root_arg(vm, d), pyl_str_c(vm, "alloc_failures"),
                  pyl_int(vm, (int64_t)vm.ic_alloc_failures));
-    dict_set_str(vm, ::pyl::root_arg(vm, d), pyl_str_c(vm, "epoch_resets"),
+    dict_set_str_internal(vm, ::pyl::root_arg(vm, d), pyl_str_c(vm, "epoch_resets"),
                  pyl_int(vm, (int64_t)vm.ic_epoch_resets));
-    dict_set_str(vm, ::pyl::root_arg(vm, d), pyl_str_c(vm, "quicken_specializations"),
+    dict_set_str_internal(vm, ::pyl::root_arg(vm, d), pyl_str_c(vm, "quicken_specializations"),
                  pyl_int(vm, (int64_t)vm.quicken_specializations));
-    dict_set_str(vm, ::pyl::root_arg(vm, d), pyl_str_c(vm, "quicken_deopts"),
+    dict_set_str_internal(vm, ::pyl::root_arg(vm, d), pyl_str_c(vm, "quicken_deopts"),
                  pyl_int(vm, (int64_t)vm.quicken_deopts));
-    dict_set_str(vm, ::pyl::root_arg(vm, d), pyl_str_c(vm, "quicken_saturations"),
+    dict_set_str_internal(vm, ::pyl::root_arg(vm, d), pyl_str_c(vm, "quicken_saturations"),
                  pyl_int(vm, (int64_t)vm.quicken_saturations));
     return v_ptrv(d);
 }
@@ -243,17 +243,17 @@ static bool init_venv_impl(VM &vm, const char *root) {
         }
     // 落 sys：prefix 重设 + path 查重后插在 "." 之前（script_dir 首位不动）
     Value sv;
-    if (!dict_get_str(vm, ::pyl::root_arg(vm, vm.modules), pyl_str_c(vm, "sys"), &sv) || !v_is_ptr(sv) ||
+    if (!dict_get_str_internal(vm, ::pyl::root_arg(vm, vm.modules), pyl_str_c(vm, "sys"), &sv) || !v_is_ptr(sv) ||
         v_ptr(sv)->tt != T_MODULE)
         return false;
     Module *sys = (Module *)v_ptr(sv);
     Str *root_s = pyl_str_new(vm, root, (uint32_t)strlen(root), false);
-    dict_set_str(vm, ::pyl::root_arg(vm, sys->globals), pyl_str_c(vm, "prefix"), v_ptrv(root_s));
+    dict_set_str_internal(vm, ::pyl::root_arg(vm, sys->globals), pyl_str_c(vm, "prefix"), v_ptrv(root_s));
     if (!home.empty())
-        dict_set_str(vm, ::pyl::root_arg(vm, sys->globals), pyl_str_c(vm, "base_prefix"),
+        dict_set_str_internal(vm, ::pyl::root_arg(vm, sys->globals), pyl_str_c(vm, "base_prefix"),
                      v_ptrv(pyl_str_new(vm, home.data(), (uint32_t)home.size(), false)));
     Value pv;
-    if (dict_get_str(vm, ::pyl::root_arg(vm, sys->globals), pyl_str_c(vm, "path"), &pv) && v_is_ptr(pv) &&
+    if (dict_get_str_internal(vm, ::pyl::root_arg(vm, sys->globals), pyl_str_c(vm, "path"), &pv) && v_is_ptr(pv) &&
         v_ptr(pv)->tt == T_LIST) {
         List *path = (List *)v_ptr(pv);
         uint32_t dot_at = path->size; // "." 位置（无则尾）
@@ -296,12 +296,12 @@ static Value sys_init_venv(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) 
 
 void pyl_set_argv(VM &vm, int argc, char **argv) {
     Value v;
-    if (!dict_get_str(vm, ::pyl::root_arg(vm, vm.modules), pyl_str_c(vm, "sys"), &v) || !v_is_ptr(v) ||
+    if (!dict_get_str_internal(vm, ::pyl::root_arg(vm, vm.modules), pyl_str_c(vm, "sys"), &v) || !v_is_ptr(v) ||
         v_ptr(v)->tt != T_MODULE)
         return;
     Dict *g = ((Module *)v_ptr(v))->globals;
     Value av;
-    if (!dict_get_str(vm, ::pyl::root_arg(vm, g), pyl_str_c(vm, "argv"), &av) || !v_is_ptr(av) ||
+    if (!dict_get_str_internal(vm, ::pyl::root_arg(vm, g), pyl_str_c(vm, "argv"), &av) || !v_is_ptr(av) ||
         v_ptr(av)->tt != T_LIST)
         return;
     List *l = (List *)v_ptr(av);
@@ -327,7 +327,7 @@ static Value wk_ref(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
     if (v_is_ptr(pkw.get()) && v_ptr(pkw.get())->tt == T_DICT) {
         Dict *kwc = (Dict *)v_ptr(pkw.get());
         Value k;
-        if (dict_get_str(vm, ::pyl::root_arg(vm, kwc), pyl_str_c(vm, "callback"), &k) && !v_is_none(k))
+        if (dict_get_str_internal(vm, ::pyl::root_arg(vm, kwc), pyl_str_c(vm, "callback"), &k) && !v_is_none(k))
             cb = k;
     }
     WeakRef *w = (WeakRef *)gc_alloc(vm, T_WEAKREF, sizeof(WeakRef));
@@ -395,7 +395,7 @@ static Value pf_counts(VM &vm, uint32_t, int, Handle<Dict>) {
     Dict *d = pyl_new_dict(vm);
     if (p)
         for (auto &kv : p->counts)
-            dict_set_str(vm, ::pyl::root_arg(vm, d), pyl_str_new(vm, kv.first.data(), (uint32_t)kv.first.size(), false),
+            dict_set_str_internal(vm, ::pyl::root_arg(vm, d), pyl_str_new(vm, kv.first.data(), (uint32_t)kv.first.size(), false),
                          pyl_int(vm, (int64_t)kv.second));
     return v_ptrv(d);
 }
@@ -490,59 +490,59 @@ void rt_register_stdlib(VM &vm) {
         }
         list_push(vm, path, v_ptrv(pyl_str_c(vm, "/usr/lib/pylua" PYLUA_VERSION)));
 #endif
-        dict_set_str(vm, ::pyl::root_arg(vm, sys->globals), pyl_str_c(vm, "path"), v_ptrv(path));
+        dict_set_str_internal(vm, ::pyl::root_arg(vm, sys->globals), pyl_str_c(vm, "path"), v_ptrv(path));
     }
     { // NTH 存量案：argv 裸表跨键首现分配窗
         List *av = pyl_new_list(vm);
-        dict_set_str(vm, ::pyl::root_arg(vm, sys->globals), pyl_str_c(vm, "argv"), v_ptrv(av));
+        dict_set_str_internal(vm, ::pyl::root_arg(vm, sys->globals), pyl_str_c(vm, "argv"), v_ptrv(av));
     }
     {
         // vm.out/vm.errout——suite 捕获重定向兼容；禁 close，print(file=)/write 可用
         File *so =
             pyl_new_file(vm, nullptr, true, false, nullptr, nullptr, pyl_str_c(vm, "stdout"), pyl_str_c(vm, "w"));
         so->std = 1;
-        dict_set_str(vm, ::pyl::root_arg(vm, sys->globals), pyl_str_c(vm, "stdout"), v_ptrv(so));
+        dict_set_str_internal(vm, ::pyl::root_arg(vm, sys->globals), pyl_str_c(vm, "stdout"), v_ptrv(so));
         File *se =
             pyl_new_file(vm, nullptr, true, false, nullptr, nullptr, pyl_str_c(vm, "stderr"), pyl_str_c(vm, "w"));
         se->std = 2;
-        dict_set_str(vm, ::pyl::root_arg(vm, sys->globals), pyl_str_c(vm, "stderr"), v_ptrv(se));
+        dict_set_str_internal(vm, ::pyl::root_arg(vm, sys->globals), pyl_str_c(vm, "stderr"), v_ptrv(se));
     }
     {
         File *si =
             pyl_new_file(vm, nullptr, false, false, nullptr, nullptr, pyl_str_c(vm, "stdin"), pyl_str_c(vm, "r"));
         si->std = 3;
-        dict_set_str(vm, ::pyl::root_arg(vm, sys->globals), pyl_str_c(vm, "stdin"), v_ptrv(si));
+        dict_set_str_internal(vm, ::pyl::root_arg(vm, sys->globals), pyl_str_c(vm, "stdin"), v_ptrv(si));
     }
-    dict_set_str(vm, ::pyl::root_arg(vm, sys->globals), pyl_str_c(vm, "modules"), v_ptrv(vm.modules));
+    dict_set_str_internal(vm, ::pyl::root_arg(vm, sys->globals), pyl_str_c(vm, "modules"), v_ptrv(vm.modules));
     { // NTH 存量案：值串裸跨 "version" 键首现分配窗
         Str *vs = pyl_str_c(vm, "3.15.2 (PyOnLua v" PYLUA_VERSION ")");
-        dict_set_str(vm, ::pyl::root_arg(vm, sys->globals), pyl_str_c(vm, "version"), v_ptrv(vs));
+        dict_set_str_internal(vm, ::pyl::root_arg(vm, sys->globals), pyl_str_c(vm, "version"), v_ptrv(vs));
     }
     {
         Str *fin = pyl_str_c(vm, "final");
         Value vi5[5] = {pyl_int(vm, 3), pyl_int(vm, 15), pyl_int(vm, 2), v_ptrv(fin), pyl_int(vm, 0)};
         Tuple *vi = pyl_new_tuple(vm, vi5, 5);
-        dict_set_str(vm, ::pyl::root_arg(vm, sys->globals), pyl_str_c(vm, "version_info"), v_ptrv(vi));
+        dict_set_str_internal(vm, ::pyl::root_arg(vm, sys->globals), pyl_str_c(vm, "version_info"), v_ptrv(vi));
     }
     { // sys.pylua_version_info
         int vmaj = 0, vmin = 0, vpat = 0;
         std::sscanf(PYLUA_VERSION, "%d.%d.%d", &vmaj, &vmin, &vpat);
         Value pv3[3] = {pyl_int(vm, vmaj), pyl_int(vm, vmin), pyl_int(vm, vpat)};
         Tuple *pv = pyl_new_tuple(vm, pv3, 3);
-        dict_set_str(vm, ::pyl::root_arg(vm, sys->globals), pyl_str_c(vm, "pylua_version_info"), v_ptrv(pv));
+        dict_set_str_internal(vm, ::pyl::root_arg(vm, sys->globals), pyl_str_c(vm, "pylua_version_info"), v_ptrv(pv));
     }
 #ifdef _WIN32
-    dict_set_str(vm, ::pyl::root_arg(vm, sys->globals), pyl_str_c(vm, "platform"), v_ptrv(pyl_str_c(vm, "win32")));
+    dict_set_str_internal(vm, ::pyl::root_arg(vm, sys->globals), pyl_str_c(vm, "platform"), v_ptrv(pyl_str_c(vm, "win32")));
 #else
-    dict_set_str(vm, ::pyl::root_arg(vm, sys->globals), pyl_str_c(vm, "platform"), v_ptrv(pyl_str_c(vm, "linux")));
+    dict_set_str_internal(vm, ::pyl::root_arg(vm, sys->globals), pyl_str_c(vm, "platform"), v_ptrv(pyl_str_c(vm, "linux")));
 #endif
     // maxsize 超 int48 走堆 Int64（pyl_int 分配）——到挂根之间只有分配，不是 GC 点
-    dict_set_str(vm, ::pyl::root_arg(vm, sys->globals), pyl_str_c(vm, "maxsize"),
+    dict_set_str_internal(vm, ::pyl::root_arg(vm, sys->globals), pyl_str_c(vm, "maxsize"),
                  pyl_int(vm, (int64_t)9223372036854775807LL));
     {
         uint16_t bo = 1;
         bool little = *(const uint8_t *)&bo == 1; // 运行期检测（跨平台不硬编）
-        dict_set_str(vm, ::pyl::root_arg(vm, sys->globals), pyl_str_c(vm, "byteorder"),
+        dict_set_str_internal(vm, ::pyl::root_arg(vm, sys->globals), pyl_str_c(vm, "byteorder"),
                      v_ptrv(pyl_str_c(vm, little ? "little" : "big")));
     }
     {
@@ -554,9 +554,9 @@ void rt_register_stdlib(VM &vm) {
 #endif
         if (n > 0 && n < sizeof exe) {
             Str *ex = pyl_str_new(vm, exe, (uint32_t)n, false);
-            dict_set_str(vm, ::pyl::root_arg(vm, sys->globals), pyl_str_c(vm, "executable"), v_ptrv(ex));
+            dict_set_str_internal(vm, ::pyl::root_arg(vm, sys->globals), pyl_str_c(vm, "executable"), v_ptrv(ex));
         } else {
-            dict_set_str(vm, ::pyl::root_arg(vm, sys->globals), pyl_str_c(vm, "executable"),
+            dict_set_str_internal(vm, ::pyl::root_arg(vm, sys->globals), pyl_str_c(vm, "executable"),
                          v_ptrv(pyl_str_c(vm, "pylua")));
         }
     }
@@ -575,9 +575,9 @@ void rt_register_stdlib(VM &vm) {
     stdlib_mod_fn(vm, sys, "getrefcount", sy_getrefcount);
     stdlib_mod_fn(vm, sys, "exc_info", sy_exc_info);
     stdlib_mod_fn(vm, sys, "exception", sy_exception);
-    dict_set_str(vm, ::pyl::root_arg(vm, sys->globals), pyl_str_c(vm, "hexversion"), pyl_int(vm, 0x030F02F0));
-    dict_set_str(vm, ::pyl::root_arg(vm, sys->globals), pyl_str_c(vm, "dont_write_bytecode"), pyl_int(vm, 0));
-    dict_set_str(vm, ::pyl::root_arg(vm, sys->globals), pyl_str_c(vm, "path_importer_cache"), v_ptrv(pyl_new_dict(vm)));
+    dict_set_str_internal(vm, ::pyl::root_arg(vm, sys->globals), pyl_str_c(vm, "hexversion"), pyl_int(vm, 0x030F02F0));
+    dict_set_str_internal(vm, ::pyl::root_arg(vm, sys->globals), pyl_str_c(vm, "dont_write_bytecode"), pyl_int(vm, 0));
+    dict_set_str_internal(vm, ::pyl::root_arg(vm, sys->globals), pyl_str_c(vm, "path_importer_cache"), v_ptrv(pyl_new_dict(vm)));
     { // sys.implementation：CPython SimpleNamespace 形状（模块对象承载属性；不注册进 sys.modules）
         Module *imp = (Module *)gc_alloc(vm, T_MODULE, sizeof(Module));
         imp->name = nullptr;
@@ -585,19 +585,19 @@ void rt_register_stdlib(VM &vm) {
         imp->name = pyl_str_c(vm, "sys.implementation");
         imp->globals = pyl_new_dict(vm);
         gc_barrier(vm, (GCObject *)imp, v_ptrv(imp->globals)); // 清扫期 Module 出生即 OLD
-        dict_set_str(vm, ::pyl::root_arg(vm, imp->globals), pyl_str_c(vm, "name"), v_ptrv(pyl_str_c(vm, "cpython")));
-        dict_set_str(vm, ::pyl::root_arg(vm, imp->globals), pyl_str_c(vm, "cache_tag"),
+        dict_set_str_internal(vm, ::pyl::root_arg(vm, imp->globals), pyl_str_c(vm, "name"), v_ptrv(pyl_str_c(vm, "cpython")));
+        dict_set_str_internal(vm, ::pyl::root_arg(vm, imp->globals), pyl_str_c(vm, "cache_tag"),
                      v_ptrv(pyl_str_c(vm, "cpython-315")));
         Value iv[5] = {pyl_int(vm, 3), pyl_int(vm, 15), pyl_int(vm, 2), v_ptrv(pyl_str_c(vm, "final")), pyl_int(vm, 0)};
-        dict_set_str(vm, ::pyl::root_arg(vm, imp->globals), pyl_str_c(vm, "version"), v_ptrv(pyl_new_tuple(vm, iv, 5)));
-        dict_set_str(vm, ::pyl::root_arg(vm, imp->globals), pyl_str_c(vm, "hexversion"), pyl_int(vm, 0x030F02F0));
+        dict_set_str_internal(vm, ::pyl::root_arg(vm, imp->globals), pyl_str_c(vm, "version"), v_ptrv(pyl_new_tuple(vm, iv, 5)));
+        dict_set_str_internal(vm, ::pyl::root_arg(vm, imp->globals), pyl_str_c(vm, "hexversion"), pyl_int(vm, 0x030F02F0));
 #ifdef _WIN32
-        dict_set_str(vm, ::pyl::root_arg(vm, imp->globals), pyl_str_c(vm, "_multiarch"),
+        dict_set_str_internal(vm, ::pyl::root_arg(vm, imp->globals), pyl_str_c(vm, "_multiarch"),
                      v_ptrv(pyl_str_c(vm, "win_amd64")));
 #else
-        dict_set_str(vm, ::pyl::root_arg(vm, imp->globals), pyl_str_c(vm, "_multiarch"), v_ptrv(pyl_str_c(vm, "")));
+        dict_set_str_internal(vm, ::pyl::root_arg(vm, imp->globals), pyl_str_c(vm, "_multiarch"), v_ptrv(pyl_str_c(vm, "")));
 #endif
-        dict_set_str(vm, ::pyl::root_arg(vm, sys->globals), pyl_str_c(vm, "implementation"), v_ptrv(imp));
+        dict_set_str_internal(vm, ::pyl::root_arg(vm, sys->globals), pyl_str_c(vm, "implementation"), v_ptrv(imp));
     }
     { // sys.flags：属性只读快照（引擎按模块对象承载；动态字段与 CPython 同名）
         Module *fl = (Module *)gc_alloc(vm, T_MODULE, sizeof(Module));
@@ -610,11 +610,11 @@ void rt_register_stdlib(VM &vm) {
             "debug",   "inspect",       "interactive", "optimize", "no_user_site", "no_site",   "ignore_environment",
             "verbose", "bytes_warning", "quiet",       "isolated", "dev_mode",     "utf8_mode", "safe_path"};
         for (const char *f : ZERO_FLAGS)
-            dict_set_str(vm, ::pyl::root_arg(vm, fl->globals), pyl_str_c(vm, f), pyl_int(vm, 0));
-        dict_set_str(vm, ::pyl::root_arg(vm, fl->globals), pyl_str_c(vm, "dont_write_bytecode"), pyl_int(vm, 0));
-        dict_set_str(vm, ::pyl::root_arg(vm, fl->globals), pyl_str_c(vm, "hash_randomization"), pyl_int(vm, 1));
-        dict_set_str(vm, ::pyl::root_arg(vm, fl->globals), pyl_str_c(vm, "int_max_str_digits"), pyl_int(vm, 4300));
-        dict_set_str(vm, ::pyl::root_arg(vm, sys->globals), pyl_str_c(vm, "flags"), v_ptrv(fl));
+            dict_set_str_internal(vm, ::pyl::root_arg(vm, fl->globals), pyl_str_c(vm, f), pyl_int(vm, 0));
+        dict_set_str_internal(vm, ::pyl::root_arg(vm, fl->globals), pyl_str_c(vm, "dont_write_bytecode"), pyl_int(vm, 0));
+        dict_set_str_internal(vm, ::pyl::root_arg(vm, fl->globals), pyl_str_c(vm, "hash_randomization"), pyl_int(vm, 1));
+        dict_set_str_internal(vm, ::pyl::root_arg(vm, fl->globals), pyl_str_c(vm, "int_max_str_digits"), pyl_int(vm, 4300));
+        dict_set_str_internal(vm, ::pyl::root_arg(vm, sys->globals), pyl_str_c(vm, "flags"), v_ptrv(fl));
     }
     { // sys.stdlib_module_names：已提供 + 常见 CPython 标准库名（frozenset；接口探测用）
         static const char *NAMES[] = {"builtins",
@@ -751,15 +751,15 @@ void rt_register_stdlib(VM &vm) {
             set_add_str(vm, ::pyl::root_arg(vm, rs), pyl_str_c(vm, nm));
         Set *sset = rs;
         sset->frozen = 1; // 填充后冻结（set_add_str 拒绝写入冻结表）
-        dict_set_str(vm, ::pyl::root_arg(vm, sys->globals), pyl_str_c(vm, "stdlib_module_names"), v_ptrv((Set *)rs));
+        dict_set_str_internal(vm, ::pyl::root_arg(vm, sys->globals), pyl_str_c(vm, "stdlib_module_names"), v_ptrv((Set *)rs));
     }
     {
         std::string exe_dir = current_exe_dir();
         Str *dir_s = pyl_str_new(vm, exe_dir.data(), (uint32_t)exe_dir.size(), false);
         // dir_s 只在下面三条 dict_set_str 里使用——其间只有分配，无需挂根
-        dict_set_str(vm, ::pyl::root_arg(vm, sys->globals), pyl_str_c(vm, "prefix"), v_ptrv(dir_s));
-        dict_set_str(vm, ::pyl::root_arg(vm, sys->globals), pyl_str_c(vm, "base_prefix"), v_ptrv(dir_s));
-        dict_set_str(vm, ::pyl::root_arg(vm, sys->globals), pyl_str_c(vm, "exec_prefix"), v_ptrv(dir_s));
+        dict_set_str_internal(vm, ::pyl::root_arg(vm, sys->globals), pyl_str_c(vm, "prefix"), v_ptrv(dir_s));
+        dict_set_str_internal(vm, ::pyl::root_arg(vm, sys->globals), pyl_str_c(vm, "base_prefix"), v_ptrv(dir_s));
+        dict_set_str_internal(vm, ::pyl::root_arg(vm, sys->globals), pyl_str_c(vm, "exec_prefix"), v_ptrv(dir_s));
         const char *venv_env = getenv("PYLUAVENV"); // 显式指定 → 否则 exe 目录 pyvenv.cfg
         if (venv_env && *venv_env)
             init_venv_impl(vm, venv_env);
@@ -786,7 +786,7 @@ void rt_register_stdlib(VM &vm) {
         Module *ft = stdlib_new_module(vm, "_functools");
         stdlib_mod_fn(vm, ft, "reduce", n_reduce);
         stdlib_mod_fn(vm, ft, "cmp_to_key", pyl_cmp_to_key_native);
-        dict_set_str(vm, ::pyl::root_arg(vm, ft->globals), pyl_str_c(vm, "partial"),
+        dict_set_str_internal(vm, ::pyl::root_arg(vm, ft->globals), pyl_str_c(vm, "partial"),
                      v_ptrv(vm.prim_types[PK_PARTIAL]));
     }
 
@@ -795,18 +795,18 @@ void rt_register_stdlib(VM &vm) {
         Module *colm = stdlib_new_module(vm, "_collections");
         stdlib_mod_fn(vm, colm, "_count_elements", n_count_elements);
         stdlib_mod_fn(vm, colm, "_most_common", n_collections_most_common);
-        dict_set_str(vm, ::pyl::root_arg(vm, colm->globals), pyl_str_c(vm, "deque"),
+        dict_set_str_internal(vm, ::pyl::root_arg(vm, colm->globals), pyl_str_c(vm, "deque"),
                      v_ptrv(vm.prim_types[PK_DEQUE]));
-        dict_set_str(vm, ::pyl::root_arg(vm, colm->globals), pyl_str_c(vm, "defaultdict"),
+        dict_set_str_internal(vm, ::pyl::root_arg(vm, colm->globals), pyl_str_c(vm, "defaultdict"),
                      v_ptrv(vm.prim_types[PK_DEFAULTDICT]));
     }
 
     {
         // io.StringIO / io.BytesIO 原生缓冲（stdlib/io.pyl 前端转发）
         Module *iom = stdlib_new_module(vm, "_io");
-        dict_set_str(vm, ::pyl::root_arg(vm, iom->globals), pyl_str_c(vm, "StringIO"),
+        dict_set_str_internal(vm, ::pyl::root_arg(vm, iom->globals), pyl_str_c(vm, "StringIO"),
                      v_ptrv(vm.prim_types[PK_STRINGIO]));
-        dict_set_str(vm, ::pyl::root_arg(vm, iom->globals), pyl_str_c(vm, "BytesIO"),
+        dict_set_str_internal(vm, ::pyl::root_arg(vm, iom->globals), pyl_str_c(vm, "BytesIO"),
                      v_ptrv(vm.prim_types[PK_BYTESIO]));
     }
 

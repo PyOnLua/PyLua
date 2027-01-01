@@ -98,11 +98,15 @@ bool dict_add_if_absent(VM &vm, Handle<Dict> d, Value k, Value v);
 bool dict_del(VM &vm, Handle<Dict> d, Value k);
 void dict_clear(VM &vm, Handle<Dict> d);               // 清空：释放条目块与索引表（不跑用户代码、不分配）
 void dict_del_at(VM &vm, Handle<Dict> d, uint32_t ei); // 按条目下标删（不重入；ei 须是当前活条目）
-// 字符串键专用变体：键恒为 Str*
+// 字符串键专用变体：键恒为 Str*。generic 表上回退通用路径（可重入 __hash__/__eq__）。
+// 仅保留兼容（无内部调用方）；内部一律用下方 *_internal 变体。
 bool dict_get_str(VM &vm, Handle<Dict> d, Str *k, Value *out);
-// VM 内部元数据专用：generic 表也按 str 键直接探测，不执行用户 __hash__/__eq__。
+// 不重入：VM 内部按名访问（属性字典 / 模块全局 / 类字典 / 方法表 / kwargs / 注册表）一律用 *_internal：
+// generic 表也只按 str 键探测，不执行用户 __hash__/__eq__，不触发 GC。
 bool dict_get_str_internal(VM &vm, Handle<Dict> d, Str *k, Value *out);
 void dict_set_str_internal(VM &vm, Handle<Dict> d, Str *k, Value v);
+bool dict_del_str_internal(VM &vm, Handle<Dict> d, Str *k);
+int32_t dict_find_index_str_internal(VM &vm, Handle<Dict> d, Str *k);
 bool dict_get_str_join_view(VM &vm, Handle<Dict> d, const char *a, uint32_t an, char sep, const char *b, uint32_t bn,
                             Value *out);                                               // 无临时 Str 查找 a<sep>b
 bool dict_get_str_view(VM &vm, Handle<Dict> d, const char *p, uint32_t n, Value *out); // 无临时 Str 查找 p

@@ -770,13 +770,12 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                     }
                     SAVE_PC();
                     Value out;
-                    // globals 为 generic 时 dict_find_index_str 会重入键 __eq__（可清空/缩容/rehash env），
-                    // 返回的裸下标 ei 在重入后不再可信 → 改用按内容查找并跳过基于下标的 IC 回填
-                    // （审计-11 H8；builtins 回退路径不变）。
+                    // globals 为 generic 时改用按内容查找并跳过基于下标的 IC 回填（审计-11 H8 的保守路径；
+                    // builtins 回退路径不变）。dict_*_str_internal 只按 str 键探测，两条路径都不再重入键 __eq__。
                     bool env_generic = env && env->generic;
                     int32_t ei = -1;
                     if (env_generic) {
-                        bool got = dict_get_str(vm, ::pyl::root_arg(vm, env), name, &out);
+                        bool got = dict_get_str_internal(vm, ::pyl::root_arg(vm, env), name, &out);
                         base = ci->base;
                         name = (Str *)v_ptr(proto->k[i_bx(inst)]);
                         if (got) {
@@ -784,7 +783,7 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                             continue;
                         }
                     } else if (env) {
-                        ei = dict_find_index_str(vm, ::pyl::root_arg(vm, env), name);
+                        ei = dict_find_index_str_internal(vm, ::pyl::root_arg(vm, env), name);
                     }
                     base = ci->base;
                     env = (Dict *)v_ptr(*((Function *)v_ptr(*ci->func))->upvals[0]->slot);
@@ -808,9 +807,9 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                             gc_barrier(vm, (GCObject *)proto, out);
                         }
                         R(i_a(inst)) = out;
-                    } else if (dict_get_str(vm, ::pyl::root_arg(vm, vm.builtins), name, &out)) {
-                        // builtins->generic 时 dict_get_str 可重入键 __eq__（搬迁 GC + 搬栈）：先重载 base 与
-                        // env 再回填 IC/写寄存器——旧 env 解引用与旧 base 写都是 from-space 悬垂访问。
+                    } else if (dict_get_str_internal(vm, ::pyl::root_arg(vm, vm.builtins), name, &out)) {
+                        // dict_get_str_internal 不重入；仍先重载 base 与 env 再回填 IC/写寄存器（防御：
+                        // 旧 env 解引用与旧 base 写不得依赖查找前的快照）。
                         // env 可为空（upvals[0] 未绑定字典）：上方查找已按空处理，回填 IC 也必须跳过，
                         // 否则 ic_ptr_key/env->version 直接解引用空指针。
                         base = vm.co->ci->base;
@@ -899,14 +898,14 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                     SAVE_PC();
                     if (!env)
                         pyl_error(vm, EXC_NAME, "name '%s' is not defined", name->data); // upvals[0] 未绑定字典
-                    dict_set_str(vm, ::pyl::root_arg(vm, env), name, val);
-                    base = vm.co->ci->base; // dict_set_str 走既有键时常规路径不重入；泛型键 __eq__ 可重入，恒稳重取
+                    dict_set_str_internal(vm, ::pyl::root_arg(vm, env), name, val);
+                    base = vm.co->ci->base; // 恒稳重取（dict_set_str_internal 不重入，防御性）
                     name = (Str *)v_ptr(proto->k[i_bx(inst)]);
                     fn = (Function *)v_ptr(*ci->func);
                     env = (Dict *)v_ptr(*fn->upvals[0]->slot);
                     if (env && !env->generic && env->esize <= 0xFFFF) {
                         // 非 generic：dict_find_index_str 是纯 memcmp 快路径（无重入），裸 env 可安全回填
-                        int32_t ei = dict_find_index_str(vm, ::pyl::root_arg(vm, env), name);
+                        int32_t ei = dict_find_index_str_internal(vm, ::pyl::root_arg(vm, env), name);
                         if (ei >= 0) {
                             ic->key1 = ic_ptr_key((GCObject *)env);
                             ic->key2 = (uintptr_t)name;
@@ -1246,7 +1245,7 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                                 continue; // esize 超 65535 时不落 kind2，防覆写后返回陈旧值
                             }
                             int32_t ei =
-                                dict_find_index_str(vm, ::pyl::root_arg(vm, ((Instance *)v_ptr(obj))->attrs), name);
+                                dict_find_index_str_internal(vm, ::pyl::root_arg(vm, ((Instance *)v_ptr(obj))->attrs), name);
                             // generic attrs 的键 __eq__ 可重入搬迁：raw 的真相已写入寄存器槽（上方已存）
                             name = (Str *)v_ptr(proto->k[kx]);
                             raw = vm.co->ci->base[i_a(inst)];
@@ -1280,7 +1279,7 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                             bool m_special = (name->len == 8 && memcmp(name->data, "__dict__", 8) == 0) ||
                                              (name->len == 15 && memcmp(name->data, "__annotations__", 15) == 0);
                             if (mg && !mg->generic && !m_special) {
-                                int32_t mei = dict_find_index_str(vm, ::pyl::root_arg(vm, mg), name);
+                                int32_t mei = dict_find_index_str_internal(vm, ::pyl::root_arg(vm, mg), name);
                                 if (mei >= 0 && mg->entries && (uint32_t)mei < mg->esize) {
                                     Value mv = mg->entries[mei].v;
                                     base = vm.co->ci->base;
@@ -1780,12 +1779,12 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                             bool hit = dict_try_get_fast(d, kv, &outv, &ei);
                             if (!hit) {
                                 // 探测环遇异型键（如 int/float 与 str 碰撞）：交回 str 专用探测（无用户代码）
-                                if (dict_get_str(vm, ::pyl::root_arg(vm, d), key, &outv)) {
+                                if (dict_get_str_internal(vm, ::pyl::root_arg(vm, d), key, &outv)) {
                                     base = vm.co->ci->base;
                                     d = (Dict *)v_ptr(base[i_b(inst)]);
                                     key = (Str *)v_ptr(base[i_c(inst)]);
                                     R(i_a(inst)) = outv;
-                                    int32_t ei2 = dict_find_index_str(vm, ::pyl::root_arg(vm, d), key);
+                                    int32_t ei2 = dict_find_index_str_internal(vm, ::pyl::root_arg(vm, d), key);
                                     if (ei2 >= 0) {
                                         ic->key1 = ic_ptr_key((GCObject *)d);
                                         ic->key2 = (uintptr_t)key;
@@ -1836,11 +1835,11 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                         if (v_is_ptr(ov) && v_ptr(ov)->tt == T_DICT && v_is_ptr(kv) && v_ptr(kv)->tt == T_STR) {
                             d = (Dict *)v_ptr(ov);
                             key = (Str *)v_ptr(kv);
-                            // generic 表走 dict_find_index → 键 __eq__ 可重入（搬迁 GC + 搬栈）：d 会在调用中失效。
+                            // generic 表走通用路径（键 __eq__ 可重入）：d 可能在调用中失效。
                             // 非 generic 是纯 memcmp 快路径（无重入），才可在外层裸指针上回填 IC。
                             if (d->generic)
                                 continue;
-                            int32_t ei = dict_find_index_str(vm, ::pyl::root_arg(vm, d), key);
+                            int32_t ei = dict_find_index_str_internal(vm, ::pyl::root_arg(vm, d), key);
                             if (ei >= 0) {
                                 ic->key1 = ic_ptr_key((GCObject *)d);
                                 ic->key2 = (uintptr_t)key;
@@ -1976,10 +1975,10 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                         if (v_is_ptr(ov) && v_ptr(ov)->tt == T_DICT && v_is_ptr(kv) && v_ptr(kv)->tt == T_STR) {
                             d = (Dict *)v_ptr(ov);
                             key = (Str *)v_ptr(kv);
-                            // 同 GETTABLE kind10：generic 表的查找可重入，裸 d 在调用中会失效
+                            // 同 GETTABLE kind10：generic 表走通用路径，裸 d 在调用中可能失效
                             if (d->generic)
                                 continue;
-                            int32_t ei = dict_find_index_str(vm, ::pyl::root_arg(vm, d), key);
+                            int32_t ei = dict_find_index_str_internal(vm, ::pyl::root_arg(vm, d), key);
                             if (ei >= 0) {
                                 ic->key1 = ic_ptr_key((GCObject *)d);
                                 ic->key2 = (uintptr_t)key;

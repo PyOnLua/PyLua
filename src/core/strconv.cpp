@@ -465,7 +465,7 @@ Str *format_value(VM &vm, Value v, Str *spec) {
         Value f = VAL_UNDEF;
         Type *t = vm.prim_types[PK_DECIMAL];
         if (t && t->dict)
-            dict_get_str(vm, ::pyl::root_arg(vm, t->dict), pyl_rstr(vm, RID_FORMAT), &f);
+            dict_get_str_internal(vm, ::pyl::root_arg(vm, t->dict), pyl_rstr(vm, RID_FORMAT), &f);
         if (f != VAL_UNDEF) {
             Value args[2] = {v, v_ptrv(SPEC())};
             Value r = pyl_call(vm, f, args, 2); // 传不钉：同上

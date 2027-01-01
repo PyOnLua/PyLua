@@ -17,7 +17,7 @@ pyl_value x_kwarg(pyl_vm *v, const char *name) {
     AbiSlotGuard guard(vm);
     try {
         Value out;
-        if (dict_get_str(vm, ::pyl::root_arg(vm, vm.ext_kw), pyl_str_c(vm, name), &out))
+        if (dict_get_str_internal(vm, ::pyl::root_arg(vm, vm.ext_kw), pyl_str_c(vm, name), &out))
             return hret(vm, out);
         return PYL_UNDEF;
     } catch (...) {
@@ -299,7 +299,7 @@ pyl_value x_new_module(pyl_vm *v, const char *name) {
         gc_barrier(vm, (GCObject *)m, v_ptrv(m->name));
         m->globals = pyl_new_dict(vm);
         gc_barrier(vm, (GCObject *)m, v_ptrv(m->globals)); // 清扫期 Module 出生即 OLD、globals 可为幼年
-        dict_set_str(vm, ::pyl::root_arg(vm, m->globals), pyl_str_c(vm, "__name__"), v_ptrv(m->name));
+        dict_set_str_internal(vm, ::pyl::root_arg(vm, m->globals), pyl_str_c(vm, "__name__"), v_ptrv(m->name));
         return api_ret(vm, v_ptrv(m));
     } catch (...) {
         abi_oom_pending(vm);
@@ -451,7 +451,7 @@ static bool ext_lookup_exc(VM &vm, const char *module, const char *cls, Value *o
     Dict *scope = vm.builtins;
     if (module && *module && strcmp(module, "builtins") != 0) {
         Value mv;
-        if (!dict_get_str(vm, ::pyl::root_arg(vm, vm.modules), pyl_str_c(vm, module), &mv))
+        if (!dict_get_str_internal(vm, ::pyl::root_arg(vm, vm.modules), pyl_str_c(vm, module), &mv))
             return false;
         if (!v_is_ptr(mv) || v_ptr(mv)->tt != T_MODULE)
             return false;
@@ -462,7 +462,7 @@ static bool ext_lookup_exc(VM &vm, const char *module, const char *cls, Value *o
     if (!scope)
         return false;
     Value c;
-    if (!dict_get_str(vm, ::pyl::root_arg(vm, scope), pyl_str_c(vm, cls), &c))
+    if (!dict_get_str_internal(vm, ::pyl::root_arg(vm, scope), pyl_str_c(vm, cls), &c))
         return false;
     if (!v_is_ptr(c) || v_ptr(c)->tt != T_TYPE)
         return false;
@@ -657,7 +657,7 @@ pyl_value x_find_global(pyl_vm *v, const char *module, const char *name, int *er
         Dict *scope = vm.builtins;
         if (module && *module && strcmp(module, "builtins") != 0) {
             Value mv;
-            if (!dict_get_str(vm, ::pyl::root_arg(vm, vm.modules), pyl_str_c(vm, module), &mv)) {
+            if (!dict_get_str_internal(vm, ::pyl::root_arg(vm, vm.modules), pyl_str_c(vm, module), &mv)) {
                 if (err)
                     *err = 1;
                 return PYL_NONE;
@@ -670,7 +670,7 @@ pyl_value x_find_global(pyl_vm *v, const char *module, const char *name, int *er
             scope = ((Module *)v_ptr(mv))->globals;
         }
         Value out;
-        if (!scope || !dict_get_str(vm, ::pyl::root_arg(vm, scope), pyl_str_c(vm, name), &out)) {
+        if (!scope || !dict_get_str_internal(vm, ::pyl::root_arg(vm, scope), pyl_str_c(vm, name), &out)) {
             if (err)
                 *err = 1;
             return PYL_NONE;
@@ -814,7 +814,7 @@ int x_isinstance(pyl_vm *v, pyl_value val, pyl_value cls, int *err) {
         *err = 0;
     try {
         Value fn;
-        if (!dict_get_str(vm, ::pyl::root_arg(vm, vm.builtins), pyl_str_c(vm, "isinstance"), &fn)) {
+        if (!dict_get_str_internal(vm, ::pyl::root_arg(vm, vm.builtins), pyl_str_c(vm, "isinstance"), &fn)) {
             if (err)
                 *err = 1;
             return -1;
@@ -978,7 +978,7 @@ int x_module_set(pyl_vm *v, pyl_value m, const char *name, pyl_value val) {
     AbiSlotGuard guard(vm);
     try {
         Root<Value> pmv(vm, mv), pvv(vm, vv);
-        dict_set_str(vm, ::pyl::root_arg(vm, ((Module *)v_ptr(pmv.get()))->globals), pyl_str_c(vm, name), pvv.get());
+        dict_set_str_internal(vm, ::pyl::root_arg(vm, ((Module *)v_ptr(pmv.get()))->globals), pyl_str_c(vm, name), pvv.get());
     } catch (...) {
         guard.land();
         if (!vm.err_pending)

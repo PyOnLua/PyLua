@@ -168,7 +168,7 @@ void pyl_exc_set_args(VM &vm, Value instv, Value args_tuple) {
         in->attrs = pyl_new_dict(vm);
         // 异常实例可能以 OLD 出生（GCS_SWEEP/禁搬窗）：attrs 为 young 字典时必须入记忆集
         gc_barrier(vm, (GCObject *)in, v_ptrv(in->attrs));
-        dict_set_str(vm, ::pyl::root_arg(vm, in->attrs), pyl_rstr(vm, RID_ARGS), args_tuple);
+        dict_set_str_internal(vm, ::pyl::root_arg(vm, in->attrs), pyl_rstr(vm, RID_ARGS), args_tuple);
     }
 }
 Value pyl_make_exc(VM &vm, ExcKind kind, const char *msg) {
@@ -298,11 +298,11 @@ Value pyl_error_soft(VM &vm, ExcKind kind, const char *fmt, ...) {
     Value serr = v_ptrv(pyl_str_new(vm, stext, (uint32_t)strlen(stext), false));
     Value ev[2] = {pyl_int(vm, eno), serr};
     Value at = v_ptrv(pyl_new_tuple(vm, ev, 2));
-    dict_set_str(vm, ::pyl::root_arg(vm, in->attrs), pyl_str_c(vm, "args"), at);
-    dict_set_str(vm, ::pyl::root_arg(vm, in->attrs), pyl_str_c(vm, "errno"), pyl_int(vm, eno));
-    dict_set_str(vm, ::pyl::root_arg(vm, in->attrs), pyl_str_c(vm, "strerror"), serr);
+    dict_set_str_internal(vm, ::pyl::root_arg(vm, in->attrs), pyl_str_c(vm, "args"), at);
+    dict_set_str_internal(vm, ::pyl::root_arg(vm, in->attrs), pyl_str_c(vm, "errno"), pyl_int(vm, eno));
+    dict_set_str_internal(vm, ::pyl::root_arg(vm, in->attrs), pyl_str_c(vm, "strerror"), serr);
     if (filename)
-        dict_set_str(vm, ::pyl::root_arg(vm, in->attrs), pyl_str_c(vm, "filename"), v_ptrv(filename));
+        dict_set_str_internal(vm, ::pyl::root_arg(vm, in->attrs), pyl_str_c(vm, "filename"), v_ptrv(filename));
     vm.gc.oom = 0; // P1-1：异常构造成功——恢复正常 OOM 处理（同 pyl_make_exc）
     pyl_throw(vm, v_ptrv(in));
 }

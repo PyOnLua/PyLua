@@ -370,7 +370,7 @@ class Engine {
                 if (!name)
                     pyl_error(*e.vm_, EXC_TYPE, "def_class: null class name");
                 Value cc;
-                if (!dict_get_str(*e.vm_, ::pyl::root_arg(*e.vm_, e.vm_->builtins), pyl_str_c(*e.vm_, "__create_class__"),
+                if (!dict_get_str_internal(*e.vm_, ::pyl::root_arg(*e.vm_, e.vm_->builtins), pyl_str_c(*e.vm_, "__create_class__"),
                                   &cc))
                     pyl_error(*e.vm_, EXC_RUNTIME, "__create_class__ missing");
                 Value args[3] = {v_ptrv(pyl_str_c(*e.vm_, name)), v_ptrv(pyl_new_tuple(*e.vm_, nullptr, 0)),
@@ -381,7 +381,7 @@ class Engine {
                 // 若发生 GC，缓存的裸 Dict* 即悬垂。统一经 type()->dict 现取（Type 本身不搬）。
                 // 注册进 builtins 并经 hold 持久根表保活；hold_id() 返回该根句柄，
                 // 宿主确认不再需要类根时可经 Engine::release(b.hold_id()) 释放。
-                dict_set_str(*e.vm_, ::pyl::root_arg(*e.vm_, e.vm_->builtins), pyl_str_c(*e.vm_, name), rcls.get());
+                dict_set_str_internal(*e.vm_, ::pyl::root_arg(*e.vm_, e.vm_->builtins), pyl_str_c(*e.vm_, name), rcls.get());
                 hold_id_ = e.hold(rcls.get());
                 cls_ = rcls.get();
             });
@@ -501,7 +501,7 @@ class Engine {
                 w->d = VAL_NONE;   // 无 doc
                 gc_barrier(*eng_.vm_, (GCObject *)w, rn.value());
                 Root<Wrapper> rw(*eng_.vm_, w);
-                dict_set_str(*eng_.vm_, ::pyl::root_arg(*eng_.vm_, type()->dict), pyl_str_c(*eng_.vm_, fname), rw.value());
+                dict_set_str_internal(*eng_.vm_, ::pyl::root_arg(*eng_.vm_, type()->dict), pyl_str_c(*eng_.vm_, fname), rw.value());
                 eng_.vm_->type_dict_epoch++; // 类字典变更：使旧属性/描述符 IC 失效（M14）
             });
             return *this;

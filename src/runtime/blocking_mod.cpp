@@ -174,11 +174,11 @@ Value pyl_native_invoke(VM &vm, Native *n, uint32_t args_base, int nargs, Handle
     (void)job.release();
     // 若 script blocking 模块已加载，自动包装成可 await / gather 的协程；否则返回 task id。
     Value mv;
-    if (dict_get_str(vm, ::pyl::root_arg<Dict>(vm, vm.modules), pyl_str_c(vm, "blocking"), &mv) &&
+    if (dict_get_str_internal(vm, ::pyl::root_arg<Dict>(vm, vm.modules), pyl_str_c(vm, "blocking"), &mv) &&
         v_is_ptr(mv) && v_ptr(mv)->tt == T_MODULE) {
         Module *m = (Module *)v_ptr(mv);
         Value wrap;
-        if (dict_get_str(vm, ::pyl::root_arg<Dict>(vm, m->globals), pyl_str_c(vm, "_wrap"), &wrap) &&
+        if (dict_get_str_internal(vm, ::pyl::root_arg<Dict>(vm, m->globals), pyl_str_c(vm, "_wrap"), &wrap) &&
             v_is_ptr(wrap)) {
             Root<Value> rwrap(vm, wrap);
             Value argv[1] = {pyl_int(vm, (int64_t)task_id)};

@@ -623,7 +623,7 @@ uint32_t mv_hash_bytes(MemView *m) {
 // `...` 判定（0 维视图索引用）：内建单例 Ellipsis 的同一性
 bool mv_is_ellipsis(VM &vm, Value key) {
     Value ev;
-    if (!dict_get_str(vm, ::pyl::root_arg(vm, vm.builtins), pyl_str_c(vm, "Ellipsis"), &ev))
+    if (!dict_get_str_internal(vm, ::pyl::root_arg(vm, vm.builtins), pyl_str_c(vm, "Ellipsis"), &ev))
         return false;
     return key == ev;
 }
