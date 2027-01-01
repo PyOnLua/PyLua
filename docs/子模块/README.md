@@ -97,6 +97,7 @@
 | [ssl协议库使用说明及示例](ssl协议库使用说明及示例.md) | `ssl` | TLS 上下文/连接、证书校验、非阻塞/超时与 OpenSSL 动态加载边界 |
 | [typing类型化系统设计及使用说明](typing类型化系统设计及使用说明.md) | `typing` | 类型对象/泛型/Annotated/PEP 649 注解、`@typed` 与兼容边界 |
 | [unittest单元测试模块设计及使用说明](unittest单元测试模块设计及使用说明.md) | `unittest` | TestCase/Suite/Loader/Runner、mock/patch/mock_open 与限制 |
+| [venv虚拟环境模块设计及使用说明](venv虚拟环境模块设计及使用说明.md) | `venv` / `sysconfig`（运行期消费端 `sys._init_venv`/`PYLUAVENV`） | 虚拟环境创建（`EnvBuilder`/`create`/`main`、`pylua -m venv`）、目录布局与启动激活流程、激活脚本、`.gitignore`/`CACHEDIR.TAG`、最小 `sysconfig` 与无 pip 边界 |
 | [MariaDB数据库驱动使用说明及示例](MariaDB数据库驱动使用说明及示例.md) | `mariadb` | MariaDB Connector/Python 1.1.16+2.0 兼容驱动、连接池/XA/异步门面 |
 | [mysqlclient数据库驱动使用说明及示例](mysqlclient数据库驱动使用说明及示例.md) | `MySQLdb` | mysqlclient 2.3.2 / MySQLdb 兼容驱动、libmariadb 动态加载与游标/类型映射 |
 | [PostgreSQL数据库驱动_psycopg3兼容使用说明及示例](PostgreSQL数据库驱动_psycopg3兼容使用说明及示例.md) | `psycopg` | psycopg 3.3.9 兼容驱动、同步/异步、Pipeline/COPY/类型适配与事件桥 |
