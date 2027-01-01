@@ -445,6 +445,8 @@ static Value cs_put(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
     }
     // 有界缓存：摘头淘汰至有空间
     uint32_t guard = 0;
+    Value vkey = VAL_NONE;
+    Root<Value> lpkey(RootLocalTag{}, vm, vkey); // 循环复用淘汰键根
     for (;;) {
         st = cs_as_store(vm, rs.get(s_store), "put");
         mapv = st->items[CS_MAP];
@@ -460,8 +462,7 @@ static Value cs_put(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
         List *victim = cs_as_node(vm, rs.get(s_tmp));
         if (!victim)
             break;
-        Value vkey = victim->items[ND_KEY];
-        Root<Value> lpkey(RootLocalTag{}, vm, vkey);
+        vkey = victim->items[ND_KEY];
         // map 删除可能跑 key 的 __hash__/__eq__；先删 map，成功后再摘链。
         int deleted = cs_map_del_node(vm, rs, s_store, s_tmp, lpkey.get());
         if (deleted < 0)

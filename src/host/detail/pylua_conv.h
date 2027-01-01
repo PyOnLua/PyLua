@@ -364,11 +364,12 @@ template <typename T> struct Conv<std::vector<T>> {
 // map/unordered_map 共用一对辅助（key_type/mapped_type 提取）
 template <typename M> inline Value map_conv_to(VM &vm, const M &m) {
     Root<Dict> d(vm, pyl_new_dict(vm)); // 容器跨填装保活
+    Root<Value> kpin(vm, VAL_NONE), vpin(vm, VAL_NONE); // 循环复用根槽
     for (const auto &kv : m) {
         Value kvv = Conv<typename M::key_type>::to(vm, kv.first);
-        Root<Value> kpin(vm, kvv); // 键的短根：键转完到 dict_set 之间隔着值的转换（可跑脚本）
+        kpin.rebind(kvv); // 键的短根：键转完到 dict_set 之间隔着值的转换（可跑脚本）
         Value vv = Conv<typename M::mapped_type>::to(vm, kv.second);
-        Root<Value> vpin(vm, vv); // dict_set 内先跑键的 __hash__（可触发 GC），值此时还不是任何容器的元素
+        vpin.rebind(vv); // dict_set 内先跑键的 __hash__（可触发 GC），值此时还不是任何容器的元素
         dict_set(vm, ::pyl::root_arg(vm, d), kpin.get(), vpin.get());
     }
     return v_ptrv(d);

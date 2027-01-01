@@ -139,13 +139,14 @@ bool natiter_next(VM &vm, Value self, Value *out) {
         }
         if (it0->kind == 2 && it0->n == 1 && pyl_iter_fast_builtin(ni_its(it0)[0])) {
             Root<Value> ps(vm, self);
+            Root<Value> pa(vm, VAL_NONE); // 循环复用元素根
             for (;;) {
                 NatIter *it = (NatIter *)v_ptr(ps.get());
                 Value sv = ni_its(it)[0];
                 Value a;
                 if (pyl_iter_fast_step(vm, sv, &a) != 1)
                     return false;
-                Root<Value> pa(vm, a);
+                pa.rebind(a);
                 it = (NatIter *)v_ptr(ps.get());
                 Value fn = it->fn;
                 bool keep;

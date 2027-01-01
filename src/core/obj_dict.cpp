@@ -396,6 +396,8 @@ bool dict_get_slow(VM &vm, Handle<Dict> hd, Value k, Value *out) {
         return false;
     uint64_t h = pyl_hash(vm, K());
     uint32_t tries = 0;
+    Value ek = VAL_NONE;
+    Root<Value> lpek(RootLocalTag{}, vm, ek); // 循环复用探针键根（跨 pyl_eq 重入更新）
 
 restart:
     if (++tries > 64)
@@ -409,9 +411,8 @@ restart:
     while (d->index[j]) { // pyl_eq 可重入并搬迁：每轮后重取 d/k
         if (d->index[j] != DICT_TOMB) {
             uint32_t ei = d->index[j] - 1;
-            Value ek = d->entries[ei].k;
+            ek = d->entries[ei].k;
             if (ek != VAL_UNDEF) {
-                Root<Value> lpek(RootLocalTag{}, vm, ek);
                 // 先判同一 Value（identity）：NaN 等自不相等键靠同一对象命中（CPython dict 同型；
                 // 审计-11 M7）。pyl_eq 仍可在 identity 为假时重入。
                 if (ek == K() || pyl_eq(vm, ek, K())) {
@@ -450,6 +451,8 @@ bool dict_add_if_absent_slow(VM &vm, Handle<Dict> hd, Value k, Value v) {
         dict_rehash(vm, d, DICT_INLINE_ECAP);
     uint64_t h = pyl_hash(vm, K());
     uint32_t tries = 0;
+    Value ek = VAL_NONE;
+    Root<Value> lpek(RootLocalTag{}, vm, ek); // 循环复用探针键根（跨 pyl_eq 重入更新）
 
 restart:
     // 重探计数（同 dict_set）：__eq__ 每次调用都改表时重探无法收敛——上限处报错
@@ -466,9 +469,8 @@ restart:
     while (d->index[j]) { // pyl_eq 可重入并搬迁
         if (d->index[j] != DICT_TOMB) {
             uint32_t ei = d->index[j] - 1;
-            Value ek = d->entries[ei].k;
+            ek = d->entries[ei].k;
             if (ek != VAL_UNDEF) {
-                Root<Value> lpek(RootLocalTag{}, vm, ek);
                 if (ek == K() || pyl_eq(vm, ek, K())) {
                     d = D();
                     if (d->gen == gen0 && d->index && j < d->icap && d->index[j] == ei + 1 && d->entries[ei].k == ek)
@@ -529,6 +531,8 @@ void dict_set_slow(VM &vm, Handle<Dict> hd, Value k, Value v) {
         dict_rehash(vm, d, DICT_INLINE_ECAP);
     uint64_t h = pyl_hash(vm, K());
     uint32_t tries = 0;
+    Value ek = VAL_NONE;
+    Root<Value> lpek(RootLocalTag{}, vm, ek); // 循环复用探针键根（跨 pyl_eq 重入更新）
 
 restart:
     if (++tries > 64)
@@ -544,9 +548,8 @@ restart:
     while (d->index[j]) { // pyl_eq 可重入并搬迁：每轮后重取 d/k/v
         if (d->index[j] != DICT_TOMB) {
             uint32_t ei = d->index[j] - 1;
-            Value ek = d->entries[ei].k;
+            ek = d->entries[ei].k;
             if (ek != VAL_UNDEF) {
-                Root<Value> lpek(RootLocalTag{}, vm, ek);
                 if (ek == K() || pyl_eq(vm, ek, K())) {
                     d = D();
                     k = K();
@@ -610,6 +613,8 @@ int32_t dict_find_index_slow(VM &vm, Handle<Dict> hd, Value k) {
         return -1;
     uint64_t h = pyl_hash(vm, K());
     uint32_t tries = 0;
+    Value ek = VAL_NONE;
+    Root<Value> lpek(RootLocalTag{}, vm, ek); // 循环复用探针键根（跨 pyl_eq 重入更新）
 
 restart:
     if (++tries > 64)
@@ -623,9 +628,8 @@ restart:
     while (d->index[j]) { // pyl_eq 可重入并搬迁
         if (d->index[j] != DICT_TOMB) {
             uint32_t ei = d->index[j] - 1;
-            Value ek = d->entries[ei].k;
+            ek = d->entries[ei].k;
             if (ek != VAL_UNDEF) {
-                Root<Value> lpek(RootLocalTag{}, vm, ek);
                 if (ek == K() || pyl_eq(vm, ek, K())) {
                     d = D();
                     if (d->gen == gen0 && d->index && j < d->icap && d->index[j] == ei + 1 && d->entries[ei].k == ek)
@@ -655,6 +659,8 @@ bool dict_del_slow(VM &vm, Handle<Dict> hd, Value k) {
         return false;
     uint64_t h = pyl_hash(vm, K());
     uint32_t tries = 0;
+    Value ek = VAL_NONE;
+    Root<Value> lpek(RootLocalTag{}, vm, ek); // 循环复用探针键根（跨 pyl_eq 重入更新）
 
 restart:
     if (++tries > 64)
@@ -668,9 +674,8 @@ restart:
     while (d->index[j]) { // pyl_eq 可重入并搬迁
         if (d->index[j] != DICT_TOMB) {
             uint32_t ei = d->index[j] - 1;
-            Value ek = d->entries[ei].k;
+            ek = d->entries[ei].k;
             if (ek != VAL_UNDEF) {
-                Root<Value> lpek(RootLocalTag{}, vm, ek);
                 if (ek == K() || pyl_eq(vm, ek, K())) {
                     d = D();
                     if (!(d->gen == gen0 && d->index && j < d->icap && d->index[j] == ei + 1 && d->entries[ei].k == ek))

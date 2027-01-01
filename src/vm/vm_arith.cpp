@@ -261,11 +261,12 @@ static void inplace_set_binop(VM &vm, Value a, Value b, int mode) { // 0=& 1=- 2
                     list_push(vm, SN(), k);
             }
         }
+        Root<Value> pk(vm, VAL_NONE); // 循环复用根槽
         for (uint32_t i = 0;; i++) {
             List *sn = SN();
             if (i >= sn->size)
                 break;
-            Root<Value> pk(vm, sn->items[i]); // k 可为 tuple 等可搬对象：hash/eq 重入后须从槽重取
+            pk.rebind(sn->items[i]); // k 可为 tuple 等可搬对象：hash/eq 重入后须从槽重取
             bool in = set_has(vm, ::pyl::root_arg(vm, O()), pk.get()); // hash/eq 可能搬迁 s/o
             bool del = (mode == 0 && !in) || (mode == 1 && in);
             if (del)
@@ -1011,35 +1012,40 @@ Value pyl_arith(VM &vm, Op op, Value a, Value b) {
                 dict_set(vm, ::pyl::root_arg(vm, out->items), k, VAL_NONE);
             }
             break;
-        case OP_BAND:
+        case OP_BAND: {
+            Root<Value> pk(vm, VAL_NONE); // 循环复用根槽
             for (uint32_t i = 0; i < X()->items->esize; i++) { // nogc: 每轮只调 dict_get，本轮不产出对象
                 Set *xs = X();
                 Value k = xs->items->entries[i].k;
                 if (k == VAL_UNDEF)
                     continue;
-                Root<Value> pk(vm, k); // dict_get 可重入搬迁键：dict_set 用更新后的地址
+                pk.rebind(k); // dict_get 可重入搬迁键：dict_set 用更新后的地址
                 if (dict_get(vm, ::pyl::root_arg(vm, Y()->items), k, &vo))
                     dict_set(vm, ::pyl::root_arg(vm, out->items), pk.get(), VAL_NONE);
             }
             break;
-        case OP_SUB:
+        }
+        case OP_SUB: {
+            Root<Value> pk(vm, VAL_NONE); // 循环复用根槽
             for (uint32_t i = 0; i < X()->items->esize; i++) { // nogc: 每轮只调 dict_get，本轮不产出对象
                 Set *xs = X();
                 Value k = xs->items->entries[i].k;
                 if (k == VAL_UNDEF)
                     continue;
-                Root<Value> pk(vm, k); // dict_get 可重入搬迁键：dict_set 用更新后的地址
+                pk.rebind(k); // dict_get 可重入搬迁键：dict_set 用更新后的地址
                 if (!dict_get(vm, ::pyl::root_arg(vm, Y()->items), k, &vo))
                     dict_set(vm, ::pyl::root_arg(vm, out->items), pk.get(), VAL_NONE);
             }
             break;
-        case OP_BXOR:
+        }
+        case OP_BXOR: {
+            Root<Value> pk(vm, VAL_NONE); // 两循环复用根槽
             for (uint32_t i = 0; i < X()->items->esize; i++) { // nogc: 每轮只调 dict_set，本轮不产出对象
                 Set *xs = X();
                 Value k = xs->items->entries[i].k;
                 if (k == VAL_UNDEF)
                     continue;
-                Root<Value> pk(vm, k); // dict_get 可重入搬迁键：dict_set 用更新后的地址
+                pk.rebind(k); // dict_get 可重入搬迁键：dict_set 用更新后的地址
                 if (!dict_get(vm, ::pyl::root_arg(vm, Y()->items), k, &vo))
                     dict_set(vm, ::pyl::root_arg(vm, out->items), pk.get(), VAL_NONE);
             }
@@ -1048,11 +1054,12 @@ Value pyl_arith(VM &vm, Op op, Value a, Value b) {
                 Value k = ys->items->entries[i].k;
                 if (k == VAL_UNDEF)
                     continue;
-                Root<Value> pk(vm, k); // dict_get 可重入搬迁键：dict_set 用更新后的地址
+                pk.rebind(k); // dict_get 可重入搬迁键：dict_set 用更新后的地址
                 if (!dict_get(vm, ::pyl::root_arg(vm, X()->items), k, &vo))
                     dict_set(vm, ::pyl::root_arg(vm, out->items), pk.get(), VAL_NONE);
             }
             break;
+        }
         default:
             break;
         }

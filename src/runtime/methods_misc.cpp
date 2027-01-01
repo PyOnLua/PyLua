@@ -558,14 +558,15 @@ static Value payload_init_fill(VM &vm, const SlotDesc *sd, uint32_t args_base, i
         pyl_call_kw(vm, v_ptrv(vm.prim_types[sd->kind]), vm.co->vs.slots + args_base + 1, (uint32_t)(nargs - 1), kw);
     Root<Value> pt(vm, tmp); // 构造器产物：跨下方原地填装/重入保活（调用后才产生，无需 rebind）
     if (sd->kind == PK_DICT) {
+        Root<Value> pk(vm, VAL_NONE), pv(vm, VAL_NONE); // 循环复用根槽
         for (uint32_t i = 0; i < ((Dict *)v_ptr(pt.get()))->esize; i++) { // 源/目标跨键 __hash__ 重入：每轮重取
             Dict *src = (Dict *)v_ptr(pt.get());
             if (src->entries[i].k == VAL_UNDEF)
                 continue;
             Value k = src->entries[i].k, v = src->entries[i].v;
-            Root<Value> pk(vm, k); // 只作 dict_set 调用窗的存活根：同行实参，调用后不再读
-            Root<Value> pv(vm, v);
-            dict_set(vm, ::pyl::root_arg(vm, (Dict *)v_ptr(pp.get())), k, v);
+            pk.rebind(k);
+            pv.rebind(v);
+            dict_set(vm, ::pyl::root_arg(vm, (Dict *)v_ptr(pp.get())), pk.get(), pv.get());
         }
     } else if (sd->kind == PK_LIST) {
         for (uint32_t i = 0; i < ((List *)v_ptr(pt.get()))->size;
@@ -574,14 +575,15 @@ static Value payload_init_fill(VM &vm, const SlotDesc *sd, uint32_t args_base, i
             list_push(vm, (List *)v_ptr(pp.get()), src->items[i]);
         }
     } else {
+        Root<Value> pk(vm, VAL_NONE); // 循环复用根槽
         for (uint32_t i = 0; i < ((Set *)v_ptr(pt.get()))->items->esize;
              i++) { // set_add 可跑键 __hash__：每轮重取源/目标
             Set *src = (Set *)v_ptr(pt.get());
             if (src->items->entries[i].k == VAL_UNDEF)
                 continue;
             Value k = src->items->entries[i].k;
-            Root<Value> pk(vm, k);
-            set_add(vm, ::pyl::root_arg(vm, (Set *)v_ptr(pp.get())), k);
+            pk.rebind(k);
+            set_add(vm, ::pyl::root_arg(vm, (Set *)v_ptr(pp.get())), pk.get());
         }
     }
     return VAL_NONE;
@@ -783,10 +785,11 @@ static Value m_dict_fromkeys(VM &vm, uint32_t args_base, int nargs, Handle<Dict>
         return po.get(); // 已知长度 list/tuple：一次预留 + int48/str 键紧凑填充；失败未改表则走通用循环
     IterGuard ig(vm, ARG(1));
     Value k;
+    Root<Value> pk(vm, VAL_NONE); // 循环复用根槽
     while (true) {
         if (!ig.next(&k))
             break;
-        Root<Value> pk(vm, k);
+        pk.rebind(k);
         if (is_base)
             dict_set(vm, ::pyl::root_arg(vm, (Dict *)v_ptr(obj)), pk.get(), pf.get());
         else

@@ -23,6 +23,7 @@ Value pyl_partial_new(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
     Value kw_v = VAL_NONE;
     if (kw && kw->elive) {
         Root<Dict> dk(vm, pyl_new_dict(vm));
+        Root<Value> pk(vm, VAL_NONE), pv(vm, VAL_NONE); // 循环复用根槽
         for (uint32_t i = 0; i < kw->esize; i++) {
             Value k, v;
             {
@@ -33,7 +34,8 @@ Value pyl_partial_new(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
             }
             if (k == VAL_UNDEF)
                 continue;
-            Root<Value> pk(vm, k), pv(vm, v);
+            pk.rebind(k);
+            pv.rebind(v);
             dict_set(vm, ::pyl::root_arg(vm, dk), pk.get(), pv.get());
         }
         kw_v = dk.value();
@@ -62,12 +64,12 @@ Str *pyl_partial_repr(VM &vm, Value v) {
     if (v_is_ptr(pt->args) && v_ptr(pt->args)->tt == T_TUPLE) {
         Root<Value> pargs(vm, pt->args);
         uint32_t n0 = ((Tuple *)v_ptr(pargs.get()))->len;
+        Root<Value> pav(vm, VAL_NONE); // 循环复用根槽
         for (uint32_t i = 0; i < n0; i++) {
             Tuple *t = (Tuple *)v_ptr(pargs.get());
             if (i >= t->len)
                 break;
-            Value av = t->items[i];
-            Root<Value> pav(vm, av);
+            pav.rebind(t->items[i]);
             Str *ar = pyl_repr(vm, pav.get());
             s += ", ";
             s.append(ar->data, ar->len);
@@ -76,6 +78,7 @@ Str *pyl_partial_repr(VM &vm, Value v) {
     pt = (Partial *)v_ptr(pself.get());
     if (v_is_ptr(pt->kw) && v_ptr(pt->kw)->tt == T_DICT) {
         Root<Value> pkw(vm, pt->kw);
+        Root<Value> pvv(vm, VAL_NONE); // 循环复用根槽
         for (uint32_t i = 0;; i++) {
             Dict *kd = (Dict *)v_ptr(pkw.get());
             if (!kd->entries || i >= kd->esize)
@@ -86,7 +89,7 @@ Str *pyl_partial_repr(VM &vm, Value v) {
             std::string kname;
             if (v_is_ptr(k) && v_ptr(k)->tt == T_STR)
                 kname.assign(((Str *)v_ptr(k))->data, ((Str *)v_ptr(k))->len);
-            Root<Value> pvv(vm, vv);
+            pvv.rebind(vv);
             Str *vr = pyl_repr(vm, pvv.get());
             s += ", ";
             s += kname;

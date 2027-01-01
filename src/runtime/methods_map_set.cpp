@@ -63,6 +63,7 @@ static Value m_dict_update(VM &vm, uint32_t args_base, int nargs, Handle<Dict> k
             Root<Value> lps(RootLocalTag{}, vm, src_v); // 源字典跨键 __hash__ 重入：每轮重取
             if (!dict_merge_plain(vm, pd.get(), src_v)) {
                 uint32_t src_gen0 = ((Dict *)v_ptr(src_v))->gen;
+                Root<Value> pk(vm, VAL_NONE), pv(vm, VAL_NONE); // 循环复用根槽
                 for (uint32_t i = 0; i < ((Dict *)v_ptr(src_v))->esize; i++) {
                     Dict *src = (Dict *)v_ptr(src_v);
                     if (src->gen != src_gen0)
@@ -70,39 +71,42 @@ static Value m_dict_update(VM &vm, uint32_t args_base, int nargs, Handle<Dict> k
                     if (src->entries[i].k == VAL_UNDEF)
                         continue;
                     Value k = src->entries[i].k, v = src->entries[i].v;
-                    Root<Value> pk(vm, k); // 只作 dict_set 调用窗的存活根：同行实参，调用后不再读
-                    Root<Value> pv(vm, v);
+                    pk.rebind(k);
+                    pv.rebind(v);
                     dict_set(vm, ::pyl::root_arg(vm, D()), pk.get(), pv.get());
                 }
             }
         } else {
             IterGuard ig(vm, MARG(1)); // L3：fresh T_ITER/当前对跨 dict_set 重入双根
             Value kv;
+            Root<Value> pkt(vm, VAL_NONE), pvt(vm, VAL_NONE); // 循环复用根槽
             while (true) {
                 if (!ig.next(&kv))
                     break;
                 if (v_is_ptr(kv) && v_ptr(kv)->tt == T_TUPLE && ((Tuple *)v_ptr(kv))->len == 2) {
                     Tuple *t = (Tuple *)v_ptr(kv);
                     Value kt = t->items[0], vt = t->items[1];
-                    Root<Value> pkt(vm, kt), pvt(vm, vt);
+                    pkt.rebind(kt);
+                    pvt.rebind(vt);
                     dict_set(vm, ::pyl::root_arg(vm, D()), pkt.get(), pvt.get());
                 } else if (v_is_ptr(kv) && v_ptr(kv)->tt == T_LIST && ((List *)v_ptr(kv))->size == 2) {
                     List *lst = (List *)v_ptr(kv);
                     Value kl = lst->items[0], vl = lst->items[1];
-                    Root<Value> pkl(vm, kl), pvl(vm, vl);
-                    dict_set(vm, ::pyl::root_arg(vm, D()), pkl.get(), pvl.get());
+                    pkt.rebind(kl);
+                    pvt.rebind(vl);
+                    dict_set(vm, ::pyl::root_arg(vm, D()), pkt.get(), pvt.get());
                 } else {
                     IterGuard ig2(vm, kv);
                     Value k = VAL_UNDEF, v = VAL_UNDEF, extra;
                     if (!ig2.next(&k))
                         pyl_error(vm, EXC_VALUE, "dictionary update sequence element has length 0; 2 is required");
-                    Root<Value> pk(vm, k);
+                    pkt.rebind(k);
                     if (!ig2.next(&v))
                         pyl_error(vm, EXC_VALUE, "dictionary update sequence element has length 1; 2 is required");
-                    Root<Value> pv(vm, v);
+                    pvt.rebind(v);
                     if (ig2.next(&extra))
                         pyl_error(vm, EXC_VALUE, "dictionary update sequence element has length > 2; 2 is required");
-                    dict_set(vm, ::pyl::root_arg(vm, D()), pk.get(), pv.get()); // 取 v/extra 的迭代重入后从槽重取
+                    dict_set(vm, ::pyl::root_arg(vm, D()), pkt.get(), pvt.get()); // 取 v/extra 的迭代重入后从槽重取
                 }
             }
         }
@@ -110,6 +114,7 @@ static Value m_dict_update(VM &vm, uint32_t args_base, int nargs, Handle<Dict> k
     // 关键字实参：与上面映射分支同款防重入（dict_set 跑键 __hash__/__eq__ 期间用户代码可改写
     // kw——逐条按位拷出钉住；遍历一律 esize）
     if (kw) {
+        Root<Value> pk(vm, VAL_NONE), pv(vm, VAL_NONE); // 循环复用根槽
         for (uint32_t i = 0; i < kw->esize; i++) {
             Value k, v;
             {
@@ -120,9 +125,9 @@ static Value m_dict_update(VM &vm, uint32_t args_base, int nargs, Handle<Dict> k
             }
             if (k == VAL_UNDEF)
                 continue;
-            Root<Value> pk(vm, k);
-            Root<Value> pv(vm, v);
-            dict_set(vm, ::pyl::root_arg(vm, D()), k, v);
+            pk.rebind(k);
+            pv.rebind(v);
+            dict_set(vm, ::pyl::root_arg(vm, D()), pk.get(), pv.get());
         }
     }
     return VAL_NONE;
@@ -181,6 +186,7 @@ static Value m_dict_copy(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
     if (dict_clone_plain(vm, out.value(), sv))
         return out.value();
     uint32_t gen0 = ((Dict *)v_ptr(sv))->gen;
+    Root<Value> pk(vm, VAL_NONE), pv(vm, VAL_NONE); // 循环复用根槽
     for (uint32_t i = 0; i < ((Dict *)v_ptr(sv))->esize; i++) {
         Dict *d = (Dict *)v_ptr(sv);
         if (d->gen != gen0)
@@ -190,8 +196,8 @@ static Value m_dict_copy(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
         // 键、值先按位拷出并钉住：dict_set 跑键的 __hash__ / __eq__ 期间，源字典里的这个条目可能被用户代码删掉（同
         // m_dict_update）
         Value k = d->entries[i].k, v = d->entries[i].v;
-        Root<Value> pk(vm, k);
-        Root<Value> pv(vm, v);
+        pk.rebind(k);
+        pv.rebind(v);
         dict_set(vm, ::pyl::root_arg(vm, out), pk.get(), pv.get());
     }
     return out.value();
@@ -337,6 +343,7 @@ static void set_drop_update(VM &vm, Value sv, Value arg, bool drop_if_in_o) {
     Root<List> drop(vm, pyl_new_list(vm));
     Value vo;
     uint32_t s_gen0 = ((Set *)v_ptr(sv))->items->gen;
+    Root<Value> pk(vm, VAL_NONE); // 循环复用根槽
     for (uint32_t i = 0; i < ((Set *)v_ptr(sv))->items->esize; i++) {
         Set *s = (Set *)v_ptr(sv); // 每轮重取：dict_get 可跑键 __hash__ 重入
         if (s->items->gen != s_gen0)
@@ -346,7 +353,7 @@ static void set_drop_update(VM &vm, Value sv, Value arg, bool drop_if_in_o) {
             continue;
         // 钉住 k 再查 o：dict_get 跑键的 __hash__ / __eq__，用户代码期间 s 可能被清空，之后 list_push 进 drop
         // 的就是已释放的键
-        Root<Value> pk(vm, k);
+        pk.rebind(k);
         if (dict_get(vm, ::pyl::root_arg(vm, ((Set *)v_ptr(ov))->items), k, &vo) == drop_if_in_o)
             list_push(vm, drop, pk.get());
     }
@@ -384,6 +391,7 @@ static Value m_set_symdiff_update(VM &vm, uint32_t args_base, int nargs, Handle<
     Root<List> add(vm, pyl_new_list(vm));  // o 中不在 s → 加
     Value vo;
     uint32_t s_gen0 = ((Set *)v_ptr(sv))->items->gen;
+    Root<Value> pk(vm, VAL_NONE); // 循环复用根槽
     for (uint32_t i = 0; i < ((Set *)v_ptr(sv))->items->esize; i++) {
         Set *s = (Set *)v_ptr(sv); // 源集合可能被上一轮 __hash__ 搬迁：每轮重取
         if (s->items->gen != s_gen0)
@@ -391,7 +399,7 @@ static Value m_set_symdiff_update(VM &vm, uint32_t args_base, int nargs, Handle<
         Value k = s->items->entries[i].k;
         if (k == VAL_UNDEF)
             continue;
-        Root<Value> pk(vm, k); // 钉住 k 再查 o（同 intersection_update）
+        pk.rebind(k); // 钉住 k 再查 o（同 intersection_update）
         if (dict_get(vm, ::pyl::root_arg(vm, ((Set *)v_ptr(ov))->items), k, &vo))
             list_push(vm, drop, pk.get());
     }
@@ -403,7 +411,7 @@ static Value m_set_symdiff_update(VM &vm, uint32_t args_base, int nargs, Handle<
         Value k = o->items->entries[i].k;
         if (k == VAL_UNDEF)
             continue;
-        Root<Value> pk(vm, k);
+        pk.rebind(k);
         if (!dict_get(vm, ::pyl::root_arg(vm, ((Set *)v_ptr(sv))->items), k, &vo))
             list_push(vm, add, pk.get());
     }
@@ -419,6 +427,7 @@ static Set *set_copy_of(VM &vm, Value sv) {
     Root<Value> lps(RootLocalTag{}, vm, sv);
     Root<Set> out(vm, pyl_new_set(vm, ((Set *)v_ptr(sv))->frozen != 0)); // L3：构造窗挂根
     uint32_t gen0 = ((Set *)v_ptr(sv))->items->gen;
+    Root<Value> pk(vm, VAL_NONE); // 循环复用根槽
     for (uint32_t i = 0; i < ((Set *)v_ptr(sv))->items->esize; i++) {
         Set *s = (Set *)v_ptr(sv); // 源集合跨键 __hash__ 重入：每轮重取
         if (s->items->gen != gen0)
@@ -426,7 +435,7 @@ static Set *set_copy_of(VM &vm, Value sv) {
         Value k = s->items->entries[i].k;
         if (k == VAL_UNDEF)
             continue;
-        Root<Value> pk(vm, k);
+        pk.rebind(k);
         dict_set(vm, ::pyl::root_arg(vm, out->items), pk.get(), VAL_NONE);
     }
     return (Set *)v_ptr(out.value());
@@ -448,11 +457,12 @@ static Value m_set_intersection(VM &vm, uint32_t args_base, int nargs, Handle<Di
         Root<Value> lpo(RootLocalTag{}, vm, ov);
         Root<Set> rna(vm, pyl_new_set(vm, ((Set *)v_ptr(sv))->frozen != 0));
         Value vo;
+        Root<Value> pk(vm, VAL_NONE); // 循环复用根槽
         for (uint32_t i = 0; i < racc->items->esize; i++) {
             Value k = racc->items->entries[i].k; // acc/o/na 都可能被上一轮 __hash__ 搬迁：每轮从根槽重取
             if (k == VAL_UNDEF)
                 continue;
-            Root<Value> pk(vm, k); // 钉住 k 跨 dict_get + dict_set（两者的 __hash__ / __eq__ 都可能改 acc）
+            pk.rebind(k); // 钉住 k 跨 dict_get + dict_set（两者的 __hash__ / __eq__ 都可能改 acc）
             if (dict_get(vm, ::pyl::root_arg(vm, ((Set *)v_ptr(ov))->items), k, &vo))
                 dict_set(vm, ::pyl::root_arg(vm, rna->items), pk.get(), VAL_NONE);
         }
@@ -464,6 +474,7 @@ static Value m_set_difference(VM &vm, uint32_t args_base, int nargs, Handle<Dict
     Value sv = MSELF;
     Root<Value> lps(RootLocalTag{}, vm, sv);
     Root<Set> drops(vm, pyl_new_set(vm, false)); // L3：构造窗挂根
+    Root<Value> pk(vm, VAL_NONE); // 两个循环复用根槽
     for (int a = 1; a < nargs; a++) {
         Value ov = coerce_setarg(vm, ARG(a));
         Root<Value> lpo(RootLocalTag{}, vm, ov);
@@ -472,8 +483,8 @@ static Value m_set_difference(VM &vm, uint32_t args_base, int nargs, Handle<Dict
             Value k = o->items->entries[i].k;
             if (k == VAL_UNDEF)
                 continue;
-            Root<Value> pk(vm, k); // 同 m_set_copy
-            dict_set(vm, ::pyl::root_arg(vm, drops->items), k, VAL_NONE);
+            pk.rebind(k); // 同 m_set_copy
+            dict_set(vm, ::pyl::root_arg(vm, drops->items), pk.get(), VAL_NONE);
         }
     }
     Value vo;
@@ -483,7 +494,7 @@ static Value m_set_difference(VM &vm, uint32_t args_base, int nargs, Handle<Dict
         Value k = s->items->entries[i].k;
         if (k == VAL_UNDEF)
             continue;
-        Root<Value> pk(vm, k); // 钉住 k 跨 dict_get + dict_set
+        pk.rebind(k); // 钉住 k 跨 dict_get + dict_set
         if (!dict_get(vm, ::pyl::root_arg(vm, drops->items), k, &vo))
             dict_set(vm, ::pyl::root_arg(vm, out->items), pk.get(), VAL_NONE);
     }

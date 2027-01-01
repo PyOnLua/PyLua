@@ -460,6 +460,7 @@ int precall(VM &vm, uint32_t func_idx, uint32_t nargs, Handle<Dict> kw, uint32_t
         Root<Dict> merged(vm, VAL_NONE);
         if (has_bound_kw || has_call_kw) {
             merged.set(v_ptrv(pyl_new_dict(vm)));
+            Root<Value> pk(vm, VAL_NONE), pv(vm, VAL_NONE); // 两个循环复用根槽
             if (has_bound_kw) {
                 for (uint32_t i = 0;; i++) {
                     Dict *kd = (Dict *)v_ptr(pbkw.get());
@@ -468,7 +469,8 @@ int precall(VM &vm, uint32_t func_idx, uint32_t nargs, Handle<Dict> kw, uint32_t
                     if (kd->entries[i].k == VAL_UNDEF)
                         continue;
                     Value k = kd->entries[i].k, v = kd->entries[i].v;
-                    Root<Value> pk(vm, k), pv(vm, v);
+                    pk.rebind(k);
+                    pv.rebind(v);
                     dict_set(vm, ::pyl::root_arg(vm, merged), pk.get(), pv.get());
                 }
             }
@@ -483,7 +485,8 @@ int precall(VM &vm, uint32_t func_idx, uint32_t nargs, Handle<Dict> kw, uint32_t
                     }
                     if (k == VAL_UNDEF)
                         continue;
-                    Root<Value> pk(vm, k), pv(vm, v);
+                    pk.rebind(k);
+                    pv.rebind(v);
                     dict_set(vm, ::pyl::root_arg(vm, merged), pk.get(), pv.get());
                 }
             }

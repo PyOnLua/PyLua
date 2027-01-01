@@ -1188,6 +1188,7 @@ static Value n_adopt_type(VM &vm, uint32_t ab, int nargs, Handle<Dict>) {
     Root<Value> pnv(vm, nv), psv(vm, sv);
     Type *nt = (Type *)v_ptr(pnv.get());
     Type *st = (Type *)v_ptr(psv.get());
+    Root<Value> pk(vm, VAL_NONE), pv(vm, VAL_NONE); // 循环复用根槽
     for (uint32_t i = 0;; i++) {
         Dict *sd = st->dict;
         if (!sd || i >= sd->esize)
@@ -1195,7 +1196,8 @@ static Value n_adopt_type(VM &vm, uint32_t ab, int nargs, Handle<Dict>) {
         Value k = sd->entries[i].k;
         if (k == VAL_UNDEF || !(v_is_ptr(k) && v_ptr(k)->tt == T_STR))
             continue;
-        Root<Value> pk(vm, k), pv(vm, sd->entries[i].v);
+        pk.rebind(k);
+        pv.rebind(sd->entries[i].v);
         Value dummy;
         if (nt->dict && dict_get_str_internal(vm, ::pyl::root_arg(vm, nt->dict), (Str *)v_ptr(pk.get()), &dummy))
             continue;

@@ -775,6 +775,7 @@ Value prim_type_call(VM &vm, Type *t, uint32_t args_base, int nargs, Handle<Dict
             } else if (v_is_ptr(a0) && v_ptr(a0)->tt == T_DICT) {
                 Root<Value> ps(RootLocalTag{}, vm,
                                a0); // 键可能是实例：dict_set 跑 __hash__ / __eq__，期间源字典保活并随搬迁更新
+                Root<Value> pk(vm, VAL_NONE), pv(vm, VAL_NONE); // 循环复用根槽
                 for (uint32_t i = 0; i < ((Dict *)v_ptr(a0))->esize;
                      i++) { // 每轮重取：源字典可能在上一轮 __hash__ 中被搬迁
                     Dict *src = (Dict *)v_ptr(a0);
@@ -782,9 +783,9 @@ Value prim_type_call(VM &vm, Type *t, uint32_t args_base, int nargs, Handle<Dict
                         continue;
                     // 键、值先按位拷出并钉住（dict_set 可重入：用户 __hash__ 可能改写源字典）
                     Value k = src->entries[i].k, v = src->entries[i].v;
-                    Root<Value> pk(vm, k);
-                    Root<Value> pv(vm, v);
-                    dict_set(vm, ::pyl::root_arg(vm, d), k, v);
+                    pk.rebind(k);
+                    pv.rebind(v);
+                    dict_set(vm, ::pyl::root_arg(vm, d), pk.get(), pv.get());
                 }
             } else {
                 // dict(zip(str_keys/all_int_keys, vals)) 快路径：一次预留 + 直写

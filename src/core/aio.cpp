@@ -722,42 +722,50 @@ void pyl_aio_poll_take(VM &vm, int timeout_ms, Handle<List> hout) {
     AioState &st = *aio_get(vm);
     aio_poll(st, timeout_ms);
     // v6：先执行就绪回调（aio_watch_cb）——回调里可能继续 aio_post/调脚本回调
-    while (!st.fires.empty()) {
-        WatchFire f = st.fires.front();
-        st.fires.pop_front();
+    if (!st.fires.empty()) {
         RootScope scope(vm);
-        bool has_own = f.owner_obj != nullptr;
-        RootScope::Slot sown{0};
-        if (has_own)
-            sown = scope.slot(v_ptrv(f.owner_obj)); // 先钉住 owner 再分配 token
-        RootScope::Slot stok = scope.slot(pyl_int(vm, f.token));
-        PluginObj *own = nullptr;
-        if (has_own) {
-            Value ov = scope.get(sown);
-            if (v_is_ptr(ov) && v_ptr(ov))
-                own = (PluginObj *)v_ptr(ov);
+        RootScope::Slot sown = scope.slot(VAL_NONE); // 循环复用根槽
+        RootScope::Slot stok = scope.slot(VAL_NONE);
+        while (!st.fires.empty()) {
+            WatchFire f = st.fires.front();
+            st.fires.pop_front();
+            bool has_own = f.owner_obj != nullptr;
+            scope.set(sown, has_own ? v_ptrv(f.owner_obj) : VAL_NONE); // 先钉住 owner 再分配 token
+            scope.set(stok, pyl_int(vm, f.token));
+            PluginObj *own = nullptr;
+            if (has_own) {
+                Value ov = scope.get(sown);
+                if (v_is_ptr(ov) && v_ptr(ov))
+                    own = (PluginObj *)v_ptr(ov);
+            }
+            invoke_ext_cb(vm, f.fn, f.user, scope.get(stok), own, false);
         }
-        invoke_ext_cb(vm, f.fn, f.user, scope.get(stok), own, false);
     }
-    while (!st.events.empty()) {
-        AioEvent &e = st.events.front();
+    if (!st.events.empty()) {
         RootScope scope(vm);
-        Value pv = e.status == 2 ? v_ptrv(pyl_str_new(vm, e.payload.data(), (uint32_t)e.payload.size(), false))
-                                 : v_ptrv(pyl_new_bytes(vm, e.payload.data(), (uint32_t)e.payload.size()));
-        RootScope::Slot spv = scope.slot(pv);
-        RootScope::Slot stok = scope.slot(pyl_int(vm, e.token));
-        RootScope::Slot sst = scope.slot(pyl_int(vm, e.status));
-        Tuple *tup = pyl_new_tuple_n(vm, 3);
-        tup->items[0] = scope.get(stok);
-        tup->items[1] = scope.get(sst);
-        tup->items[2] = scope.get(spv);
-        tup->len = 3;
-        if (gc_fill_barrier_needed(vm, (GCObject *)tup))
-            for (int i = 0; i < 3; i++)
-                gc_barrier(vm, (GCObject *)tup, tup->items[i]);
-        RootScope::Slot stup = scope.slot(v_ptrv(tup));
-        list_push(vm, (List *)v_ptr(outv), scope.get(stup));
-        st.events.pop_front();
+        RootScope::Slot spv = scope.slot(VAL_NONE);  // 循环复用根槽
+        RootScope::Slot stok = scope.slot(VAL_NONE);
+        RootScope::Slot sst = scope.slot(VAL_NONE);
+        RootScope::Slot stup = scope.slot(VAL_NONE);
+        while (!st.events.empty()) {
+            AioEvent &e = st.events.front();
+            Value pv = e.status == 2 ? v_ptrv(pyl_str_new(vm, e.payload.data(), (uint32_t)e.payload.size(), false))
+                                     : v_ptrv(pyl_new_bytes(vm, e.payload.data(), (uint32_t)e.payload.size()));
+            scope.set(spv, pv);
+            scope.set(stok, pyl_int(vm, e.token));
+            scope.set(sst, pyl_int(vm, e.status));
+            Tuple *tup = pyl_new_tuple_n(vm, 3);
+            tup->items[0] = scope.get(stok);
+            tup->items[1] = scope.get(sst);
+            tup->items[2] = scope.get(spv);
+            tup->len = 3;
+            if (gc_fill_barrier_needed(vm, (GCObject *)tup))
+                for (int i = 0; i < 3; i++)
+                    gc_barrier(vm, (GCObject *)tup, tup->items[i]);
+            scope.set(stup, v_ptrv(tup));
+            list_push(vm, (List *)v_ptr(outv), scope.get(stup));
+            st.events.pop_front();
+        }
     }
 }
 
@@ -778,22 +786,24 @@ size_t pyl_aio_poll_events(VM &vm, int timeout_ms, PylAioEventFn cb, void *ud) {
     AioState &st = *aio_get(vm);
     aio_poll(st, timeout_ms);
     // 先执行插件就绪回调（aio_watch_cb）；再按消费/保留协议分发事件。
-    while (!st.fires.empty()) {
-        WatchFire f = st.fires.front();
-        st.fires.pop_front();
+    if (!st.fires.empty()) {
         RootScope scope(vm);
-        bool has_own = f.owner_obj != nullptr;
-        RootScope::Slot sown{0};
-        if (has_own)
-            sown = scope.slot(v_ptrv(f.owner_obj));
-        RootScope::Slot stok = scope.slot(pyl_int(vm, f.token));
-        PluginObj *own = nullptr;
-        if (has_own) {
-            Value ov = scope.get(sown);
-            if (v_is_ptr(ov) && v_ptr(ov))
-                own = (PluginObj *)v_ptr(ov);
+        RootScope::Slot sown = scope.slot(VAL_NONE); // 循环复用根槽
+        RootScope::Slot stok = scope.slot(VAL_NONE);
+        while (!st.fires.empty()) {
+            WatchFire f = st.fires.front();
+            st.fires.pop_front();
+            bool has_own = f.owner_obj != nullptr;
+            scope.set(sown, has_own ? v_ptrv(f.owner_obj) : VAL_NONE);
+            scope.set(stok, pyl_int(vm, f.token));
+            PluginObj *own = nullptr;
+            if (has_own) {
+                Value ov = scope.get(sown);
+                if (v_is_ptr(ov) && v_ptr(ov))
+                    own = (PluginObj *)v_ptr(ov);
+            }
+            invoke_ext_cb(vm, f.fn, f.user, scope.get(stok), own, false);
         }
-        invoke_ext_cb(vm, f.fn, f.user, scope.get(stok), own, false);
     }
     if (st.events.empty())
         return 0;

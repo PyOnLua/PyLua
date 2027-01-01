@@ -504,10 +504,12 @@ static Value m_list_sort(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw)
             return (c == 2) ? 0 : (reverse ? -c : c); // d<0 = a 应在 b 前；NaN 无序按相等
         };
         auto binsort_range = [&](uint32_t lo, uint32_t mid, uint32_t hi) {
+            Root<Value> r_vi(vm, VAL_NONE), r_vk(vm, VAL_NONE); // 循环复用根槽
             for (uint32_t i3 = mid; i3 < hi; i3++) {
                 Value vi = r_snap->items[i3];
                 Value vk = r_keys->items[i3];
-                Root<Value> r_vi(vm, vi), r_vk(vm, vk);
+                r_vi.rebind(vi);
+                r_vk.rebind(vk);
                 uint32_t a = lo, b = i3;
                 while (a < b) {
                     uint32_t m = a + (b - a) / 2;

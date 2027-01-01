@@ -97,13 +97,14 @@ static Value mn_match_rest(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) 
     Root<Value> lpd(RootLocalTag{}, vm, dv); // 源 dict/排除表跨 pyl_eq 重入：每轮从更新后的局部重取
     Root<Value> lpe(RootLocalTag{}, vm, exv);
     Root<Dict> out(vm, pyl_new_dict(vm));                       // 构造窗：pyl_eq 实例键重入
+    Value k = VAL_NONE, v = VAL_NONE;
+    Root<Value> pk(RootLocalTag{}, vm, k), pv(RootLocalTag{}, vm, v); // 循环复用元素根（随搬迁更新）
     for (uint32_t i = 0; i < ((Dict *)v_ptr(dv))->esize; i++) { // nogc: 逐元素比较，只取布尔结果
         Dict *d = (Dict *)v_ptr(dv);
         if (d->entries[i].k == VAL_UNDEF)
             continue;
-        Value k = d->entries[i].k, v = d->entries[i].v;
-        Root<Value> pk(RootLocalTag{}, vm, k);
-        Root<Value> pv(RootLocalTag{}, vm, v);
+        k = d->entries[i].k;
+        v = d->entries[i].v;
         bool skip = false;
         for (uint32_t j = 0; j < ((List *)v_ptr(exv))->size; j++) { // nogc: 逐元素比较，只取布尔结果
             List *ex = (List *)v_ptr(exv);

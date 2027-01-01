@@ -413,12 +413,12 @@ static int64_t deque_find(VM &vm, Value self, Value target, int64_t start, int64
         stop = n;
     if (start > n)
         start = n;
+    Root<Value> pe(vm, VAL_NONE); // 循环复用元素根
     for (int64_t i = start; i < stop; i++) {
         dq = (Deque *)v_ptr(pself.get());
         if (i >= (int64_t)dq->size)
             break;
-        Value elem = deque_at(dq, (uint32_t)i);
-        Root<Value> pe(vm, elem);
+        pe.rebind(deque_at(dq, (uint32_t)i));
         if (pyl_eq(vm, pe.get(), ptgt.get()))
             return i;
     }
@@ -432,12 +432,12 @@ static Value m_deque_count(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) 
     Root<Value> ptgt(vm, MARG(1));
     deque_of(vm, pself.get(), "count");
     int64_t cnt = 0;
+    Root<Value> pe(vm, VAL_NONE); // 循环复用元素根
     for (uint32_t i = 0;; i++) {
         Deque *dq = (Deque *)v_ptr(pself.get());
         if (i >= dq->size)
             break;
-        Value elem = deque_at(dq, i);
-        Root<Value> pe(vm, elem);
+        pe.rebind(deque_at(dq, i));
         if (pyl_eq(vm, pe.get(), ptgt.get()))
             cnt++;
     }
@@ -545,6 +545,7 @@ Str *pyl_deque_repr(VM &vm, Value v) {
     std::string s = "deque([";
     uint32_t n0 = dq->size;
     bool first = true;
+    Root<Value> pe(vm, VAL_NONE); // 循环复用元素根
     for (uint32_t i = 0; i < n0; i++) {
         Deque *d = (Deque *)v_ptr(pself.get());
         if (i >= d->size)
@@ -552,8 +553,7 @@ Str *pyl_deque_repr(VM &vm, Value v) {
         if (!first)
             s += ", ";
         first = false;
-        Value elem = deque_at(d, i);
-        Root<Value> pe(vm, elem);
+        pe.rebind(deque_at(d, i));
         Str *r = pyl_repr(vm, pe.get());
         s.append(r->data, r->len);
     }
@@ -611,6 +611,7 @@ static Dict *dd_source_dict(VM &vm, Value v) {
 static void dd_update_dict(VM &vm, Value target, Dict *src) {
     Root<Value> ptarget(vm, target);
     Root<Value> psrc(vm, v_ptrv(src));
+    Root<Value> pk(vm, VAL_NONE), pv(vm, VAL_NONE); // 循环复用根槽
     for (uint32_t i = 0;; i++) {
         Dict *s = (Dict *)v_ptr(psrc.get());
         if (!s->entries || i >= s->esize)
@@ -618,7 +619,8 @@ static void dd_update_dict(VM &vm, Value target, Dict *src) {
         if (s->entries[i].k == VAL_UNDEF)
             continue;
         Value k = s->entries[i].k, v = s->entries[i].v;
-        Root<Value> pk(vm, k), pv(vm, v);
+        pk.rebind(k);
+        pv.rebind(v);
         DefaultDict *dd = dd_of(vm, ptarget.get(), "update");
         dict_set(vm, ::pyl::root_arg(vm, dd->d), pk.get(), pv.get());
     }
@@ -633,6 +635,7 @@ static void dd_update_mapping(VM &vm, Value target, Value mapping) {
     Root<Value> ptarget(vm, target);
     IterGuard ig(vm, mapping);
     Value kv;
+    Root<Value> pk(vm, VAL_NONE), pv(vm, VAL_NONE); // 循环复用根槽
     while (true) {
         if (!ig.next(&kv))
             break;
@@ -650,17 +653,18 @@ static void dd_update_mapping(VM &vm, Value target, Value mapping) {
             Value extra;
             if (!ig2.next(&k))
                 pyl_error(vm, EXC_VALUE, "dictionary update sequence element has length 0; 2 is required");
-            Root<Value> pk(vm, k);
+            pk.rebind(k);
             if (!ig2.next(&v))
                 pyl_error(vm, EXC_VALUE, "dictionary update sequence element has length 1; 2 is required");
-            Root<Value> pv(vm, v);
+            pv.rebind(v);
             if (ig2.next(&extra))
                 pyl_error(vm, EXC_VALUE, "dictionary update sequence element has length > 2; 2 is required");
             DefaultDict *dd = dd_of(vm, ptarget.get(), "update");
             dict_set(vm, ::pyl::root_arg(vm, dd->d), pk.get(), pv.get());
             continue;
         }
-        Root<Value> pk(vm, k), pv(vm, v);
+        pk.rebind(k);
+        pv.rebind(v);
         DefaultDict *dd = dd_of(vm, ptarget.get(), "update");
         dict_set(vm, ::pyl::root_arg(vm, dd->d), pk.get(), pv.get());
     }
@@ -670,6 +674,7 @@ static void dd_update_kw(VM &vm, Value target, Handle<Dict> kw) {
     if (!kw || !kw->elive)
         return;
     Root<Value> ptarget(vm, target);
+    Root<Value> pk(vm, VAL_NONE), pv(vm, VAL_NONE); // 循环复用根槽
     for (uint32_t i = 0; i < kw->esize; i++) {
         Value k, v;
         {
@@ -680,7 +685,8 @@ static void dd_update_kw(VM &vm, Value target, Handle<Dict> kw) {
         }
         if (k == VAL_UNDEF)
             continue;
-        Root<Value> pk(vm, k), pv(vm, v);
+        pk.rebind(k);
+        pv.rebind(v);
         DefaultDict *dd = dd_of(vm, ptarget.get(), "update");
         dict_set(vm, ::pyl::root_arg(vm, dd->d), pk.get(), pv.get());
     }
@@ -906,11 +912,13 @@ static Value m_dd_popitem(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
     Root<Value> pself(vm, pyl_payload(vm, MSELF, PK_DEFAULTDICT));
     DefaultDict *dd = dd_of(vm, pself.get(), "popitem");
     Dict *d = dd->d;
+    Root<Value> pk(vm, VAL_NONE), pv(vm, VAL_NONE); // 循环复用根槽
     for (uint32_t i = d->esize; i-- > 0;) {
         if (d->entries[i].k == VAL_UNDEF)
             continue;
         Value k = d->entries[i].k, v = d->entries[i].v;
-        Root<Value> pk(vm, k), pv(vm, v);
+        pk.rebind(k);
+        pv.rebind(v);
         dd = dd_of(vm, pself.get(), "popitem");
         dict_del(vm, ::pyl::root_arg(vm, dd->d), pk.get());
         Value kv[2] = {pk.get(), pv.get()};
@@ -939,6 +947,7 @@ static Value m_dd_copy(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
     dst->default_factory = src->default_factory;
     gc_barrier(vm, (GCObject *)dst, src->default_factory);
     Root<Value> psrc(vm, v_ptrv(src->d));
+    Root<Value> pk(vm, VAL_NONE), pv(vm, VAL_NONE); // 循环复用根槽
     for (uint32_t i = 0;; i++) {
         Dict *s = (Dict *)v_ptr(psrc.get());
         if (!s->entries || i >= s->esize)
@@ -946,7 +955,8 @@ static Value m_dd_copy(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
         if (s->entries[i].k == VAL_UNDEF)
             continue;
         Value k = s->entries[i].k, v = s->entries[i].v;
-        Root<Value> pk(vm, k), pv(vm, v);
+        pk.rebind(k);
+        pv.rebind(v);
         dst = (DefaultDict *)v_ptr(pdst.get());
         dict_set(vm, ::pyl::root_arg(vm, dst->d), pk.get(), pv.get());
     }

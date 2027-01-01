@@ -317,6 +317,7 @@ static Str *repr_impl(VM &vm, Value v, int depth) {
         SbGuard sbg(vm, sb);
         sb.putc1(vm, '{');
         bool first = true;
+        Root<Value> rv(vm, VAL_NONE); // 循环复用根槽：值跨首个 repr_impl 保活并随搬迁更新
         for (uint32_t i = 0;; i++) {
             Dict *d = (Dict *)v_ptr(pself.get());
             if (!d->entries || i >= d->esize)
@@ -327,7 +328,7 @@ static Str *repr_impl(VM &vm, Value v, int depth) {
                 sb.put(vm, ", ", 2);
             first = false;
             Value kv = d->entries[i].k, vv = d->entries[i].v;
-            Root<Value> rv(vm, vv); // 值跨首个 repr_impl 保活并随搬迁更新
+            rv.rebind(vv);
             Str *k = repr_impl(vm, kv, depth + 1);
             sb.put(vm, k->data, k->len);
             sb.put(vm, ": ", 2);

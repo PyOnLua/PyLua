@@ -772,8 +772,8 @@ pyl_value x_kwargs(pyl_vm *v) {
         Value it = pyl_getiter(vm, dictv);
         Root<Value> lpit(RootLocalTag{}, vm, it);
         Value k;
+        Root<Value> lpk(RootLocalTag{}, vm, k); // 循环复用键根
         while (pyl_iternext(vm, it, &k)) {
-            Root<Value> lpk(RootLocalTag{}, vm, k);
             Value val = pyl_getitem(vm, dictv, k);
             dict_set(vm, ::pyl::root_arg(vm, (Dict *)v_ptr(outv)), k, val);
         }

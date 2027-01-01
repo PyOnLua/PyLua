@@ -598,6 +598,7 @@ static Value ex_mod_classes(VM &vm, uint32_t ab, int nargs, Handle<Dict>) {
         pyl_error(vm, EXC_TYPE, "mod_classes expects module");
     Root<Module> pm(vm, (Module *)v_ptr(mv));
     Root<Dict> out(vm, pyl_new_dict(vm));
+    Root<Value> rek(vm, VAL_NONE), rev(vm, VAL_NONE); // 循环复用根槽
     for (uint32_t i = 0;; i++) {
         Value ek, ev;
         {
@@ -612,8 +613,8 @@ static Value ex_mod_classes(VM &vm, uint32_t ab, int nargs, Handle<Dict>) {
         if (ek == VAL_UNDEF || ev == VAL_UNDEF)
             continue;
         if (v_is_ptr(ev) && v_ptr(ev)->tt == T_TYPE) {
-            Root<Value> rek(vm, ek);
-            Root<Value> rev(vm, ev);
+            rek.rebind(ek);
+            rev.rebind(ev);
             dict_set(vm, ::pyl::root_arg(vm, out), rek.get(), rev.get());
         }
     }

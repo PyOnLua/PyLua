@@ -183,6 +183,7 @@ Value lru_call(VM &vm, uint32_t func_idx, int nargs, Handle<Dict> kw) {
     // 淘汰（有界且满）：先删 map，重入返回后校验 victim 槽仍归原 key 才摘链归还空槽。
     // 期间用户键 __hash__/__eq__ 可调 cache_clear()；校验失败（槽已清空/复用）时不得动链。
     // 用 while 直到 count < maxsize，避免一次淘汰后重入令计数增长仍超限（H28）。
+    Root<Value> pvkey(vm, VAL_NONE); // 循环复用淘汰键根
     while (c->maxsize > 0 && c->count >= (uint64_t)c->maxsize && c->head >= 0) {
         int32_t victim = c->head;
         if ((uint32_t)victim >= c->cap)
@@ -190,7 +191,7 @@ Value lru_call(VM &vm, uint32_t func_idx, int nargs, Handle<Dict> kw) {
         Value vkey = c->slots[victim].key;
         if (vkey == VAL_UNDEF)
             break; // 损坏链：避免死循环
-        Root<Value> pvkey(vm, vkey);
+        pvkey.rebind(vkey);
         dict_del(vm, ::pyl::root_arg(vm, c->map), pvkey.get());
         if ((uint32_t)victim >= c->cap || c->slots[victim].key != pvkey.get())
             break;

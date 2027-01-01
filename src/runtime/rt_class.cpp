@@ -860,6 +860,7 @@ static Value create_class_impl(VM &vm, uint32_t args_base, int nargs, Handle<Dic
         scope.set(hook_slot, kwds0_v);
         if (has_meta_kw) {
             Root<Dict> rcopy(vm, pyl_new_dict(vm));
+            Root<Value> pk(vm, VAL_NONE), pv(vm, VAL_NONE); // 循环复用根槽
             for (uint32_t i = 0; i < ((Dict *)v_ptr(kwds0_v))->esize; i++) {
                 Dict *src = (Dict *)v_ptr(kwds0_v); // 每轮重取：自定义键的 __hash__/__eq__ 可清空/改写源字典
                 // 经 __create_class__ 第 5 参传入的字典可带自定义键
@@ -868,9 +869,9 @@ static Value create_class_impl(VM &vm, uint32_t args_base, int nargs, Handle<Dic
                 if (src->entries[i].k == VAL_UNDEF)
                     continue;
                 Value k = src->entries[i].k, vv = src->entries[i].v;
-                Root<Value> pk(vm, k);
-                Root<Value> pv(vm, vv);
-                dict_set(vm, ::pyl::root_arg(vm, rcopy), k, vv);
+                pk.rebind(k);
+                pv.rebind(vv);
+                dict_set(vm, ::pyl::root_arg(vm, rcopy), pk.get(), pv.get());
             }
             dict_del_str_internal(vm, ::pyl::root_arg(vm, rcopy), pyl_str_c(vm, "metaclass"));
             scope.set(hook_slot, rcopy.value());
@@ -1204,6 +1205,7 @@ static Value create_class_impl(VM &vm, uint32_t args_base, int nargs, Handle<Dic
             Value mk;
             if (dict_get_str_internal(vm, ::pyl::root_arg(vm, (Dict *)v_ptr(kwds_v)), pyl_str_c(vm, "metaclass"), &mk)) {
                 Root<Dict> rcopy(vm, pyl_new_dict(vm));
+                Root<Value> pk(vm, VAL_NONE), pv(vm, VAL_NONE); // 循环复用根槽
                 for (uint32_t i = 0; i < ((Dict *)v_ptr(kwds_v))->esize; i++) {
                     Dict *src =
                         (Dict *)v_ptr(kwds_v); // 同 hook_kwds 拷贝：自定义键的 __hash__/__eq__ 可清空/改写源字典
@@ -1212,9 +1214,9 @@ static Value create_class_impl(VM &vm, uint32_t args_base, int nargs, Handle<Dic
                     if (src->entries[i].k == VAL_UNDEF)
                         continue;
                     Value k = src->entries[i].k, vv = src->entries[i].v;
-                    Root<Value> pk(vm, k);
-                    Root<Value> pv(vm, vv);
-                    dict_set(vm, ::pyl::root_arg(vm, rcopy), k, vv);
+                    pk.rebind(k);
+                    pv.rebind(vv);
+                    dict_set(vm, ::pyl::root_arg(vm, rcopy), pk.get(), pv.get());
                 }
                 dict_del_str_internal(vm, ::pyl::root_arg(vm, rcopy), pyl_str_c(vm, "metaclass"));
                 kwds_v = rcopy->elive ? rcopy.value() : VAL_NONE;
@@ -1290,6 +1292,7 @@ static Value n_merge(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
     Root<Value> lps(RootLocalTag{}, vm, src_v);
     if (dict_merge_plain(vm, dst_v, src_v))
         return VAL_NONE;
+    Root<Value> pk(vm, VAL_NONE), pv(vm, VAL_NONE); // 循环复用根槽
     for (uint32_t i = 0; i < ((Dict *)v_ptr(src_v))->esize; i++) {
         Dict *src = (Dict *)v_ptr(src_v);
         if (src->entries[i].k == VAL_UNDEF)
@@ -1297,9 +1300,9 @@ static Value n_merge(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
         // 键、值先按位拷出并钉住：dict_set 跑键的 __hash__ / __eq__ 期间，源字典里的这个条目可能被用户代码删掉（同
         // m_dict_update）
         Value k = src->entries[i].k, v = src->entries[i].v;
-        Root<Value> pk(vm, k);
-        Root<Value> pv(vm, v);
-        dict_set(vm, ::pyl::root_arg(vm, (Dict *)v_ptr(dst_v)), k, v);
+        pk.rebind(k);
+        pv.rebind(v);
+        dict_set(vm, ::pyl::root_arg(vm, (Dict *)v_ptr(dst_v)), pk.get(), pv.get());
     }
     return VAL_NONE;
 }
@@ -1383,6 +1386,7 @@ static Value n_import_star(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) 
     if (dict_get_str_internal(vm, ::pyl::root_arg(vm, src), all_name, &allv)) {
         IterGuard ig(vm, allv);
         Value item;
+        Root<Value> pk(vm, VAL_NONE); // 循环复用元素根
         while (true) {
             if (!ig.next(&item))
                 break;
@@ -1390,7 +1394,7 @@ static Value n_import_star(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) 
                 pyl_error(vm, EXC_TYPE, "Item in %s.__all__ must be str, not %s", m->name ? m->name->data : "module",
                           pyl_type_name(vm, item));
             Str *k = (Str *)v_ptr(item);
-            Root<Value> pk(vm, item);
+            pk.rebind(item);
             Value vv = pyl_getattr(vm, v_ptrv(m), k);
             k = (Str *)v_ptr(pk.get()); // __getattr__ 可重入搬迁：按根槽重取
             dict_set_str_internal(vm, ::pyl::root_arg(vm, (Dict *)v_ptr(envv)), k, vv); // 迭代/getattr 后 env 必须重取

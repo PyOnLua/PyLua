@@ -282,6 +282,8 @@ static yyjson_mut_val *json_to_yy(VM &vm, yyjson_mut_doc *doc, Value v, int dept
             ctx.active.insert(gc_obj_uid(vm, od));
         out = jy_chk(vm, yyjson_mut_obj(doc));
         if (!ctx.sort_keys) {
+            Value kv0 = VAL_NONE;
+            Root<Value> kpin(RootLocalTag{}, vm, kv0); // 循环复用键根（随搬迁自动更新）
             for (uint32_t k = 0;; k++) {
                 GCObject *oc = v_ptr(v);
                 if (!oc || oc->tt != T_DICT)
@@ -289,7 +291,7 @@ static yyjson_mut_val *json_to_yy(VM &vm, yyjson_mut_doc *doc, Value v, int dept
                 Dict *d = (Dict *)oc;
                 if (k >= d->esize)
                     break;
-                Value kv0 = d->entries[k].k; // 位级先拷贝：strvalue 重入（用户 __str__）可
+                kv0 = d->entries[k].k; // 位级先拷贝：strvalue 重入（用户 __str__）可
                 if (kv0 == VAL_UNDEF)
                     continue; // rehash/增删——重入后 entries 下标 k 不可信
                 if (!((v_is_ptr(kv0) && v_ptr(kv0)->tt == T_STR) || v_is_int_kind(vm, kv0) || v_is_double(kv0) ||
@@ -299,8 +301,7 @@ static yyjson_mut_val *json_to_yy(VM &vm, yyjson_mut_doc *doc, Value v, int dept
                     pyl_error(vm, EXC_TYPE, "keys must be str, int, float, bool or None, not %s",
                               pyl_type_name(vm, kv0));
                 }
-                Root<Value> kpin(RootLocalTag{}, vm, kv0); // 键随搬迁自动更新
-                Str *ks = pyl_strvalue(vm, kv0);           // 键 str 化（可重入脚本）
+                Str *ks = pyl_strvalue(vm, kv0); // 键 str 化（可重入脚本）
                 yyjson_mut_val *kv = jy_chk(vm, yyjson_mut_strncpy(doc, ks->data, ks->len));
                 // 值经 dict_get 重取（键对象位级不变=同键，取现值位；键被重入删除 → 跳过——dict_get 重验+restart
                 // 同型，CPython 迭代中增删的宽松近似）
