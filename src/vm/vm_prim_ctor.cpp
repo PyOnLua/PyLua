@@ -331,8 +331,7 @@ static bool list_fill_nat_fast(VM &vm, Value src, Value *out) {
 static bool dict_fill_zip_fast(VM &vm, Value zipv, Handle<Dict> d) {
     if (!v_is_ptr(zipv) || v_ptr(zipv)->tt != T_NATITER)
         return false;
-    Root<Value> pz(vm, zipv);
-    NatIter *ni = (NatIter *)v_ptr(pz.get());
+    NatIter *ni = (NatIter *)v_ptr(zipv);
     if (ni->kind != 3 || ni->strict != 0 || ni->n != 2)
         return false;
     Value iv0 = ni_its(ni)[0], iv1 = ni_its(ni)[1];
@@ -366,7 +365,7 @@ static bool dict_fill_zip_fast(VM &vm, Value zipv, Handle<Dict> d) {
         kind = kk;
     }
     auto advance_zip_iters = [&]() {
-        ni = (NatIter *)v_ptr(pz.get());
+        ni = (NatIter *)v_ptr(zipv);
         i0 = (Iter *)v_ptr(ni_its(ni)[0]);
         i1 = (Iter *)v_ptr(ni_its(ni)[1]);
         if (same_it) {
@@ -392,7 +391,7 @@ static bool dict_fill_zip_fast(VM &vm, Value zipv, Handle<Dict> d) {
     if (dp->ecap == 0 || dp->icap == 0)
         return false;
     for (uint64_t k = 0; k < pairs; k++) {
-        ni = (NatIter *)v_ptr(pz.get());
+        ni = (NatIter *)v_ptr(zipv);
         i0 = (Iter *)v_ptr(ni_its(ni)[0]);
         i1 = (Iter *)v_ptr(ni_its(ni)[1]);
         s0 = v_ptr(i0->src);
@@ -636,11 +635,10 @@ Value prim_type_call(VM &vm, Type *t, uint32_t args_base, int nargs, Handle<Dict
         if (nargs == 0)
             return v_ptrv(pyl_new_list(vm));
         if (v_is_ptr(a0) && (v_ptr(a0)->tt == T_LIST || v_ptr(a0)->tt == T_TUPLE)) {
-            Root<Value> ps(vm, a0);
-            GCObject *so = v_ptr(ps.get());
+            GCObject *so = v_ptr(a0);
             uint32_t n = so->tt == T_LIST ? ((List *)so)->size : ((Tuple *)so)->len;
             List *nl = pyl_new_list_n(vm, n);
-            so = v_ptr(ps.get());
+            so = v_ptr(a0);
             const Value *items = so->tt == T_LIST ? ((List *)so)->items : ((Tuple *)so)->items;
             if (n) {
                 memcpy(nl->items, items, (size_t)n * sizeof(Value));
@@ -652,10 +650,9 @@ Value prim_type_call(VM &vm, Type *t, uint32_t args_base, int nargs, Handle<Dict
             return v_ptrv(nl);
         }
         if (v_is_ptr(a0) && v_ptr(a0)->tt == T_SET) {
-            Root<Value> ps(vm, a0);
-            uint32_t cnt = ((Set *)v_ptr(ps.get()))->items->elive;
+            uint32_t cnt = ((Set *)v_ptr(a0))->items->elive;
             List *nl = pyl_new_list_n(vm, cnt);
-            Set *s0 = (Set *)v_ptr(ps.get());
+            Set *s0 = (Set *)v_ptr(a0);
             Dict *d0 = s0->items;
             uint32_t w = 0;
             for (uint32_t i = 0; i < d0->esize; i++) {
@@ -680,12 +677,11 @@ Value prim_type_call(VM &vm, Type *t, uint32_t args_base, int nargs, Handle<Dict
                 return outv;
         }
         if (v_is_ptr(a0) && v_ptr(a0)->tt == T_DICTVIEW) {
-            Root<Value> ps(vm, a0);
-            Dict *d0 = ((DictView *)v_ptr(ps.get()))->d;
-            uint8_t dkind = ((DictView *)v_ptr(ps.get()))->kind;
+            Dict *d0 = ((DictView *)v_ptr(a0))->d;
+            uint8_t dkind = ((DictView *)v_ptr(a0))->kind;
             List *nl = pyl_new_list_n(vm, d0->elive);
             if (dkind != 2) {
-                DictView *dv = (DictView *)v_ptr(ps.get());
+                DictView *dv = (DictView *)v_ptr(a0);
                 Dict *d = dv->d;
                 uint32_t esz = d->esize;
                 Entry *ents = d->entries;
@@ -718,7 +714,7 @@ Value prim_type_call(VM &vm, Type *t, uint32_t args_base, int nargs, Handle<Dict
             }
             // items：预分配 list + 直接构造 2 元组（避免 pyl_new_tuple_n 与逐项重取 view/屏障探测）。
             {
-                DictView *dv = (DictView *)v_ptr(ps.get());
+                DictView *dv = (DictView *)v_ptr(a0);
                 Dict *d = dv->d;
                 uint32_t esz = d->esize;
                 Entry *ents = d->entries;
@@ -833,13 +829,12 @@ Value prim_type_call(VM &vm, Type *t, uint32_t args_base, int nargs, Handle<Dict
         if (nargs == 0)
             return v_ptrv(pyl_new_tuple(vm, nullptr, 0));
         if (v_is_ptr(a0) && (v_ptr(a0)->tt == T_LIST || v_ptr(a0)->tt == T_TUPLE)) {
-            Root<Value> ps(vm, a0);
-            GCObject *so = v_ptr(ps.get());
+            GCObject *so = v_ptr(a0);
             uint32_t n = so->tt == T_LIST ? ((List *)so)->size : ((Tuple *)so)->len;
             if (n == 0)
                 return v_ptrv(pyl_new_tuple(vm, nullptr, 0));
             Tuple *t = pyl_new_tuple_n(vm, n);
-            so = v_ptr(ps.get());
+            so = v_ptr(a0);
             const Value *items = so->tt == T_LIST ? ((List *)so)->items : ((Tuple *)so)->items;
             memcpy(t->items, items, (size_t)n * sizeof(Value));
             t->len = n;

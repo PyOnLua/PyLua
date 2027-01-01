@@ -510,7 +510,6 @@ static Value mm_fsum(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
 static Value mm_prod(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
     NA1();
     RootScope scope(vm);
-    Root<Value> pkw(vm, kw.value());
     auto KW = [&]() -> Handle<Dict> { return kw; };
     RootScope::Slot sacc = scope.slot(VAL_NONE);
     Value start = pyl_int(vm, 1);

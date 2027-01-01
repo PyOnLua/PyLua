@@ -913,7 +913,6 @@ bool pyl_eq(VM &vm, Value a, Value b) {
         // 实例与其他：调用 __eq__（左侧优先，右侧反射兜底）
         auto try_eq = [&](Value &lhs, Value &rhs) -> int {
             if (v_is_ptr(lhs) && v_ptr(lhs)->tt == T_INSTANCE) {
-                Root<Value> pl(RootLocalTag{}, vm, lhs), pr(RootLocalTag{}, vm, rhs);
                 Instance *in = (Instance *)v_ptr(lhs);
                 Value f = type_find_attr(vm, in->type, pyl_rstr(vm, RID_EQ));
                 if (v_is_ptr(f) && v_ptr(f)->tt == T_FUNCTION) {
@@ -970,7 +969,6 @@ bool pyl_eq(VM &vm, Value a, Value b) {
         // 左侧实例 __eq__ 优先，失败后右侧实例反射（Python 反射协议近似）
         auto try_eq_one = [&](Value &lhs, Value &rhs) -> int {
             if (v_is_ptr(lhs) && v_ptr(lhs)->tt == T_INSTANCE) {
-                Root<Value> pl(RootLocalTag{}, vm, lhs), pr(RootLocalTag{}, vm, rhs);
                 Instance *in = (Instance *)v_ptr(lhs);
                 Value f = type_find_attr(vm, in->type, pyl_rstr(vm, RID_EQ));
                 if (v_is_ptr(f) && v_ptr(f)->tt == T_FUNCTION) {

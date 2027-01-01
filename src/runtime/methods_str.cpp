@@ -886,8 +886,8 @@ static Value m_str_splitlines(VM& vm, uint32_t args_base, int nargs, Handle<Dict
   if (nargs == 1 && (!kw || !kw->elive)) {
     Str* s0 = methods_as_str(vm, MSELF, "splitlines");
     if (s0->h.marked & GC_ASCII) {
-      Root<Str> ps(vm, s0);
-      Root<List> out(vm, pyl_new_list(vm));
+      Str* ps = s0;
+      List* out = pyl_new_list(vm);
       const char* d = ps->data;
       uint32_t n = ps->len, start = 0, i = 0;
       while (i < n) {
@@ -926,13 +926,11 @@ static Value m_str_splitlines(VM& vm, uint32_t args_base, int nargs, Handle<Dict
         }
         list_push(vm, out, v_ptrv(ls));
       }
-      return out.value();
+      return v_ptrv(out);
     }
   }
-  Root<Value> pkw(vm, kw.value());
   auto KW = [&]() -> Handle<Dict> { return kw; };
   Value keepv = MNARG(1) ? MARG(1) : VAL_UNDEF;
-  Root<Value> lpkeep(RootLocalTag{}, vm, keepv);
   str_kw_reject_other(vm, KW(), "keepends", nullptr, "splitlines");
   Value kv = str_kw_get(vm, KW(), "keepends");
   if (kv != VAL_UNDEF) {
@@ -940,9 +938,10 @@ static Value m_str_splitlines(VM& vm, uint32_t args_base, int nargs, Handle<Dict
       pyl_error(vm, EXC_TYPE, "splitlines() got multiple values for argument 'keepends'");
     keepv = kv;
   }
-  Root<Str> ps(vm, methods_as_str(vm, MSELF, "splitlines"));
+  // 真值判定可重入（__bool__）：先算 keep，之后 MSELF 从实参槽重取，免挂根
   bool keep = keepv != VAL_UNDEF && pyl_truthy(vm, keepv);
-  Root<List> out(vm, pyl_new_list(vm));
+  Str* ps = methods_as_str(vm, MSELF, "splitlines");
+  List* out = pyl_new_list(vm);
   if (ps->h.marked & GC_ASCII) { // 纯 ASCII 快路径：字节扫描 + 免 ASCII 复扫
     const char* d = ps->data;
     uint32_t n = ps->len, start = 0, i = 0;
@@ -969,7 +968,7 @@ static Value m_str_splitlines(VM& vm, uint32_t args_base, int nargs, Handle<Dict
     }
     if (start < ps->len)
       list_push(vm, out, v_ptrv(pyl_str_new_ascii(vm, ps->data + start, ps->len - start)));
-    return out.value();
+    return v_ptrv(out);
   }
   uint32_t start = 0, i = 0;
   while (i < ps->len) {
@@ -998,7 +997,7 @@ static Value m_str_splitlines(VM& vm, uint32_t args_base, int nargs, Handle<Dict
   }
   if (start < ps->len)
     list_push(vm, out, v_ptrv(pyl_str_new(vm, ps->data + start, ps->len - start, false)));
-  return out.value();
+  return v_ptrv(out);
 }
 // non-reentrant: 参数解析/字符串替换仅分配与扫描，无用户代码/GC 点。
 static Value m_str_replace(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
@@ -1648,7 +1647,6 @@ static Value m_str_count(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw)
 static Str* str_format_core(VM& vm, Str* s, uint32_t args_base, int nargs, Handle<Dict> kw,
                             int* auto_idx, int depth) {
   Root<Str> ps(vm, s);
-  Root<Value> pkw(vm, kw.value());
   StrBuf sb;
   sb.init();
   SbGuard sbg(vm, sb);
@@ -1709,7 +1707,8 @@ static Str* str_format_core(VM& vm, Str* s, uint32_t args_base, int nargs, Handl
             pyl_error(vm, EXC_INDEX, "Replacement index out of range");
           v = ARG((uint32_t)idx + 1);
         } else {
-          Dict* kwd = v_is_ptr(pkw.get()) ? (Dict*)v_ptr(pkw.get()) : nullptr;
+          Value kwv = kw.value();
+          Dict* kwd = v_is_ptr(kwv) ? (Dict*)v_ptr(kwv) : nullptr;
           if (!kwd || !dict_get_str_internal(vm, ::pyl::root_arg(vm, kwd), pyl_str_new(vm, base.data(), (uint32_t)base.size(), true), &v))
             pyl_error(vm, EXC_KEY, "'%s'", base.c_str());
         }
@@ -1724,8 +1723,7 @@ static Str* str_format_core(VM& vm, Str* s, uint32_t args_base, int nargs, Handl
             while (kp0 < key.size() && key[kp0] != '.' && key[kp0] != '[') kp0++;
             if (kp0 == b) pyl_error(vm, EXC_VALUE, "Empty attribute in format string");
             Str* attr = pyl_str_new(vm, key.data() + b, (uint32_t)(kp0 - b), false);
-            Root<Value> pattr(vm, v_ptrv(attr));
-            v = pyl_getattr(vm, v, attr);
+            v = pyl_getattr(vm, v, attr); // pyl_getattr 内部自带 name 根
           } else if (key[kp0] == '[') {
             kp0++;
             size_t b = kp0;
@@ -1746,8 +1744,7 @@ static Str* str_format_core(VM& vm, Str* s, uint32_t args_base, int nargs, Handl
             } else {
               idxv = v_ptrv(pyl_str_new(vm, key.data() + b, (uint32_t)len_idx, false));
             }
-            Root<Value> pidx(RootLocalTag{}, vm, idxv);
-            v = pyl_getitem(vm, v, idxv);
+            v = pyl_getitem(vm, v, idxv); // key 由 pyl_getitem/调用入口保活
           } else {
             break;
           }

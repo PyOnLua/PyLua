@@ -40,7 +40,6 @@ static uint32_t opt_flags(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw
 
 // ---- 模块形实现——不对外注册，Pattern 方法 rm_* 与 stdlib/re.pyl 前端经此复用
 static Value rn_compile(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
-    Root<Value> pkw(vm, kw.value());
     auto KW = [&]() -> Handle<Dict> { return kw; };
     uint32_t flags = opt_flags(vm, args_base, nargs, KW(), 1);
     Value pat = nargs >= 1 ? ARG(0) : VAL_NONE;
@@ -57,12 +56,10 @@ static void need_args(VM &vm, int nargs, int n, const char *who) {
 }
 static Value rn_match(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
     need_args(vm, nargs, 2, "match");
-    Root<Value> pkw(vm, kw.value());
     auto KW = [&]() -> Handle<Dict> { return kw; };
     uint32_t flags = opt_flags(vm, args_base, nargs, KW(), 2);
     Value pat = ARG(0); // flags 的 kw 查询可重入搬迁：之后按当前栈槽重取
     Value rev = re_arg_pattern(vm, pat, flags);
-    Root<Value> lpre(RootLocalTag{}, vm, rev);
     Regex *re = (Regex *)v_ptr(rev);
     subj_check_mix(vm, re, ARG(1));
     SubjV sv = subj_view(vm, ARG(1), "subject");
@@ -70,21 +67,16 @@ static Value rn_match(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
 }
 static Value rn_findall(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
     need_args(vm, nargs, 2, "findall");
-    Root<Value> pkw(vm, kw.value());
     auto KW = [&]() -> Handle<Dict> { return kw; };
     uint32_t flags = opt_flags(vm, args_base, nargs, KW(), 2);
     Value pat = ARG(0);
-    RootScope s(vm);
     Value rev = re_arg_pattern(vm, pat, flags);
-    Root<Value> lpre(RootLocalTag{}, vm, rev);
     Regex *re = (Regex *)v_ptr(rev);
     subj_check_mix(vm, re, ARG(1));
     Value subj = ARG(1);
     SubjV sv = subj_view(vm, subj, "subject");
     List *out = pyl_new_list(vm);
-    s.pin(v_ptrv(out));
-    RootScope::Slot pin_it = s.slot(VAL_NONE);
-    RootScope::Slot pin_scratch = s.slot(VAL_NONE);
+    List *scratch = nullptr; // ng>1 复用组列表；仅分配窗口，无 GC 点
     re_iter_all(vm, re, sv, [&](const int32_t *caps, uint32_t ng) {
         Value item;
         if (ng == 0) {
@@ -93,26 +85,18 @@ static Value rn_findall(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw) 
             int32_t a = caps[2], b = caps[3];
             item = a < 0 ? subj_empty(vm, sv.is_b) : subj_slice(vm, subj, a, b);
         } else {
-            List *t = nullptr;
-            Value sv_t = s.get(pin_scratch);
-            if (sv_t == VAL_NONE) {
-                t = pyl_new_list(vm);
-                s.set(pin_scratch, v_ptrv(t));
-            } else {
-                t = (List *)v_ptr(sv_t);
-                t->size = 0;
-            }
+            if (!scratch)
+                scratch = pyl_new_list(vm);
+            else
+                scratch->size = 0;
             for (uint32_t g = 1; g <= ng; g++) {
                 int32_t a = caps[2 * g];
                 Value gs = a < 0 ? subj_empty(vm, sv.is_b) : subj_slice(vm, subj, a, caps[2 * g + 1]);
-                t = (List *)v_ptr(s.get(pin_scratch));
-                list_push(vm, t, gs);
+                list_push(vm, scratch, gs);
             }
-            t = (List *)v_ptr(s.get(pin_scratch));
-            item = v_ptrv(pyl_new_tuple(vm, t->items, t->size));
-            ((List *)v_ptr(s.get(pin_scratch)))->size = 0;
+            item = v_ptrv(pyl_new_tuple(vm, scratch->items, scratch->size));
+            scratch->size = 0;
         }
-        s.set(pin_it, item); // push 前临时根
         list_push(vm, out, item);
         return true;
     });
@@ -120,23 +104,17 @@ static Value rn_findall(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw) 
 }
 static Value rn_finditer(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
     need_args(vm, nargs, 2, "finditer");
-    Root<Value> pkw(vm, kw.value());
     auto KW = [&]() -> Handle<Dict> { return kw; };
     uint32_t flags = opt_flags(vm, args_base, nargs, KW(), 2);
     Value pat = ARG(0);
-    RootScope s(vm); // re / out / Match 槽统一由作用域回收
     Value rev = re_arg_pattern(vm, pat, flags);
-    Root<Value> lpre(RootLocalTag{}, vm, rev);
     Regex *re = (Regex *)v_ptr(rev);
     subj_check_mix(vm, re, ARG(1));
     Value subj = ARG(1);
     SubjV sv = subj_view(vm, subj, "subject");
     List *out = pyl_new_list(vm);
-    s.pin(v_ptrv(out));
-    RootScope::Slot pin_m = s.slot(VAL_NONE);
     re_iter_all(vm, re, sv, [&](const int32_t *caps, uint32_t) {
         Value m = make_match(vm, re, subj, caps);
-        s.set(pin_m, m);
         list_push(vm, out, m);
         return true;
     });
@@ -145,7 +123,6 @@ static Value rn_finditer(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw)
 // sub(subn=false) / subn(subn=true)：单次扫描完成替换并统计命中次数
 static Value re_sub_common(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw, bool want_count) {
     need_args(vm, nargs, 3, want_count ? "subn" : "sub");
-    Root<Value> pkw(vm, kw.value());
     auto KW = [&]() -> Handle<Dict> { return kw; };
     uint32_t flags = opt_flags(vm, args_base, nargs, KW(), 4);
     Value pat = ARG(0);
@@ -338,46 +315,33 @@ static Value rn_sub(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
 }
 static Value rn_split(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
     need_args(vm, nargs, 2, "split");
-    Root<Value> pkw(vm, kw.value());
     auto KW = [&]() -> Handle<Dict> { return kw; };
     uint32_t flags = opt_flags(vm, args_base, nargs, KW(), 3);
     Value pat = ARG(0);
-    RootScope s(vm); // re / out / 临时项槽统一由作用域回收
     Value rev = re_arg_pattern(vm, pat, flags);
-    Root<Value> lpre(RootLocalTag{}, vm, rev);
     Regex *re = (Regex *)v_ptr(rev);
     subj_check_mix(vm, re, ARG(1));
     Value subj = ARG(1);
-    Root<Value> lpsubj(RootLocalTag{}, vm, subj);
     int64_t maxsplit = opt_int(vm, args_base, nargs, KW(), 2, "maxsplit");
-    re = (Regex *)v_ptr(lpre.get());
-    subj = lpsubj.get();
     SubjV sv = subj_view(vm, subj, "subject");
     List *out = pyl_new_list(vm);
-    s.pin(v_ptrv(out));
-    RootScope::Slot pin_it = s.slot(VAL_NONE);
     uint32_t last = 0, nsplits = 0;
     re_iter_all(vm, re, sv, [&](const int32_t *caps, uint32_t ng) -> bool {
         // 0 = 不限；负数 = 零次（CPython 3.12 同：re.split(p, s, -1) 不切、re.sub(p, r, s, -1) 不换）。
         if (maxsplit < 0 || (maxsplit > 0 && nsplits >= (uint64_t)maxsplit))
             return false;
-        Value piece = subj_slice(vm, subj, (int32_t)last, caps[0]);
-        s.set(pin_it, piece);
-        list_push(vm, out, piece);
+        list_push(vm, out, subj_slice(vm, subj, (int32_t)last, caps[0]));
         for (uint32_t g = 1; g <= ng; g++) {
             int32_t a = caps[2 * g];
             Value gp = a < 0 ? VAL_NONE // CPython：未参与匹配的捕获组输出 None（str/bytes 同）
                              : subj_slice(vm, subj, a, caps[2 * g + 1]);
-            s.set(pin_it, gp);
             list_push(vm, out, gp);
         }
         nsplits++;
         last = caps[1] >= caps[0] ? (uint32_t)caps[1] : (uint32_t)caps[0];
         return maxsplit <= 0 || nsplits < (uint64_t)maxsplit; // 够数即停
     });
-    Value tail = subj_slice(vm, subj, (int32_t)last, (int32_t)sv.n);
-    s.set(pin_it, tail);
-    list_push(vm, out, tail);
+    list_push(vm, out, subj_slice(vm, subj, (int32_t)last, (int32_t)sv.n));
     return v_ptrv(out);
 }
 static Value rn_escape(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {

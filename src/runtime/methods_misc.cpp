@@ -990,13 +990,12 @@ Value m_str_maketrans(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
     str_no_kw(vm, kw, "maketrans");
     if (nargs < 1 || nargs > 3)
         pyl_error(vm, EXC_TYPE, "maketrans expected 1 to 3 arguments, got %d", nargs);
-    Root<Dict> out(vm, pyl_new_dict(vm));
+    Dict *out = pyl_new_dict(vm); // 仅 int 键 plain 写入；无重入/GC 点
     if (nargs == 1) {
         Value src = ARG(0);
         if (!(v_is_ptr(src) && v_ptr(src)->tt == T_DICT))
             pyl_error(vm, EXC_TYPE, "maketrans() argument must be a dict");
-        Root<Value> psrc(RootLocalTag{}, vm, src);
-        Dict *d = (Dict *)v_ptr(psrc.get());
+        Dict *d = (Dict *)v_ptr(src);
         // Dict::generic 是粘滞标志（曾有非 str 键），不代表当前不可迭代（L14）
         for (uint32_t i = 0; i < d->esize; i++) {
             Entry &e = d->entries[i];
@@ -1013,11 +1012,10 @@ Value m_str_maketrans(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
             }
             dict_set(vm, ::pyl::root_arg(vm, out), pyl_int(vm, (int64_t)cp), vv);
         }
-        return out.value();
+        return v_ptrv(out);
     }
     Value xv = ARG(0), yv = ARG(1);
-    Root<Value> px(RootLocalTag{}, vm, xv), py(RootLocalTag{}, vm, yv);
-    if (!(v_is_ptr(px.get()) && v_ptr(px.get())->tt == T_STR) || !(v_is_ptr(py.get()) && v_ptr(py.get())->tt == T_STR))
+    if (!(v_is_ptr(xv) && v_ptr(xv)->tt == T_STR) || !(v_is_ptr(yv) && v_ptr(yv)->tt == T_STR))
         pyl_error(vm, EXC_TYPE, "maketrans arguments must be str");
     std::vector<uint32_t> xc, yc;
     auto decode_cps = [&](Str *s, std::vector<uint32_t> &out) {
@@ -1029,23 +1027,22 @@ Value m_str_maketrans(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
             i += adv ? adv : 1;
         }
     };
-    decode_cps((Str *)v_ptr(px.get()), xc);
-    decode_cps((Str *)v_ptr(py.get()), yc);
+    decode_cps((Str *)v_ptr(xv), xc);
+    decode_cps((Str *)v_ptr(yv), yc);
     if (xc.size() != yc.size())
         pyl_error(vm, EXC_VALUE, "the first two maketrans arguments must have equal length");
     for (size_t i = 0; i < xc.size(); i++)
         dict_set(vm, ::pyl::root_arg(vm, out), pyl_int(vm, (int64_t)xc[i]), pyl_int(vm, (int64_t)yc[i]));
     if (nargs == 3) {
         Value zv = ARG(2);
-        Root<Value> pz(RootLocalTag{}, vm, zv);
-        if (!(v_is_ptr(pz.get()) && v_ptr(pz.get())->tt == T_STR))
+        if (!(v_is_ptr(zv) && v_ptr(zv)->tt == T_STR))
             pyl_error(vm, EXC_TYPE, "maketrans arguments must be str");
         std::vector<uint32_t> zc;
-        decode_cps((Str *)v_ptr(pz.get()), zc);
+        decode_cps((Str *)v_ptr(zv), zc);
         for (uint32_t cp : zc)
             dict_set(vm, ::pyl::root_arg(vm, out), pyl_int(vm, (int64_t)cp), VAL_NONE);
     }
-    return out.value();
+    return v_ptrv(out);
 }
 
 Value m_str_translate(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw) {

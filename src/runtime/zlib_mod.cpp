@@ -242,7 +242,6 @@ static void z_raw_deflate_f(VM &vm, const uint8_t *d, uint32_t dn, mz_uint flags
 static Value zn_compress(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
     if (nargs < 1)
         pyl_error(vm, EXC_TYPE, "zlib.compress(data, level=-1, wbits=15)");
-    Root<Value> pkw(vm, kw.value());
     auto KW = [&]() -> Handle<Dict> { return kw; };
     int64_t level = -1, wbits = 15;
     z_opt_int(vm, KW(), &level, nargs, 1, args_base, "level", -1);
@@ -314,7 +313,6 @@ static Value zn_compress(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw)
 static Value zn_decompress(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
     if (nargs < 1)
         pyl_error(vm, EXC_TYPE, "zlib.decompress(data, wbits=15)");
-    Root<Value> pkw(vm, kw.value());
     auto KW = [&]() -> Handle<Dict> { return kw; };
     int64_t wbits = 15;
     z_opt_int(vm, KW(), &wbits, nargs, 1, args_base, "wbits", 15);

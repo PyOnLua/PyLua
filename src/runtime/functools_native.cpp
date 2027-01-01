@@ -40,14 +40,13 @@ Value pyl_partial_new(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
         }
         kw_v = dk.value();
     }
-    Root<Value> pkw(vm, kw_v);
     Partial *pt = (Partial *)gc_alloc(vm, T_PARTIAL, sizeof(Partial));
     pt->fn = VAL_NONE;
     pt->args = VAL_NONE;
     pt->kw = VAL_NONE;
     pt->fn = pfn.get();
     pt->args = pargs.get();
-    pt->kw = pkw.get();
+    pt->kw = kw_v;
     gc_barrier(vm, (GCObject *)pt, pt->fn);
     gc_barrier(vm, (GCObject *)pt, pt->args);
     gc_barrier(vm, (GCObject *)pt, pt->kw);

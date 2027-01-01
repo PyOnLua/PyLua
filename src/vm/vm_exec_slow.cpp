@@ -333,11 +333,9 @@ __attribute__((noinline)) void vm_op_concat_generic(VM &vm, uint32_t a, uint32_t
     if (v_is_ptr(v) && v_ptr(v)->tt == T_INSTANCE) {
         if (!exc_is(vm, v, EXC_BASE))
             pyl_error(vm, EXC_TYPE, "exceptions must derive from BaseException");
-        Root<Value> lp_v(RootLocalTag{}, vm, v);
         if (i_k(inst)) {
             Value cause = base[i_b(inst)];
             chk_def(vm, cause);
-            Root<Value> lp_cause(RootLocalTag{}, vm, cause);
             if (!v_is_none(cause))
                 exc_link(vm, v, "__cause__", cause);
             exc_link(vm, v, "__suppress_context__", VAL_TRUE);
@@ -347,9 +345,8 @@ __attribute__((noinline)) void vm_op_concat_generic(VM &vm, uint32_t a, uint32_t
     if (v_is_ptr(v) && v_ptr(v)->tt == T_TYPE) {
         Value cause = i_k(inst) ? base[i_b(inst)] : VAL_NONE;
         chk_def(vm, cause);
-        Root<Value> lp_cause(RootLocalTag{}, vm, cause);
+        Root<Value> lp_cause(RootLocalTag{}, vm, cause); // cause 跨 pyl_call 重入保活
         Value exc_inst = pyl_call(vm, v, nullptr, 0);
-        Root<Value> lp_exc(RootLocalTag{}, vm, exc_inst);
         if (!(v_is_ptr(exc_inst) && v_ptr(exc_inst)->tt == T_INSTANCE && exc_is(vm, exc_inst, EXC_BASE)))
             pyl_error(vm, EXC_TYPE, "exceptions must derive from BaseException");
         if (i_k(inst)) {
@@ -779,8 +776,7 @@ void vm_unpack_sequence(VM &vm, Value src, uint32_t n, uint32_t dst) {
             return;
         }
     }
-    Root<Value> psrc(vm, src);
-    IterGuard ig(vm, psrc.get());
+    IterGuard ig(vm, src);
     Value out = VAL_NONE;
     uint32_t got = 0;
     while (got < n) {
@@ -806,14 +802,11 @@ void vm_unpack_ex(VM &vm, Value src, uint32_t before, uint32_t after, uint32_t d
                 pyl_error(vm, EXC_VALUE, "not enough values to unpack (expected at least %lld, got %u)",
                           (long long)minlen, (unsigned)got);
             uint32_t mid_n = got - minlen;
-            Root<Value> psrc(vm, src);
-            Root<List> pmid(vm, pyl_new_list_n(vm, mid_n));
+            List *mp = pyl_new_list_n(vm, mid_n);
             {
                 NoGCGuard ng(vm);
-                Value sv = psrc.get();
-                GCObject *so = v_ptr(sv);
+                GCObject *so = v_ptr(src);
                 const Value *items = so->tt == T_TUPLE ? ((Tuple *)so)->items : ((List *)so)->items;
-                List *mp = pmid.raw(ng);
                 Value *base = vm.co->ci->base;
                 for (uint32_t i = 0; i < before; i++)
                     base[dst + i] = items[i];
@@ -822,7 +815,7 @@ void vm_unpack_ex(VM &vm, Value src, uint32_t before, uint32_t after, uint32_t d
                     gc_barrier_chunk(vm, (GCObject *)mp, j >> 6, mp->items[j]);
                 }
                 mp->size = mid_n;
-                base[dst + before] = pmid.value();
+                base[dst + before] = v_ptrv(mp);
                 for (uint32_t j = 0; j < after; j++)
                     base[dst + before + 1 + j] = items[got - after + j];
             }
@@ -831,8 +824,7 @@ void vm_unpack_ex(VM &vm, Value src, uint32_t before, uint32_t after, uint32_t d
     }
     Root<List> l(vm, pyl_new_list(vm));
     {
-        Root<Value> psrc(vm, src);
-        IterGuard ig(vm, psrc.get());
+        IterGuard ig(vm, src);
         Value out;
         while (true) {
             if (!ig.next(&out))
@@ -845,11 +837,11 @@ void vm_unpack_ex(VM &vm, Value src, uint32_t before, uint32_t after, uint32_t d
         pyl_error(vm, EXC_VALUE, "not enough values to unpack (expected at least %lld, got %u)", (long long)minlen,
                   (unsigned)total);
     uint32_t mid_n = total - minlen;
-    Root<List> mid(vm, pyl_new_list_n(vm, mid_n));
+    List *mid = pyl_new_list_n(vm, mid_n);
     {
         NoGCGuard ng(vm);
         List *lp = l.raw(ng);
-        List *mp = mid.raw(ng);
+        List *mp = mid;
         Value *base = vm.co->ci->base;
         for (uint32_t i = 0; i < before; i++)
             base[dst + i] = lp->items[i];
@@ -858,7 +850,7 @@ void vm_unpack_ex(VM &vm, Value src, uint32_t before, uint32_t after, uint32_t d
             gc_barrier_chunk(vm, (GCObject *)mp, j >> 6, mp->items[j]);
         }
         mp->size = mid_n;
-        base[dst + before] = mid.value();
+        base[dst + before] = v_ptrv(mp);
         for (uint32_t j = 0; j < after; j++)
             base[dst + before + 1 + j] = lp->items[total - after + j];
     }

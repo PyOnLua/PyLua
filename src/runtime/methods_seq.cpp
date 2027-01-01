@@ -101,7 +101,6 @@ static Value m_list_index(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
         if (en > (int64_t)l->size)
             en = l->size;
     }
-    Root<Value> pe(vm, VAL_NONE);
     // int48 目标 + 全 int48 区间：直接比较（无 pyl_eq/无重入），遇非 int 元素回退通用循环
     if (v_is_int(MARG(1))) {
         const int64_t needle = v_int(MARG(1));
@@ -130,7 +129,6 @@ static Value m_list_index(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
         if ((uint32_t)i >= l->size)
             break;
         Value elem = l->items[i];
-        pe.rebind(elem);
         if (pyl_eq(vm, elem, MARG(1)))
             return pyl_int(vm, i);
     }
@@ -161,14 +159,12 @@ static Value m_list_count(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
         if (i >= l->size)
             return pyl_int(vm, c);
     }
-    Root<Value> pe(vm, VAL_NONE);
     int64_t c = 0;
     for (uint32_t i = 0;; i++) {                 // nogc: 每轮只产出布尔（pyl_eq），本轮不产根
         l = methods_as_list(vm, MSELF, "count"); // pyl_eq 可能搬迁目标列表
         if (i >= l->size)
             break;
         Value elem = l->items[i];
-        pe.rebind(elem);
         if (pyl_eq(vm, elem, MARG(1)))
             c++;
     }
@@ -178,13 +174,11 @@ static Value m_list_remove(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) 
     MNEED(1, "remove");
     (void)nargs;
     List *l = methods_as_list(vm, MSELF, "remove");
-    Root<Value> pe(vm, VAL_NONE);
     for (uint32_t i = 0;; i++) {                  // nogc: 逐元素比较，只取布尔结果
         l = methods_as_list(vm, MSELF, "remove"); // pyl_eq 可能搬迁目标列表
         if (i >= l->size)
             break;
         Value elem = l->items[i];
-        pe.rebind(elem);
         if (pyl_eq(vm, elem, MARG(1))) {
             l = methods_as_list(vm, MSELF, "remove");
             if (i >= l->size)

@@ -1609,7 +1609,6 @@ Value re_compile_wrapped(VM &vm, Value pat, uint32_t flags) {
     Regex *re = (Regex *)gc_alloc(vm, T_REGEX, sizeof(Regex));
     re->pattern = VAL_NONE; // 先清字段（trav 安全）
     re->prog = nullptr;
-    Root<Regex> rre(vm, re);
     struct ProgOwner {
         RegexProg *p = nullptr;
         ~ProgOwner() { delete p; }

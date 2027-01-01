@@ -480,7 +480,6 @@ static Value cs_put(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
     }
     // 建节点并挂尾
     List *node = pyl_new_list_tmp(vm);
-    [[maybe_unused]] Root<Value> pnode(vm, v_ptrv(node)); // R5：dict_set 的 key 回调可重入/搬迁
     rs.set(s_node, v_ptrv(node));
     for (int i = 0; i < ND_NFIELDS; i++)
         list_push(vm, (List *)v_ptr(rs.get(s_node)), VAL_NONE);

@@ -485,9 +485,6 @@ Value n_callable(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
 Value n_sorted(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
     NARGC(nargs, 1);
     Root<List> l(vm, pyl_new_list(vm)); // 迭代源可为生成器：跨 resume 挂根
-    // kw 由调用方（precall/TAILCALL 的 Root<Value>）保活，但本函数内是裸 Dict*：迭代源可跑用户
-    // __iter__/__next__ 触发 minor，dict 被复制后旧地址即悬垂。跨迭代一律从根槽重取。
-    Root<Value> pkw(vm, kw.value());
     auto KW = [&]() -> Handle<Dict> { return kw; };
     // 迭代器+当前元素双根：迭代器（容器源会现造 T_ITER / 脚本 __iter__ 亦现造）与当前元素在 next 之后可能仅存 C 局部
     IterGuard ig(vm, ARG(0));
@@ -530,8 +527,7 @@ Value n_count_elements(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) { //
                     continue;
                 }
                 Root<Value> lpk(vm, k);
-                Root<Value> pcur(RootLocalTag{}, vm, cur);
-                scope.set(pin, pyl_arith(vm, OP_ADD, pcur.get(), v_int48(1)));
+                scope.set(pin, pyl_arith(vm, OP_ADD, cur, v_int48(1)));
                 dict_set(vm, ::pyl::root_arg(vm, pm), lpk.get(), scope.get(pin));
                 continue;
             }
@@ -542,8 +538,7 @@ Value n_count_elements(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) { //
         Root<Value> lpk(RootLocalTag{}, vm, k); // dict_get 的用户 __hash__/__eq__ 可搬迁键：后续从槽重取
         Value cur;
         if (dict_get(vm, ::pyl::root_arg(vm, pm), lpk.get(), &cur)) {
-            Root<Value> pcur(vm, cur);
-            scope.set(pin, pyl_arith(vm, OP_ADD, pcur.get(), v_int48(1))); // 值可能是任何数（mapping 累计形态）
+            scope.set(pin, pyl_arith(vm, OP_ADD, cur, v_int48(1))); // 值可能是任何数（mapping 累计形态）
             dict_set(vm, ::pyl::root_arg(vm, pm), lpk.get(), scope.get(pin));
         } else {
             dict_set(vm, ::pyl::root_arg(vm, pm), lpk.get(),
@@ -1105,9 +1100,6 @@ Value n_all(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
 }
 Value n_zip(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
     bool strict = false;
-    // kw 由调用方保活但本函数持裸 Dict*：strict 的真值判定可跑 __bool__（搬迁 GC），
-    // 之后继续按旧 kw->entries 遍历即悬垂。跨判定从根槽重取。
-    Root<Value> pkw(vm, kw.value());
     auto KW = [&]() -> Handle<Dict> { return kw; };
     if (KW() && KW()->esize) {
         for (uint32_t i = 0; i < KW()->esize; i++) { // nogc: 键/值只读名与真值，不入新容器

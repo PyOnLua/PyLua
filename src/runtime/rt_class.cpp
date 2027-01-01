@@ -1266,15 +1266,13 @@ static Value n_extend(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
         list_extend_bulk(vm, l, ARG(1));
         return VAL_NONE;
     }
-    // it/out 仅 C 局部持有，跨 pyl_iternext 重入（__next__ 内的 gc_check）——IterGuard双根（next 刷新元素槽）。
-    Value lv = ARG(0);
-    Root<Value> lpl(RootLocalTag{}, vm, lv);
+    // 跨 pyl_iternext 重入：目标列表每轮从实参槽重取，IterGuard 双根（next 刷新元素槽）。
     IterGuard ig(vm, ARG(1));
     Value out;
     while (true) {
         if (!ig.next(&out))
             break;
-        list_push(vm, (List *)v_ptr(lv), out);
+        list_push(vm, (List *)v_ptr(ARG(0)), out);
     }
     return VAL_NONE;
 }

@@ -226,8 +226,7 @@ static yyjson_mut_val *json_to_yy(VM &vm, yyjson_mut_doc *doc, Value v, int dept
     if (!v_is_ptr(v))
         return jy_chk(vm, yyjson_mut_null(doc));
     // dict / list / tuple 子类实例：按载荷编码（CPython：json 把它们当作裸容器）。
-    Root<Value> pins(vm, v); // pinlocal: 原 owner 由 pins 保活；下方 v 改为 payload 并由 Root<Value> 更新
-    v = pyl_payload(vm, v, 0xFF);
+    v = pyl_payload(vm, v, 0xFF); // 纯字段读取，无 GC 点
     Root<Value> pin(RootLocalTag{}, vm, v); // v 跨下方各分支的重入（__json__/default/__str__ 钩子、递归）自动更新
     GCObject *o = v_ptr(v);
     yyjson_mut_val *out = nullptr;

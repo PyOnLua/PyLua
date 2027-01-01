@@ -574,7 +574,7 @@ Value nf_sched_run(VM &vm, uint32_t, int, Handle<Dict>) {
                     if (w.mode == 3) { // sleep 正常唤醒
                         green_wake_waiter(vm, w, VAL_NONE, 0);
                     } else if (w.mode == 4) { // select 超时返回 []（不抛错）
-                        Root<List> rla(vm, pyl_new_list_tmp(vm));
+                        List *rla = pyl_new_list_tmp(vm);
                         rt->timeout_count++;
                         green_trace(vm, rt, w.waiter, GT_TIMEOUT, 4);
                         green_wake_waiter(vm, w, v_ptrv(rla), 0);
@@ -584,10 +584,9 @@ Value nf_sched_run(VM &vm, uint32_t, int, Handle<Dict>) {
                         green_wake_waiter(vm, w, VAL_NONE, 0, WaitCompleteKind::TIMEOUT);
                     } else {
                         Value terr = pyl_make_exc(vm, EXC_TIMEOUT, "wait timed out");
-                        Root<Value> rterr(vm, terr);
                         rt->timeout_count++;
                         green_trace(vm, rt, w.waiter, GT_TIMEOUT, w.mode);
-                        green_wake_waiter(vm, w, rterr.get(), 1, WaitCompleteKind::TIMEOUT);
+                        green_wake_waiter(vm, w, terr, 1, WaitCompleteKind::TIMEOUT);
                     }
                     green_drop_wait(vm, rt, i);
                     wait_handled = true;
@@ -608,11 +607,10 @@ Value nf_sched_run(VM &vm, uint32_t, int, Handle<Dict>) {
                 Value cb_err = VAL_NONE;
                 bool ok = green_timer_invoke(vm, cb_root, &cb_err);
                 if (!ok) {
-                    Root<Value> rerr(vm, cb_err);
                     rt->timers.cancel(te.id);
                     green_timer_erase(vm, rt, te.id);
                     rt->running = false;
-                    pyl_throw(vm, rerr.get());
+                    pyl_throw(vm, cb_err);
                 }
                 if (one_shot)
                     green_timer_erase(vm, rt, te.id);
@@ -643,13 +641,10 @@ Value nf_sched_run(VM &vm, uint32_t, int, Handle<Dict>) {
                             wake = bad->green_error;
                             kind = 1;
                         } else {
-                            Root<List> rla(vm, pyl_new_list_tmp(vm));
+                            List *rla = pyl_new_list_tmp(vm);
                             for (Coroutine *t : w.targets) {
-                                Root<Value> rv(vm, t->green_result);
-                                {
-                                    NoGCGuard ng(vm);
-                                    list_push(vm, rla.raw(ng), rv.get());
-                                }
+                                NoGCGuard ng(vm);
+                                list_push(vm, rla, t->green_result);
                             }
                             wake = v_ptrv(rla);
                         }
@@ -672,12 +667,11 @@ Value nf_sched_run(VM &vm, uint32_t, int, Handle<Dict>) {
                     }
                     if (any) {
                         can = true;
-                        Root<List> rla(vm, pyl_new_list_tmp(vm));
+                        List *rla = pyl_new_list_tmp(vm);
                         for (Coroutine *t : w.targets) {
                             if (green_done(t)) {
-                                Root<Value> rv(vm, v_ptrv(t));
                                 NoGCGuard ng(vm);
-                                list_push(vm, rla.raw(ng), rv.get());
+                                list_push(vm, rla, v_ptrv(t));
                             }
                         }
                         wake = v_ptrv(rla);
@@ -733,8 +727,7 @@ Value nf_sched_run(VM &vm, uint32_t, int, Handle<Dict>) {
                                 green_wake_waiter(vm, w, v, 0);
                             } else {
                                 Value err = pyl_make_exc(vm, EXC_IO, "fiber io wait error");
-                                Root<Value> re(vm, err);
-                                green_wake_waiter(vm, w, re.get(), 1, WaitCompleteKind::FAILED);
+                                green_wake_waiter(vm, w, err, 1, WaitCompleteKind::FAILED);
                             }
                             green_drop_wait(vm, rt, i);
                             break;
@@ -955,11 +948,10 @@ Value nf_sched_wait(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
     if (mode == 1 || mode == 2 || mode == 4) {
         if (!(v_is_ptr(tv) && v_ptr(tv)->tt == T_LIST))
             pyl_error(vm, EXC_TYPE, "_sched_wait expects list of GreenThread/Fiber");
-        Root<List> rla(vm, (List *)v_ptr(tv));
         bool bad_item = false;
         {
             NoGCGuard ng(vm); // 只读校验窗口：不产生 GC 点
-            List *la = rla.raw(ng);
+            List *la = (List *)v_ptr(tv);
             for (uint32_t i = 0; i < la->size; ++i) {
                 Value x = la->items[i];
                 if (!(v_is_ptr(x) && v_ptr(x)->tt == T_COROUTINE)) {
@@ -978,7 +970,7 @@ Value nf_sched_wait(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
     }
     if (targets.empty()) {
         if (mode == 4) {
-            Root<List> rla(vm, pyl_new_list_tmp(vm));
+            List *rla = pyl_new_list_tmp(vm);
             return v_ptrv(rla);
         }
         return VAL_NONE;
@@ -1009,11 +1001,10 @@ Value nf_sched_wait(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
         if (all) {
             if (bad)
                 pyl_throw(vm, bad->green_error);
-            Root<List> rla(vm, pyl_new_list_tmp(vm));
+            List *rla = pyl_new_list_tmp(vm);
             for (Coroutine *t : targets) {
-                Root<Value> rv(vm, t->green_result);
                 NoGCGuard ng(vm);
-                list_push(vm, rla.raw(ng), rv.get());
+                list_push(vm, rla, t->green_result);
             }
             return v_ptrv(rla);
         }
@@ -1025,12 +1016,11 @@ Value nf_sched_wait(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
                 break;
             }
         if (any) {
-            Root<List> rla(vm, pyl_new_list_tmp(vm));
+            List *rla = pyl_new_list_tmp(vm);
             for (Coroutine *t : targets) {
                 if (green_done(t)) {
-                    Root<Value> rv(vm, v_ptrv(t));
                     NoGCGuard ng(vm);
-                    list_push(vm, rla.raw(ng), rv.get());
+                    list_push(vm, rla, v_ptrv(t));
                 }
             }
             return v_ptrv(rla);

@@ -452,7 +452,6 @@ void rt_register_stdlib(VM &vm) {
     stdlib_mod_fn(vm, sys, "exit", sy_exit);
     {
         List *path = pyl_new_list(vm);
-        Root<List> rpath(vm, path); // NTH 存量案：PYLUAPATH 拆分/默认序填装窗（挂 sys 前裸 List）
         const char *env = getenv("PYLUAPATH");
         if (env) {
             std::string p = env;

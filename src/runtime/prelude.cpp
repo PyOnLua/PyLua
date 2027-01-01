@@ -574,7 +574,6 @@ Module *pyl_import_embedded(VM &vm, const char *stem) {
     if (kind == 2) {
         Proto *q = pyl_deserialize_buf(vm, eplc, eplen, chunk);
         if (q) {
-            Root<Value> pq(vm, v_ptrv(q)); // L3：OOM 构造窗（resolve_std_proto 同型）
             q->module_name = pyl_str_c(vm, mn.c_str());
             gc_barrier(vm, (GCObject *)q, v_ptrv(q->module_name)); // 清扫期 Proto 为 OLD、名字可为幼年
             return exec_std_module(vm, stem, q, nullptr, is_pkg != 0);

@@ -276,10 +276,9 @@ int64_t pyl_ext_hook_len(VM &vm, PluginObj *po, int *err) {
 
 int pyl_ext_hook_setitem(VM &vm, PluginObj *po, Value key, Value val) {
     const pyl_obj_hooks *hk = po->hooks;
-    Root<Value> pk(vm, key), pv(vm, val);
     HookFrame hf(vm, po);
-    pyl_value kh = abi_handle_temp(vm, pk.get());
-    pyl_value vh = abi_handle_temp(vm, pv.get());
+    pyl_value kh = abi_handle_temp(vm, key);
+    pyl_value vh = abi_handle_temp(vm, val);
     int rc = hk->setitem(&pyl_ext_api_v1, (pyl_vm *)(void *)&vm, po->self, kh, vh);
     if (vm.err_pending)
         throw PylThrown{};
@@ -288,9 +287,8 @@ int pyl_ext_hook_setitem(VM &vm, PluginObj *po, Value key, Value val) {
 
 int pyl_ext_hook_delitem(VM &vm, PluginObj *po, Value key) {
     const pyl_obj_hooks *hk = po->hooks;
-    Root<Value> pk(vm, key);
     HookFrame hf(vm, po);
-    pyl_value kh = abi_handle_temp(vm, pk.get());
+    pyl_value kh = abi_handle_temp(vm, key);
     int rc = hk->delitem(&pyl_ext_api_v1, (pyl_vm *)(void *)&vm, po->self, kh);
     if (vm.err_pending)
         throw PylThrown{};
@@ -326,9 +324,8 @@ int pyl_ext_hook_bool(VM &vm, PluginObj *po, int *err) {
 
 int pyl_ext_hook_equal(VM &vm, PluginObj *po, Value other, int *err) {
     const pyl_obj_hooks *hk = po->hooks;
-    Root<Value> po2(vm, other);
     HookFrame hf(vm, po);
-    pyl_value oh = abi_handle_temp(vm, po2.get());
+    pyl_value oh = abi_handle_temp(vm, other);
     int rc = hk->equal(&pyl_ext_api_v1, (pyl_vm *)(void *)&vm, po->self, oh, err);
     if (vm.err_pending)
         throw PylThrown{};

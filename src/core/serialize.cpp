@@ -1026,7 +1026,6 @@ struct SerDec {
             uint32_t pre = cnt > afford ? (uint32_t)afford : cnt;
             charge_alloc((uint64_t)pre * sizeof(Value));
             List *l = pyl_new_list_n(vm, pre); // 按元素数内联（小列表单次分配）
-            [[maybe_unused]] Root<Value> p(vm, v_ptrv(l)); // L3 守卫化：子元素递归期间保活
             refs.push_back(v_ptrv(l));
             for (uint32_t k = 0; k < cnt; k++) { // nogc: 入口已 gc.freeze，窗内不发生回收
                 Value x = dec(classes);
@@ -1040,7 +1039,6 @@ struct SerDec {
             // 受限预分配：累计预算挡住嵌套容器每层按剩余输入量级声明的乘性放大。
             charge_alloc((uint64_t)cnt * sizeof(Value));
             Tuple *t = pyl_new_tuple_n(vm, cnt);
-            Root<Value> p(vm, v_ptrv(t)); // 子元素递归期间保活
             for (uint32_t k = 0; k < cnt; k++)
                 t->items[k] = dec(classes);
             t->len = cnt;
@@ -1055,7 +1053,6 @@ struct SerDec {
             if ((uint64_t)cnt * 2 > (uint64_t)(n - i))
                 fail("count overflows input");
             Dict *d = pyl_new_dict(vm);
-            [[maybe_unused]] Root<Value> p(vm, v_ptrv(d)); // L3 守卫化：同 ST_LIST
             // 预分配按剩余字节上限再收紧（每项原生 16B+索引且容量按 2 倍对齐；generic 另加备注，
             // 恶意极小项数声明不再放大数十倍）
             uint64_t afford = (uint64_t)(n - i) / 24 + 16;
@@ -1078,7 +1075,6 @@ struct SerDec {
             bool frozen = tag == ST_FROZENSET;
             uint32_t cnt = count_le_rem();
             Set *st = pyl_new_set(vm, frozen);
-            [[maybe_unused]] Root<Value> p(vm, v_ptrv(st)); // L3 守卫化：同 ST_LIST
             uint64_t afford = (uint64_t)(n - i) / 24 + 16;
             uint32_t pre = cnt > afford ? (uint32_t)afford : cnt;
             charge_alloc((uint64_t)pre * 32u);
@@ -1278,7 +1274,7 @@ static Value ser_decode(VM &vm, const char *data, uint32_t len, Handle<Dict> cla
     uint32_t volatile pause_d0 = vm.pause_n;
     uint32_t volatile addr_root_n0 = pyl_addr_root_depth(vm);
     try {
-        [[maybe_unused]] Root<Value> spg(vm, pin); // L3 守卫化：解码期间保活输入缓冲宿主（异常残留=一帧过度保活，自愈）
+        (void)pin; // 解码窗 gc.freeze 禁回收/搬迁，输入缓冲宿主无需挂根
         d.check_version();
         Value r = d.dec(classes);
         if (d.i != d.n)

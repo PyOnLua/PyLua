@@ -3081,7 +3081,6 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                                         fi + 1 + p2->maxstack <= co2->vs.size &&
                                         fi + nargs + 3 <= co2->vs.size) {
                                         {
-                                            Root<Value> pinit(vm, init);
                                             Instance *in = (Instance *)gc_alloc_tmp(vm, T_INSTANCE, sizeof(Instance));
                                             in->type = t;
                                             gc_note_instance_finalizable(vm, (GCObject *)in);
@@ -3093,7 +3092,7 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                                             for (uint32_t i = nargs; i >= 1; i--)
                                                 co2->vs.slots[fi + 1 + i] = co2->vs.slots[fi + i];
                                             co2->vs.slots[fi + 1] = instv;
-                                            co2->vs.slots[fi] = pinit.get();
+                                            co2->vs.slots[fi] = init;
                                             fn2 = (Function *)v_ptr(co2->vs.slots[fi]);
                                             p2 = fn2->p;
                                             Frame *nci = frame_stack_push_fast(vm, co2->fs);

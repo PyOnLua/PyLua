@@ -954,7 +954,6 @@ Str *str_percent_format(VM &vm, Str *fmt, Value rhs) {
     };
     auto map_arg = [&](const std::string &key, Value *out) {
         Value kv = v_ptrv(pyl_str_new(vm, key.data(), (uint32_t)key.size(), false));
-        Root<Value> pk(RootLocalTag{}, vm, kv);
         Value mv = pin.get();
         *out = pyl_getitem(vm, mv, kv);
     };

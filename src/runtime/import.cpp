@@ -821,8 +821,6 @@ Module *pyl_import_module(VM &vm, Str *name) {
                 bco2.p = nullptr;
                 if (!p)
                     continue;
-                // p 到装入模块体（exec_module_proto——跑脚本）之前仅存 C 局部：先钉住
-                Root<Value> pq(vm, v_ptrv(p));
                 // module_name 重锚：pyluac 恒盖 "__main__"——导入语境须还原为模块名（包加尾点），否则 .plc
                 // 内相对导入错解到顶层
                 Str *nm = NAME();

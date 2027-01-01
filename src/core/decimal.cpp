@@ -112,11 +112,9 @@ mpd_context_t dec_mpdctx(DecCtx *c) {
 
 void dec_ctx_build_sets(VM &vm, DecCtx *c) {
     Dict *fl = pyl_new_dict(vm);
-    Root<Dict> rf(vm, fl);
     c->flags = fl;
     gc_barrier(vm, (GCObject *)c, v_ptrv(fl)); // OLD DecCtx 收幼年 flags 字典
     Dict *tr = pyl_new_dict(vm);
-    Root<Dict> rt(vm, tr);
     c->traps = tr;
     gc_barrier(vm, (GCObject *)c, v_ptrv(tr)); // OLD DecCtx 收幼年 traps 字典
     for (int i = 0; i < 9; i++) {              // nogc: 至多 9 轮（信号个数），每轮只调 dict_set
@@ -145,7 +143,6 @@ DecCtx *dec_ctx_alloc(VM &vm) {
     c->flags = nullptr; // 先清三脚本引用（gc_trav_decctx 半建窗判空契约）
     c->traps = nullptr;
     c->saved = VAL_NONE;
-    Root<DecCtx> rc(vm, c);
     // CPython getcontext 缺省 preset（decimal.py DEFAULT + 三陷阱）
     c->prec = 28;
     c->emax = 999999;
@@ -501,8 +498,6 @@ Value dec_arith(VM &vm, Op op, Value a, Value b) {
 
     Value va = dec_operand_or_null(vm, a); // a 侧（Decimal 原值或 int 精确转）
     Value vb = dec_operand_or_null(vm, b);
-    Root<Value> lpva(RootLocalTag{}, vm, va);
-    Root<Value> lpvb(RootLocalTag{}, vm, vb);
     const mpd_t *A = v_is_decimal(va) ? dec_ptr(va) : dec_ptr(vb); // 见下（A=a 序）
     const mpd_t *B = v_is_decimal(vb) ? dec_ptr(vb) : dec_ptr(va);
     // 保持原左右序（非交换运算）；两侧非 Decimal 情形已在上文排除
@@ -582,8 +577,6 @@ Value dec_divmod(VM &vm, Value a, Value b) {
                   pyl_type_name(vm, b));
     Value va = dec_operand_or_null(vm, a);
     Value vb = dec_operand_or_null(vm, b);
-    Root<Value> lpva(RootLocalTag{}, vm, va);
-    Root<Value> lpvb(RootLocalTag{}, vm, vb);
     if (va == VAL_UNDEF || vb == VAL_UNDEF) {
         pyl_error(vm, EXC_TYPE, "unsupported operand type(s) for divmod: '%s' and '%s'", pyl_type_name(vm, a),
                   pyl_type_name(vm, b));
@@ -628,8 +621,6 @@ Value dec_divmod(VM &vm, Value a, Value b) {
 bool dec_eq_values(VM &vm, Value a, Value b) {
     Value va = dec_operand_or_null(vm, a);
     Value vb = dec_operand_or_null(vm, b);
-    Root<Value> lpva(RootLocalTag{}, vm, va);
-    Root<Value> lpvb(RootLocalTag{}, vm, vb);
     if (va == VAL_UNDEF || vb == VAL_UNDEF) {
         return false; // 非数值对（调用方已门控——防御）
     }
@@ -659,8 +650,6 @@ bool dec_eq_values(VM &vm, Value a, Value b) {
 int dec_cmp_values(VM &vm, Value a, Value b) {
     Value va = dec_operand_or_null(vm, a);
     Value vb = dec_operand_or_null(vm, b);
-    Root<Value> lpva(RootLocalTag{}, vm, va);
-    Root<Value> lpvb(RootLocalTag{}, vm, vb);
     if (va == VAL_UNDEF || vb == VAL_UNDEF) {
         return 3; // 非数值对——调用方落 TypeError 路径
     }

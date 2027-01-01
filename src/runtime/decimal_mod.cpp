@@ -885,7 +885,6 @@ static Value cm_ceilfloor(VM &vm, uint32_t ab, int na, bool ceil) {
     uint32_t st = 0;
     mpd_qround_to_int(r, s.m[0], &mc, &st);
     Value rv = dm_finish(vm, c, r, st);
-    Root<Value> p(vm, rv);
     Value iv = dec_to_int(vm, (Decimal *)v_ptr(rv));
     return iv;
 }

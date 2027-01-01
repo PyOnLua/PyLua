@@ -568,14 +568,12 @@ static Value ex_call(VM &vm, uint32_t ab, int nargs, Handle<Dict>) {
     std::vector<Value> items;
     if (av != VAL_NONE) {
         if (v_is_ptr(av) && v_ptr(av)->tt == T_LIST) {
-            Root<List> rl(vm, (List *)v_ptr(av));
             NoGCGuard ng(vm); // 只读拷贝窗口：不产生 GC 点
-            List *l = rl.raw(ng);
+            List *l = (List *)v_ptr(av);
             items.assign(l->items, l->items + l->size);
         } else if (v_is_ptr(av) && v_ptr(av)->tt == T_TUPLE) {
-            Root<Tuple> rtup(vm, (Tuple *)v_ptr(av));
             NoGCGuard ng(vm);
-            Tuple *t = rtup.raw(ng);
+            Tuple *t = (Tuple *)v_ptr(av);
             items.assign(t->items, t->items + t->len);
         } else {
             pyl_error(vm, EXC_TYPE, "executor call args must be a list or tuple");

@@ -635,14 +635,13 @@ static Value m_bl_endswith(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) 
     return bl_startswith_impl(vm, args_base, nargs, false);
 }
 static Value m_bl_splitlines(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
-    Value self = MSELF;
-    Root<Value> lpself(RootLocalTag{}, vm, self); // bytearray 可搬：__bool__ 里可能被搬走（不只是缓冲搬迁）
     // 先求 keep：__bool__ 是脚本，可能 extend/缩容同一 bytearray 使缓冲搬迁；
-    // 在它之后再取 data/len，避免用旧指针/旧长度读已释放缓冲。
+    // 在它之后再取 self/data/len，避免用旧指针/旧长度读已释放缓冲。
     bool keep = MNARG(1) && pyl_truthy(vm, MARG(1));
+    Value self = MSELF; // 重取：__bool__ 重入后实参槽已更新
     const uint8_t *d = v_bl_data(self);
     uint32_t len = v_bl_len(self);
-    Root<List> out(vm, pyl_new_list(vm));
+    List *out = pyl_new_list(vm);
     uint32_t start = 0, i = 0;
     while (i < len) {
         uint8_t c = d[i];

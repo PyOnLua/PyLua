@@ -948,10 +948,7 @@ int x_dict_set(pyl_vm *v, pyl_value d, pyl_value k, pyl_value val) {
     // __hash__/__eq__）保活——内核原语不承诺替调用方保活实参，这里必须留根
     AbiSlotGuard guard(vm);
     try {
-        Root<Value> p1(vm, dv);
-        Root<Value> p2(vm, kv);
-        Root<Value> p3(vm, vv);
-        dict_set(vm, ::pyl::root_arg(vm, (Dict *)v_ptr(dv)), p2.get(), p3.get());
+        dict_set(vm, ::pyl::root_arg(vm, (Dict *)v_ptr(dv)), kv, vv);
     } catch (...) {
         guard.land();
         if (!vm.err_pending)
