@@ -742,28 +742,21 @@ void pyl_aio_poll_take(VM &vm, int timeout_ms, Handle<List> hout) {
         }
     }
     if (!st.events.empty()) {
-        RootScope scope(vm);
-        RootScope::Slot spv = scope.slot(VAL_NONE);  // 循环复用根槽
-        RootScope::Slot stok = scope.slot(VAL_NONE);
-        RootScope::Slot sst = scope.slot(VAL_NONE);
-        RootScope::Slot stup = scope.slot(VAL_NONE);
         while (!st.events.empty()) {
             AioEvent &e = st.events.front();
             Value pv = e.status == 2 ? v_ptrv(pyl_str_new(vm, e.payload.data(), (uint32_t)e.payload.size(), false))
                                      : v_ptrv(pyl_new_bytes(vm, e.payload.data(), (uint32_t)e.payload.size()));
-            scope.set(spv, pv);
-            scope.set(stok, pyl_int(vm, e.token));
-            scope.set(sst, pyl_int(vm, e.status));
+            Value tok = pyl_int(vm, e.token);
+            Value stv = pyl_int(vm, e.status);
             Tuple *tup = pyl_new_tuple_n(vm, 3);
-            tup->items[0] = scope.get(stok);
-            tup->items[1] = scope.get(sst);
-            tup->items[2] = scope.get(spv);
+            tup->items[0] = tok;
+            tup->items[1] = stv;
+            tup->items[2] = pv;
             tup->len = 3;
             if (gc_fill_barrier_needed(vm, (GCObject *)tup))
                 for (int i = 0; i < 3; i++)
                     gc_barrier(vm, (GCObject *)tup, tup->items[i]);
-            scope.set(stup, v_ptrv(tup));
-            list_push(vm, (List *)v_ptr(outv), scope.get(stup));
+            list_push(vm, (List *)v_ptr(outv), v_ptrv(tup));
             st.events.pop_front();
         }
     }

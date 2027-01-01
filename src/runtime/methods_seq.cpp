@@ -839,7 +839,6 @@ static Value m_dv_isdisjoint(VM &vm, uint32_t args_base, int nargs, Handle<Dict>
     if (v->kind == 1)
         pyl_error(vm, EXC_ATTRIBUTE, "'dict_values' object has no attribute 'isdisjoint'");
     RootScope scope(vm);
-    scope.pin(v_ptrv(v));
     Set *s = pyl_dictview_as_set(vm, ::pyl::root_arg(vm, v)); // 物化（返回前挂根，pyl.h 契约）
     // set 可搬：后面的 getiter/contains 都跑用户代码；sv 必须是槽真相而不是裸 Value 快照
     RootScope::Slot sv = scope.slot(v_ptrv(s));

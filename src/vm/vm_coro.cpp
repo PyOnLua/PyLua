@@ -1118,20 +1118,16 @@ static void set_main_file(VM &vm, Handle<Dict> henv, const char *file) {
 
 // 执行已编译 Proto（.plc 加载路径；env 为空时新建模块环境）
 int pyl_run_proto(VM &vm, Proto *p, Handle<Dict> henv, const char *file) {
-    RootScope scope(vm);
-    scope.pin(v_ptrv(p));
-    auto es = scope.slot(henv.value());
+    Dict *env;
     if (!henv) {
-        Dict *ne = pyl_new_dict(vm);
-        scope.set(es, v_ptrv(ne));
-        dict_set_str_internal(vm, ::pyl::root_arg(vm, ne), pyl_str_c(vm, "__name__"), v_ptrv(pyl_str_c(vm, "__main__")));
+        env = pyl_new_dict(vm);
+        dict_set_str_internal(vm, ::pyl::root_arg(vm, env), pyl_str_c(vm, "__name__"), v_ptrv(pyl_str_c(vm, "__main__")));
+    } else {
+        env = (Dict *)v_ptr(henv.value());
     }
-    // v8：env 可搬迁；每次可能触发 GC 的调用前后从根槽重取。
-    Dict *env = (Dict *)v_ptr(scope.get(es));
+    // p/env 到入闭包之间只有分配/模块登记，无 GC 点；pyl_run_function 入口将闭包压栈成根。
     set_main_file(vm, ::pyl::root_arg(vm, env), file);
-    env = (Dict *)v_ptr(scope.get(es));
     register_main_module(vm, ::pyl::root_arg(vm, env));
-    env = (Dict *)v_ptr(scope.get(es));
     Value f = pyl_make_module_fn(vm, p, ::pyl::root_arg<Dict>(vm, env));
     return pyl_run_function(vm, f);
 }
@@ -1140,21 +1136,16 @@ int pyl_run_proto(VM &vm, Proto *p, Handle<Dict> henv) { return pyl_run_proto(vm
 // 受保护的顶层运行（traceback + 退出码）；env 版供 REPL 持久化全局
 int pyl_run_source_env(VM &vm, const char *src, uint32_t len, const char *chunkname, Handle<Dict> henv,
                        const char *file) {
-    RootScope scope(vm); // 先钉 env：编译期也能 GC，env 可被搬走
-    auto es = scope.slot(henv.value());
     Proto *p = pyl_compile(vm, src, len, chunkname, "__main__");
     if (!p)
         return 2;
-    scope.pin(v_ptrv(p));
-    Dict *env = (Dict *)v_ptr(scope.get(es));
+    Dict *env = (Dict *)v_ptr(henv.value());
     Value have;
     if (!dict_get_str_internal(vm, ::pyl::root_arg(vm, env), pyl_str_c(vm, "__name__"), &have))
         dict_set_str_internal(vm, ::pyl::root_arg(vm, env), pyl_str_c(vm, "__name__"), v_ptrv(pyl_str_c(vm, "__main__")));
-    env = (Dict *)v_ptr(scope.get(es));
+    // p/env 到入闭包之间只有分配/模块登记，无 GC 点；pyl_run_function 入口将闭包压栈成根。
     set_main_file(vm, ::pyl::root_arg(vm, env), file);
-    env = (Dict *)v_ptr(scope.get(es));
     register_main_module(vm, ::pyl::root_arg(vm, env));
-    env = (Dict *)v_ptr(scope.get(es));
     Value f = pyl_make_module_fn(vm, p, ::pyl::root_arg<Dict>(vm, env));
     return pyl_run_function(vm, f);
 }
@@ -1167,17 +1158,11 @@ int pyl_run_source(VM &vm, const char *src, uint32_t len, const char *chunkname,
     Proto *p = pyl_compile(vm, src, len, chunkname, "__main__");
     if (!p)
         return 2;
-    RootScope scope(vm);
-    scope.pin(v_ptrv(p));
     Dict *env = pyl_new_dict(vm);
-    auto es = scope.slot(v_ptrv(env));
-    env = (Dict *)v_ptr(scope.get(es));
     dict_set_str_internal(vm, ::pyl::root_arg(vm, env), pyl_str_c(vm, "__name__"), v_ptrv(pyl_str_c(vm, "__main__")));
-    env = (Dict *)v_ptr(scope.get(es));
+    // p/env 到入闭包之间只有分配/模块登记，无 GC 点；pyl_run_function 入口将闭包压栈成根。
     set_main_file(vm, ::pyl::root_arg(vm, env), file);
-    env = (Dict *)v_ptr(scope.get(es));
     register_main_module(vm, ::pyl::root_arg(vm, env));
-    env = (Dict *)v_ptr(scope.get(es));
     Value f = pyl_make_module_fn(vm, p, ::pyl::root_arg<Dict>(vm, env));
     return pyl_run_function(vm, f);
 }

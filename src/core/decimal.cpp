@@ -499,7 +499,6 @@ Value dec_arith(VM &vm, Op op, Value a, Value b) {
         pyl_error(vm, EXC_TYPE, "unsupported operand type(s) for %s: '%s' and 'decimal.Decimal'", dec_arith_name(op),
                   pyl_type_name(vm, other));
 
-    RootScope scope(vm);                   // 操作数的根进作用域（原值 / int·float 精确转的新建 Decimal）
     Value va = dec_operand_or_null(vm, a); // a 侧（Decimal 原值或 int 精确转）
     Value vb = dec_operand_or_null(vm, b);
     Root<Value> lpva(RootLocalTag{}, vm, va);
@@ -581,7 +580,6 @@ Value dec_divmod(VM &vm, Value a, Value b) {
     if ((ad && v_is_double(b)) || (bd && v_is_double(a)))
         pyl_error(vm, EXC_TYPE, "unsupported operand type(s) for divmod: '%s' and '%s'", pyl_type_name(vm, a),
                   pyl_type_name(vm, b));
-    RootScope scope(vm); // 操作数的根进作用域（原值 / int·float 精确转的新建 Decimal）
     Value va = dec_operand_or_null(vm, a);
     Value vb = dec_operand_or_null(vm, b);
     Root<Value> lpva(RootLocalTag{}, vm, va);
@@ -628,7 +626,6 @@ Value dec_divmod(VM &vm, Value a, Value b) {
 
 // ---------------- 比较 ----
 bool dec_eq_values(VM &vm, Value a, Value b) {
-    RootScope scope(vm); // 操作数的根进作用域（原值 / int·float 精确转的新建 Decimal）
     Value va = dec_operand_or_null(vm, a);
     Value vb = dec_operand_or_null(vm, b);
     Root<Value> lpva(RootLocalTag{}, vm, va);
@@ -660,7 +657,6 @@ bool dec_eq_values(VM &vm, Value a, Value b) {
 }
 
 int dec_cmp_values(VM &vm, Value a, Value b) {
-    RootScope scope(vm); // 操作数的根进作用域（原值 / int·float 精确转的新建 Decimal）
     Value va = dec_operand_or_null(vm, a);
     Value vb = dec_operand_or_null(vm, b);
     Root<Value> lpva(RootLocalTag{}, vm, va);

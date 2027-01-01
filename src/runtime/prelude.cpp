@@ -242,10 +242,8 @@ void rt_run_prelude(VM &vm) {
         return;
     }
     // 环境直接绑定 builtins：类定义落入内建命名空间。
-    RootScope scope(vm);
-    scope.pin(v_ptrv(p));
+    // p 到挂入 fn->p 前只有分配；fn 在 pyl_call 入口压栈成根。
     Function *fn = (Function *)gc_alloc(vm, T_FUNCTION, sizeof(Function) + sizeof(Upvalue *));
-    scope.pin(v_ptrv(fn));
     fn->upvals = (Upvalue **)((char *)fn + sizeof(Function)); // 数组指针先定（后经它预清）
     fn->p = nullptr;
     fn->nupvals = 0; // 计数字段先行归零（垃圾上界=trav 越界读；upvals[0] 预空配 trav 判空）
@@ -262,7 +260,7 @@ void rt_run_prelude(VM &vm) {
     gc_barrier(vm, (GCObject *)u, u->closed); // 清扫期 Upvalue 为 OLD：幼年 builtins 边须入记忆集
     u->slot = &u->closed;
     u->next_open = nullptr;
-    fn->upvals[0] = u;                             // u 已链入 pinned fn——无中间分配点，无需单独 pin
+    fn->upvals[0] = u;                             // u 已链入 fn——无中间分配点，无需单独 pin
     gc_barrier(vm, (GCObject *)fn, v_ptrv(u));     // fn 可为 OLD（清扫期）：幼年 Upvalue 边须入记忆集
     gc_barrier(vm, (GCObject *)fn, v_ptrv(fn->p)); // 同上：p 可为幼年 Proto
     pyl_call(vm, v_ptrv(fn), nullptr, 0);
@@ -386,13 +384,10 @@ void rt_run_prelude(VM &vm) {
 
     // 注册 builtins 模块（sys.modules['builtins']；globals 指向 vm.builtins，属性写删只读）
     {
-        RootScope bscope(vm);
         Module *bm = (Module *)gc_alloc(vm, T_MODULE, sizeof(Module));
-        bscope.pin(v_ptrv(bm));
         bm->name = nullptr;
         bm->globals = nullptr;
         Str *bname = pyl_str_c(vm, "builtins");
-        bscope.pin(v_ptrv(bname));
         bm->name = bname;
         gc_barrier(vm, (GCObject *)bm, v_ptrv(bname));
         bm->globals = vm.builtins;

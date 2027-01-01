@@ -584,8 +584,6 @@ Value n_reversed(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
                     len = (int64_t)cnt;
                 } else {
                     __int128 last = (__int128)r->start + (__int128)r->step * (cnt - 1);
-                    RootScope s(vm);
-                    s.pin(src);
                     return nat_make(vm, 7, 0, VAL_NONE, VAL_NONE, 1, &src, (int64_t)last);
                 }
             }
@@ -595,12 +593,8 @@ Value n_reversed(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
             break;
         }
     }
-    if (len >= 0) {
-        RootScope s(vm); // keepin: nat_make 内的 gc_alloc 可触发 GC（分配补救/周期性），
-                         // 分类器视 gc_alloc 为不重入故判"无 GC 点"，但 src 是栈上实参之外唯一的活引用——保住才能跨分配
-        s.pin(src);      // 序列跨 gc_alloc 挂根
+    if (len >= 0)
         return nat_make(vm, 6, 0, VAL_NONE, VAL_NONE, 1, &src, len - 1);
-    }
     Root<List> l(vm, pyl_new_list(vm)); // 迭代源可为生成器：跨 resume 挂根
     IterGuard ig(vm, src);              // 同 n_sorted：迭代器+当前元素双根
     Value out;
@@ -656,9 +650,7 @@ Value n_enumerate(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
     }
     if (have_sv && !v_as_int64(vm, sv, &start))
         pyl_error(vm, EXC_TYPE, "'%s' object cannot be interpreted as an integer", pyl_type_name(vm, sv));
-    RootScope s(vm);
     Value it = pyl_getiter(vm, ARG(0));
-    s.pin(it); // getiter 可跑用户 __iter__——建 NatIter 前先挂根
     return nat_make(vm, 5, 0, VAL_NONE, VAL_NONE, 1, &it, start);
 }
 // list/tuple 同质 int48/double/str 且无 key/default：直接数组扫描（无 getiter/iternext/pyl_cmp/RootScope）。
@@ -1066,7 +1058,6 @@ Value n_any(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
             return VAL_FALSE;
         }
     }
-    RootScope scope(vm);
     Value it = pyl_getiter(vm, seq), v;
     Root<Value> lpit(RootLocalTag{}, vm, it);
     while (true) {
@@ -1102,7 +1093,6 @@ Value n_all(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
             return VAL_TRUE;
         }
     }
-    RootScope scope(vm);
     Value it = pyl_getiter(vm, seq), v;
     Root<Value> lpit(RootLocalTag{}, vm, it);
     while (true) {

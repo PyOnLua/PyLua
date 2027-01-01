@@ -550,31 +550,23 @@ Value stat_result_len(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
 // prelude 不再导入 _os / 定义 stat_result 形状层）。
 Value os_stat(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
     Value tupv = os_raw_stat(vm, args_base, nargs, Handle<Dict>());
-    RootScope scope(vm);
-    RootScope::Slot stup = scope.slot(tupv);
-    RootScope::Slot k_os = scope.slot(v_ptrv(pyl_str_c(vm, "_os")));
     Value modv;
-    if (!dict_get_str_internal(vm, ::pyl::root_arg(vm, vm.modules), (Str *)v_ptr(scope.get(k_os)), &modv) ||
+    if (!dict_get_str_internal(vm, ::pyl::root_arg(vm, vm.modules), pyl_str_c(vm, "_os"), &modv) ||
         !(v_is_ptr(modv) && v_ptr(modv)->tt == T_MODULE))
         pyl_error(vm, EXC_RUNTIME, "_os module missing");
-    RootScope::Slot smod = scope.slot(modv);
-    RootScope::Slot k_sr = scope.slot(v_ptrv(pyl_str_c(vm, "stat_result")));
     Value clsv;
-    if (!dict_get_str_internal(vm, ::pyl::root_arg(vm, ((Module *)v_ptr(scope.get(smod)))->globals),
-                      (Str *)v_ptr(scope.get(k_sr)), &clsv))
+    if (!dict_get_str_internal(vm, ::pyl::root_arg(vm, ((Module *)v_ptr(modv))->globals), pyl_str_c(vm, "stat_result"),
+                      &clsv))
         pyl_error(vm, EXC_RUNTIME, "_os.stat_result missing");
-    RootScope::Slot scls = scope.slot(clsv);
-    RootScope::Slot k_nt = scope.slot(v_ptrv(pyl_str_c(vm, "__pyl_nt_new")));
     Value ntv;
-    if (!dict_get_str_internal(vm, ::pyl::root_arg(vm, vm.builtins), (Str *)v_ptr(scope.get(k_nt)), &ntv))
+    if (!dict_get_str_internal(vm, ::pyl::root_arg(vm, vm.builtins), pyl_str_c(vm, "__pyl_nt_new"), &ntv))
         pyl_error(vm, EXC_RUNTIME, "__pyl_nt_new missing");
-    RootScope::Slot snt = scope.slot(ntv);
-    Tuple *t = (Tuple *)v_ptr(scope.get(stup));
+    Tuple *t = (Tuple *)v_ptr(tupv);
     Value args[11];
-    args[0] = scope.get(scls);
+    args[0] = clsv;
     for (int i = 0; i < 10; i++)
         args[i + 1] = t->items[i];
-    return pyl_call(vm, scope.get(snt), args, 11);
+    return pyl_call(vm, ntv, args, 11);
 }
 
 Value os_utime(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {

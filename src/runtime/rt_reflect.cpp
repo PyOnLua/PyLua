@@ -305,11 +305,8 @@ Value n_eval(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
     Proto *p = eval_src_or_fn(vm, ARG(0), true, "<string>");
     if (!p)
         raise_syntax(vm, "<string>");
-    RootScope scope(vm);
-    // p 跨 eval_env（实参映射的拷贝可重入）；env 跨下面的脚本调用
-    scope.pin(v_ptrv(p));
+    // p/env 到入闭包之间只有分配，无 GC 点；pyl_call 入口将闭包压栈成根
     Dict *env = eval_env(vm, nargs >= 2 ? ARG(1) : VAL_NONE);
-    scope.pin(v_ptrv(env));
     Value r = pyl_call(vm, pyl_make_module_fn(vm, p, ::pyl::root_arg<Dict>(vm, env)), nullptr, 0);
     return r;
 }
@@ -322,11 +319,8 @@ Value n_exec(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
     Proto *p = eval_src_or_fn(vm, ARG(0), false, "<string>");
     if (!p)
         raise_syntax(vm, "<string>");
-    RootScope scope(vm);
-    // p 跨 eval_env（实参映射的拷贝可重入）；env 跨下面的脚本调用
-    scope.pin(v_ptrv(p));
+    // p/env 到入闭包之间只有分配，无 GC 点；pyl_call 入口将闭包压栈成根
     Dict *env = eval_env(vm, nargs >= 2 ? ARG(1) : VAL_NONE);
-    scope.pin(v_ptrv(env));
     pyl_call(vm, pyl_make_module_fn(vm, p, ::pyl::root_arg<Dict>(vm, env)), nullptr, 0);
     return VAL_NONE;
 }

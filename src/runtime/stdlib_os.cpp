@@ -869,29 +869,22 @@ void stdlib_reg_os(VM &vm) {
         // stat_result 原生类：_fields 供 __pyl_nt_new 建实例，__getitem__/__len__ 原生实现。
         Value cc;
         if (dict_get_str_internal(vm, ::pyl::root_arg(vm, vm.builtins), pyl_str_c(vm, "__create_class__"), &cc)) {
-            RootScope scope(vm);
-            RootScope::Slot scc = scope.slot(cc);
-            RootScope::Slot sname = scope.slot(v_ptrv(pyl_str_c(vm, "stat_result")));
+            Value sname = v_ptrv(pyl_str_c(vm, "stat_result"));
             Value basev[1] = {v_ptrv(vm.object_type)};
-            RootScope::Slot sbases = scope.slot(v_ptrv(pyl_new_tuple(vm, basev, 1)));
-            RootScope::Slot sdict = scope.slot(v_ptrv(pyl_new_dict(vm)));
+            Value sbases = v_ptrv(pyl_new_tuple(vm, basev, 1));
+            Dict *d = pyl_new_dict(vm);
             static const char *FIELDS[10] = {"st_mode", "st_ino", "st_dev", "st_nlink", "st_uid",
                                              "st_gid", "st_size", "st_atime", "st_mtime", "st_ctime"};
-            RootScope::Slot sf[10];
-            for (int i = 0; i < 10; i++)
-                sf[i] = scope.slot(v_ptrv(pyl_str_c(vm, FIELDS[i])));
             Value fv[10];
             for (int i = 0; i < 10; i++)
-                fv[i] = scope.get(sf[i]);
-            RootScope::Slot sfields = scope.slot(v_ptrv(pyl_new_tuple(vm, fv, 10)));
-            Dict *d = (Dict *)v_ptr(scope.get(sdict));
-            dict_set_str_internal(vm, ::pyl::root_arg(vm, d), pyl_str_c(vm, "_fields"), scope.get(sfields));
+                fv[i] = v_ptrv(pyl_str_c(vm, FIELDS[i]));
+            Value sfields = v_ptrv(pyl_new_tuple(vm, fv, 10));
+            dict_set_str_internal(vm, ::pyl::root_arg(vm, d), pyl_str_c(vm, "_fields"), sfields);
             pyl_reg_native(vm, ::pyl::root_arg<Dict>(vm, d), "__getitem__", stat_result_getitem);
             pyl_reg_native(vm, ::pyl::root_arg<Dict>(vm, d), "__len__", stat_result_len);
-            Value args[3] = {scope.get(sname), scope.get(sbases), scope.get(sdict)};
-            Value cls = pyl_call(vm, scope.get(scc), args, 3);
-            RootScope::Slot scls = scope.slot(cls);
-            dict_set_str_internal(vm, ::pyl::root_arg(vm, os->globals), pyl_str_c(vm, "stat_result"), scope.get(scls));
+            Value args[3] = {sname, sbases, v_ptrv(d)};
+            Value cls = pyl_call(vm, cc, args, 3);
+            dict_set_str_internal(vm, ::pyl::root_arg(vm, os->globals), pyl_str_c(vm, "stat_result"), cls);
         }
     }
     stdlib_mod_fn(vm, os, "_os_stat", os_raw_stat);

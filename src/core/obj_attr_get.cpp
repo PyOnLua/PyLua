@@ -1115,8 +1115,7 @@ Value pyl_code_from_proto(VM &vm, Proto *p) {
     Value cv;
     if (!dict_get_str_internal(vm, ::pyl::root_arg(vm, vm.builtins), pyl_str_c(vm, "__code_type__"), &cv))
         return VAL_NONE;
-    RootScope scope(vm); // 以下临时 tuple 全部挂根，防 pyl_call 期间被回收
-    Root<Value> pp(vm, v_ptrv(p));
+    Root<Value> pp(vm, v_ptrv(p)); // p 跨 pyl_call（返回后写 payload）；临时 tuple 经 cargs 入栈成根
     // co_varnames：形参 → 仅关键字 → *args → **kwargs → 其余局部（CPython 顺序）
     std::vector<Value> names;
     std::vector<Value> runs;
@@ -1147,7 +1146,6 @@ Value pyl_code_from_proto(VM &vm, Proto *p) {
             names.push_back(v_ptrv(pyl_str_c(vm, "kwargs")));
     }
     Value vtuple = v_ptrv(pyl_new_tuple(vm, names.data(), (uint32_t)names.size()));
-    scope.pin(vtuple);
     // co_lines()：按行号变化压缩成 (start, end, line) 三元组序列
     if (p->lines) {
         for (uint32_t i = 0; i < p->ncode;) {
@@ -1156,13 +1154,11 @@ Value pyl_code_from_proto(VM &vm, Proto *p) {
                 j++;
             Value t3[3] = {pyl_int(vm, (int64_t)i), pyl_int(vm, (int64_t)j), pyl_int(vm, (int64_t)ln)};
             Value tv = v_ptrv(pyl_new_tuple(vm, t3, 3));
-            scope.pin(tv);
             runs.push_back(tv);
             i = j;
         }
     }
     Value ltuple = v_ptrv(pyl_new_tuple(vm, runs.data(), (uint32_t)runs.size()));
-    scope.pin(ltuple);
     Value cargs[11];
     cargs[0] = p->name ? v_ptrv(p->name) : VAL_NONE;
     cargs[1] = p->qualname ? v_ptrv(p->qualname) : cargs[0];

@@ -61,7 +61,6 @@ static Value rn_match(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
     auto KW = [&]() -> Handle<Dict> { return kw; };
     uint32_t flags = opt_flags(vm, args_base, nargs, KW(), 2);
     Value pat = ARG(0); // flags 的 kw 查询可重入搬迁：之后按当前栈槽重取
-    RootScope s(vm);
     Value rev = re_arg_pattern(vm, pat, flags);
     Root<Value> lpre(RootLocalTag{}, vm, rev);
     Regex *re = (Regex *)v_ptr(rev);

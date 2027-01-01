@@ -513,8 +513,6 @@ static Value m_set_symdiff(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) 
 static bool set_all_in(VM &vm, Value av, Value bv, bool want_in) {
     MoveFreeze mf(vm);
     Root<Value> lpa(RootLocalTag{}, vm, av), lpb(RootLocalTag{}, vm, bv);
-    RootScope scope(vm);
-    RootScope::Slot pk = scope.slot(VAL_NONE);
     Value vo;
     for (uint32_t i = 0; i < ((Set *)v_ptr(av))->items->esize; i++) {
         Set *a = (Set *)v_ptr(av); // 每轮重取
@@ -524,7 +522,6 @@ static bool set_all_in(VM &vm, Value av, Value bv, bool want_in) {
         Value k = a->items->entries[i].k;
         if (k == VAL_UNDEF)
             continue;
-        scope.set(pk, k);
         if (dict_get(vm, ::pyl::root_arg(vm, b->items), k, &vo) != want_in)
             return false;
     }

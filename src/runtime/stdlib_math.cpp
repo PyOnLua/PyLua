@@ -463,7 +463,6 @@ static Value mm_dist(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
 }
 static Value mm_fsum(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
     NA1();
-    RootScope scope(vm);
     Value it = pyl_getiter(vm, ARG(0));
     Root<Value> lpit(RootLocalTag{}, vm, it);
     double sum = 0.0, c = 0.0;

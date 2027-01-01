@@ -406,9 +406,7 @@ static Value n_map(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
 static Value n_filter(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
     if (nargs != 2)
         pyl_error(vm, EXC_TYPE, "filter expected 2 arguments, got %d", nargs);
-    RootScope s(vm);
     Value it = pyl_getiter(vm, ARG(1));
-    s.pin(it); // getiter 可跑用户 __iter__——建 NatIter 前先挂根
     // pred 在 getiter 之后重取（同 n_sum）：__iter__ 可搬迁 ARG(0) 的旧拷贝。
     return nat_make(vm, 2, 0, ARG(0), VAL_NONE, 1, &it);
 }
