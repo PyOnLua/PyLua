@@ -8,7 +8,7 @@
 
 import serialize
 import _fiber_executor as _ex
-from typing import Any
+from typing import Any, Optional
 
 
 class ExecutorBusy(RuntimeError):
@@ -18,7 +18,9 @@ class ExecutorBusy(RuntimeError):
 class RemoteTaskError(RuntimeError):
     """远程 worker 任务执行失败时抛出的异常。"""
 
-    def __init__(self, remote_type, remote_message, tb, task_id=0):
+    def __init__(self, remote_type: Any, remote_message: Any, tb: Any,
+                 task_id: int = 0) -> None:
+        """初始化远程任务异常，保存远端类型、消息、栈与任务编号。"""
         self.remote_type = str(remote_type)
         self.remote_message = str(remote_message)
         self.traceback = '' if tb is None else str(tb)
@@ -27,7 +29,8 @@ class RemoteTaskError(RuntimeError):
         RuntimeError.__init__(self, msg)
 
 
-def _in_greenthread():
+def _in_greenthread() -> bool:
+    """返回当前是否运行在 greenthread 的 GreenThread 中。"""
     import sys
     gt = sys.modules.get('greenthread')
     if gt is None:
@@ -35,7 +38,8 @@ def _in_greenthread():
     return gt.current() is not None
 
 
-def _cls_table(m):
+def _cls_table(m: Any) -> dict[str, Any]:
+    """构造该模块的类反序列化表（全局注册表叠加模块类）。"""
     t = {}
     g = serialize.registry()
     for k in g:
@@ -46,7 +50,8 @@ def _cls_table(m):
     return t
 
 
-def _resolve_qual(m, qual):
+def _resolve_qual(m: Any, qual: str) -> Any:
+    """按点分限定名从模块对象逐级解析目标函数。"""
     cur = m
     for part in qual.split('.'):
         if not part:
@@ -55,7 +60,8 @@ def _resolve_qual(m, qual):
     return cur
 
 
-def _decode_remote_error(payload, task_id):
+def _decode_remote_error(payload: Any, task_id: int) -> RemoteTaskError:
+    """反序列化远端错误载荷，重建 RemoteTaskError 异常对象。"""
     rtype = 'RemoteError'
     msg = 'remote task failed'
     tb = ''
@@ -73,7 +79,8 @@ def _decode_remote_error(payload, task_id):
 _MAIN_MOD_CACHE = {}
 
 
-def _resolve_main_file():
+def _resolve_main_file() -> Optional[str]:
+    """解析当前 __main__ 脚本的绝对路径；不可用时返回 None。"""
     import os
     import sys
     m = sys.modules.get('__main__')
@@ -87,7 +94,8 @@ def _resolve_main_file():
     return os.path.abspath(p)
 
 
-def _load_worker_module(modspec):
+def _load_worker_module(modspec: Any) -> Any:
+    """加载目标执行模块；支持常规模块名与 __main_file__ 脚本路径。"""
     if isinstance(modspec, tuple) and len(modspec) == 2 and modspec[0] == '__main_file__':
         path = modspec[1]
         cached = _MAIN_MOD_CACHE.get(path)
@@ -105,7 +113,8 @@ def _load_worker_module(modspec):
     return __import__(modspec)
 
 
-def _spill_encode(obj, threshold, spill_blocks):
+def _spill_encode(obj: Any, threshold: int, spill_blocks: list[Any]) -> Any:
+    """递归编码参数，将大块字节与共享容器替换为可跨线程传递的标记。"""
     cls = type(obj)
     if getattr(cls, '__module__', None) == '_thread_shared_high':
         name = cls.__name__
@@ -131,7 +140,8 @@ def _spill_encode(obj, threshold, spill_blocks):
     return obj
 
 
-def _spill_decode(obj):
+def _spill_decode(obj: Any) -> Any:
+    """递归还原 _spill_encode 生成的共享容器与大块字节标记。"""
     if isinstance(obj, tuple):
         if len(obj) == 4 and obj[0] == '__pyl_ts_spill__':
             import thread_shared as ts
@@ -149,13 +159,15 @@ def _spill_decode(obj):
     return obj
 
 
-def _unwrap_worker(fn):
+def _unwrap_worker(fn: Any) -> Any:
+    """取出 @worker 包装对象下的原始函数。"""
     if isinstance(fn, _WorkerFunc):
         return fn.__wrapped__
     return fn
 
 
-def _worker_loop(exec_id):
+def _worker_loop(exec_id: int) -> None:
+    """worker 线程主循环：逐个领取任务、调用并回传序列化结果。"""
     while True:
         job = _ex.next_job(exec_id)
         if job is None:
@@ -194,11 +206,13 @@ def _worker_loop(exec_id):
     return None
 
 
-def _exec_pump_entry(ex):
+def _exec_pump_entry(ex: Executor) -> None:
+    """Fiber 泵入口：驱动执行器完成结果收集循环。"""
     ex._pump_loop()
 
 
-def _exec_local_entry(fut, fn, args, kwargs):
+def _exec_local_entry(fut: Any, fn: Any, args: Any, kwargs: Any) -> None:
+    """本地执行任务函数并把返回值或异常写入 Future。"""
     # 直接在脚本层调用任务函数：本地任务作为 GreenThread 运行时，任务体内的协作等待（gt.sleep /
     # Future.wait 等）必须位于 Fiber 体层级；经原生 _ex.call 回调会把切出点落进原生调用边界而被拒绝。
     try:
@@ -213,7 +227,8 @@ def _exec_local_entry(fut, fn, args, kwargs):
                 pass
 
 
-def _run_chunk(modname, qual, items):
+def _run_chunk(modname: Any, qual: str, items: list[Any]) -> list[Any]:
+    """在 worker 中执行一批同类任务并返回结果列表。"""
     m = _load_worker_module(modname)
     fn = _unwrap_worker(_resolve_qual(m, qual))
     out = []
@@ -222,7 +237,8 @@ def _run_chunk(modname, qual, items):
     return out
 
 
-def _remaining_timeout(deadline):
+def _remaining_timeout(deadline: Optional[float]) -> Optional[float]:
+    """计算距离截止时间的剩余秒数；已到期返回 0.0，无截止时间返回 None。"""
     if deadline is None:
         return None
     import time
@@ -235,9 +251,11 @@ def _remaining_timeout(deadline):
 class Executor:
     """任务执行器：workers=0 时本地执行，workers>0 时使用常驻 worker 线程池。"""
 
-    def __init__(self, workers=0, max_pending=256, slot_size=65536,
-                 backpressure=True, enqueue_timeout=None,
-                 auto_spill=True, spill_threshold=32768):
+    def __init__(self, workers: int = 0, max_pending: int = 256,
+                 slot_size: int = 65536, backpressure: bool = True,
+                 enqueue_timeout: Any = None, auto_spill: bool = True,
+                 spill_threshold: int = 32768) -> None:
+        """初始化执行器：workers=0 为本地模式，workers>0 创建常驻 worker 线程池。"""
         self.workers = int(workers)
         self.max_pending = int(max_pending)
         self.slot_size = int(slot_size)
@@ -277,7 +295,8 @@ class Executor:
         """返回该执行器是否使用远程 worker 线程执行任务。"""
         return self._exec_id != 0
 
-    def _start_pump(self):
+    def _start_pump(self) -> None:
+        """注册完成源并启动唤醒泵 Fiber。"""
         try:
             import fiber
             import greenthread
@@ -288,13 +307,16 @@ class Executor:
             self._pump_wq = 0
             self._pump_fiber = None
 
-    def _drain_source(self):
+    def _drain_source(self) -> None:
+        """完成源收割钩子：收集已完成任务并落定对应 Future。"""
         self._collect_completed()
 
-    def _wait_source(self):
+    def _wait_source(self) -> bool:
+        """完成源等待钩子：仍有在途任务时返回 True。"""
         return self._pending > 0
 
-    def _set_pump_active(self, active):
+    def _set_pump_active(self, active: bool) -> None:
+        """按在途任务状态启用或停用泵等待队列。"""
         if self._pump_wq:
             try:
                 import fiber
@@ -305,18 +327,21 @@ class Executor:
             except BaseException:
                 pass
 
-    def _make_future(self, task_id):
+    def _make_future(self, task_id: int) -> Any:
+        """创建带执行器元数据的 greenthread.Future 结果对象。"""
         import greenthread
         fut = greenthread.Future()
         fut._executor = self
         fut._task_id = task_id
         if self._exec_id != 0:
-            def _blocking(timeout):
+            def _blocking(timeout: Any) -> bool:
+                """阻塞等待当前任务结果的回调。"""
                 return self._blocking_fetch(fut, timeout)
             fut._blocking_waiter = _blocking
         return fut
 
-    def _blocking_fetch(self, fut, timeout):
+    def _blocking_fetch(self, fut: Any, timeout: Any) -> bool:
+        """同步等待指定 Future 的远程任务结果并落定。"""
         if fut.done():
             return True
         if self._exec_id == 0:
@@ -333,7 +358,8 @@ class Executor:
                 self._set_pump_active(False)
         return True
 
-    def _pump_loop(self):
+    def _pump_loop(self) -> None:
+        """泵 Fiber 主循环：收集完成项并等待事件唤醒。"""
         import fiber
         cur = fiber.current()
         if cur is None:
@@ -363,14 +389,16 @@ class Executor:
             if self._stopping and self._pending <= 0:
                 self._unregister_source()
 
-    def _unregister_source(self):
+    def _unregister_source(self) -> None:
+        """从 greenthread 完成源列表注销本执行器。"""
         try:
             import greenthread
             greenthread.unregister_future_source(self)
         except BaseException:
             pass
 
-    def _resolve_future(self, fut, ok, payload):
+    def _resolve_future(self, fut: Any, ok: bool, payload: Any) -> None:
+        """将任务结果或远端错误写入 Future，并释放其暂存的共享块。"""
         if fut.done():
             return
         spill = getattr(fut, '_spill_blocks', None)
@@ -396,7 +424,8 @@ class Executor:
             except BaseException:
                 pass
 
-    def _collect_completed(self):
+    def _collect_completed(self) -> None:
+        """非阻塞收集所有已完成任务并逐一落定 Future。"""
         if self._released:
             return
         while True:
@@ -425,7 +454,8 @@ class Executor:
                     except BaseException:
                         pass
 
-    def _check_remote_fn(self, fn):
+    def _check_remote_fn(self, fn: Any) -> tuple[Any, str]:
+        """校验并解析可导入的模块级任务函数，返回 (模块标识, 限定名)。"""
         fn = _unwrap_worker(fn)
         if not callable(fn):
             raise TypeError('executor task target must be callable')
@@ -445,7 +475,8 @@ class Executor:
             return ('__main_file__', p), qual
         return mod, qual
 
-    def _submit_local(self, fn, args, kwargs):
+    def _submit_local(self, fn: Any, args: Any, kwargs: Any) -> Any:
+        """在本线程提交任务：GreenThread 内派生 Fiber 执行，否则同步内联。"""
         if not callable(fn):
             raise TypeError('executor task target must be callable')
         fut = self._make_future(0)
@@ -456,7 +487,9 @@ class Executor:
             _exec_local_entry(fut, fn, args, kwargs)
         return fut
 
-    def _submit_remote_payload(self, payload, spill_blocks=None):
+    def _submit_remote_payload(self, payload: Any,
+                               spill_blocks: Any = None) -> Any:
+        """向远程 worker 投递序列化载荷并登记对应 Future；队列满返回 None。"""
         self._set_pump_active(True)
         try:
             tid = _ex.submit(self._exec_id, payload)
@@ -482,7 +515,9 @@ class Executor:
             self._futures[tid] = fut
         return fut
 
-    def _prepare_remote_payload(self, fn, args, kwargs):
+    def _prepare_remote_payload(self, fn: Any, args: Any,
+                                kwargs: Any) -> tuple[Any, list[Any]]:
+        """校验任务目标、编码共享块并生成远程任务序列化载荷。"""
         mod, qual = self._check_remote_fn(fn)
         spill_blocks = []
         if self._auto_spill:
@@ -643,10 +678,12 @@ class Executor:
                     pass
                 _ex.release(self._exec_id)
 
-    def __enter__(self):
+    def __enter__(self) -> 'Executor':
+        """进入上下文管理器，返回执行器自身。"""
         return self
 
-    def __exit__(self, exc_type, exc, tb):
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> bool:
+        """退出上下文时等待已提交任务完成并关闭执行器。"""
         self.shutdown(True)
         return False
 
@@ -654,7 +691,9 @@ class Executor:
 class TaskGroup:
     """结构化并发任务组：作用域退出时自动等待组内所有任务并传播首个异常。"""
 
-    def __init__(self, executor=None, workers=None, timeout=None):
+    def __init__(self, executor: Any = None, workers: Any = None,
+                 timeout: Any = None) -> None:
+        """初始化任务组：绑定已有执行器、按 workers 新建或使用默认执行器。"""
         if executor is not None:
             self._pool = executor
             self._owns_pool = False
@@ -670,21 +709,26 @@ class TaskGroup:
         self.first_error = None
 
     def submit(self, fn: Any, *args: Any, **kwargs: Any) -> Any:
+        """向任务组所属执行器提交任务并记录其 Future。"""
         fut = self._pool.submit(fn, *args, **kwargs)
         self._futures.append(fut)
         return fut
 
     spawn = submit
 
-    def map(self, fn: Any, iterable: Any, timeout: Any = None, chunksize: int = 1) -> list:
+    def map(self, fn: Any, iterable: Any, timeout: Any = None,
+            chunksize: int = 1) -> list:
+        """按任务组默认超时映射任务到可迭代输入，返回结果列表。"""
         t = self._timeout if timeout is None else timeout
         return self._pool.map(fn, iterable, timeout=t, chunksize=chunksize)
 
     def starmap(self, fn: Any, iterable: Any, timeout: Any = None) -> list:
+        """按任务组默认超时映射参数元组任务，返回结果列表。"""
         t = self._timeout if timeout is None else timeout
         return self._pool.starmap(fn, iterable, timeout=t)
 
     def join(self, timeout: Any = None) -> Any:
+        """等待组内全部任务完成，记录并返回首个异常（无异常返回 None）。"""
         import time
         t = self._timeout if timeout is None else timeout
         deadline = self._deadline if timeout is None else (time.monotonic() + float(t))
@@ -700,15 +744,18 @@ class TaskGroup:
         return self.first_error
 
     def results(self) -> list:
+        """按提交顺序收集并返回组内全部任务结果。"""
         return [f.result(_remaining_timeout(self._deadline)) for f in self._futures]
 
-    def __enter__(self):
+    def __enter__(self) -> 'TaskGroup':
+        """进入任务组上下文，按需记录整体超时截止时间。"""
         if self._timeout is not None:
             import time
             self._deadline = time.monotonic() + float(self._timeout)
         return self
 
-    def __exit__(self, exc_type, exc, tb):
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> bool:
+        """退出上下文时等待组内任务、关闭自建执行器并传播首个异常。"""
         try:
             err = self.join()
         finally:
@@ -819,7 +866,8 @@ def as_completed(futures: Any, timeout: Any = None) -> Any:
             time.sleep(0.002)
 
 
-def _validate_worker_target(fn):
+def _validate_worker_target(fn: Any) -> None:
+    """校验 @worker 目标为可导入的模块级函数（拒绝闭包、lambda 与绑定方法）。"""
     if not callable(fn):
         raise TypeError('@worker target must be callable')
     mod = getattr(fn, '__module__', None)
@@ -835,7 +883,8 @@ def _validate_worker_target(fn):
 class _WorkerFunc:
     """@worker / @parallel 装饰后的可并行函数包装：支持直接同步调用与 submit/map/starmap。"""
 
-    def __init__(self, fn, workers=None, pool=None):
+    def __init__(self, fn: Any, workers: Any = None, pool: Any = None) -> None:
+        """包装目标函数并保存默认执行器/worker 数配置。"""
         _validate_worker_target(fn)
         self.__wrapped__ = fn
         self.__name__ = getattr(fn, '__name__', 'worker')
@@ -845,7 +894,8 @@ class _WorkerFunc:
         self._workers = workers
         self._pool = pool
 
-    def _target_pool(self):
+    def _target_pool(self) -> Executor:
+        """解析该包装函数应使用的执行器（显式池、按 workers 默认池或全局默认池）。"""
         if self._pool is not None:
             return self._pool
         if self._workers is not None:
@@ -853,17 +903,21 @@ class _WorkerFunc:
         return get_default_executor()
 
     def __call__(self, *args: Any, **kwargs: Any) -> Any:
+        """直接在本线程同步调用被包装的原始函数。"""
         return self.__wrapped__(*args, **kwargs)
 
     def submit(self, *args: Any, **kwargs: Any) -> Any:
+        """向目标执行器提交原始函数并返回结果 Future。"""
         return self._target_pool().submit(self.__wrapped__, *args, **kwargs)
 
     def map(self, iterable: Any, timeout: Any = None, chunksize: int = 1) -> list:
+        """使用默认执行器或显式线程池并行映射原始函数。"""
         if self._pool is not None:
             return self._pool.map(self.__wrapped__, iterable, timeout=timeout, chunksize=chunksize)
         return pmap(self.__wrapped__, iterable, workers=self._workers, timeout=timeout, chunksize=chunksize)
 
     def starmap(self, iterable: Any, timeout: Any = None) -> list:
+        """使用默认执行器或显式线程池并行映射参数元组。"""
         if self._pool is not None:
             return self._pool.starmap(self.__wrapped__, iterable, timeout=timeout)
         if self._workers is not None:
@@ -877,7 +931,8 @@ def worker(fn: Any = None, *, workers: Any = None, pool: Any = None) -> Any:
     if fn is not None:
         return _WorkerFunc(fn, workers=workers, pool=pool)
 
-    def _deco(target):
+    def _deco(target: Any) -> Any:
+        """@worker(workers=..., pool=...) 形式的装饰器回调。"""
         return _WorkerFunc(target, workers=workers, pool=pool)
 
     return _deco
