@@ -8,6 +8,8 @@ cfg home: True
 launcher: True
 scripts: True
 activate vars: True
+gitignore: True
+cachedir: True
 reuse keeps: True
 clear removes: True
 with_pip: True
@@ -15,6 +17,7 @@ upgrade_deps: True
 main: True
 main system-site: True
 main prompt: True
+no ignore files: True
 m venv: True
 child: True
 venv-ok

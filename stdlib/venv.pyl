@@ -319,8 +319,10 @@ class EnvBuilder:
                  upgrade: bool = False,
                  with_pip: bool = False,
                  prompt: typing.Optional[str] = None,
-                 upgrade_deps: bool = False) -> None:
-        """保存创建选项（参数名与语义对齐 CPython venv.EnvBuilder）。"""
+                 upgrade_deps: bool = False,
+                 *,
+                 scm_ignore_files: typing.Iterable[str] = ('git',)) -> None:
+        """保存创建选项（参数名与语义对齐 CPython venv.EnvBuilder；默认生成 git 忽略文件）。"""
         self.system_site_packages = system_site_packages
         self.clear = clear
         self.symlinks = symlinks
@@ -328,6 +330,10 @@ class EnvBuilder:
         self.with_pip = with_pip
         self.prompt = prompt
         self.upgrade_deps = upgrade_deps
+        names = []
+        for scm in scm_ignore_files:
+            names.append(str(scm).lower())
+        self.scm_ignore_files = tuple(names)
 
     def create(self, env_dir: str) -> bool:
         """在 env_dir 创建或更新虚拟环境，成功返回 True。"""
@@ -352,6 +358,10 @@ class EnvBuilder:
             symlinks=self.symlinks,
         )
         self.ensure_directories(context)
+        for scm in self.scm_ignore_files:
+            getattr(self, 'create_%s_ignore_file' % scm)(context)
+        if self.scm_ignore_files:
+            self.create_cachedir_tag_file(context)
         self.create_configuration(context)
         self.setup_python(context)
         self.setup_scripts(context)
@@ -391,6 +401,22 @@ class EnvBuilder:
         context.site_packages = site_packages
         os.makedirs(bin_path, exist_ok=True)
         os.makedirs(site_packages, exist_ok=True)
+
+    def create_git_ignore_file(self, context: typing.Any) -> None:
+        """在环境根目录写入 .gitignore（使整个环境目录被 git 忽略）。"""
+        path = os.path.join(context.env_dir, '.gitignore')
+        with open(path, 'w', encoding='utf-8') as f:
+            f.write('# Created by venv; see https://docs.python.org/3/library/venv.html\n')
+            f.write('*\n')
+
+    def create_cachedir_tag_file(self, context: typing.Any) -> None:
+        """在环境根目录写入 CACHEDIR.TAG（缓存目录标记，供备份/归档工具识别）。"""
+        path = os.path.join(context.env_dir, 'CACHEDIR.TAG')
+        with open(path, 'w', encoding='utf-8') as f:
+            f.write('Signature: 8a477f597d28d172789f06886806bc55\n')
+            f.write('# This file is a cache directory tag created by venv.\n')
+            f.write('# For information about cache directory tags, see:\n')
+            f.write('#\thttps://bford.info/cachedir/\n')
 
     def create_configuration(self, context: typing.Any) -> None:
         """写入 pyvenv.cfg（home / include-system-site-packages / version / executable / command）。"""
@@ -470,14 +496,17 @@ def create(env_dir: str,
            symlinks: bool = False,
            with_pip: bool = False,
            prompt: typing.Optional[str] = None,
-           upgrade_deps: bool = False) -> bool:
+           upgrade_deps: bool = False,
+           *,
+           scm_ignore_files: typing.Iterable[str] = ('git',)) -> bool:
     """创建虚拟环境的便捷入口（等价于 EnvBuilder(...).create(env_dir)）。"""
     builder = EnvBuilder(system_site_packages=system_site_packages,
                          clear=clear,
                          symlinks=symlinks,
                          with_pip=with_pip,
                          prompt=prompt,
-                         upgrade_deps=upgrade_deps)
+                         upgrade_deps=upgrade_deps,
+                         scm_ignore_files=scm_ignore_files)
     return builder.create(env_dir)
 
 
@@ -502,14 +531,19 @@ def main(args: typing.Optional[typing.List[str]] = None) -> typing.Any:
                         help='Accepted for CPython compatibility; PyLua venv never installs pip.')
     parser.add_argument('--upgrade-deps', action='store_true',
                         help='Upgrade core dependencies (pip); unsupported without ensurepip.')
+    parser.add_argument('--without-scm-ignore-files', action='store_false', dest='scm_ignore_files',
+                        default=True,
+                        help='Skips creating .gitignore and CACHEDIR.TAG in the environment directory.')
     parser.add_argument('--prompt', metavar='PROMPT', default=None,
                         help="Provides an alternative prompt prefix for this environment.")
     opts = parser.parse_args(args)
+    ignore_files = ('git',) if opts.scm_ignore_files else ()
     builder = EnvBuilder(system_site_packages=opts.system_site_packages,
                          clear=opts.clear,
                          symlinks=opts.symlinks,
                          upgrade=opts.upgrade,
                          with_pip=False,
                          prompt=opts.prompt,
-                         upgrade_deps=opts.upgrade_deps)
+                         upgrade_deps=opts.upgrade_deps,
+                         scm_ignore_files=ignore_files)
     return builder.create(opts.env_dir)

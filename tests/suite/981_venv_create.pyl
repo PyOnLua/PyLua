@@ -49,6 +49,15 @@ active_text = fp.read()
 fp.close()
 print('activate vars:', 'VIRTUAL_ENV' in active_text and 'PYLUAVENV' in active_text and '(demo)' in active_text)
 
+fp = open(ENV1 + '/.gitignore', 'r', encoding='utf-8')
+gitignore_text = fp.read()
+fp.close()
+print('gitignore:', gitignore_text.endswith('*\n') and 'venv' in gitignore_text)
+fp = open(ENV1 + '/CACHEDIR.TAG', 'r', encoding='utf-8')
+cachedir_text = fp.read()
+fp.close()
+print('cachedir:', cachedir_text.startswith('Signature: 8a477f597d28d172789f06886806bc55\n'))
+
 # 重复创建保留已有 site-packages；clear=True 才清空
 fp = open(ENV1 + '/Lib/site-packages/keep.pyl', 'w', encoding='utf-8')
 fp.write('X = 1\n')
@@ -81,6 +90,10 @@ cfg2 = fp.read()
 fp.close()
 print('main system-site:', 'include-system-site-packages = true' in cfg2)
 print('main prompt:', '(p) ' in open(os.path.join(ENV2, BIN_NAME, active_name), 'r', encoding='utf-8').read())
+
+ENV4 = BASE + '/env4'
+venv.main([ENV4, '--without-scm-ignore-files'])
+print('no ignore files:', not os.path.exists(ENV4 + '/.gitignore') and not os.path.exists(ENV4 + '/CACHEDIR.TAG'))
 
 # -m venv 入口
 exe = os.path.abspath(sys.executable)
