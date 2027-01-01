@@ -814,50 +814,7 @@ bool itertools_natiter_next(VM &vm, Value self, Value *out) {
         Value item;
         if (!pyl_iternext(vm, s.get(ssrc), &item))
             return false;
-        RootScope::Slot sitem = s.slot(item);
-        std::vector<RootScope::Slot> argv;
-        int32_t direct_n = 0;
-        Value itv = s.get(sitem);
-        if (v_is_ptr(itv) && v_ptr(itv)->tt == T_TUPLE) {
-            direct_n = (int32_t)((Tuple *)v_ptr(itv))->len;
-            argv.reserve((size_t)direct_n);
-            for (int32_t i = 0; i < direct_n; i++) {
-                itv = s.get(sitem);
-                argv.push_back(s.slot(((Tuple *)v_ptr(itv))->items[i]));
-            }
-        } else if (v_is_ptr(itv) && v_ptr(itv)->tt == T_LIST) {
-            direct_n = (int32_t)((List *)v_ptr(itv))->size;
-            argv.reserve((size_t)direct_n);
-            for (int32_t i = 0; i < direct_n; i++) {
-                itv = s.get(sitem);
-                argv.push_back(s.slot(((List *)v_ptr(itv))->items[i]));
-            }
-        } else {
-            Value sub = pyl_getiter(vm, s.get(sitem));
-            RootScope::Slot ssub = s.slot(sub);
-            for (;;) {
-                Value a;
-                if (!pyl_iternext(vm, s.get(ssub), &a))
-                    break;
-                argv.push_back(s.slot(a));
-                if (argv.size() > 1000000)
-                    pyl_error(vm, EXC_RUNTIME, "starmap too many arguments");
-            }
-        }
-        size_t n = argv.size();
-        std::vector<Value> args(n);
-        for (size_t i = 0; i < n; i++)
-            args[i] = s.get(argv[i]);
-        it = IT();
-        Value r;
-        int rc = pyl_pcall(vm, it->fn, args.empty() ? nullptr : args.data(), (uint32_t)n, &r);
-        if (rc) {
-            if (exc_is(vm, r, EXC_STOPITER))
-                return false;
-            pyl_throw(vm, r);
-        }
-        *out = r;
-        return true;
+        return starmap_call_item(vm, s.get(pit), item, out);
     }
     default:
         return false;

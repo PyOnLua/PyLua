@@ -19,6 +19,7 @@
 // ============================================================================
 
 #include "host/pylua_ext.hpp"
+#include "../ext_dynlib.h"
 
 #include <limits.h>
 #include <stdarg.h>
@@ -158,13 +159,7 @@ static char g_err[256];
 
 static std::mutex g_lock; // 串行化并发首次加载
 
-static void *g_sym(const char *name) {
-#ifdef _WIN32
-    return (void *)GetProcAddress(g_lib, name);
-#else
-    return dlsym(g_lib, name);
-#endif
-}
+static void *g_sym(const char *name) { return pylua::ext::dynlib_sym(g_lib, name); }
 
 #define SYM(field, name)                                                                                               \
     do {                                                                                                               \
@@ -172,56 +167,6 @@ static void *g_sym(const char *name) {
         if (!g.field)                                                                                                  \
             missing = name;                                                                                            \
     } while (0)
-
-static lib_t load_one(const char *name) {
-#ifdef _WIN32
-    // 1) .pil 同目录（部署形态：可执行 + Lib/{_sqlite3.pil,sqlite3.dll}）
-    wchar_t self[1024];
-    HMODULE mod = NULL;
-    GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-                       (LPCWSTR)&load_one, &mod);
-    if (mod && GetModuleFileNameW(mod, self, 1024)) {
-        wchar_t *slash = wcsrchr(self, L'\\');
-        if (slash) {
-            slash[1] = 0;
-            wchar_t wn[256], full[1300];
-            int k = 0;
-            const char *s = name;
-            while (*s && k < 255)
-                wn[k++] = (wchar_t)(unsigned char)*s++;
-            wn[k] = 0;
-            lstrcpyW(full, self);
-            lstrcatW(full, wn);
-            HMODULE h = LoadLibraryExW(full, NULL, LOAD_WITH_ALTERED_SEARCH_PATH);
-            if (h)
-                return h;
-        }
-    }
-    // 2) 可执行同目录（可执行 + Lib/ 之外另放 sqlite3.dll 的形态）
-    wchar_t exe[1024];
-    if (GetModuleFileNameW(NULL, exe, 1024)) {
-        wchar_t *slash = wcsrchr(exe, L'\\');
-        if (slash) {
-            slash[1] = 0;
-            wchar_t wn[256], full[1300];
-            int k = 0;
-            const char *s = name;
-            while (*s && k < 255)
-                wn[k++] = (wchar_t)(unsigned char)*s++;
-            wn[k] = 0;
-            lstrcpyW(full, exe);
-            lstrcatW(full, wn);
-            HMODULE h = LoadLibraryExW(full, NULL, LOAD_WITH_ALTERED_SEARCH_PATH);
-            if (h)
-                return h;
-        }
-    }
-    // 3) 系统搜索序（winsqlite3.dll 在 System32）
-    return LoadLibraryA(name);
-#else
-    return dlopen(name, RTLD_NOW | RTLD_LOCAL);
-#endif
-}
 
 static void api_init(void) {
     static const char *names[] = {
@@ -237,16 +182,12 @@ static void api_init(void) {
 #endif
     };
     const char *missing = NULL;
-    size_t i;
     std::lock_guard<std::mutex> lock(g_lock); // 各出口自动解锁
     if (g_ok || g_lib) {
         return;
     }
-    for (i = 0; i < sizeof names / sizeof names[0]; i++) {
-        g_lib = load_one(names[i]);
-        if (g_lib)
-            break;
-    }
+    g_lib = pylua::ext::dynlib_load_first((const void *)&g_sym, names, (int)(sizeof names / sizeof names[0]), true,
+                                          false);
     if (!g_lib) {
         snprintf(g_err, sizeof g_err, "SQLite library not found");
         return;
@@ -964,7 +905,10 @@ static const char *sql_find2(const char *s, size_t n, const char *pat) {
             return s + i;
     return NULL;
 }
-static int tail_has_sql(const char *s, size_t n) {
+
+// 跳过 SQL 前导空白/行注释/块注释；返回 1=遇到有效字符（*out_i 指向它）、
+// 0=只剩空白/注释、-1=注释未闭合。
+static int sql_skip_leading(const char *s, size_t n, size_t *out_i) {
     size_t i = 0;
     while (i < n) {
         unsigned char c = (unsigned char)s[i];
@@ -974,21 +918,32 @@ static int tail_has_sql(const char *s, size_t n) {
         }
         if (c == '-' && i + 1 < n && s[i + 1] == '-') {
             const char *nl = (const char *)memchr(s + i + 2, '\n', n - (i + 2));
-            if (!nl)
-                return 0;
+            if (!nl) {
+                *out_i = n;
+                return -1;
+            }
             i = (size_t)(nl - s) + 1;
             continue;
         }
         if (c == '/' && i + 1 < n && s[i + 1] == '*') {
             const char *end = sql_find2(s + i + 2, n - (i + 2), "*/");
-            if (!end)
-                return 0;
+            if (!end) {
+                *out_i = n;
+                return -1;
+            }
             i = (size_t)(end - s) + 2;
             continue;
         }
+        *out_i = i;
         return 1;
     }
+    *out_i = i;
     return 0;
+}
+
+static int tail_has_sql(const char *s, size_t n) {
+    size_t i = 0;
+    return sql_skip_leading(s, n, &i) == 1 ? 1 : 0;
 }
 
 static int is_alpha_(unsigned char c) { return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_'; }
@@ -1015,32 +970,10 @@ static int kw_at_n(const char *s, size_t n, const char *kw) {
 // 在 CPython 里也是 rowcount=-1 且不开隐式事务（3.15.2 实测）。
 static int sql_is_dml(const char *s, size_t n) {
     size_t i = 0;
-    while (i < n) {
-        unsigned char c = (unsigned char)s[i];
-        if (c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f' || c == '\v') {
-            i++;
-            continue;
-        }
-        if (c == '-' && i + 1 < n && s[i + 1] == '-') {
-            const char *nl = (const char *)memchr(s + i + 2, '\n', n - (i + 2));
-            if (!nl)
-                return 0;
-            i = (size_t)(nl - s) + 1;
-            continue;
-        }
-        if (c == '/' && i + 1 < n && s[i + 1] == '*') {
-            const char *end = sql_find2(s + i + 2, n - (i + 2), "*/");
-            if (!end)
-                return 0;
-            i = (size_t)(end - s) + 2;
-            continue;
-        }
-        if (c == '(')
-            return 0; // 极少数以括号开头的语句：不判 DML
-        break;
-    }
-    if (i >= n)
+    if (sql_skip_leading(s, n, &i) != 1)
         return 0;
+    if (s[i] == '(')
+        return 0; // 极少数以括号开头的语句：不判 DML
     return kw_at_n(s + i, n - i, "insert") || kw_at_n(s + i, n - i, "update") || kw_at_n(s + i, n - i, "delete") ||
            kw_at_n(s + i, n - i, "replace");
 }
@@ -1572,10 +1505,51 @@ static pyl_value cur_fetchone(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int
     return out;
 }
 
+// 批量取行：limit<0 表示取尽；失败返回 PYL_UNDEF（pending 已登记）。
+// 每行结束释放该行 new_* 产生的临时句柄（row 已入 rows，rows 句柄在水位之前），
+// 否则整个批量 fetch 的 O(行×列) 句柄/根一直累积到返回。
+static pyl_value cur_fetch_rows(const pyl_ApiV1 *api, pyl_vm *vm, Cur &cu, int64_t limit, size_t cap_hint) {
+    pyl_value rows = api->new_list_n(vm, cap_hint);
+    if (!cu.st)
+        return rows;
+    sqlite3_stmt *st0 = cu.st.get();
+    uint64_t gen0 = cu.st_gen;
+    uint32_t mk = api->temp_mark(vm);
+    int64_t nrow = 0;
+    for (int64_t i = 0; limit < 0 || i < limit; i++) {
+        pyl_value row = PYL_NONE;
+        int err_rc = 0;
+        int r;
+        if (!cur_state_same(cu, st0, gen0)) {
+            raise_prog(api, vm, "Cannot operate on a closed cursor.");
+            return PYL_UNDEF;
+        }
+        r = step_into_row(api, vm, cu, &row, &err_rc);
+        if (r < 0) {
+            if (r == -2 || api->pending(vm))
+                return PYL_UNDEF;
+            raise_sqlite(api, vm, cu.conn.get(), err_rc);
+            return PYL_UNDEF;
+        }
+        if (r == 0)
+            break;
+        if (api->list_push(vm, rows, row) != 0)
+            return PYL_UNDEF;
+        api->temp_release(vm, mk);
+        if ((++nrow & 1023) == 0) {
+            api->gc_poll(vm);
+            if (!cur_state_same(cu, st0, gen0)) {
+                raise_prog(api, vm, "Cannot operate on a closed cursor.");
+                return PYL_UNDEF;
+            }
+        }
+    }
+    return rows;
+}
+
 static pyl_value cur_fetchmany(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int nargs, pyl_kw *kw, void *user) {
     Cur &cu = *static_cast<Cur *>(user);
-    int64_t n = 1, i;
-    pyl_value rows;
+    int64_t n = 1;
     int ok = 0;
     (void)ab;
     (void)kw;
@@ -1589,49 +1563,11 @@ static pyl_value cur_fetchmany(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, in
         n = api->as_int(vm, api->arg(vm, 0), &ok);
     if (!ok || n < 0)
         n = 1;
-    rows = api->new_list_n(vm, cu.st ? (size_t)(n < 4096 ? n : 4096) : 0);
-    if (cu.st) {
-        // 批量取行：每行结束释放该行 new_* 产生的临时句柄（row 已入 rows，rows 句柄在
-        // 水位之前），否则整个 fetchall 的 O(行×列) 句柄/根一直累积到返回。
-        sqlite3_stmt *st0 = cu.st.get();
-        uint64_t gen0 = cu.st_gen;
-        uint32_t mk = api->temp_mark(vm);
-        int64_t nrow = 0;
-        for (i = 0; i < n; i++) {
-            pyl_value row = PYL_NONE;
-            int err_rc = 0;
-            int r;
-            if (!cur_state_same(cu, st0, gen0)) {
-                raise_prog(api, vm, "Cannot operate on a closed cursor.");
-                return PYL_UNDEF;
-            }
-            r = step_into_row(api, vm, cu, &row, &err_rc);
-            if (r < 0) {
-                if (r == -2 || api->pending(vm))
-                    return PYL_UNDEF;
-                raise_sqlite(api, vm, cu.conn.get(), err_rc);
-                return PYL_UNDEF;
-            }
-            if (r == 0)
-                break;
-            if (api->list_push(vm, rows, row) != 0)
-                return PYL_UNDEF;
-            api->temp_release(vm, mk);
-            if ((++nrow & 1023) == 0) {
-                api->gc_poll(vm);
-                if (!cur_state_same(cu, st0, gen0)) {
-                    raise_prog(api, vm, "Cannot operate on a closed cursor.");
-                    return PYL_UNDEF;
-                }
-            }
-        }
-    }
-    return rows;
+    return cur_fetch_rows(api, vm, cu, n, cu.st ? (size_t)(n < 4096 ? n : 4096) : 0);
 }
 
 static pyl_value cur_fetchall(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int nargs, pyl_kw *kw, void *user) {
     Cur &cu = *static_cast<Cur *>(user);
-    pyl_value rows;
     (void)ab;
     (void)nargs;
     (void)kw;
@@ -1641,42 +1577,7 @@ static pyl_value cur_fetchall(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int
         return PYL_UNDEF;
     CurBusyGuard busy(cu);
     ConnActiveGuard active(*cu.conn);
-    rows = api->new_list(vm);
-    if (cu.st) {
-        sqlite3_stmt *st0 = cu.st.get();
-        uint64_t gen0 = cu.st_gen;
-        uint32_t mk = api->temp_mark(vm);
-        int64_t nrow = 0;
-        while (cu.st) {
-            pyl_value row = PYL_NONE;
-            int err_rc = 0;
-            int r;
-            if (!cur_state_same(cu, st0, gen0)) {
-                raise_prog(api, vm, "Cannot operate on a closed cursor.");
-                return PYL_UNDEF;
-            }
-            r = step_into_row(api, vm, cu, &row, &err_rc);
-            if (r < 0) {
-                if (r == -2 || api->pending(vm))
-                    return PYL_UNDEF;
-                raise_sqlite(api, vm, cu.conn.get(), err_rc);
-                return PYL_UNDEF;
-            }
-            if (r == 0)
-                break;
-            if (api->list_push(vm, rows, row) != 0)
-                return PYL_UNDEF;
-            api->temp_release(vm, mk);
-            if ((++nrow & 1023) == 0) {
-                api->gc_poll(vm);
-                if (!cur_state_same(cu, st0, gen0)) {
-                    raise_prog(api, vm, "Cannot operate on a closed cursor.");
-                    return PYL_UNDEF;
-                }
-            }
-        }
-    }
-    return rows;
+    return cur_fetch_rows(api, vm, cu, -1, 0);
 }
 
 static pyl_value cur_description(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int nargs, pyl_kw *kw, void *user) {

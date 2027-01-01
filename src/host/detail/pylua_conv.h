@@ -214,10 +214,12 @@ template <typename... Ts> struct HostArgPinImpl<std::tuple<Ts...>> {
         refresh_impl(st, t, std::index_sequence_for<Ts...>{});
     }
 };
-template <typename K, typename V> struct HostArgPinImpl<std::map<K, V>> {
+template <typename Map> struct HostArgPinAssocBase {
+    using K = typename Map::key_type;
+    using V = typename Map::mapped_type;
     static constexpr bool k_active = HostTypeHasValue<K>::value || HostTypeHasValue<V>::value;
     static constexpr bool k_key_active = HostTypeHasValue<K>::value;
-    static void pin(VM &vm, HostRootState &st, std::map<K, V> &m) {
+    static void pin(VM &vm, HostRootState &st, Map &m) {
         if constexpr (k_active) {
             for (auto &kv : m) {
                 if constexpr (k_key_active)
@@ -231,7 +233,7 @@ template <typename K, typename V> struct HostArgPinImpl<std::map<K, V>> {
             (void)m;
         }
     }
-    static void refresh(HostRootState &st, std::map<K, V> &m) {
+    static void refresh(HostRootState &st, Map &m) {
         if constexpr (!k_active) {
             (void)st;
             (void)m;
@@ -252,44 +254,10 @@ template <typename K, typename V> struct HostArgPinImpl<std::map<K, V>> {
         }
     }
 };
-template <typename K, typename V> struct HostArgPinImpl<std::unordered_map<K, V>> {
-    static constexpr bool k_active = HostTypeHasValue<K>::value || HostTypeHasValue<V>::value;
-    static constexpr bool k_key_active = HostTypeHasValue<K>::value;
-    static void pin(VM &vm, HostRootState &st, std::unordered_map<K, V> &m) {
-        if constexpr (k_active) {
-            for (auto &kv : m) {
-                if constexpr (k_key_active)
-                    HostArgPinImpl<K>::pin(vm, st, const_cast<K &>(kv.first));
-                if constexpr (HostTypeHasValue<V>::value)
-                    HostArgPinImpl<V>::pin(vm, st, kv.second);
-            }
-        } else {
-            (void)vm;
-            (void)st;
-            (void)m;
-        }
-    }
-    static void refresh(HostRootState &st, std::unordered_map<K, V> &m) {
-        if constexpr (!k_active) {
-            (void)st;
-            (void)m;
-        } else if constexpr (!k_key_active) {
-            for (auto &kv : m)
-                HostArgPinImpl<V>::refresh(st, kv.second);
-        } else {
-            std::vector<decltype(m.extract(m.begin()))> nodes;
-            nodes.reserve(m.size());
-            while (!m.empty()) {
-                auto node = m.extract(m.begin());
-                HostArgPinImpl<K>::refresh(st, node.key());
-                HostArgPinImpl<V>::refresh(st, node.mapped());
-                nodes.push_back(std::move(node));
-            }
-            for (auto &node : nodes)
-                m.insert(std::move(node));
-        }
-    }
-};
+template <typename K, typename V>
+struct HostArgPinImpl<std::map<K, V>> : HostArgPinAssocBase<std::map<K, V>> {};
+template <typename K, typename V>
+struct HostArgPinImpl<std::unordered_map<K, V>> : HostArgPinAssocBase<std::unordered_map<K, V>> {};
 template <typename T> using HostArgPin = HostArgPinImpl<std::remove_cv_t<std::remove_reference_t<T>>>;
 
 // ABI-L4：容器内 const char*/char* 是借出指针，后续元素/实参转换触发 GC 会悬垂。

@@ -15,6 +15,7 @@
 // 不再手工配对 free。
 // ============================================================================
 #include "host/pylua_ext.hpp"
+#include "../ext_dynlib.h"
 // 算法底座按 C 编译（third_party/hashlib/*.c）：其头未带 C++ 链接守卫，这里显式 extern "C"。
 extern "C" {
 #include "hashlib_impl.h"
@@ -87,13 +88,7 @@ static std::once_flag g_probe_once;
 static const EVP_MD *g_md[6] = {nullptr, nullptr, nullptr, nullptr, nullptr, nullptr};
 static int g_alg_ok[6] = {0, 0, 0, 0, 0, 0};
 
-static void *sym_raw(const char *name) {
-#ifdef _WIN32
-    return (void *)GetProcAddress(g.h, name);
-#else
-    return dlsym(g.h, name);
-#endif
-}
+static void *sym_raw(const char *name) { return pylua::ext::dynlib_sym(g.h, name); }
 
 #define SYM_REQ(field, name)                                                                                           \
     do {                                                                                                               \
@@ -107,74 +102,7 @@ static void *sym_raw(const char *name) {
         *(void **)(&g.field) = sym_raw(name);                                                                          \
     } while (0)
 
-static lib_t load_lib(const char *const *names, int n) {
-#ifdef _WIN32
-    wchar_t wpath[1024];
-    HMODULE self = NULL;
-    GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-                       (LPCWSTR)&load_lib, &self);
-    if (self) {
-        DWORD n2 = GetModuleFileNameW(self, wpath, 1024);
-        if (n2 > 0 && n2 < 1024) {
-            wchar_t *slash = wcsrchr(wpath, L'\\');
-            if (slash) {
-                slash[1] = 0;
-                for (int i = 0; i < n; i++) {
-                    // wpath 最长 1023 + 文件名 255 + NUL：1300 才够
-                    wchar_t full[1300];
-                    wchar_t wn[256];
-                    int k = 0;
-                    const char *s = names[i];
-                    while (*s && k < 255) {
-                        wn[k++] = (wchar_t)(unsigned char)*s++;
-                    }
-                    wn[k] = 0;
-                    lstrcpyW(full, wpath);
-                    lstrcatW(full, wn);
-                    HMODULE h = LoadLibraryExW(full, NULL, LOAD_WITH_ALTERED_SEARCH_PATH);
-                    if (h)
-                        return h;
-                }
-            }
-        }
-    }
-    for (int i = 0; i < n; i++) {
-        HMODULE h = LoadLibraryA(names[i]);
-        if (h)
-            return h;
-    }
-    return NULL;
-#else
-    for (int i = 0; i < n; i++) {
-        void *h = dlopen(names[i], RTLD_NOW | RTLD_LOCAL);
-        if (h)
-            return h;
-    }
-    return NULL;
-#endif
-}
-
-// 动态库句柄守卫：析构卸载（空句柄不操作）；release() 交出所有权（进程常驻、不卸载）
-struct LibGuard {
-    lib_t h;
-    explicit LibGuard(lib_t lib) : h(lib) {}
-    ~LibGuard() {
-        if (!h)
-            return;
-#ifdef _WIN32
-        FreeLibrary(h);
-#else
-        dlclose(h);
-#endif
-    }
-    LibGuard(const LibGuard &) = delete;
-    LibGuard &operator=(const LibGuard &) = delete;
-    lib_t release() {
-        lib_t r = h;
-        h = nullptr;
-        return r;
-    }
-};
+using LibGuard = pylua::ext::LibGuard;
 
 static void openssl_err(char *buf, size_t cap) {
     if (cap)
@@ -226,7 +154,8 @@ static void openssl_load_and_init(void) {
         "libcrypto.so",
 #endif
     };
-    LibGuard lib(load_lib(crypto_names, (int)(sizeof crypto_names / sizeof crypto_names[0])));
+    LibGuard lib(pylua::ext::dynlib_load_beside_then_system(
+        (const void *)&sym_raw, crypto_names, (int)(sizeof crypto_names / sizeof crypto_names[0]), false));
     if (!lib.h)
         return;
     g.h = lib.h;

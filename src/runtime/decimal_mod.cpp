@@ -891,8 +891,8 @@ static Value cm_ceilfloor(VM &vm, uint32_t ab, int na, bool ceil) {
 static Value cm_ceil(VM &vm, uint32_t ab, int na, Handle<Dict>) { return cm_ceilfloor(vm, ab, na, true); }
 static Value cm_floor(VM &vm, uint32_t ab, int na, Handle<Dict>) { return cm_ceilfloor(vm, ab, na, false); }
 
-static Value cm_copy(VM &vm, uint32_t ab, int, Handle<Dict>) {
-    DecCtx *src = dec_as_ctx(cm_self(vm, ab));
+// 深拷贝 Context 字段与 flags/traps（cm_copy 与 copy_context 共用；键序保持）
+static Value dec_ctx_clone(VM &vm, DecCtx *src) {
     Value cv = dec_ctx_new_value(vm);
     DecCtx *c = dec_as_ctx(cv);
     RootScope scope(vm); // T_DECCTX 非移动：挂根保活，返回 cv 不须槽重取
@@ -903,7 +903,6 @@ static Value cm_copy(VM &vm, uint32_t ab, int, Handle<Dict>) {
     c->round = src->round;
     c->clamp = src->clamp;
     c->capitals = src->capitals;
-    // flags/traps 拷入（键序保持）
     for (int fi = 0; fi < 2; fi++) { // nogc: 每轮只调 dict_set，本轮不产出对象
         Dict *from0 = fi == 0 ? src->flags : src->traps;
         Dict *to0 = fi == 0 ? c->flags : c->traps;
@@ -923,6 +922,10 @@ static Value cm_copy(VM &vm, uint32_t ab, int, Handle<Dict>) {
         }
     }
     return cv;
+}
+
+static Value cm_copy(VM &vm, uint32_t ab, int, Handle<Dict>) {
+    return dec_ctx_clone(vm, dec_as_ctx(cm_self(vm, ab)));
 }
 
 static Value cm_clear_flags(VM &vm, uint32_t ab, int, Handle<Dict>) {
@@ -1084,37 +1087,7 @@ static Value mf_getdefaultcontext(VM &vm, uint32_t, int, Handle<Dict>) {
 static Value mf_copy_context(VM &vm, uint32_t ab, int na, Handle<Dict>) {
     if (na != 1 || !v_is_decctx(dm_arg(vm, ab, 0)))
         pyl_error(vm, EXC_TYPE, "copy_context() takes 1 Context argument");
-    // 复用 cm_copy 形态
-    DecCtx *src = dec_as_ctx(dm_arg(vm, ab, 0));
-    Value cv = dec_ctx_new_value(vm);
-    DecCtx *c = dec_as_ctx(cv);
-    RootScope scope(vm); // T_DECCTX 非移动：挂根保活，返回 cv 不须槽重取
-    scope.pin(cv);
-    c->prec = src->prec;
-    c->emax = src->emax;
-    c->emin = src->emin;
-    c->round = src->round;
-    c->clamp = src->clamp;
-    c->capitals = src->capitals;
-    for (int fi = 0; fi < 2; fi++) { // nogc: 每轮只调 dict_set，本轮不产出对象
-        Dict *from0 = fi == 0 ? src->flags : src->traps;
-        Dict *to0 = fi == 0 ? c->flags : c->traps;
-        if (!from0 || !to0)
-            continue;
-        Root<Value> pf(vm, v_ptrv(from0));
-        for (uint32_t e = 0;; e++) { // nogc: 每轮只调 dict_set，本轮不产出对象
-            Dict *from = (Dict *)v_ptr(pf.get());
-            if (!from->entries || e >= from->esize)
-                break;
-            if (from->entries[e].k == VAL_UNDEF)
-                continue;
-            dict_set(vm, ::pyl::root_arg(vm, fi == 0 ? c->flags : c->traps), from->entries[e].k,
-                     v_truthy_raw(from->entries[e].v) // nopin: from 每轮先取 pf.get()；实参求值在 dict_set 前
-                         ? VAL_TRUE
-                         : VAL_FALSE);
-        }
-    }
-    return cv;
+    return dec_ctx_clone(vm, dec_as_ctx(dm_arg(vm, ab, 0)));
 }
 
 // _use_exceptions(Clamped, InvalidOperation, DivisionByZero, Inexact, Rounded, Subnormal, Overflow, Underflow,

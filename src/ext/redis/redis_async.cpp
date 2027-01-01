@@ -762,33 +762,6 @@ const pyl_obj_hooks ASYNC_HOOKS = {sizeof(pyl_obj_hooks),
                                    NULL,
                                    async_mark_slots};
 
-// ---- 选项解析（与同步 connect 同口径） ----
-pyl_value kw_or_arg(const pyl_ApiV1 *api, pyl_vm *vm, const char *name, int idx) {
-    pyl_value v = api->kwarg(vm, name);
-    if (v != PYL_UNDEF)
-        return v;
-    if (idx >= 0 && idx < api->nargs(vm))
-        return api->arg(vm, idx);
-    return PYL_UNDEF;
-}
-
-std::string opt_str(const pyl_ApiV1 *api, pyl_vm *vm, const char *name, int idx, const char *def) {
-    pyl_value v = kw_or_arg(api, vm, name, idx);
-    if (v == PYL_UNDEF || v == PYL_NONE)
-        return def ? std::string(def) : std::string();
-    if (api->type(vm, v) != PYL_T_STR) {
-        api->raise(vm, "_redis: option '%s' must be str", name);
-        throw ExtFail{};
-    }
-    size_t n = 0;
-    const char *s = api->str_data(vm, v, &n);
-    if (memchr(s ? s : "", '\0', n) != NULL) {
-        api->raise(vm, "_redis: option '%s' contains NUL byte", name);
-        throw ExtFail{};
-    }
-    return std::string(s ? s : "", n);
-}
-
 } // namespace
 
 const pyl_obj_hooks *async_hooks() { return &ASYNC_HOOKS; }
@@ -798,10 +771,10 @@ pyl_value redis_f_async_connect(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, i
     (void)nargs;
     (void)kw;
     (void)user;
-    std::string host = opt_str(api, vm, "host", 0, "127.0.0.1");
+    std::string host = redis_opt_str(api, vm, "host", 0, "127.0.0.1");
     int port = 6379;
     {
-        pyl_value v = kw_or_arg(api, vm, "port", 1);
+        pyl_value v = redis_kw_or_arg(api, vm, "port", 1);
         if (v != PYL_UNDEF && v != PYL_NONE) {
             int ok = 0;
             int64_t p = api->as_int(vm, v, &ok);
@@ -812,13 +785,13 @@ pyl_value redis_f_async_connect(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, i
             port = (int)p;
         }
     }
-    std::string unix_sock = opt_str(api, vm, "unix_socket", -1, "");
-    std::string mode = opt_str(api, vm, "mode", -1, "async");
+    std::string unix_sock = redis_opt_str(api, vm, "unix_socket", -1, "");
+    std::string mode = redis_opt_str(api, vm, "mode", -1, "async");
     if (mode != "async" && mode != "nonblocking") {
         api->raise(vm, "_redis: unsupported async connection mode '%s'", mode.c_str());
         throw ExtFail{};
     }
-    pyl_value kv = kw_or_arg(api, vm, "keepalive", -1);
+    pyl_value kv = redis_kw_or_arg(api, vm, "keepalive", -1);
     int keepalive = 0;
     if (kv != PYL_UNDEF && kv != PYL_NONE) {
         int terr = 0;
@@ -830,7 +803,7 @@ pyl_value redis_f_async_connect(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, i
         }
     }
     // 超时参数由脚本层 wait_for 管理；这里接收以兼容统一选项形状
-    (void)kw_or_arg(api, vm, "connect_timeout", -1);
+    (void)redis_kw_or_arg(api, vm, "connect_timeout", -1);
 
     RedisTlsConfig tls;
     redis_tls_parse_opts(api, vm, tls);

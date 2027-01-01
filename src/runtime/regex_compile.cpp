@@ -759,6 +759,28 @@ struct RParser {
         return true;
     }
 
+    // 尝试解析 [:name:] / [:^name:]（调用时 c=='[' 且下一位 ':'）：
+    // 返回 1=成功填 out_bm/pneg；0=非该形态（pos 已恢复，按 '[' 字面处理）；-1=非法 POSIX 类（已 fail）。
+    int try_parse_posix_class(Bitmap &out_bm, bool &pneg) {
+        uint32_t save = pos;
+        pos += 2;
+        pneg = eat('^');
+        std::string name;
+        while (peekc() != -1 && peekc() != ':' && name.size() < 10)
+            name.push_back((char)p[pos++]);
+        if (peekc() == ':' && peekc(1) == ']' && !name.empty()) {
+            pos += 2;
+            out_bm = Bitmap{};
+            if (!posix_bitmap(name, out_bm)) {
+                fail("unknown POSIX class [:name:]");
+                return -1;
+            }
+            return 1;
+        }
+        pos = save;
+        return 0;
+    }
+
     bool parse_class_unicode(RNode &out) { // str 模式：按 Unicode 码点/区间解析字符类
         CPRanges rs;
         bool neg = eat('^');
@@ -782,17 +804,12 @@ struct RParser {
                 break;
             }
             if (c == '[' && peekc(1) == ':') {
-                uint32_t save = pos;
-                pos += 2;
-                bool pneg = eat('^');
-                std::string name;
-                while (peekc() != -1 && peekc() != ':' && name.size() < 10)
-                    name.push_back((char)p[pos++]);
-                if (peekc() == ':' && peekc(1) == ']' && !name.empty()) {
-                    pos += 2;
-                    Bitmap pb{};
-                    if (!posix_bitmap(name, pb))
-                        return fail("unknown POSIX class [:name:]");
+                Bitmap pb{};
+                bool pneg = false;
+                int pr = try_parse_posix_class(pb, pneg);
+                if (pr < 0)
+                    return false;
+                if (pr > 0) {
                     CPRanges prs;
                     for (int x = 0; x < 256; x++)
                         if (bm_has(pb, (uint8_t)x))
@@ -806,7 +823,6 @@ struct RParser {
                     any = true;
                     continue;
                 }
-                pos = save;
             }
             uint32_t lo;
             if (c == '\\') {
@@ -904,17 +920,12 @@ struct RParser {
             }
             // POSIX 类 [:name:] / [:^name:]（类内局部取补）；非法形式回退按 '[' 字面
             if (c == '[' && peekc(1) == ':') {
-                uint32_t save = pos;
-                pos += 2;
-                bool pneg = eat('^');
-                std::string name;
-                while (peekc() != -1 && peekc() != ':' && name.size() < 10)
-                    name.push_back((char)p[pos++]);
-                if (peekc() == ':' && peekc(1) == ']' && !name.empty()) {
-                    pos += 2;
-                    Bitmap pb{};
-                    if (!posix_bitmap(name, pb))
-                        return fail("unknown POSIX class [:name:]");
+                Bitmap pb{};
+                bool pneg = false;
+                int pr = try_parse_posix_class(pb, pneg);
+                if (pr < 0)
+                    return false;
+                if (pr > 0) {
                     if (pneg) {
                         Bitmap nb{};
                         for (int x = 0; x < 256; x++)
@@ -928,7 +939,6 @@ struct RParser {
                     any = true;
                     continue;
                 }
-                pos = save; // 非 [:name:] 形态：'[' 作普通字符
             }
             uint8_t lo;
             RNode tmp;

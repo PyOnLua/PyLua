@@ -152,6 +152,27 @@ void win_wake_drain(AioState &st) {
     }
 }
 
+// 调用方持 st.ready_m：把非空 ready 表项收集为轮询数组（键序与 fds 对齐）
+static void win_ready_collect_locked(AioState &st, std::vector<WSAPOLLFD> &fds, std::vector<intptr_t> &keys) {
+    for (auto &kv : st.ready) {
+        if (kv.second.empty())
+            continue;
+        WSAPOLLFD pfd;
+        memset(&pfd, 0, sizeof(pfd));
+        pfd.fd = fd_to_sock(kv.first);
+        for (const ReadyWatch &r : kv.second) {
+            if (r.mask & PYL_AIO_READ)
+                pfd.events |= POLLRDNORM;
+            if (r.mask & PYL_AIO_WRITE)
+                pfd.events |= POLLWRNORM;
+        }
+        if (!pfd.events)
+            continue;
+        fds.push_back(pfd);
+        keys.push_back(kv.first);
+    }
+}
+
 // 独立线程：WSAPoll 就绪表 → PQCS 投递 ready_ov，使事件循环线程可统一阻塞在 GQCS
 // 上等待（IOCP 完成 / 跨线程唤醒 / 就绪命中），不再固定 2ms 分片轮询。
 void win_ready_thread_main(AioState *st) {
@@ -174,23 +195,7 @@ void win_ready_thread_main(AioState *st) {
             pending = st->ready_pending;
             if (!pending) {
                 gen = st->ready_gen;
-                for (auto &kv : st->ready) {
-                    if (kv.second.empty())
-                        continue;
-                    WSAPOLLFD pfd;
-                    memset(&pfd, 0, sizeof(pfd));
-                    pfd.fd = fd_to_sock(kv.first);
-                    for (const ReadyWatch &r : kv.second) {
-                        if (r.mask & PYL_AIO_READ)
-                            pfd.events |= POLLRDNORM;
-                        if (r.mask & PYL_AIO_WRITE)
-                            pfd.events |= POLLWRNORM;
-                    }
-                    if (!pfd.events)
-                        continue;
-                    fds.push_back(pfd);
-                    keys.push_back(kv.first);
-                }
+                win_ready_collect_locked(*st, fds, keys);
             }
             st->ready_applied_gen = st->ready_gen;
             st->ready_cv.notify_all();
@@ -348,23 +353,7 @@ bool win_poll_ready(AioState &st, int timeout_ms) {
     std::vector<intptr_t> keys;
     {
         std::lock_guard<std::mutex> g(st.ready_m);
-        for (auto &kv : st.ready) {
-            if (kv.second.empty())
-                continue;
-            WSAPOLLFD pfd;
-            memset(&pfd, 0, sizeof(pfd));
-            pfd.fd = fd_to_sock(kv.first);
-            for (const ReadyWatch &r : kv.second) {
-                if (r.mask & PYL_AIO_READ)
-                    pfd.events |= POLLRDNORM;
-                if (r.mask & PYL_AIO_WRITE)
-                    pfd.events |= POLLWRNORM;
-            }
-            if (!pfd.events)
-                continue;
-            fds.push_back(pfd);
-            keys.push_back(kv.first);
-        }
+        win_ready_collect_locked(st, fds, keys);
     }
     if (fds.empty())
         return false;

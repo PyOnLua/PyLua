@@ -1525,6 +1525,28 @@ void pyl_thread_unref(int tid) {
     }
 }
 
+// 摘除归属待销毁 VM 的等待唤醒登记（channel 与 thread 共用；调用方持各自锁）
+static void vm_wakes_purge(std::vector<void *> &wait_wakes, std::vector<FiberWakeTarget> &fiber_wakes, void *h,
+                           ExternalEventQueue *eq) {
+    for (size_t i = 0; i < wait_wakes.size();) {
+        if (h && wait_wakes[i] == h) {
+            pyl_aio_wake_unref(wait_wakes[i]);
+            wait_wakes.erase(wait_wakes.begin() + (ptrdiff_t)i);
+        } else {
+            i++;
+        }
+    }
+    for (size_t i = 0; i < fiber_wakes.size();) {
+        if ((eq && fiber_wakes[i].q.get() == eq) || (h && fiber_wakes[i].aio_wake == h)) {
+            if (fiber_wakes[i].aio_wake)
+                pyl_aio_wake_unref(fiber_wakes[i].aio_wake);
+            fiber_wakes.erase(fiber_wakes.begin() + (ptrdiff_t)i);
+        } else {
+            i++;
+        }
+    }
+}
+
 void pyl_threads_note_vm_destroy(VM &vm) {
     void *h = pyl_aio_wake_handle(vm); // 未 warm 过的 VM 不可能有登记
     ExternalEventQueue *eq = pyl_event_queue_handle(vm);
@@ -1533,47 +1555,10 @@ void pyl_threads_note_vm_destroy(VM &vm) {
     std::lock_guard<std::mutex> g(g_m);
     for (auto &kv : g_chans) {
         std::lock_guard<std::mutex> cl(kv.second->mu);
-        auto &v = kv.second->wait_wakes;
-        for (size_t i = 0; i < v.size();) {
-            if (h && v[i] == h) {
-                pyl_aio_wake_unref(v[i]);
-                v.erase(v.begin() + (ptrdiff_t)i);
-            } else {
-                i++;
-            }
-        }
-        auto &fv = kv.second->fiber_wakes;
-        for (size_t i = 0; i < fv.size();) {
-            if ((eq && fv[i].q.get() == eq) || (h && fv[i].aio_wake == h)) {
-                if (fv[i].aio_wake)
-                    pyl_aio_wake_unref(fv[i].aio_wake);
-                fv.erase(fv.begin() + (ptrdiff_t)i);
-            } else {
-                i++;
-            }
-        }
+        vm_wakes_purge(kv.second->wait_wakes, kv.second->fiber_wakes, h, eq);
     }
-    for (auto &kv : g_threads) {
-        auto &v = kv.second->wait_wakes;
-        for (size_t i = 0; i < v.size();) {
-            if (h && v[i] == h) {
-                pyl_aio_wake_unref(v[i]);
-                v.erase(v.begin() + (ptrdiff_t)i);
-            } else {
-                i++;
-            }
-        }
-        auto &fv = kv.second->fiber_wakes;
-        for (size_t i = 0; i < fv.size();) {
-            if ((eq && fv[i].q.get() == eq) || (h && fv[i].aio_wake == h)) {
-                if (fv[i].aio_wake)
-                    pyl_aio_wake_unref(fv[i].aio_wake);
-                fv.erase(fv.begin() + (ptrdiff_t)i);
-            } else {
-                i++;
-            }
-        }
-    }
+    for (auto &kv : g_threads)
+        vm_wakes_purge(kv.second->wait_wakes, kv.second->fiber_wakes, h, eq);
 }
 
 void pyl_threads_shutdown(bool join_all) {

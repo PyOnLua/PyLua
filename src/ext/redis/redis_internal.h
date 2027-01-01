@@ -11,6 +11,7 @@
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #else
+#include <poll.h>
 #include <sys/select.h>
 #include <sys/time.h>
 #include <unistd.h>
@@ -21,8 +22,10 @@ extern "C" {
 }
 
 #include <errno.h>
+#include <limits.h>
 #include <memory>
 #include <new>
+#include <string.h>
 #include <string>
 #include <vector>
 
@@ -36,6 +39,94 @@ struct ExtFail {};
         (api)->raise((vm), __VA_ARGS__);                                                                               \
         throw ExtFail{};                                                                                               \
     } while (0)
+
+// 等待 fd 就绪：timeout<0 无限等待。返回 1=就绪 0=超时 -1=错误
+static inline int redis_wait_ready(redisFD fd, bool want_write, double timeout) {
+    for (;;) {
+#ifdef _WIN32
+        fd_set rfds, wfds, efds;
+        FD_ZERO(&rfds);
+        FD_ZERO(&wfds);
+        FD_ZERO(&efds);
+        SOCKET s = (SOCKET)fd;
+        if (want_write) {
+            FD_SET(s, &wfds);
+            FD_SET(s, &efds);
+        } else {
+            FD_SET(s, &rfds);
+        }
+        struct timeval tv;
+        struct timeval *ptv = NULL;
+        if (timeout >= 0) {
+            if (timeout > 2100000.0)
+                timeout = 2100000.0;
+            tv.tv_sec = (long)timeout;
+            tv.tv_usec = (long)((timeout - (double)tv.tv_sec) * 1e6);
+            if (tv.tv_usec < 0)
+                tv.tv_usec = 0;
+            ptv = &tv;
+        }
+        int r = select(0, want_write ? NULL : &rfds, want_write ? &wfds : NULL, want_write ? &efds : NULL, ptv);
+        if (r > 0)
+            return 1;
+        if (r == 0)
+            return 0;
+        if (WSAGetLastError() == WSAEINTR)
+            continue;
+        return -1;
+#else
+        struct pollfd pfd;
+        pfd.fd = (int)fd;
+        pfd.events = want_write ? POLLOUT : POLLIN;
+        pfd.revents = 0;
+        int ms = -1;
+        if (timeout >= 0) {
+            if (timeout > 2100000.0)
+                timeout = 2100000.0;
+            double dms = timeout * 1000.0;
+            ms = dms >= (double)INT_MAX ? INT_MAX : (int)dms;
+            if (ms == 0 && timeout > 0.0)
+                ms = 1;
+        }
+        int r = poll(&pfd, 1, ms);
+        if (r > 0)
+            return 1;
+        if (r == 0)
+            return 0;
+        if (errno == EINTR)
+            continue;
+        return -1;
+#endif
+    }
+}
+
+// connect / async_connect 选项解析（与同步 connect 同口径）
+static inline pyl_value redis_kw_or_arg(const pyl_ApiV1 *api, pyl_vm *vm, const char *name, int idx) {
+    pyl_value v = api->kwarg(vm, name);
+    if (v != PYL_UNDEF)
+        return v;
+    if (idx >= 0 && idx < api->nargs(vm))
+        return api->arg(vm, idx);
+    return PYL_UNDEF;
+}
+
+static inline std::string redis_opt_str(const pyl_ApiV1 *api, pyl_vm *vm, const char *name, int idx,
+                                        const char *def) {
+    pyl_value v = redis_kw_or_arg(api, vm, name, idx);
+    if (v == PYL_UNDEF || v == PYL_NONE)
+        return def ? std::string(def) : std::string();
+    if (api->type(vm, v) != PYL_T_STR) {
+        api->raise(vm, "_redis: option '%s' must be str", name);
+        throw ExtFail{};
+    }
+    size_t n = 0;
+    const char *s = api->str_data(vm, v, &n);
+    if (memchr(s ? s : "", '\0', n) != NULL) {
+        api->raise(vm, "_redis: option '%s' contains NUL byte", name);
+        throw ExtFail{};
+    }
+    return std::string(s ? s : "", n);
+}
 
 // 以 redis.exceptions 模块里的异常类登记 pending 并展开（缺失时宿主回落 RuntimeError）
 static inline void redis_fail_exc(const pyl_ApiV1 *api, pyl_vm *vm, const char *cls, const char *msg) {

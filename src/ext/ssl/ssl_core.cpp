@@ -8,6 +8,7 @@
 //   * 导出：pyl_module__ssl（模块名 _ssl → 双下划线）。
 
 #include "host/pylua_ext.hpp"
+#include "../ext_dynlib.h"
 
 #include <limits.h>
 #include <mutex>
@@ -153,74 +154,7 @@ static void *sym_raw(const char *name) {
             missing = name;                                                                                            \
     } while (0)
 
-static lib_t load_lib(const char *const *names, int n) {
-#ifdef _WIN32
-    wchar_t wpath[1024];
-    HMODULE self = NULL;
-    GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-                       (LPCWSTR)&load_lib, &self);
-    if (self) {
-        DWORD n2 = GetModuleFileNameW(self, wpath, 1024);
-        if (n2 > 0 && n2 < 1024) {
-            wchar_t *slash = wcsrchr(wpath, L'\\');
-            if (slash) {
-                slash[1] = 0;
-                for (int i = 0; i < n; i++) {
-                    // wpath 最长 1023 + 文件名 255 + NUL：1300 才够（1200 可被长路径写穿）
-                    wchar_t full[1300];
-                    wchar_t wn[256];
-                    int k = 0;
-                    const char *s = names[i];
-                    while (*s && k < 255) {
-                        wn[k++] = (wchar_t)(unsigned char)*s++;
-                    }
-                    wn[k] = 0;
-                    lstrcpyW(full, wpath);
-                    lstrcatW(full, wn);
-                    HMODULE h = LoadLibraryExW(full, NULL, LOAD_WITH_ALTERED_SEARCH_PATH);
-                    if (h)
-                        return h;
-                }
-            }
-        }
-    }
-    for (int i = 0; i < n; i++) {
-        HMODULE h = LoadLibraryA(names[i]);
-        if (h)
-            return h;
-    }
-    return NULL;
-#else
-    for (int i = 0; i < n; i++) {
-        void *h = dlopen(names[i], RTLD_NOW | RTLD_GLOBAL);
-        if (h)
-            return h;
-    }
-    return NULL;
-#endif
-}
-
-// 动态库句柄守卫：析构卸载（空句柄不操作）；release() 交出所有权（进程常驻、不卸载）
-struct LibGuard {
-    lib_t h;
-    explicit LibGuard(lib_t lib) : h(lib) {}
-    ~LibGuard() {
-        if (!h)
-            return;
-#ifdef _WIN32
-        FreeLibrary(h);
-#else
-        dlclose(h);
-#endif
-    }
-    LibGuard(const LibGuard &) = delete;
-    LibGuard &operator=(const LibGuard &) = delete;
-    lib_t release() {
-        lib_t r = h;
-        h = nullptr;
-        return r;
-    }
-};
+using LibGuard = pylua::ext::LibGuard;
 
 static void api_init(void) {
     static const char *crypto_names[] = {
@@ -249,8 +183,10 @@ static void api_init(void) {
         return;
     // 两个句柄先由守卫持有：半成功（只加载到一个库）时随作用域卸载，槽保持为空，
     // 下次重试不会覆盖泄漏句柄
-    LibGuard crypto(load_lib(crypto_names, (int)(sizeof crypto_names / sizeof crypto_names[0])));
-    LibGuard ssl(load_lib(ssl_names, (int)(sizeof ssl_names / sizeof ssl_names[0])));
+    LibGuard crypto(pylua::ext::dynlib_load_beside_then_system(
+        (const void *)&sym_raw, crypto_names, (int)(sizeof crypto_names / sizeof crypto_names[0]), true));
+    LibGuard ssl(pylua::ext::dynlib_load_beside_then_system(
+        (const void *)&sym_raw, ssl_names, (int)(sizeof ssl_names / sizeof ssl_names[0]), true));
     if (!crypto.h || !ssl.h) {
         snprintf(g.err, sizeof g.err, "OpenSSL 3 not found (libssl/libcrypto)");
         return;

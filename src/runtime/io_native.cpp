@@ -454,6 +454,44 @@ static Value m_sio_write(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
     size_t got = sio_write_cps(vm, io, cps.data(), (uint32_t)cps.size());
     return pyl_int(vm, (int64_t)got);
 }
+// StringIO / BytesIO 共用：位置字段布局一致（pos/len/closed）。
+static int64_t io_seek_apply(VM &vm, uint32_t args_base, int nargs, uint32_t &pos, uint32_t len) {
+    if (nargs < 2)
+        pyl_error(vm, EXC_TYPE, "seek() missing required argument 'pos' (pos 1)");
+    int64_t off, whence = 0;
+    if (!v_as_int64(vm, ARG(1), &off))
+        pyl_error(vm, EXC_TYPE, "seek: pos must be int");
+    if (nargs >= 3 && !v_as_int64(vm, ARG(2), &whence))
+        pyl_error(vm, EXC_TYPE, "seek: whence must be int");
+    __int128 p;
+    if (whence == 0)
+        p = off;
+    else if (whence == 1)
+        p = (__int128)pos + off;
+    else if (whence == 2)
+        p = (__int128)len + off;
+    else
+        pyl_error(vm, EXC_VALUE, "invalid whence");
+    if (p < 0)
+        pyl_error(vm, EXC_VALUE, "negative seek position");
+    if (p > 0xFFFFFFFFll)
+        pyl_error(vm, EXC_OVERFLOW, "seek position too large");
+    pos = (uint32_t)p;
+    return (int64_t)pos;
+}
+static int64_t io_truncate_apply(VM &vm, uint32_t args_base, int nargs, uint32_t pos, uint32_t &len) {
+    int64_t n;
+    if (nargs < 2 || v_is_none(ARG(1)))
+        n = (int64_t)pos;
+    else if (!v_as_int64(vm, ARG(1), &n))
+        pyl_error(vm, EXC_TYPE, "truncate: size must be int");
+    if (n < 0)
+        pyl_error(vm, EXC_VALUE, "negative truncate size");
+    if ((uint64_t)n < len)
+        len = (uint32_t)n;
+    return n;
+}
+
 static Value m_sio_tell(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
     MNEED(0, "m_sio_tell");
     StringIo *io = sio_self(vm, ARG(0), "tell");
@@ -461,44 +499,16 @@ static Value m_sio_tell(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw) 
     return pyl_int(vm, (int64_t)io->pos);
 }
 static Value m_sio_seek(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
+    MNEED(0, "m_sio_seek");
     StringIo *io = sio_self(vm, ARG(0), "seek");
     io_check_open(vm, io->closed);
-    if (nargs < 2)
-        pyl_error(vm, EXC_TYPE, "seek() missing required argument 'pos' (pos 1)");
-    int64_t pos, whence = 0;
-    if (!v_as_int64(vm, ARG(1), &pos))
-        pyl_error(vm, EXC_TYPE, "seek: pos must be int");
-    if (nargs >= 3 && !v_as_int64(vm, ARG(2), &whence))
-        pyl_error(vm, EXC_TYPE, "seek: whence must be int");
-    __int128 p;
-    if (whence == 0)
-        p = pos;
-    else if (whence == 1)
-        p = (__int128)io->pos + pos;
-    else if (whence == 2)
-        p = (__int128)io->len + pos;
-    else
-        pyl_error(vm, EXC_VALUE, "invalid whence");
-    if (p < 0)
-        pyl_error(vm, EXC_VALUE, "negative seek position");
-    if (p > 0xFFFFFFFFll)
-        pyl_error(vm, EXC_OVERFLOW, "seek position too large");
-    io->pos = (uint32_t)p;
-    return pyl_int(vm, (int64_t)io->pos);
+    return pyl_int(vm, io_seek_apply(vm, args_base, nargs, io->pos, io->len));
 }
 static Value m_sio_truncate(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
+    MNEED(0, "m_sio_truncate");
     StringIo *io = sio_self(vm, ARG(0), "truncate");
     io_check_open(vm, io->closed);
-    int64_t n;
-    if (nargs < 2 || v_is_none(ARG(1)))
-        n = (int64_t)io->pos;
-    else if (!v_as_int64(vm, ARG(1), &n))
-        pyl_error(vm, EXC_TYPE, "truncate: size must be int");
-    if (n < 0)
-        pyl_error(vm, EXC_VALUE, "negative truncate size");
-    if ((uint64_t)n < io->len)
-        io->len = (uint32_t)n;
-    return pyl_int(vm, n);
+    return pyl_int(vm, io_truncate_apply(vm, args_base, nargs, io->pos, io->len));
 }
 static Value m_sio_iter(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
     MNEED(0, "m_sio_iter");
@@ -659,44 +669,16 @@ static Value m_bio_tell(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw) 
     return pyl_int(vm, (int64_t)io->pos);
 }
 static Value m_bio_seek(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
+    MNEED(0, "m_bio_seek");
     BytesIo *io = bio_self(vm, ARG(0), "seek");
     io_check_open(vm, io->closed);
-    if (nargs < 2)
-        pyl_error(vm, EXC_TYPE, "seek() missing required argument 'pos' (pos 1)");
-    int64_t pos, whence = 0;
-    if (!v_as_int64(vm, ARG(1), &pos))
-        pyl_error(vm, EXC_TYPE, "seek: pos must be int");
-    if (nargs >= 3 && !v_as_int64(vm, ARG(2), &whence))
-        pyl_error(vm, EXC_TYPE, "seek: whence must be int");
-    __int128 p;
-    if (whence == 0)
-        p = pos;
-    else if (whence == 1)
-        p = (__int128)io->pos + pos;
-    else if (whence == 2)
-        p = (__int128)io->len + pos;
-    else
-        pyl_error(vm, EXC_VALUE, "invalid whence");
-    if (p < 0)
-        pyl_error(vm, EXC_VALUE, "negative seek position");
-    if (p > 0xFFFFFFFFll)
-        pyl_error(vm, EXC_OVERFLOW, "seek position too large");
-    io->pos = (uint32_t)p;
-    return pyl_int(vm, (int64_t)io->pos);
+    return pyl_int(vm, io_seek_apply(vm, args_base, nargs, io->pos, io->len));
 }
 static Value m_bio_truncate(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
+    MNEED(0, "m_bio_truncate");
     BytesIo *io = bio_self(vm, ARG(0), "truncate");
     io_check_open(vm, io->closed);
-    int64_t n;
-    if (nargs < 2 || v_is_none(ARG(1)))
-        n = (int64_t)io->pos;
-    else if (!v_as_int64(vm, ARG(1), &n))
-        pyl_error(vm, EXC_TYPE, "truncate: size must be int");
-    if (n < 0)
-        pyl_error(vm, EXC_VALUE, "negative truncate size");
-    if ((uint64_t)n < io->len)
-        io->len = (uint32_t)n;
-    return pyl_int(vm, n);
+    return pyl_int(vm, io_truncate_apply(vm, args_base, nargs, io->pos, io->len));
 }
 static Value m_bio_iter(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
     MNEED(0, "m_bio_iter");

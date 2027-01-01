@@ -18,6 +18,7 @@
 // ============================================================================
 
 #include "mysqlclient_internal.h"
+#include "../ext_dynlib.h"
 
 #include <cstdarg>
 #include <cstdio>
@@ -41,13 +42,7 @@ char g_mcl_err[256];
 static char g_libdir[1024];
 static std::mutex g_lock; // 只保护一次性的库加载与符号解析
 
-static void *g_sym(const char *name) {
-#ifdef _WIN32
-    return (void *)GetProcAddress(g_lib, name);
-#else
-    return dlsym(g_lib, name);
-#endif
-}
+static void *g_sym(const char *name) { return pylua::ext::dynlib_sym(g_lib, name); }
 
 #define SYM(field, name)                                                                                               \
     do {                                                                                                               \
@@ -57,56 +52,6 @@ static void *g_sym(const char *name) {
     } while (0)
 
 #define SYMOPT(field, name) (*(void **)(&g_mcl.field) = g_sym(name))
-
-static lib_t load_one(const char *name) {
-#ifdef _WIN32
-    // 1) .pil 同目录（部署形态：可执行 + Lib/{_mysqlclient.pil,libmariadb.dll}）
-    wchar_t self[1024];
-    HMODULE mod = NULL;
-    if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-                           (LPCWSTR)&load_one, &mod) &&
-        mod && GetModuleFileNameW(mod, self, 1024)) {
-        wchar_t *slash = wcsrchr(self, L'\\');
-        if (slash) {
-            slash[1] = 0;
-            wchar_t wn[256], full[1300];
-            int k = 0;
-            const char *s = name;
-            while (*s && k < 255)
-                wn[k++] = (wchar_t)(unsigned char)*s++;
-            wn[k] = 0;
-            lstrcpyW(full, self);
-            lstrcatW(full, wn);
-            HMODULE h = LoadLibraryExW(full, NULL, LOAD_WITH_ALTERED_SEARCH_PATH);
-            if (h)
-                return h;
-        }
-    }
-    // 2) 可执行同目录
-    wchar_t exe[1024];
-    if (GetModuleFileNameW(NULL, exe, 1024)) {
-        wchar_t *slash = wcsrchr(exe, L'\\');
-        if (slash) {
-            slash[1] = 0;
-            wchar_t wn[256], full[1300];
-            int k = 0;
-            const char *s = name;
-            while (*s && k < 255)
-                wn[k++] = (wchar_t)(unsigned char)*s++;
-            wn[k] = 0;
-            lstrcpyW(full, exe);
-            lstrcatW(full, wn);
-            HMODULE h = LoadLibraryExW(full, NULL, LOAD_WITH_ALTERED_SEARCH_PATH);
-            if (h)
-                return h;
-        }
-    }
-    // 3) 系统搜索序
-    return LoadLibraryA(name);
-#else
-    return dlopen(name, RTLD_NOW | RTLD_LOCAL);
-#endif
-}
 
 int mcl_api_init(void) {
     static const char *names[] = {
@@ -122,11 +67,8 @@ int mcl_api_init(void) {
     std::lock_guard<std::mutex> lk(g_lock);
     if (g_mcl_ok || g_lib)
         return g_mcl_ok;
-    for (const char *n : names) {
-        g_lib = load_one(n);
-        if (g_lib)
-            break;
-    }
+    g_lib = pylua::ext::dynlib_load_first((const void *)&g_sym, names, (int)(sizeof names / sizeof names[0]), true,
+                                          false);
     if (!g_lib) {
         snprintf(g_mcl_err, sizeof g_mcl_err, "MariaDB Connector/C library (libmariadb) not found");
         return 0;

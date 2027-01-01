@@ -40,10 +40,8 @@ void register_subclass(VM &vm, Type *b, Type *cls) {
     list_push(vm, b->subclasses_wrefs, v_ptrv(w));
 }
 
-static Type *new_prim_type(VM &vm, const char *name, PrimKind kind) {
-    // 4 槽 mro 容量：预留 object 根类尾接与 datetime 的原生→脚本 date 基类绑定（[self, date, object]）
-    Type *t = (Type *)gc_alloc(vm, T_TYPE, sizeof(Type) + 4 * sizeof(Type *));
-    // 先清字段：gc_alloc 不清零且对象已链入 objects——半建对象被回收扫到时不读垃圾字段（trav 判空化为第二道防线）
+// 先清字段：gc_alloc 不清零且对象已链入 objects——半建对象被回收扫到时不读垃圾字段（trav 判空化为第二道防线）
+static void init_prim_type_common(VM &vm, Type *t, const char *name, PrimKind kind) {
     type_attr_cache_init(t);
     t->name = nullptr;
     t->dict = nullptr;
@@ -66,33 +64,18 @@ static Type *new_prim_type(VM &vm, const char *name, PrimKind kind) {
     t->mro = (Type **)((char *)t + sizeof(Type));
     t->mro[0] = t;
     t->nmro = 1;
+}
+
+static Type *new_prim_type(VM &vm, const char *name, PrimKind kind) {
+    // 4 槽 mro 容量：预留 object 根类尾接与 datetime 的原生→脚本 date 基类绑定（[self, date, object]）
+    Type *t = (Type *)gc_alloc(vm, T_TYPE, sizeof(Type) + 4 * sizeof(Type *));
+    init_prim_type_common(vm, t, name, kind);
     return t;
 }
 
 static Type *new_prim_type_with_base(VM &vm, const char *name, PrimKind kind, Type *base) {
     Type *t = (Type *)gc_alloc(vm, T_TYPE, sizeof(Type) + 3 * sizeof(Type *));
-    // 先清字段：现仅 vm_create（freeze 窗）调用，防御未来调用点（new_prim_type 同型；trav 判空化的构造点对偶）
-    type_attr_cache_init(t);
-    t->name = nullptr;
-    t->dict = nullptr;
-    t->nmro = 0;
-    t->meta = nullptr;
-    t->bases = nullptr;
-    t->nbases = 0;
-    t->qualname = nullptr;
-    t->subclasses_wrefs = nullptr;
-    t->name = pyl_str_c(vm, name);
-    t->dict = pyl_new_dict(vm);
-    gc_barrier(vm, (GCObject *)t, v_ptrv(t->dict)); // 年轻非搬 Type → young dict：精确记忆集必需
-    t->prim_kind = (uint8_t)kind;
-    t->tp_flags = 0;
-    t->vm_flags = 0;
-    t->mro_stamp = 0;
-    t->mro_epoch = 0;
-    t->hook_epoch = 0;
-    t->payload_kind = 0xFF;
-    t->mro = (Type **)((char *)t + sizeof(Type));
-    t->mro[0] = t;
+    init_prim_type_common(vm, t, name, kind);
     t->mro[1] = base;
     t->nmro = 2;
     register_subclass(vm, base, t); // freeze 窗内分配（无回收）

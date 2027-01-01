@@ -1294,18 +1294,13 @@ int Codegen::gen_call(FnState *fs, Node *e) {
         int obj = exp(fs, at->a); // 只求值一次（旧版超界回退到通用路径会二次求值接收者）
         if (err.msg.size())
             return 0;
-        if (!e->names.empty()) { // 纯关键字方法调用：SELF + CALL_KW
-            int npos = 0, nkw = 0;
-            if (count_call_kw(npos, nkw) && emit_call_kw(obj, true, at, npos, nkw))
-                return obj;
-            if (err.msg.size())
-                return 0;
-            // 寄存器不足/结构异常：复用已求值的接收者走 GETFIELD + CALL_LIST 慢路径
-            fs->nregs = obj + 1;
+        // 寄存器不足/结构异常：复用已求值的接收者走 GETFIELD + CALL_LIST 慢路径
+        auto emit_method_call_slow = [&](int recv, Node *attr) -> int {
+            fs->nregs = recv + 1;
             int f = fs->reg();
             if (err.msg.size())
                 return 0;
-            fs->kname_op(OP_GETFIELD, f, obj, at->str);
+            fs->kname_op(OP_GETFIELD, f, recv, attr->str);
             int lreg = fs->reg();
             if (err.msg.size())
                 return 0;
@@ -1316,6 +1311,14 @@ int Codegen::gen_call(FnState *fs, Node *e) {
             fs->emit(mk_iABC(OP_CALL_LIST, f, lreg, c_op));
             fs->nregs = f + 1;
             return f;
+        };
+        if (!e->names.empty()) { // 纯关键字方法调用：SELF + CALL_KW
+            int npos = 0, nkw = 0;
+            if (count_call_kw(npos, nkw) && emit_call_kw(obj, true, at, npos, nkw))
+                return obj;
+            if (err.msg.size())
+                return 0;
+            return emit_method_call_slow(obj, at);
         }
         if (obj + 2 + (int)e->kids.size() <= 249) { // 末个实参的求值临时槽 = obj+k+2，须 ≤ 249
             fs->nregs = obj + 2;                    // obj+1 预留 self
@@ -1332,21 +1335,7 @@ int Codegen::gen_call(FnState *fs, Node *e) {
             return obj;
         }
         // 寄存器不足以走 SELF 快路径：复用已求值的接收者走 GETFIELD + 实参表慢路径（不再二次求值）
-        fs->nregs = obj + 1;
-        int f = fs->reg();
-        if (err.msg.size())
-            return 0;
-        fs->kname_op(OP_GETFIELD, f, obj, at->str);
-        int lreg = fs->reg();
-        if (err.msg.size())
-            return 0;
-        fs->emit(mk_iABC(OP_NEWLIST, lreg, 0, 0));
-        int c_op = gen_args_slow(fs, e, lreg);
-        if (err.msg.size())
-            return 0;
-        fs->emit(mk_iABC(OP_CALL_LIST, f, lreg, c_op));
-        fs->nregs = f + 1;
-        return f;
+        return emit_method_call_slow(obj, at);
     }
     int callee = exp(fs, e->a);
     if (err.msg.size())

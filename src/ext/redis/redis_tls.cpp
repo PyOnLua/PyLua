@@ -10,6 +10,7 @@
 //     走 hiredis 断连路径。
 // ============================================================================
 #include "redis_internal.h"
+#include "../ext_dynlib.h"
 
 extern "C" {
 #include "net.h"
@@ -129,72 +130,7 @@ static void *tls_sym_raw(const char *name) {
             missing = name;                                                                                            \
     } while (0)
 
-static tls_lib_t tls_load_lib(const char *const *names, int n) {
-#ifdef _WIN32
-    wchar_t wpath[1024];
-    HMODULE self = NULL;
-    GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-                       (LPCWSTR)&tls_load_lib, &self);
-    if (self) {
-        DWORD n2 = GetModuleFileNameW(self, wpath, 1024);
-        if (n2 > 0 && n2 < 1024) {
-            wchar_t *slash = wcsrchr(wpath, L'\\');
-            if (slash) {
-                slash[1] = 0;
-                for (int i = 0; i < n; i++) {
-                    wchar_t full[1300];
-                    wchar_t wn[256];
-                    int k = 0;
-                    const char *s = names[i];
-                    while (*s && k < 255)
-                        wn[k++] = (wchar_t)(unsigned char)*s++;
-                    wn[k] = 0;
-                    lstrcpyW(full, wpath);
-                    lstrcatW(full, wn);
-                    HMODULE h = LoadLibraryExW(full, NULL, LOAD_WITH_ALTERED_SEARCH_PATH);
-                    if (h)
-                        return h;
-                }
-            }
-        }
-    }
-    for (int i = 0; i < n; i++) {
-        HMODULE h = LoadLibraryA(names[i]);
-        if (h)
-            return h;
-    }
-    return NULL;
-#else
-    for (int i = 0; i < n; i++) {
-        void *h = dlopen(names[i], RTLD_NOW | RTLD_GLOBAL);
-        if (h)
-            return h;
-    }
-    return NULL;
-#endif
-}
-
-// 动态库句柄守卫：release() 之前离开作用域即卸载（一次性初始化的失败路径用）
-struct TlsLibGuard {
-    tls_lib_t h;
-    explicit TlsLibGuard(tls_lib_t lib) : h(lib) {}
-    ~TlsLibGuard() {
-        if (!h)
-            return;
-#ifdef _WIN32
-        FreeLibrary(h);
-#else
-        dlclose(h);
-#endif
-    }
-    TlsLibGuard(const TlsLibGuard &) = delete;
-    TlsLibGuard &operator=(const TlsLibGuard &) = delete;
-    tls_lib_t release() {
-        tls_lib_t r = h;
-        h = NULL;
-        return r;
-    }
-};
+using TlsLibGuard = pylua::ext::LibGuard;
 
 static void tls_api_init(void) {
     static const char *crypto_names[] = {
@@ -223,8 +159,10 @@ static void tls_api_init(void) {
         return;
     }
     // 库句柄先由守卫持有：任一加载失败即随作用域退出卸载；符号齐备后移交全局表常驻进程
-    TlsLibGuard crypto(tls_load_lib(crypto_names, (int)(sizeof crypto_names / sizeof crypto_names[0])));
-    TlsLibGuard ssl(tls_load_lib(ssl_names, (int)(sizeof ssl_names / sizeof ssl_names[0])));
+    TlsLibGuard crypto(pylua::ext::dynlib_load_beside_then_system(
+        (const void *)&tls_sym_raw, crypto_names, (int)(sizeof crypto_names / sizeof crypto_names[0]), true));
+    TlsLibGuard ssl(pylua::ext::dynlib_load_beside_then_system(
+        (const void *)&tls_sym_raw, ssl_names, (int)(sizeof ssl_names / sizeof ssl_names[0]), true));
     if (!crypto.h || !ssl.h) {
         snprintf(g.err, sizeof g.err, "OpenSSL 3 not found (libssl/libcrypto)");
         return;
@@ -367,66 +305,6 @@ static int tls_set_nonblocking(redisFD fd, int nb) {
     return fcntl(fd, F_SETFL, f) == 0 ? 0 : -1;
 }
 #endif
-
-// 等待 fd 就绪：1=就绪 0=超时 -1=错误；timeout<0 无限等待
-static int tls_wait_fd(redisFD fd, int want_write, double timeout) {
-    for (;;) {
-#ifdef _WIN32
-        fd_set rfds, wfds, efds;
-        FD_ZERO(&rfds);
-        FD_ZERO(&wfds);
-        FD_ZERO(&efds);
-        SOCKET s = (SOCKET)fd;
-        if (want_write) {
-            FD_SET(s, &wfds);
-            FD_SET(s, &efds);
-        } else {
-            FD_SET(s, &rfds);
-        }
-        struct timeval tv;
-        struct timeval *ptv = NULL;
-        if (timeout >= 0) {
-            if (timeout > 2100000.0)
-                timeout = 2100000.0;
-            tv.tv_sec = (long)timeout;
-            tv.tv_usec = (long)((timeout - (double)tv.tv_sec) * 1e6);
-            if (tv.tv_usec < 0)
-                tv.tv_usec = 0;
-            ptv = &tv;
-        }
-        int r = select(0, want_write ? NULL : &rfds, want_write ? &wfds : NULL, want_write ? &efds : NULL, ptv);
-        if (r > 0)
-            return 1;
-        if (r == 0)
-            return 0;
-        if (WSAGetLastError() == WSAEINTR)
-            continue;
-        return -1;
-#else
-        struct pollfd pfd;
-        pfd.fd = (int)fd;
-        pfd.events = want_write ? POLLOUT : POLLIN;
-        pfd.revents = 0;
-        int ms = -1;
-        if (timeout >= 0) {
-            if (timeout > 2100000.0)
-                timeout = 2100000.0;
-            double dms = timeout * 1000.0;
-            ms = dms >= (double)INT_MAX ? INT_MAX : (int)dms;
-            if (ms == 0 && timeout > 0.0)
-                ms = 1;
-        }
-        int r = poll(&pfd, 1, ms);
-        if (r > 0)
-            return 1;
-        if (r == 0)
-            return 0;
-        if (errno == EINTR)
-            continue;
-        return -1;
-#endif
-    }
-}
 
 namespace {
 
@@ -866,7 +744,7 @@ static int tls_handshake_sync(redisContext &c, TlsConn &t, double timeout) {
     if (!was_blocking) {
         // 同步非阻塞模式：等 TCP connect 完成（写就绪）并检查 SO_ERROR
         double rem = deadline < 0 ? -1 : deadline - tls_now_sec();
-        int w = tls_wait_fd(fd, 1, rem);
+        int w = redis_wait_ready(fd, 1, rem);
         if (w == 0) {
             tls_set_err(c, REDIS_ERR_TIMEOUT, "Timeout connecting to server");
             return -1;
@@ -921,7 +799,7 @@ static int tls_handshake_sync(redisContext &c, TlsConn &t, double timeout) {
                 ret = -1;
                 break;
             }
-            int w = tls_wait_fd(fd, e == TLS_SSL_ERROR_WANT_WRITE, rem);
+            int w = redis_wait_ready(fd, e == TLS_SSL_ERROR_WANT_WRITE, rem);
             if (w == 0) {
                 tls_set_err(c, REDIS_ERR_TIMEOUT, "Timeout connecting to server");
                 ret = -1;

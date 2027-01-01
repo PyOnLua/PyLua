@@ -22,6 +22,7 @@
 // ============================================================================
 
 #include "mariadb_internal.h"
+#include "../ext_dynlib.h"
 
 #include <limits.h>
 #include <memory>
@@ -51,13 +52,7 @@ static char g_libdir[1024];
 
 static std::mutex g_lock; // 只保护一次性的库加载与符号解析
 
-static void *g_sym(const char *name) {
-#ifdef _WIN32
-    return (void *)GetProcAddress(g_lib, name);
-#else
-    return dlsym(g_lib, name);
-#endif
-}
+static void *g_sym(const char *name) { return pylua::ext::dynlib_sym(g_lib, name); }
 
 #define SYM(field, name)                                                                                               \
     do {                                                                                                               \
@@ -68,56 +63,6 @@ static void *g_sym(const char *name) {
 
 // 可缺省符号：缺失只降级对应功能（extended metadata），不影响加载
 #define SYMOPT(field, name) (*(void **)(&g_ma.field) = g_sym(name))
-
-static lib_t load_one(const char *name) {
-#ifdef _WIN32
-    // 1) .pil 同目录（部署形态：可执行 + Lib/{_mariadb.pil,libmariadb.dll}）
-    wchar_t self[1024];
-    HMODULE mod = NULL;
-    GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-                       (LPCWSTR)&load_one, &mod);
-    if (mod && GetModuleFileNameW(mod, self, 1024)) {
-        wchar_t *slash = wcsrchr(self, L'\\');
-        if (slash) {
-            slash[1] = 0;
-            wchar_t wn[256], full[1300];
-            int k = 0;
-            const char *s = name;
-            while (*s && k < 255)
-                wn[k++] = (wchar_t)(unsigned char)*s++;
-            wn[k] = 0;
-            lstrcpyW(full, self);
-            lstrcatW(full, wn);
-            HMODULE h = LoadLibraryExW(full, NULL, LOAD_WITH_ALTERED_SEARCH_PATH);
-            if (h)
-                return h;
-        }
-    }
-    // 2) 可执行同目录（可执行 + Lib/ 之外另放 libmariadb.dll 的形态）
-    wchar_t exe[1024];
-    if (GetModuleFileNameW(NULL, exe, 1024)) {
-        wchar_t *slash = wcsrchr(exe, L'\\');
-        if (slash) {
-            slash[1] = 0;
-            wchar_t wn[256], full[1300];
-            int k = 0;
-            const char *s = name;
-            while (*s && k < 255)
-                wn[k++] = (wchar_t)(unsigned char)*s++;
-            wn[k] = 0;
-            lstrcpyW(full, exe);
-            lstrcatW(full, wn);
-            HMODULE h = LoadLibraryExW(full, NULL, LOAD_WITH_ALTERED_SEARCH_PATH);
-            if (h)
-                return h;
-        }
-    }
-    // 3) 系统搜索序
-    return LoadLibraryA(name);
-#else
-    return dlopen(name, RTLD_NOW | RTLD_LOCAL);
-#endif
-}
 
 int madb_api_init(void) {
     static const char *names[] = {
@@ -132,15 +77,11 @@ int madb_api_init(void) {
 #endif
     };
     const char *missing = NULL;
-    size_t i;
     std::lock_guard<std::mutex> lock(g_lock);
     if (g_ma_ok || g_lib)
         return g_ma_ok;
-    for (i = 0; i < sizeof names / sizeof names[0]; i++) {
-        g_lib = load_one(names[i]);
-        if (g_lib)
-            break;
-    }
+    g_lib = pylua::ext::dynlib_load_first((const void *)&g_sym, names, (int)(sizeof names / sizeof names[0]), true,
+                                          false);
     if (!g_lib) {
         snprintf(g_ma_err, sizeof g_ma_err, "MariaDB Connector/C library (libmariadb) not found");
         return 0;

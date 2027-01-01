@@ -414,6 +414,29 @@ uint32_t pyl_jit_run(VM &vm, Frame *ci, Proto *p) {
     return pyl_jit_exec(vm, ci, p, tbl->slots[0].jit);
 }
 
+// 释放一份已编译 ProtoJit（exits 槽 → slab/code → 结构本身）
+static void jit_release_proto_jit(VM &vm, ProtoJit *pj) {
+    if (pj->exits) {
+        for (uint32_t ei = 0; ei < pj->num_exits; ei++) {
+            if (pj->exits[ei].slab)
+                arena_release(pj->exits[ei].slab);
+            else if (pj->exits[ei].code)
+                free_exec(pj->exits[ei].code, pj->exits[ei].code_size);
+        }
+        vm.alloc_fn(vm.alloc_ud, pj->exits, sizeof(GuardExit) * pj->num_exits, 0);
+        pj->exits = nullptr;
+        pj->num_exits = 0;
+    }
+    if (pj->slab) {
+        arena_release(pj->slab);
+        pj->slab = nullptr;
+    } else if (pj->code) {
+        free_exec(pj->code, pj->code_size);
+    }
+    pj->code = nullptr;
+    vm.alloc_fn(vm.alloc_ud, pj, sizeof(ProtoJit), 0);
+}
+
 bool pyl_jit_try_run(VM &vm, Frame *ci, Proto *p, uint32_t entry_pc, uint32_t backedge_pc, uint32_t *next_pc) {
     if (!jit_enabled())
         return false;
@@ -429,25 +452,7 @@ bool pyl_jit_try_run(VM &vm, Frame *ci, Proto *p, uint32_t entry_pc, uint32_t ba
                 pj->dep_builtins_epoch != (vm.builtins ? vm.builtins->version : vm.builtins_epoch)) ||
                (pj->uses_young_ic && pj->dep_young_epoch != vm.ic_young_epoch) ||
                (pj->uses_old_ic && pj->dep_addr_epoch != vm.ic_addr_epoch))) {
-        if (pj->exits) {
-            for (uint32_t ei = 0; ei < pj->num_exits; ei++) {
-                if (pj->exits[ei].slab)
-                    arena_release(pj->exits[ei].slab);
-                else if (pj->exits[ei].code)
-                    free_exec(pj->exits[ei].code, pj->exits[ei].code_size);
-            }
-            vm.alloc_fn(vm.alloc_ud, pj->exits, sizeof(GuardExit) * pj->num_exits, 0);
-            pj->exits = nullptr;
-            pj->num_exits = 0;
-        }
-        if (pj->slab) {
-            arena_release(pj->slab);
-            pj->slab = nullptr;
-        } else if (pj->code) {
-            free_exec(pj->code, pj->code_size);
-        }
-        pj->code = nullptr;
-        vm.alloc_fn(vm.alloc_ud, pj, sizeof(ProtoJit), 0);
+        jit_release_proto_jit(vm, pj);
         pj = nullptr;
         slot->jit = nullptr;
         slot->bail_streak = 0;
@@ -495,25 +500,7 @@ bool pyl_jit_try_run(VM &vm, Frame *ci, Proto *p, uint32_t entry_pc, uint32_t ba
     *next_pc = pyl_jit_exec(vm, ci, p, pj);
     if (*next_pc == entry_pc && !vm.gc.eval_breaker && !pyl_jit_backedge_due(&vm)) {
         if (++slot->bail_streak >= 16) {
-            if (pj->exits) {
-                for (uint32_t ei = 0; ei < pj->num_exits; ei++) {
-                    if (pj->exits[ei].slab)
-                        arena_release(pj->exits[ei].slab);
-                    else if (pj->exits[ei].code)
-                        free_exec(pj->exits[ei].code, pj->exits[ei].code_size);
-                }
-                vm.alloc_fn(vm.alloc_ud, pj->exits, sizeof(GuardExit) * pj->num_exits, 0);
-                pj->exits = nullptr;
-                pj->num_exits = 0;
-            }
-            if (pj->slab) {
-                arena_release(pj->slab);
-                pj->slab = nullptr;
-            } else if (pj->code) {
-                free_exec(pj->code, pj->code_size);
-            }
-            pj->code = nullptr;
-            vm.alloc_fn(vm.alloc_ud, pj, sizeof(ProtoJit), 0);
+            jit_release_proto_jit(vm, pj);
             pj = nullptr;
             slot->jit = nullptr;
             slot->hot |= 0x80000000u;
@@ -539,26 +526,7 @@ void pyl_jit_free_proto(VM &vm, Proto *p) {
         ProtoJit *pj = tbl->slots[i].jit;
         if (!pj)
             continue;
-        if (pj->exits) {
-            for (uint32_t ei = 0; ei < pj->num_exits; ei++) {
-                if (pj->exits[ei].slab)
-                    arena_release(pj->exits[ei].slab);
-                else if (pj->exits[ei].code)
-                    free_exec(pj->exits[ei].code, pj->exits[ei].code_size);
-            }
-            vm.alloc_fn(vm.alloc_ud, pj->exits, sizeof(GuardExit) * pj->num_exits, 0);
-            pj->exits = nullptr;
-            pj->num_exits = 0;
-        }
-        if (pj->slab) {
-            arena_release(pj->slab);
-            pj->slab = nullptr;
-        } else if (pj->code) {
-            free_exec(pj->code, pj->code_size);
-        }
-        pj->code = nullptr;
-        vm.alloc_fn(vm.alloc_ud, pj, sizeof(ProtoJit), 0);
-        pj = nullptr;
+        jit_release_proto_jit(vm, pj);
         tbl->slots[i].jit = nullptr;
     }
     vm.alloc_fn(vm.alloc_ud, tbl, sizeof(ProtoJitTable), 0);
