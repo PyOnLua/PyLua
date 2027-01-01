@@ -910,10 +910,13 @@ static pyl_value f_setfields_many(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab,
         return PYL_UNDEF;
     }
     unsigned char *base = (unsigned char *)(uintptr_t)addr;
+    int vt = api->type(vm, vals);
+    bool is_seq = (vt == PYL_T_LIST || vt == PYL_T_TUPLE);
     for (int64_t i = 0; i < n; i++) {
         if ((i & 1023) == 0)
             api->gc_poll(vm);
-        pyl_value v = api->seq_get(vm, vals, i, &err);
+        pyl_value v = is_seq ? api->seq_get(vm, vals, i, &err)
+                             : api->getitem(vm, vals, api->new_int(vm, i), &err);
         if (err) {
             api->raise(vm, "setfields_many: values read failed at %lld", (long long)i);
             return PYL_UNDEF;

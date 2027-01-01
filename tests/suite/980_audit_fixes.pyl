@@ -1,0 +1,50 @@
+# 980_audit_fixes — 2027-01-02 代码审核修复回归测试
+import csv
+import ctypes
+import _ctypes
+import _fibersocket as nfs
+import io
+import os
+import thread_shared as ts
+
+# 1. T_PLUGIN equal 钩子与原始值比较
+na, nb = nfs.socketpair()
+print('plugin_eq_prim', na == 42, 42 == na, na == None, None == na, na != 42, 42 != na)
+na.close()
+nb.close()
+
+# 2. _csv str_value 透传用户 __str__ 原始异常
+class BadStr:
+    def __str__(self):
+        raise ZeroDivisionError("boom in __str__")
+
+try:
+    csv.writer(io.StringIO()).writerow([BadStr()])
+    print('csv_str FAIL')
+except ZeroDivisionError as e:
+    print('csv_str ZeroDivisionError', 'boom in __str__' in str(e))
+
+# 3. _ctypes setfields_many 支持非 list/tuple 序列 (range)
+arr = (ctypes.c_int * 4)()
+_ctypes.setfields_many(arr._addr, ctypes.c_int._kind_, ctypes.sizeof(ctypes.c_int), range(10, 14))
+print('ctypes_range', list(arr))
+
+# 4. BigInt 超界抛 OverflowError 而非 TypeError
+m = ts.shared_map(16, 4096)
+for name, fn in [
+    ('map_get_f64', lambda: m.load_f64(b"k", 10**400)),
+    ('map_store_f64', lambda: m.store_f64(b"k", 10**400)),
+    ('os_utime', lambda: os.utime(".", (10**400, 0))),
+]:
+    try:
+        fn()
+        print(name, 'FAIL')
+    except OverflowError:
+        print(name, 'OverflowError')
+
+q = ts.queue(4, 64)
+try:
+    q.recv(timeout=10**400)
+    print('queue_timeout FAIL')
+except OverflowError:
+    print('queue_timeout OverflowError')

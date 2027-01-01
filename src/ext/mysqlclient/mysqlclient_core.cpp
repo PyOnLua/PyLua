@@ -40,7 +40,7 @@ static lib_t g_lib = nullptr; // 进程常驻，有意不卸载
 int g_mcl_ok = 0;
 char g_mcl_err[256];
 static char g_libdir[1024];
-static std::mutex g_lock; // 只保护一次性的库加载与符号解析
+static std::once_flag g_init_once; // 只保护一次性的库加载与符号解析（含失败态）
 
 static void *g_sym(const char *name) { return pylua::ext::dynlib_sym(g_lib, name); }
 
@@ -63,16 +63,14 @@ int mcl_api_init(void) {
         "libmariadb.so.3", "libmariadb.so",
 #endif
     };
-    const char *missing = nullptr;
-    std::lock_guard<std::mutex> lk(g_lock);
-    if (g_mcl_ok || g_lib)
-        return g_mcl_ok;
-    g_lib = pylua::ext::dynlib_load_first((const void *)&g_sym, names, (int)(sizeof names / sizeof names[0]), true,
-                                          false);
-    if (!g_lib) {
-        snprintf(g_mcl_err, sizeof g_mcl_err, "MariaDB Connector/C library (libmariadb) not found");
-        return 0;
-    }
+    std::call_once(g_init_once, [&]() {
+        const char *missing = nullptr;
+        g_lib = pylua::ext::dynlib_load_first((const void *)&g_sym, names, (int)(sizeof names / sizeof names[0]), true,
+                                              false);
+        if (!g_lib) {
+            snprintf(g_mcl_err, sizeof g_mcl_err, "MariaDB Connector/C library (libmariadb) not found");
+            return;
+        }
     SYM(init, "mysql_init");
     SYM(real_connect, "mysql_real_connect");
     SYM(close, "mysql_close");
@@ -132,7 +130,7 @@ int mcl_api_init(void) {
     SYMOPT(server_end, "mysql_server_end");
     if (missing) {
         snprintf(g_mcl_err, sizeof g_mcl_err, "MariaDB Connector/C symbol missing: %s", missing);
-        return 0;
+        return;
     }
 #ifdef _WIN32
     // 认证插件目录默认指向 <DLL 目录>\plugin（存在才用）
@@ -152,7 +150,8 @@ int mcl_api_init(void) {
     }
 #endif
     g_mcl_ok = 1;
-    return 1;
+    });
+    return g_mcl_ok;
 }
 
 const char *mcl_lib_dir(void) { return g_libdir[0] ? g_libdir : nullptr; }

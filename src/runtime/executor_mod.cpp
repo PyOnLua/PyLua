@@ -459,8 +459,11 @@ static Value ex_wait_result(VM &vm, uint32_t ab, int nargs, Handle<Dict>) {
     bool has_timeout = !(tv == VAL_NONE);
     double timeout_s = 0.0;
     if (has_timeout) {
-        if (!v_as_double(vm, tv, &timeout_s))
+        if (!v_as_double(vm, tv, &timeout_s)) {
+            if (v_is_bigint(tv))
+                pyl_error(vm, EXC_OVERFLOW, "int too large to convert to float");
             pyl_error(vm, EXC_TYPE, "executor wait timeout must be a number or None");
+        }
         if (timeout_s < 0.0 || timeout_s != timeout_s)
             pyl_error(vm, EXC_VALUE, "executor wait timeout must be >= 0");
         if (timeout_s > 1e9)

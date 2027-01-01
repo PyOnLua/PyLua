@@ -235,8 +235,11 @@ Value m_ts_store_f64(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
     SharedObj *s = ts_self_obj(vm, "store_f64", SHARED_KIND_BUFFER);
     uint8_t *p = ts_buf_ptr(vm, s, ARG(1), 8, 8, "store_f64");
     double d = 0;
-    if (!v_as_double(vm, ARG(2), &d))
+    if (!v_as_double(vm, ARG(2), &d)) {
+        if (v_is_bigint(ARG(2)))
+            pyl_error(vm, EXC_OVERFLOW, "int too large to convert to float");
         pyl_error(vm, EXC_TYPE, "store_f64 value must be a real number");
+    }
     uint64_t bits;
     memcpy(&bits, &d, 8);
     std::atomic_ref<uint64_t>(*reinterpret_cast<uint64_t *>(p)).store(bits, std::memory_order_seq_cst);

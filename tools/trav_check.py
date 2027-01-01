@@ -367,9 +367,9 @@ def check_construct_window(files_text):
                     if re.search(rf"\b(?:Root<[^>]+>|IterGuard)\s+\w+\s*\([^;]*\b{ve}\b",
                                  window):
                         continue
-                    # 作用域根（RootScope::pin/slot，2026-11-25 去句柄化轮）：
-                    # pin/slot 的实参列表里出现该变量才算保护（不放宽到"窗口里任意 pin"）
-                    if re.search(r"\.\s*(?:pin|slot)\s*\([^;]*\b" + ve + r"\b", window):
+                    # 作用域根（RootScope::pin/slot/set，2026-11-25 去句柄化轮）：
+                    # pin/slot/set 的实参列表里出现该变量才算保护（不放宽到"窗口里任意 pin"）
+                    if re.search(r"\.\s*(?:pin|slot|set)\s*\([^;]*\b" + ve + r"\b", window):
                         continue
                     if re.search(rf"\b(?:dict_set|set_add)\s*\([^;]*,[^;]*,[^;]*\b{ve}\b", re_line) or \
                             re.search(rf"\blist_push\s*\([^;]*,[^;]*\b{ve}\b", re_line):

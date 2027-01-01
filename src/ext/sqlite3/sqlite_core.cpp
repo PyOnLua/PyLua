@@ -157,7 +157,7 @@ static lib_t g_lib; // 进程常驻：不卸载（g 的函数指针指向库内�
 static int g_ok;
 static char g_err[256];
 
-static std::mutex g_lock; // 串行化并发首次加载
+static std::once_flag g_init_once; // 串行化并发首次加载（含失败态）
 
 static void *g_sym(const char *name) { return pylua::ext::dynlib_sym(g_lib, name); }
 
@@ -181,11 +181,8 @@ static void api_init(void) {
         "libsqlite3.so",
 #endif
     };
-    const char *missing = NULL;
-    std::lock_guard<std::mutex> lock(g_lock); // 各出口自动解锁
-    if (g_ok || g_lib) {
-        return;
-    }
+    std::call_once(g_init_once, [&]() {
+        const char *missing = NULL;
     g_lib = pylua::ext::dynlib_load_first((const void *)&g_sym, names, (int)(sizeof names / sizeof names[0]), true,
                                           false);
     if (!g_lib) {
@@ -247,6 +244,7 @@ static void api_init(void) {
         return;
     }
     g_ok = 1;
+    });
 }
 
 // ---------------------------------------------------------------- 错误映射（设计 §7）

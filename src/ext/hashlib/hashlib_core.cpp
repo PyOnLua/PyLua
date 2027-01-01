@@ -203,7 +203,7 @@ static void openssl_load_and_init(void) {
         }
     }
     if (!openssl_probe_algs()) {
-        g.h = nullptr;
+        memset(&g, 0, sizeof g);
         return;
     }
     g.h = lib.release(); // 成功：进程常驻，不卸载

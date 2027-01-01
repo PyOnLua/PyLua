@@ -907,6 +907,23 @@ bool pyl_eq(VM &vm, Value a, Value b) {
     bool an = v_is_num(a), bn = v_is_num(b);
     if (an && bn)
         return exact_numeric_eq(vm, a, b);
+    auto try_plugin_eq = [&](Value lhs, Value rhs, bool *handled) -> bool {
+        *handled = false;
+        if (!v_is_ptr(lhs) || v_ptr(lhs)->tt != T_PLUGIN)
+            return false;
+        PluginObj *po = (PluginObj *)v_ptr(lhs);
+        const pyl_obj_hooks *hk = po->hooks;
+        if (!hk || !PYL_OBJ_HAS(hk, equal) || !hk->equal)
+            return false;
+        int err = 0;
+        int rc = pyl_ext_hook_equal(vm, po, rhs, &err);
+        if (err)
+            pyl_error(vm, EXC_TYPE, "equality check failed for '%s'", pyl_type_name(vm, lhs));
+        if (rc < 0)
+            return false; // NotImplemented → 回落反射/身份比较
+        *handled = true;
+        return rc != 0;
+    };
     // 内建载荷：类 MRO 上没有脚本定义的 __eq__ 时按载荷内容比较——上面的
     // payload_for_eq 已换好载荷，这里直接走同标签容器比较（勿重复调用：MRO 查找有成本）。
     if (!v_is_ptr(a) || !v_is_ptr(b)) {
@@ -931,26 +948,18 @@ bool pyl_eq(VM &vm, Value a, Value b) {
             return eq != 0;
         if (v_is_ptr(b) && v_ptr(b)->tt == T_INSTANCE && (!v_is_ptr(a) || v_ptr(a)->tt != T_INSTANCE))
             return try_eq(b, a) == 1; // 右侧实例反射
+        if ((v_is_ptr(a) && v_ptr(a)->tt == T_PLUGIN) || (v_is_ptr(b) && v_ptr(b)->tt == T_PLUGIN)) {
+            bool handled = false;
+            bool res = try_plugin_eq(pa.get(), pb.get(), &handled);
+            if (handled)
+                return res;
+            res = try_plugin_eq(pb.get(), pa.get(), &handled);
+            if (handled)
+                return res;
+        }
         return false;
     }
     GCObject *oa = v_ptr(a), *ob = v_ptr(b);
-    auto try_plugin_eq = [&](Value lhs, Value rhs, bool *handled) -> bool {
-        *handled = false;
-        if (!v_is_ptr(lhs) || v_ptr(lhs)->tt != T_PLUGIN)
-            return false;
-        PluginObj *po = (PluginObj *)v_ptr(lhs);
-        const pyl_obj_hooks *hk = po->hooks;
-        if (!hk || !PYL_OBJ_HAS(hk, equal) || !hk->equal)
-            return false;
-        int err = 0;
-        int rc = pyl_ext_hook_equal(vm, po, rhs, &err);
-        if (err)
-            pyl_error(vm, EXC_TYPE, "equality check failed for '%s'", pyl_type_name(vm, lhs));
-        if (rc < 0)
-            return false; // NotImplemented → 回落反射/身份比较
-        *handled = true;
-        return rc != 0;
-    };
     if (oa->tt != ob->tt) {
         Root<Value> lpa(RootLocalTag{}, vm, a), lpb(RootLocalTag{}, vm, b);
         if (oa->tt == T_PLUGIN || ob->tt == T_PLUGIN) {

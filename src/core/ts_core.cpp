@@ -349,8 +349,11 @@ TsTimeout ts_parse_timeout(VM &vm, Value v) {
     if (v == VAL_UNDEF || v == VAL_NONE)
         return TsTimeout{};
     double d;
-    if (!v_as_double(vm, v, &d))
+    if (!v_as_double(vm, v, &d)) {
+        if (v_is_bigint(v))
+            pyl_error(vm, EXC_OVERFLOW, "int too large to convert to float");
         pyl_error(vm, EXC_TYPE, "timeout must be a number or None, not %s", pyl_type_name(vm, v));
+    }
     if (d != d)
         pyl_error(vm, EXC_VALUE, "timeout must not be NaN");
     if (d < 0)

@@ -107,7 +107,7 @@ typedef struct TlsApi {
 
 static TlsApi g;
 
-static std::mutex g_tls_lock; // 只保护一次性的符号表初始化
+static std::once_flag g_tls_init_once; // 只保护一次性的符号表初始化（含失败态）
 
 static void *tls_sym_raw(const char *name) {
 #ifdef _WIN32
@@ -153,11 +153,8 @@ static void tls_api_init(void) {
         "libssl.so",
 #endif
     };
-    const char *missing = NULL;
-    std::lock_guard<std::mutex> lock(g_tls_lock);
-    if (g.ok || g.lssl) {
-        return;
-    }
+    std::call_once(g_tls_init_once, [&]() {
+        const char *missing = NULL;
     // 库句柄先由守卫持有：任一加载失败即随作用域退出卸载；符号齐备后移交全局表常驻进程
     TlsLibGuard crypto(pylua::ext::dynlib_load_beside_then_system(
         (const void *)&tls_sym_raw, crypto_names, (int)(sizeof crypto_names / sizeof crypto_names[0]), true));
@@ -205,6 +202,7 @@ static void tls_api_init(void) {
     } else {
         snprintf(g.err, sizeof g.err, "OpenSSL symbol missing: %s", missing);
     }
+    });
 }
 
 static double tls_now_sec() {

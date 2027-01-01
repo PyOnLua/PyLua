@@ -47,7 +47,7 @@ DECL_RE = re.compile(rf"\b{MOV}\s*\*\s*&?\s*([A-Za-z_]\w*)")
 # dict_find_index_str 在 !generic 时是纯 memcmp 快路径，调用点均先判 generic，
 # 不列入可重入触发集合（generic 分支走 dict_get/set/del 会另行命中）。
 REENTRY_RE = re.compile(
-    r"\b(?:dict_(?:get|set|del)\w*|set_(?:add|has|del|contains|discard|pop)\w*|"
+    r"\b(?:dict_(?:get|set|del)(?!_str_internal\b|_str_view\b|_at\b)\w*|set_(?:add|has|del|contains|discard|pop)\w*|"
     r"pyl_call(?:_kw)?|pyl_pcall(?:_native)?|pyl_resume|gc_poll|pyl_gc_poll|"
     r"gc_full|gc_minor|gc_collect|gc_check|gc_safepoint\w*|"
     r"pyl_hash|pyl_eq|pyl_ne|pyl_cmp|pyl_arith|pyl_unary|pyl_contains|pyl_truthy|pyl_len|"

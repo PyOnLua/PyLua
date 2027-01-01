@@ -31,12 +31,13 @@ Dict *Engine::env() {
         return host_guard_call([&]() -> Dict * {
             // 本段只有分配与 dict_set_str_internal（无重入/GC 点）：裸对象指针可直接使用。
             Dict *rd = pyl_new_dict_old(*vm_); // 非移动：Engine 长期缓存裸 Dict*
+            Str *main_name = pyl_str_c(*vm_, "__main__");
             dict_set_str_internal(*vm_, ::pyl::root_arg(*vm_, rd), pyl_str_c(*vm_, "__name__"),
-                         v_ptrv(pyl_str_c(*vm_, "__main__")));
+                         v_ptrv(main_name));
             Module *rm = (Module *)gc_alloc(*vm_, T_MODULE, sizeof(Module));
-            rm->name = pyl_str_c(*vm_, "__main__");
-            gc_barrier(*vm_, (GCObject *)rm, v_ptrv(rm->name));
+            rm->name = main_name;
             rm->globals = rd;
+            gc_barrier(*vm_, (GCObject *)rm, v_ptrv(rm->name));
             gc_barrier(*vm_, (GCObject *)rm, v_ptrv(rd));
             dict_set_str_internal(*vm_, ::pyl::root_arg(*vm_, vm_->modules), rm->name, v_ptrv(rm));
             env_perm_ = abi_handle_perm(*vm_, v_ptrv(rd)); // 持久根：不受脚本删 sys.modules["__main__"] 影响

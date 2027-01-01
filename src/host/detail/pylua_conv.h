@@ -29,8 +29,11 @@ template <> struct Conv<double> {
     // 非数值抛 TypeError：此前 v_as_double 静默给 0.0——脚本返回字符串 / None 时宿主拿到 0.0 而不是错误。
     static double from(VM &vm, Value v) {
         double d;
-        if (!v_as_double(vm, v, &d))
+        if (!v_as_double(vm, v, &d)) {
+            if (v_is_bigint(v))
+                pyl_error(vm, EXC_OVERFLOW, "int too large to convert to float");
             pyl_error(vm, EXC_TYPE, "expected float");
+        }
         return d;
     }
 };

@@ -273,12 +273,13 @@ static pyl_value x_dict_get_cstr(pyl_vm *v, pyl_value dict, const char *key, int
     ExtSelfGuard esg(vm);
     try {
         Dict *d = (Dict *)v_ptr(dv);
+        const bool is_gen = d->generic;
         Value out = VAL_NONE;
         bool hit = false;
-        if (!d->generic)
+        if (!is_gen)
             hit = dict_get_str_view(vm, ::pyl::root_arg<Dict>(vm, d), key, (uint32_t)strlen(key), &out);
-        if (!hit && d->generic)
-            hit = dict_get_str_internal(vm, ::pyl::root_arg<Dict>(vm, d), pyl_str_c(vm, key), &out);
+        else
+            hit = dict_get_str(vm, ::pyl::root_arg<Dict>(vm, d), pyl_str_c(vm, key), &out);
         if (hit) {
             if (found)
                 *found = 1;
@@ -407,6 +408,7 @@ static int x_delattr(pyl_vm *v, pyl_value obj, const char *name, int *err) {
     }
 }
 
+static void x_clear_pending(pyl_vm *v);
 static Value t_str(VM &vm, const Value *a) { return v_ptrv(pyl_strvalue(vm, a[0])); }
 static pyl_value x_str_value(pyl_vm *v, pyl_value val, int *err) {
     VM &vm = as_vm(v);
@@ -421,6 +423,8 @@ static pyl_value x_str_value(pyl_vm *v, pyl_value val, int *err) {
     int rc = 0;
     Value out = prot_call(vm, t_str, &x, 1, &rc);
     if (rc) {
+        if (!vm.err_pending && out != VAL_NONE)
+            pyl_set_pending_error(vm, out);
         if (err)
             *err = 1;
         return PYL_NONE;
@@ -454,7 +458,7 @@ static int x_callable(pyl_vm *v, pyl_value val) {
             return type_find_attr(vm, in->type, pyl_str_c(vm, "__call__")) != VAL_UNDEF ? 1 : 0;
         } catch (...) {
             guard.land();
-            vm.err_pending = 0;
+            x_clear_pending(v);
             return 0;
         }
     }

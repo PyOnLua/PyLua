@@ -131,7 +131,7 @@ typedef struct SslApi {
 } SslApi;
 
 static SslApi g;
-static std::mutex g_lock; // 串行化并发首次加载
+static std::once_flag g_init_once; // 串行化并发首次加载（含失败态）
 
 static void *sym_raw(const char *name) {
 #ifdef _WIN32
@@ -177,10 +177,8 @@ static void api_init(void) {
         "libssl.so",
 #endif
     };
-    const char *missing = NULL;
-    std::lock_guard<std::mutex> lock(g_lock); // 各出口自动解锁
-    if (g.ok || g.lssl)
-        return;
+    std::call_once(g_init_once, [&]() {
+        const char *missing = NULL;
     // 两个句柄先由守卫持有：半成功（只加载到一个库）时随作用域卸载，槽保持为空，
     // 下次重试不会覆盖泄漏句柄
     LibGuard crypto(pylua::ext::dynlib_load_beside_then_system(
@@ -259,6 +257,7 @@ static void api_init(void) {
     } else {
         snprintf(g.err, sizeof g.err, "OpenSSL symbol missing: %s", missing);
     }
+    });
 }
 
 // ---------------------------------------------------------------- 对象

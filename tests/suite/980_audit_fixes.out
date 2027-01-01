@@ -1,0 +1,7 @@
+plugin_eq_prim False False False False True True
+csv_str ZeroDivisionError True
+ctypes_range [10, 11, 12, 13]
+map_get_f64 OverflowError
+map_store_f64 OverflowError
+os_utime OverflowError
+queue_timeout OverflowError

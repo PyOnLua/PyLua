@@ -1126,8 +1126,11 @@ Value nf_io_wait(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
     if (nargs >= 3) {
         Value tv = vm.co->vs.slots[args_base + 2];
         if (tv != VAL_NONE) {
-            if (!v_as_double(vm, tv, &timeout_s))
+            if (!v_as_double(vm, tv, &timeout_s)) {
+                if (v_is_bigint(tv))
+                    pyl_error(vm, EXC_OVERFLOW, "int too large to convert to float");
                 pyl_error(vm, EXC_TYPE, "_io_wait: timeout must be a number or None");
+            }
             if (timeout_s < 0.0 || timeout_s != timeout_s)
                 pyl_error(vm, EXC_VALUE, "_io_wait: timeout must be >= 0");
             has_timeout = true;

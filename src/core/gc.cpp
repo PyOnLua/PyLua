@@ -1210,10 +1210,11 @@ void gc_check(VM &vm) {
         gc_minor(vm);
         ++g.minor_since_major;
     } else {
-        gc_drain_weak_callbacks(vm);
         // 终结器入队只发生在回收；若上一次 drain 因异常留下队列（或 major 活跃期延后），
         // 这里补排，避免 has_pending_finalizers() 让每个安全点都进 gc_check 却永不执行。
+        // 保持先终结器、后弱回调的既定顺序。
         gc_drain_finalizers_outside_gc(vm);
+        gc_drain_weak_callbacks(vm);
     }
     gc_update_thresholds(vm);
 }

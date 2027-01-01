@@ -398,6 +398,8 @@ struct SocketState {
         fd = SOCK_INVALID;
         closed = true;
         listening = false;
+        tmp_buf.reset();
+        tmp_cap = 0;
     }
     size_t rx_avail() const { return end - start; }
     void rx_compact() noexcept {
@@ -964,6 +966,8 @@ static pyl_value m_detach(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int nar
     st->closed = true;
     st->listening = false;
     st->rx_clear();
+    st->tmp_buf.reset();
+    st->tmp_cap = 0;
     return api->new_int(vm, fd);
 }
 

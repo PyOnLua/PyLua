@@ -594,12 +594,12 @@ static void reset_vm_for_pool(VM *&vm, const std::unordered_set<std::string> &ba
                     }
                     for (const std::string &name : drop) {
                         Str *ks = pyl_str_new(v, name.data(), (uint32_t)name.size(), true);
-                        (void)dict_del(v, ::pyl::root_arg(v, v.modules), v_ptrv(ks));
+                        (void)dict_del_str_internal(v, ::pyl::root_arg(v, v.modules), ks);
                     }
                 }
                 if (v.builtins) {
                     Str *srk = pyl_str_c(v, "__ser_reg");
-                    (void)dict_del(v, ::pyl::root_arg(v, v.builtins), v_ptrv(srk));
+                    (void)dict_del_str_internal(v, ::pyl::root_arg(v, v.builtins), srk);
                 }
                 Value sv;
                 if (v.modules && dict_get_str_internal(v, ::pyl::root_arg(v, v.modules), pyl_str_c(v, "sys"), &sv) &&

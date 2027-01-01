@@ -354,8 +354,11 @@ Value ts_map_num_load_impl(VM &vm, uint32_t args_base, int nargs, Handle<Dict> k
     bool udef_big = false;
     if (defv != VAL_UNDEF && defv != VAL_NONE) {
         if (kind == 2) {
-            if (!v_as_double(vm, defv, &ddef))
+            if (!v_as_double(vm, defv, &ddef)) {
+                if (v_is_bigint(defv))
+                    pyl_error(vm, EXC_OVERFLOW, "int too large to convert to float");
                 pyl_error(vm, EXC_TYPE, "%s default must be a number", who);
+            }
         } else if (kind == 1 && width == 8) {
             udef = ts_u64_arg(vm, defv, who, "default");
             udef_big = udef > (uint64_t)INT64_MAX;
@@ -419,8 +422,11 @@ Value ts_map_num_store_impl(VM &vm, uint32_t args_base, int nargs, Handle<Dict> 
     uint8_t tmp[8] = {0};
     if (kind == 2) {
         double d = 0.0;
-        if (!v_as_double(vm, valv, &d))
+        if (!v_as_double(vm, valv, &d)) {
+            if (v_is_bigint(valv))
+                pyl_error(vm, EXC_OVERFLOW, "int too large to convert to float");
             pyl_error(vm, EXC_TYPE, "%s value must be a real number", who);
+        }
         if (width == 4)
             ts_f32_put(tmp, d);
         else
@@ -483,8 +489,11 @@ Value ts_map_num_add_impl(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw
     uint64_t udelta = 1;
     if (deltav != VAL_UNDEF && deltav != VAL_NONE) {
         if (kind == 2) {
-            if (!v_as_double(vm, deltav, &fdelta))
+            if (!v_as_double(vm, deltav, &fdelta)) {
+                if (v_is_bigint(deltav))
+                    pyl_error(vm, EXC_OVERFLOW, "int too large to convert to float");
                 pyl_error(vm, EXC_TYPE, "%s delta must be a real number", who);
+            }
         } else if (kind == 1 && width == 8) {
             if (v_is_bigint(deltav)) {
                 udelta = ts_u64_arg(vm, deltav, who, "delta");

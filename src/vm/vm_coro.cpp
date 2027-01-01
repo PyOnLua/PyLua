@@ -1118,7 +1118,7 @@ static void set_main_file(VM &vm, Handle<Dict> henv, const char *file) {
 
 // 执行已编译 Proto（.plc 加载路径；env 为空时新建模块环境）
 int pyl_run_proto(VM &vm, Proto *p, Handle<Dict> henv, const char *file) {
-    Dict *env;
+    Dict *env = nullptr;
     if (!henv) {
         env = pyl_new_dict(vm);
         dict_set_str_internal(vm, ::pyl::root_arg(vm, env), pyl_str_c(vm, "__name__"), v_ptrv(pyl_str_c(vm, "__main__")));
