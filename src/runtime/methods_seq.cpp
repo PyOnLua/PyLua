@@ -1026,8 +1026,7 @@ static Value m_agen_asend(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
     Value v = MARG(1);
     if (co->status == CO_NEW && !v_is_none(v))
         pyl_error(vm, EXC_TYPE, "can't send non-None value to a just-started async generator");
-    Root<Value> lpv(RootLocalTag{}, vm, v);
-    Value args[2] = {v_ptrv(co), lpv.get()};
+    Value args[2] = {v_ptrv(co), v};
     return agen_call_helper(vm, "__agen_send_pump", args, 2);
 }
 static Value m_agen_athrow(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
@@ -1042,8 +1041,7 @@ static Value m_agen_athrow(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) 
         } else if (agen_is_exc_inst(vm, val)) {
             exc = val;
         } else {
-            Root<Value> lpv(RootLocalTag{}, vm, val);
-            Value args[1] = {lpv.get()};
+            Value args[1] = {val};
             exc = pyl_call(vm, typ, args, 1);
         }
     } else if (agen_is_exc_inst(vm, typ)) {
@@ -1053,8 +1051,7 @@ static Value m_agen_athrow(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) 
     }
     if (!agen_is_exc_inst(vm, exc))
         pyl_error(vm, EXC_TYPE, "exceptions must derive from BaseException");
-    Root<Value> lpe(RootLocalTag{}, vm, exc);
-    Value args[2] = {v_ptrv(co), lpe.get()};
+    Value args[2] = {v_ptrv(co), exc};
     return agen_call_helper(vm, "__agen_athrow_pump", args, 2);
 }
 static Value m_agen_aclose(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {

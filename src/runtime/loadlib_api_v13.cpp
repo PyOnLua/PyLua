@@ -240,10 +240,8 @@ static pyl_value x_dict_get(pyl_vm *v, pyl_value dict, pyl_value key, int *found
     AbiSlotGuard guard(vm);
     ExtSelfGuard esg(vm);
     try {
-        Root<Dict> pd(vm, (Dict *)v_ptr(dv));
-        Root<Value> pk(vm, kv);
         Value out = VAL_NONE;
-        if (dict_get(vm, ::pyl::root_arg(vm, pd), pk.get(), &out)) {
+        if (dict_get(vm, ::pyl::root_arg<Dict>(vm, (Dict *)v_ptr(dv)), kv, &out)) {
             if (found)
                 *found = 1;
             return api_ret(vm, out);
@@ -277,14 +275,10 @@ static pyl_value x_dict_get_cstr(pyl_vm *v, pyl_value dict, const char *key, int
         Dict *d = (Dict *)v_ptr(dv);
         Value out = VAL_NONE;
         bool hit = false;
-        {
-            NoGCGuard ng(vm);
-            if (!d->generic) {
-                hit = dict_get_str_view(vm, ::pyl::root_arg(vm, d), key, (uint32_t)strlen(key), &out);
-            }
-        }
+        if (!d->generic)
+            hit = dict_get_str_view(vm, ::pyl::root_arg<Dict>(vm, d), key, (uint32_t)strlen(key), &out);
         if (!hit && d->generic)
-            hit = dict_get_str_internal(vm, ::pyl::root_arg(vm, d), pyl_str_c(vm, key), &out);
+            hit = dict_get_str_internal(vm, ::pyl::root_arg<Dict>(vm, d), pyl_str_c(vm, key), &out);
         if (hit) {
             if (found)
                 *found = 1;
@@ -315,9 +309,7 @@ static int x_dict_del(pyl_vm *v, pyl_value dict, pyl_value key, int *err) {
     AbiSlotGuard guard(vm);
     ExtSelfGuard esg(vm);
     try {
-        Root<Dict> pd(vm, (Dict *)v_ptr(dv));
-        Root<Value> pk(vm, kv);
-        return dict_del(vm, ::pyl::root_arg(vm, pd), pk.get()) ? 1 : 0;
+        return dict_del(vm, ::pyl::root_arg<Dict>(vm, (Dict *)v_ptr(dv)), kv) ? 1 : 0;
     } catch (...) {
         guard.land();
         if (!vm.err_pending)
@@ -663,12 +655,11 @@ static pyl_value x_raise_from(pyl_vm *v, pyl_value exc, pyl_value cause) {
         return PYL_UNDEF;
     AbiSlotGuard guard(vm);
     try {
-        Root<Value> pe(vm, ev), pc(vm, cv);
-        if (v_is_ptr(pe.get()) && v_ptr(pe.get())->tt == T_INSTANCE) {
-            exc_link(vm, pe.get(), "__cause__", pc.get());
-            exc_link(vm, pe.get(), "__suppress_context__", VAL_TRUE);
+        if (v_is_ptr(ev) && v_ptr(ev)->tt == T_INSTANCE) {
+            exc_link(vm, ev, "__cause__", cv);
+            exc_link(vm, ev, "__suppress_context__", VAL_TRUE);
         }
-        pyl_set_pending_error(vm, pe.get());
+        pyl_set_pending_error(vm, ev);
         return PYL_UNDEF;
     } catch (...) {
         guard.land();

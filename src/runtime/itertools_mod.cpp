@@ -385,13 +385,8 @@ bool itertools_natiter_next(VM &vm, Value self, Value *out) {
                 return false;
             if (v_is_ptr(item) && v_ptr(item)->tt == T_TUPLE && ((Tuple *)v_ptr(item))->len == 2) {
                 Tuple *t = (Tuple *)v_ptr(item);
-                Value a0 = t->items[0], a1 = t->items[1];
-                Root<Value> ps(vm, self);
-                Root<Value> p0(vm, a0);
-                Root<Value> p1(vm, a1);
-                NatIter *it2 = (NatIter *)v_ptr(ps.get());
-                Value fn = it2->fn;
-                Value args[2] = {p0.get(), p1.get()};
+                Value args[2] = {t->items[0], t->items[1]};
+                Value fn = it->fn;
                 Value r;
                 int rc = pyl_pcall(vm, fn, args, 2, &r);
                 if (rc) {

@@ -237,8 +237,7 @@ Value pyl_getitem(VM &vm, Value obj, Value key) {
             return r;
         }
         case T_INSTANCE: {
-            Root<Value> po(RootLocalTag{}, vm, obj), pk(RootLocalTag{}, vm, key);
-            Instance *in = (Instance *)v_ptr(obj);
+            Instance *in = (Instance *)o;
             Value f = type_find_attr(vm, in->type, pyl_rstr(vm, RID_GETITEM));
             if (f == VAL_UNDEF)
                 pyl_error(vm, EXC_TYPE, "'%s' object is not subscriptable", pyl_type_name(vm, obj));
@@ -246,7 +245,6 @@ Value pyl_getitem(VM &vm, Value obj, Value key) {
             return pyl_call(vm, f, args, 2);
         }
         case T_TYPE: {
-            Root<Value> pk(RootLocalTag{}, vm, key);
             // 元类覆盖了 __getitem__
             {
                 Type *mt = ((Type *)o)->meta ? ((Type *)o)->meta : vm.prim_types[PK_TYPE];
@@ -433,9 +431,7 @@ void pyl_setitem(VM &vm, Value obj, Value key, Value v) {
         GCObject *o = v_ptr(obj);
         int64_t idx;
         if (o->tt == T_LIST) {
-            Root<Value> po(vm, obj);
-            Root<Value> lpv(RootLocalTag{}, vm, v);
-            List *l = (List *)v_ptr(po.get());
+            List *l = (List *)o;
             if (v_as_int64(vm, key, &idx)) {
                 if (idx < 0)
                     idx += l->size;
@@ -447,25 +443,27 @@ void pyl_setitem(VM &vm, Value obj, Value key, Value v) {
                 return;
             }
             if (v_is_ptr(key) && v_ptr(key)->tt == T_SLICE) {
+                // 切片赋值跨迭代可重入：目标列表与赋值跨 __iter__/__next__ 挂根
+                Root<Value> po(vm, obj);
+                Root<Value> lpv(RootLocalTag{}, vm, v);
                 list_assign_slice(vm, (List *)v_ptr(po.get()), (Slice *)v_ptr(key), lpv.get());
                 return;
             }
             pyl_error(vm, EXC_TYPE, "list indices must be integers, not %s", pyl_type_name(vm, key));
         }
         if (o->tt == T_ARRAY) {
-            Root<Value> po(vm, obj);
-            Root<Value> lpv(RootLocalTag{}, vm, v);
-            auto A = [&]() -> Array * { return (Array *)v_ptr(po.get()); };
             if (v_as_int64(vm, key, &idx)) {
-                Array *a = A();
+                Array *a = (Array *)o;
                 if (idx < 0)
                     idx += a->size;
                 if (idx < 0 || idx >= (int64_t)a->size)
                     pyl_error(vm, EXC_INDEX, "array assignment index out of range");
-                arr_set_elem(vm, A(), (uint32_t)idx, lpv.get());
+                arr_set_elem(vm, a, (uint32_t)idx, v);
                 return;
             }
             if (v_is_ptr(key) && v_ptr(key)->tt == T_SLICE) {
+                Root<Value> po(vm, obj);
+                Root<Value> lpv(RootLocalTag{}, vm, v);
                 arr_assign_slice_impl(vm, po.get(), (Slice *)v_ptr(key), lpv.get());
                 return;
             }
@@ -536,15 +534,15 @@ void pyl_setitem(VM &vm, Value obj, Value key, Value v) {
             return;
         }
         if (o->tt == T_BYTEARRAY) {
-            Root<Value> po(vm, obj);
-            Root<Value> lpv(RootLocalTag{}, vm, v);
             if (v_is_ptr(key) && v_ptr(key)->tt == T_SLICE) {
+                Root<Value> po(vm, obj);
+                Root<Value> lpv(RootLocalTag{}, vm, v);
                 bytearray_assign_slice(vm, po.get(), ::pyl::root_arg(vm, (Slice *)v_ptr(key)), lpv.get());
                 return;
             }
             int64_t idx, val; // int 下标写：值须 0..255（CPython 语义）
-            if (v_as_int64(vm, key, &idx) && v_as_int64(vm, lpv.get(), &val)) {
-                ByteArray *bn = (ByteArray *)v_ptr(po.get());
+            if (v_as_int64(vm, key, &idx) && v_as_int64(vm, v, &val)) {
+                ByteArray *bn = (ByteArray *)o;
                 if (idx < 0)
                     idx += bn->size;
                 if (idx < 0 || idx >= (int64_t)bn->size)
@@ -682,8 +680,7 @@ void pyl_setitem(VM &vm, Value obj, Value key, Value v) {
             }
         }
         if (o->tt == T_INSTANCE) {
-            Root<Value> po(RootLocalTag{}, vm, obj), pk(RootLocalTag{}, vm, key), pv(RootLocalTag{}, vm, v);
-            Instance *in = (Instance *)v_ptr(obj);
+            Instance *in = (Instance *)o;
             Value f = type_find_attr(vm, in->type, pyl_rstr(vm, RID_SETITEM));
             if (f == VAL_UNDEF)
                 pyl_error(vm, EXC_TYPE, "'%s' object does not support item assignment", pyl_type_name(vm, obj));
@@ -807,8 +804,7 @@ void pyl_delitem(VM &vm, Value obj, Value key) {
             }
         }
         if (o->tt == T_INSTANCE) {
-            Root<Value> po(RootLocalTag{}, vm, obj), pk(RootLocalTag{}, vm, key);
-            Instance *in = (Instance *)v_ptr(obj);
+            Instance *in = (Instance *)o;
             Value f = type_find_attr(vm, in->type, pyl_rstr(vm, RID_DELITEM));
             if (f != VAL_UNDEF) {
                 Value args[2] = {obj, key};

@@ -372,14 +372,13 @@ Value mon_frame_for(VM &vm, Frame *ci, Coroutine *owner) {
         }
         throw;
     }
-    Root<Value> lpcode(RootLocalTag{}, vm, code);
     Value cur;
     FrameObj *f2 = nullptr;
     if (dict_get(vm, ::pyl::root_arg(vm, m->frame_cache), k, &cur))
         f2 = as_frame(cur);
     if (f2 == f) { // 缓存项仍指原帧才回填（回调可删改缓存）
-        f->code = lpcode.get();
-        gc_barrier(vm, (GCObject *)f, lpcode.get());
+        f->code = code;
+        gc_barrier(vm, (GCObject *)f, code);
     }
     return lpf.get();
 }

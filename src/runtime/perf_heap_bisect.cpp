@@ -133,18 +133,10 @@ static int64_t bisect_index(VM &vm, Root<Value> &pa, Root<Value> &px, int64_t lo
             }
         }
     }
-    Root<Value> pitem(vm, VAL_NONE), pkeyed(vm, VAL_NONE);
     while (lo < hi) {
         int64_t mid = lo + ((hi - lo) >> 1);
         Value item = seq_get(vm, pa, mid);
-        pitem.rebind(item);
-        Value k = pitem.get();
-        if (use_key) {
-            Value arg = pitem.get();
-            k = pyl_call(vm, pkey.get(), &arg, 1);
-            pkeyed.rebind(k);
-            k = pkeyed.get();
-        }
+        Value k = use_key ? pyl_call(vm, pkey.get(), &item, 1) : item;
         int c;
         if (right) { // bisect_right: x < key(a[mid]) -> hi=mid
             if (!scalar_cmp2(px.get(), k, &c))

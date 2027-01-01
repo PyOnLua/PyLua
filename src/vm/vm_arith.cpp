@@ -525,7 +525,6 @@ Value pyl_arith_inplace(VM &vm, Op op, Value a, Value b) {
             o = v_ptr(a);
             Rid ir = iop_rid(op);
             if (ir != RID_COUNT) {
-                Root<Value> lpa(RootLocalTag{}, vm, a), lpb(RootLocalTag{}, vm, b);
                 Value f = type_find_attr(vm, ((Instance *)o)->type, pyl_rstr(vm, ir));
                 if (f != VAL_UNDEF && v_is_ptr(f)) {
                     Value args[2] = {a, b};
@@ -765,7 +764,6 @@ Value pyl_arith(VM &vm, Op op, Value a, Value b) {
     // mappingproxy 参与并集（CPython：mappingproxy 有 __or__/__ror__）：按底层字典。
     if (op == OP_BOR &&
         ((v_is_ptr(a) && v_ptr(a)->tt == T_MAPPINGPROXY) || (v_is_ptr(b) && v_ptr(b)->tt == T_MAPPINGPROXY))) {
-        Root<Value> pa0(vm, a), pb0(vm, b);
         if (v_is_ptr(a) && v_ptr(a)->tt == T_MAPPINGPROXY)
             a = v_ptrv(((MappingProxy *)v_ptr(a))->d);
         if (v_is_ptr(b) && v_ptr(b)->tt == T_MAPPINGPROXY)
@@ -1003,7 +1001,6 @@ Value pyl_arith(VM &vm, Op op, Value a, Value b) {
                 Value k = xs->items->entries[i].k;
                 if (k == VAL_UNDEF)
                     continue;
-                Root<Value> pk(vm, k);
                 dict_set(vm, ::pyl::root_arg(vm, out->items), k, VAL_NONE);
             }
             for (uint32_t i = 0; i < Y()->items->esize; i++) { // nogc: 同上
@@ -1011,7 +1008,6 @@ Value pyl_arith(VM &vm, Op op, Value a, Value b) {
                 Value k = ys->items->entries[i].k;
                 if (k == VAL_UNDEF)
                     continue;
-                Root<Value> pk(vm, k);
                 dict_set(vm, ::pyl::root_arg(vm, out->items), k, VAL_NONE);
             }
             break;
@@ -1021,7 +1017,7 @@ Value pyl_arith(VM &vm, Op op, Value a, Value b) {
                 Value k = xs->items->entries[i].k;
                 if (k == VAL_UNDEF)
                     continue;
-                Root<Value> pk(vm, k);
+                Root<Value> pk(vm, k); // dict_get 可重入搬迁键：dict_set 用更新后的地址
                 if (dict_get(vm, ::pyl::root_arg(vm, Y()->items), k, &vo))
                     dict_set(vm, ::pyl::root_arg(vm, out->items), pk.get(), VAL_NONE);
             }
@@ -1032,7 +1028,7 @@ Value pyl_arith(VM &vm, Op op, Value a, Value b) {
                 Value k = xs->items->entries[i].k;
                 if (k == VAL_UNDEF)
                     continue;
-                Root<Value> pk(vm, k);
+                Root<Value> pk(vm, k); // dict_get 可重入搬迁键：dict_set 用更新后的地址
                 if (!dict_get(vm, ::pyl::root_arg(vm, Y()->items), k, &vo))
                     dict_set(vm, ::pyl::root_arg(vm, out->items), pk.get(), VAL_NONE);
             }
@@ -1043,7 +1039,7 @@ Value pyl_arith(VM &vm, Op op, Value a, Value b) {
                 Value k = xs->items->entries[i].k;
                 if (k == VAL_UNDEF)
                     continue;
-                Root<Value> pk(vm, k);
+                Root<Value> pk(vm, k); // dict_get 可重入搬迁键：dict_set 用更新后的地址
                 if (!dict_get(vm, ::pyl::root_arg(vm, Y()->items), k, &vo))
                     dict_set(vm, ::pyl::root_arg(vm, out->items), pk.get(), VAL_NONE);
             }
@@ -1052,7 +1048,7 @@ Value pyl_arith(VM &vm, Op op, Value a, Value b) {
                 Value k = ys->items->entries[i].k;
                 if (k == VAL_UNDEF)
                     continue;
-                Root<Value> pk(vm, k);
+                Root<Value> pk(vm, k); // dict_get 可重入搬迁键：dict_set 用更新后的地址
                 if (!dict_get(vm, ::pyl::root_arg(vm, X()->items), k, &vo))
                     dict_set(vm, ::pyl::root_arg(vm, out->items), pk.get(), VAL_NONE);
             }
@@ -1076,9 +1072,7 @@ Value pyl_arith(VM &vm, Op op, Value a, Value b) {
                     Dict *xs = X();
                     if (xs->entries[i].k == VAL_UNDEF)
                         continue;
-                    Value k = xs->entries[i].k, v = xs->entries[i].v; // 键、值钉住再进 dict_set（同上）
-                    Root<Value> pk(vm, k);
-                    Root<Value> pv(vm, v);
+                    Value k = xs->entries[i].k, v = xs->entries[i].v;
                     dict_set(vm, ::pyl::root_arg(vm, out), k, v);
                 }
             }
@@ -1087,8 +1081,6 @@ Value pyl_arith(VM &vm, Op op, Value a, Value b) {
                 if (ys->entries[i].k == VAL_UNDEF)
                     continue;
                 Value k = ys->entries[i].k, v = ys->entries[i].v;
-                Root<Value> pk(vm, k);
-                Root<Value> pv(vm, v);
                 dict_set(vm, ::pyl::root_arg(vm, out), k, v);
             }
         }
@@ -1329,7 +1321,6 @@ Value pyl_unary(VM &vm, Op op, Value a) {
         if (v_is_decimal(a))
             return dec_unary(vm, OP_ADD, a);
         if (v_is_ptr(a) && v_ptr(a)->tt == T_INSTANCE) {
-            Root<Value> pa(RootLocalTag{}, vm, a);
             Instance *in = (Instance *)v_ptr(a);
             Value f = type_find_attr(vm, in->type, pyl_str_c(vm, "__pos__"));
             if (f != VAL_UNDEF)
@@ -1355,7 +1346,6 @@ Value pyl_unary(VM &vm, Op op, Value a) {
         if (v_is_ptr(a) && v_ptr(a)->tt == T_TIMEDELTA)
             return pyl_timedelta_neg(vm, a);
         if (v_is_ptr(a) && v_ptr(a)->tt == T_INSTANCE) {
-            Root<Value> pa(RootLocalTag{}, vm, a);
             Instance *in = (Instance *)v_ptr(a);
             Value f = type_find_attr(vm, in->type, pyl_str_c(vm, "__neg__"));
             if (f != VAL_UNDEF)
@@ -1370,7 +1360,6 @@ Value pyl_unary(VM &vm, Op op, Value a) {
         if (v_as_int64(vm, a, &i))
             return pyl_int(vm, ~i);
         if (v_is_ptr(a) && v_ptr(a)->tt == T_INSTANCE) {
-            Root<Value> pa(RootLocalTag{}, vm, a);
             Instance *in = (Instance *)v_ptr(a);
             Value f = type_find_attr(vm, in->type, pyl_str_c(vm, "__invert__"));
             if (f != VAL_UNDEF)

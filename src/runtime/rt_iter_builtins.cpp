@@ -126,13 +126,9 @@ bool natiter_next(VM &vm, Value self, Value *out) {
             Value a;
             if (pyl_iter_fast_step(vm, sv, &a) != 1)
                 return false;
-            Root<Value> ps(vm, self);
-            Root<Value> pa(vm, a);
-            NatIter *it = (NatIter *)v_ptr(ps.get());
-            Value fn = it->fn;
-            Value av = pa.get();
+            Value fn = it0->fn;
             Value r;
-            int rc = pyl_pcall(vm, fn, &av, 1, &r);
+            int rc = pyl_pcall(vm, fn, &a, 1, &r);
             if (rc) {
                 if (exc_is(vm, r, EXC_STOPITER))
                     return false;
@@ -164,8 +160,7 @@ bool natiter_next(VM &vm, Value self, Value *out) {
                             return false;
                         pyl_throw(vm, r);
                     }
-                    Root<Value> pr(vm, r);
-                    keep = pyl_truthy(vm, pr.get());
+                    keep = pyl_truthy(vm, r);
                 }
                 if (keep) {
                     *out = pa.get();

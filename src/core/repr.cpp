@@ -259,7 +259,6 @@ static Str *repr_impl(VM &vm, Value v, int depth) {
         if (!repr_active_push(o))
             return pyl_str_new(vm, "[...]", 5, true);
         ReprActivePop rap;
-        Root<Value> pe(vm, VAL_NONE);
         StrBuf sb;
         sb.init();
         SbGuard sbg(vm, sb);
@@ -273,9 +272,7 @@ static Str *repr_impl(VM &vm, Value v, int depth) {
                 break;
             if (i)
                 sb.put(vm, ", ", 2);
-            Value elem = l->items[i];
-            pe.rebind(elem);
-            Str *s = repr_impl(vm, elem, depth + 1);
+            Str *s = repr_impl(vm, l->items[i], depth + 1);
             sb.put(vm, s->data, s->len);
         }
         sb.putc1(vm, ']');
@@ -330,9 +327,8 @@ static Str *repr_impl(VM &vm, Value v, int depth) {
                 sb.put(vm, ", ", 2);
             first = false;
             Value kv = d->entries[i].k, vv = d->entries[i].v;
-            Root<Value> rk(vm, kv), rv(vm, vv);
+            Root<Value> rv(vm, vv); // 值跨首个 repr_impl 保活并随搬迁更新
             Str *k = repr_impl(vm, kv, depth + 1);
-            Root<Value> rks(vm, v_ptrv(k)); // k 跨下方第二个 repr_impl 递归（可跑用户 __repr__）保活
             sb.put(vm, k->data, k->len);
             sb.put(vm, ": ", 2);
             Str *val = repr_impl(vm, rv.get(), depth + 1);
@@ -363,8 +359,6 @@ static Str *repr_impl(VM &vm, Value v, int depth) {
     case T_MAPPINGPROXY: { // mappingproxy({...})
         MappingProxy *mp = (MappingProxy *)o;
         Value dv = v_ptrv(mp->d);
-        Root<Value> pself(vm, v); // 保活视图及底层 d：下面 repr_impl(字典) 会重入（元素的 __repr__）
-        Root<Value> pd(vm, dv);
         Str *inner = repr_impl(vm, dv, depth); // 字典 repr 自带 "{'k': v, ...}"，深度沿用（替换外层）
         StrBuf sb;
         sb.init();
@@ -380,7 +374,6 @@ static Str *repr_impl(VM &vm, Value v, int depth) {
         if (!repr_active_push(o))                                // 同 set：活跃路径环检测防指数展开
             return pyl_str_new(vm, "dict_view(...)", 14, false); // 字面量长 14（M18）
         ReprActivePop rap;
-        Root<Value> pe(vm, VAL_NONE);
         const char *head = dv->kind == 0 ? "dict_keys([" : dv->kind == 1 ? "dict_values([" : "dict_items([";
         StrBuf sb;
         sb.init();
@@ -399,17 +392,12 @@ static Str *repr_impl(VM &vm, Value v, int depth) {
             first = false;
             Str *es = nullptr; // R12：规范 §8 创建即 nullptr
             if (dv->kind == 0) {
-                Value elem = d->entries[i].k;
-                pe.rebind(elem);
-                es = repr_impl(vm, elem, depth + 1);
+                es = repr_impl(vm, d->entries[i].k, depth + 1);
             } else if (dv->kind == 1) {
-                Value elem = d->entries[i].v;
-                pe.rebind(elem);
-                es = repr_impl(vm, elem, depth + 1);
+                es = repr_impl(vm, d->entries[i].v, depth + 1);
             } else {
                 Value kv[2] = {d->entries[i].k, d->entries[i].v};
                 Value tup = v_ptrv(pyl_new_tuple(vm, kv, 2));
-                pe.rebind(tup);
                 es = repr_impl(vm, tup, depth + 1);
             }
             sb.put(vm, es->data, es->len);
@@ -481,9 +469,8 @@ static Str *repr_impl(VM &vm, Value v, int depth) {
             Value f = type_find_attr(vm, meta, pyl_str_c(vm, "__repr__"));
             if (v_is_ptr(f) && v_ptr(f)->tt == T_FUNCTION) {
                 Value r = pyl_call(vm, f, &v, 1);
-                Root<Value> pr(vm, r); // 用户 __repr__ 结果须跨错误分支的重入/异常构造保活（审计-11 H9）
                 // 返回值须是 str（CPython：__repr__ must return a str, not int）
-                if (!(v_is_ptr(pr.get()) && v_ptr(pr.get())->tt == T_STR)) {
+                if (!(v_is_ptr(r) && v_ptr(r)->tt == T_STR)) {
                     Str *mn = meta->name ? meta->name : nullptr;
                     Str *mname = mn ? mn : pyl_str_c(vm, "?");
                     Str *qn = mname;
@@ -495,9 +482,9 @@ static Str *repr_impl(VM &vm, Value v, int depth) {
                     else if (meta->qualname)
                         qn = meta->qualname;
                     pyl_error(vm, EXC_TYPE, "%s.__repr__() must return a str, not %s", qn->data,
-                              pyl_type_name(vm, pr.get()));
+                              pyl_type_name(vm, r));
                 }
-                return (Str *)v_ptr(pr.get());
+                return (Str *)v_ptr(r);
             }
         }
         // CPython 同型：静态（内建）类型只印类名 <class 'int'>
@@ -558,8 +545,7 @@ static Str *repr_impl(VM &vm, Value v, int depth) {
         const char *head = w->kind == W_CLASSMETHOD ? "<classmethod(" : "<staticmethod(";
         StrBuf sb;
         sb.init();
-        SbGuard sbg(vm, sb);   // 内层 repr 可跑用户 __repr__（可长跳）
-        Root<Value> pw(vm, v); // 期间 wrapper 自身保活
+        SbGuard sbg(vm, sb); // 内层 repr 可跑用户 __repr__（可长跳）
         sb.put(vm, head, (uint32_t)(w->kind == W_CLASSMETHOD ? 13 : 14));
         Str *inner = repr_impl(vm, w->a, depth + 1);
         sb.put(vm, inner->data, inner->len);
@@ -655,7 +641,6 @@ static Str *repr_impl(VM &vm, Value v, int depth) {
         if (!repr_active_push(o0))                // 活跃路径环检测：多元素自引用会指数展开
             return pyl_str_new(vm, frozen ? "frozenset(...)" : "set(...)", frozen ? 14 : 8, false);
         ReprActivePop rap;
-        Root<Value> pe(vm, VAL_NONE);
         StrBuf sb;
         sb.init();
         SbGuard sbg(vm, sb);
@@ -675,9 +660,7 @@ static Str *repr_impl(VM &vm, Value v, int depth) {
             if (!first)
                 sb.put(vm, ", ", 2);
             first = false;
-            Value elem = s->items->entries[i].k;
-            pe.rebind(elem);
-            Str *es = repr_impl(vm, elem, depth + 1);
+            Str *es = repr_impl(vm, s->items->entries[i].k, depth + 1);
             sb.put(vm, es->data, es->len);
         }
         sb.putc1(vm, '}');

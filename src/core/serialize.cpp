@@ -918,7 +918,6 @@ struct SerDec {
             const char *p = s + i;
             i += ln;
             Str *ds = pyl_str_new(vm, p, ln, false);
-            Root<Value> dp(vm, v_ptrv(ds)); // 构造窗保活
             r = dec_construct(vm, v_ptrv(ds), nullptr);
             break;
         }
@@ -948,7 +947,6 @@ struct SerDec {
                 fail("count overflows input");
             charge_alloc((uint64_t)cnt * 8u);
             Array *a = pyl_new_array(vm, tc);
-            Root<Value> pa(vm, v_ptrv(a));
             uint8_t isz = arr_itemsize(a);
             if (cnt) {
                 arr_reserve(vm, a, cnt);

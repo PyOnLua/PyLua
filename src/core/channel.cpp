@@ -330,7 +330,6 @@ static void worker_run(VM &vm, void *ud) {
 // 异常转文本：str(异常实例)。__str__ 可再抛，由外层落点接住
 static void worker_str(VM &vm, void *ud) {
     WorkerCtx &c = *(WorkerCtx *)ud;
-    Root<Value> p(vm, c.exc);
     c.text = pyl_strvalue(vm, c.exc);
 }
 
@@ -595,14 +594,12 @@ static void reset_vm_for_pool(VM *&vm, const std::unordered_set<std::string> &ba
                     }
                     for (const std::string &name : drop) {
                         Str *ks = pyl_str_new(v, name.data(), (uint32_t)name.size(), true);
-                        Root<Value> pk(v, v_ptrv(ks));
-                        (void)dict_del(v, ::pyl::root_arg(v, v.modules), pk.get());
+                        (void)dict_del(v, ::pyl::root_arg(v, v.modules), v_ptrv(ks));
                     }
                 }
                 if (v.builtins) {
                     Str *srk = pyl_str_c(v, "__ser_reg");
-                    Root<Value> psrk(v, v_ptrv(srk));
-                    (void)dict_del(v, ::pyl::root_arg(v, v.builtins), psrk.get());
+                    (void)dict_del(v, ::pyl::root_arg(v, v.builtins), v_ptrv(srk));
                 }
                 Value sv;
                 if (v.modules && dict_get_str_internal(v, ::pyl::root_arg(v, v.modules), pyl_str_c(v, "sys"), &sv) &&
@@ -611,11 +608,8 @@ static void reset_vm_for_pool(VM *&vm, const std::unordered_set<std::string> &ba
                     Module *sm = (Module *)v_ptr(sv);
                     if (sm->globals && dict_get_str_internal(v, ::pyl::root_arg(v, sm->globals), pyl_str_c(v, "path"), &pv) &&
                         v_is_ptr(pv) && v_ptr(pv)->tt == T_LIST) {
-                        Root<List> pl(v, (List *)v_ptr(pv));
-                        {
-                            NoGCGuard ng(v);
-                            pl.raw(ng)->size = 0;
-                        }
+                        List *pl = (List *)v_ptr(pv);
+                        pl->size = 0;
                         for (const std::string &p : *rc->base_path) {
                             Str *ps = pyl_str_new(v, p.data(), (uint32_t)p.size(), false);
                             list_push(v, pl, v_ptrv(ps));

@@ -173,9 +173,7 @@ static inline int vm_foriter_try_fast(VM &vm, Instruction inst, Frame *&ci, Valu
                     }
                     uint32_t frame_need = 1 + gp->maxstack;
                     if (frame_need > g->vs.size) {
-                        Root<Value> pg(vm, v_ptrv(g));
                         stack_grow(vm, g, frame_need);
-                        g = (Coroutine *)v_ptr(pg.get());
                         ci = vm.co->ci;
                         base = ci->base;
                         la = g->gen_args;

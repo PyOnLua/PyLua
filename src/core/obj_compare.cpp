@@ -1004,10 +1004,8 @@ bool pyl_eq(VM &vm, Value a, Value b) {
         }
         // defaultdict ↔ dict 跨类型按底层字典内容比较
         if ((oa->tt == T_DEFAULTDICT && ob->tt == T_DICT) || (oa->tt == T_DICT && ob->tt == T_DEFAULTDICT)) {
-            Root<Value> pa(vm, a), pb(vm, b);
-            GCObject *xa = v_ptr(pa.get()), *xb = v_ptr(pb.get());
-            Value da = xa->tt == T_DEFAULTDICT ? v_ptrv(((DefaultDict *)xa)->d) : pa.get();
-            Value db = xb->tt == T_DEFAULTDICT ? v_ptrv(((DefaultDict *)xb)->d) : pb.get();
+            Value da = oa->tt == T_DEFAULTDICT ? v_ptrv(((DefaultDict *)oa)->d) : a;
+            Value db = ob->tt == T_DEFAULTDICT ? v_ptrv(((DefaultDict *)ob)->d) : b;
             return pyl_eq(vm, da, db);
         }
         // memoryview ↔ bytes 族 / 视图 ↔ 视图（跨标签时另一侧必为 bytes 族）
@@ -1066,8 +1064,7 @@ bool pyl_eq(VM &vm, Value a, Value b) {
     }
     case T_ARRAY: {
         if (ob->tt != T_ARRAY)
-            return false;                 // array == 非 array 恒 False（CPython 同）
-        Root<Value> pa(vm, a), pb(vm, b); // 元素装箱 arr_get_elem 可递归入 __eq__/GC
+            return false; // array == 非 array 恒 False（CPython 同）
         return arr_eq(vm, ::pyl::root_arg<Array>(vm, (Array *)oa), ::pyl::root_arg<Array>(vm, (Array *)ob));
     }
     case T_LIST: {
@@ -1161,9 +1158,8 @@ bool pyl_eq(VM &vm, Value a, Value b) {
         return da->size == db->size;
     }
     case T_DEFAULTDICT: {
-        Root<Value> pa(vm, a), pb(vm, b);
-        DefaultDict *da = (DefaultDict *)v_ptr(pa.get());
-        DefaultDict *db = (DefaultDict *)v_ptr(pb.get());
+        DefaultDict *da = (DefaultDict *)oa;
+        DefaultDict *db = (DefaultDict *)ob;
         if (!da->d || !db->d)
             return da->d == db->d;
         return pyl_eq(vm, v_ptrv(da->d), v_ptrv(db->d));

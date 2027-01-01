@@ -261,7 +261,6 @@ Value dec_from_int_exact(VM &vm, Value v) {
         return v;
     if (v_is_bigint(v)) {
         Str *s = bi_to_str(vm, (BigInt *)v_ptr(v));
-        Root<Str> rs(vm, s);
         return dec_from_cstr_exact(vm, s->data);
     }
     int64_t i;
@@ -304,7 +303,6 @@ Value dec_from_double_exact(VM &vm, double f) {
     uint64_t k = (uint64_t)(int64_t)ldexp(fabs(m), 53); // 精确（|m| 尾数 ≤53 位）
     int64_t s = (int64_t)e - 53;
     Value bv = v_ptrv(bi_from_u64(vm, k));
-    Root<Value> pb(vm, bv);
     Value out = bv;
     if (s > 0) {
         Value p2 = big_pow_i(vm, 2, s);
@@ -314,7 +312,6 @@ Value dec_from_double_exact(VM &vm, double f) {
         out = big_arith(vm, OP_MUL, bi_of_value(vm, bv), bi_of_value(vm, p5));
     }
     Str *ds = bi_to_str(vm, bi_of_value(vm, out));
-    Root<Str> rds(vm, ds);
     std::string digs(ds->data, ds->len);
     int64_t scale = s < 0 ? -s : 0;
     // 规范形：k 的 2 因子使积带尾零——剥至最简（'0.5' 而非 '0.5000...0'；CPython 同）
@@ -361,17 +358,15 @@ Value dec_construct(VM &vm, Value arg, DecCtx *use_ctx) {
             if (t->len != 3)
                 pyl_error(vm, EXC_VALUE, "Invalid tuple for Decimal construction");
             Value sv = t->items[0], dv = t->items[1], ev = t->items[2];
-            Root<Value> rdv(RootLocalTag{}, vm, dv), rev(RootLocalTag{}, vm, ev);
             int64_t sign = 0;
             if (!v_as_int64(vm, sv, &sign) || sign < 0 || sign > 1)
                 pyl_error(vm, EXC_VALUE, "Invalid sign for Decimal construction");
-            dv = rdv.get();
             if (!(v_is_ptr(dv) && v_ptr(dv)->tt == T_TUPLE))
                 pyl_error(vm, EXC_VALUE, "Invalid digits for Decimal construction");
             uint32_t dlen = ((Tuple *)v_ptr(dv))->len;
             std::string ds;
             for (uint32_t i = 0; i < dlen; i++) {
-                Tuple *dg = (Tuple *)v_ptr(rdv.get());
+                Tuple *dg = (Tuple *)v_ptr(dv);
                 int64_t d;
                 if (!v_as_int64(vm, dg->items[i], &d) || d < 0 || d > 9)
                     pyl_error(vm, EXC_VALUE, "Invalid digit for Decimal construction");
@@ -379,7 +374,6 @@ Value dec_construct(VM &vm, Value arg, DecCtx *use_ctx) {
             }
             if (ds.empty())
                 ds = "0";
-            ev = rev.get();
             if (v_is_ptr(ev) && v_ptr(ev)->tt == T_STR) { // 'F'/'n'/'N' 特值形态（CPython 精确匹配）
                 Str *es = (Str *)v_ptr(ev);
                 const char kind = es->len == 1 ? es->data[0] : 0;
