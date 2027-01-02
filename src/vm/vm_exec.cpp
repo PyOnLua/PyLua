@@ -2310,7 +2310,8 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                 VM_CASE(LIST_APPEND) {
                     SAVE_PC();
                     Value lv = R(i_a(inst)), ev = R(i_b(inst));
-                    chk_def(vm, ev);
+                    if (!i_k(inst))
+                        chk_def(vm, ev);
                     if (!(v_is_ptr(lv) && v_ptr(lv)->tt == T_LIST))
                         pyl_error(vm, EXC_RUNTIME, "LIST_APPEND expects list");
                     list_push(vm, (List *)v_ptr(lv), ev);
@@ -4113,6 +4114,10 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                 }
                 VM_CASE(ISNONE) {
                     Value bv = R(i_b(inst));
+                    if (i_k(inst)) {
+                        R(i_a(inst)) = bv == VAL_UNDEF ? VAL_TRUE : VAL_FALSE;
+                        DISPATCH_NEXT();
+                    }
                     if (__builtin_expect(bv == VAL_UNDEF, 0)) {
                         SAVE_PC();
                         chk_def(vm, bv);

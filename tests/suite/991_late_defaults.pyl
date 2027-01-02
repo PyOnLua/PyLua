@@ -1,0 +1,143 @@
+# 991: 显式延迟默认参数 `=>`（PEP 671 风格）
+import asyncio
+import gc
+import inspect
+
+# 1) 可变容器：每次缺参调用新建，互不共享；显式传入 None 或自定义容器时不触发求值
+eval_count = 0
+def make_list(tag):
+    global eval_count
+    eval_count += 1
+    return [tag]
+
+def f_containers(a, b=>[], c=>{}, d=>set(), e=>make_list(a)):
+    b.append(a)
+    c[a] = 1
+    d.add(a)
+    return (b, c, sorted(d), e)
+
+r1 = f_containers(1)
+r2 = f_containers(2)
+print('containers', r1, r2, r1[0] is not r2[0], r1[1] is not r2[1], eval_count)
+
+# 显式传入 None 不应触发延迟求值（仅缺参时求值）
+def f_none(x=>make_list('x')):
+    return x
+
+before = eval_count
+print('explicit_none', f_none(None), eval_count == before)
+custom = [99]
+print('explicit_val', f_none(custom) is custom, eval_count == before)
+
+# 2) 用户类实例：每次缺参调用新建实例
+class Box:
+    seq = 0
+    def __init__(self, v=0):
+        Box.seq += 1
+        self.id = Box.seq
+        self.v = v
+
+def make_box(v=>0, box=>Box(v)):
+    return (box.id, box.v)
+
+print('user_obj', make_box(10), make_box(20), make_box())
+
+# 3) 仅位置(/)、仅关键字(*)、混合 = 与 =>、lambda、方法
+def mixed(a, /, b=10, c=>[b], *, d='k', e=>{'b': b, 'd': d}):
+    return (a, b, c, d, e)
+
+print('mixed', mixed(1), mixed(1, 20), mixed(1, 20, [9], e={'x': 1}))
+
+lam = lambda x, y=>[x]: (x, y)
+l1 = lam(3)
+l2 = lam(3)
+l1[1].append(4)
+print('lambda', l1, l2)
+
+class Acc:
+    def __init__(self, base):
+        self.base = base
+    def add(self, x=>self.base + 1):
+        return x
+
+a1 = Acc(10)
+print('method', a1.add(), a1.add(5))
+
+# 4) 生成器与 async def
+def gen_late(n, buf=>[]):
+    for i in range(n):
+        buf.append(i)
+        yield list(buf)
+
+print('gen', list(gen_late(2)), list(gen_late(2)))
+
+async def coro_late(x, bag=>[]):
+    bag.append(x)
+    return bag
+
+print('async', asyncio.run(coro_late('a')), asyncio.run(coro_late('b')))
+
+# 5) 前序形参引用、后序未定义形参、外层闭包变量、海象运算符作用域
+outer_v = 100
+def make_adder():
+    bias = 5
+    def inner(x, y=>x + bias + (w := 2)):
+        return (x, y, w)
+    bias = 50
+    return inner
+
+adder = make_adder()
+print('closure_walrus', adder(3), 'w' in globals())
+
+def bad_order(a=>b + 1, b=>2):
+    return (a, b)
+
+try:
+    bad_order()
+    print('unexpected')
+except NameError:
+    print('NameError ok')
+print('bad_order_given', bad_order(10))
+
+# 6) 异常在调用期抛出（非 def 期），传参时正常
+def boom():
+    raise ValueError('late-boom')
+
+def safe_def(x=>boom()):
+    return x
+
+print('safe_def_given', safe_def(42))
+try:
+    safe_def()
+    print('unexpected')
+except ValueError as e:
+    print('call_boom', str(e))
+
+# 7) __defaults__ / __kwdefaults__ / inspect.signature / inspect.LATE_DEFAULT 只读性
+def proto_fn(a, b=1, c=>[], *, d=2, e=>{}):
+    return (a, b, c, d, e)
+
+print('defaults', proto_fn.__defaults__, proto_fn.__defaults__[1] is inspect.LATE_DEFAULT)
+print('kwdefaults', proto_fn.__kwdefaults__, proto_fn.__kwdefaults__['e'] is inspect.LATE_DEFAULT)
+sig = inspect.signature(proto_fn)
+print('sig', str(sig))
+
+try:
+    inspect.LATE_DEFAULT.foo = 1
+    print('unexpected')
+except AttributeError:
+    print('setattr blocked')
+
+try:
+    del inspect.LATE_DEFAULT.foo
+    print('unexpected')
+except AttributeError:
+    print('delattr blocked')
+
+# 8) 延迟默认表达式内触发 GC
+def alloc_gc(x=>[gc.collect(), [1, 2]][1]):
+    return x
+
+g1 = alloc_gc()
+g2 = alloc_gc()
+print('gc_in_late', g1, g2, g1 is not g2)

@@ -326,20 +326,24 @@ int Codegen::gen_def(FnState *fs, Node *e, bool bind_name) {
     if (e->kind == NK_Def && e->async_fn)
         child.flags |= PF_GENERATOR | PF_ASYNC;
     if (e->kind == NK_Def && e->async_fn) { // 提前判定 async generator：函数体 yield 需打标记
-        for (int i = nparams_total; i < (int)e->kids.size(); i++) {
-            bool hy = false;
+        bool hy = false;
+        for (int i = 0; i < nparams_total && !hy; i++)
+            if (e->kids[i]->b && e->kids[i]->late_default)
+                scan_yield(e->kids[i]->b, hy, true);
+        for (int i = nparams_total; i < (int)e->kids.size() && !hy; i++)
             scan_yield(e->kids[i], hy, true); // 忽略 await：只有真实 yield 才是异步生成器
-            if (hy) {
-                child.async_gen = true;
-                child.flags |= PF_ASYNCGEN;
-                break;
-            }
+        if (hy) {
+            child.async_gen = true;
+            child.flags |= PF_ASYNCGEN;
         }
     }
 
     std::set<Str *> bound, gdecl, nldecl;
     std::vector<Str *> order;
     // OOM 异常路径的局部容器析构由栈展开执行，CxxGuard 仅做幂等兜底（审计-11 H14c）
+    for (int i = 0; i < nparams_total; i++)
+        if (e->kids[i]->b && e->kids[i]->late_default)
+            collect_bound(e->kids[i]->b, bound, gdecl, nldecl, order);
     for (int i = nparams_total; i < (int)e->kids.size(); i++)
         collect_bound(e->kids[i], bound, gdecl, nldecl, order);
     if (e->kind == NK_Lambda && e->b)
@@ -424,10 +428,35 @@ int Codegen::gen_def(FnState *fs, Node *e, bool bind_name) {
     // 生成器判定须在生成函数体前完成：return f() 的尾调用改写依赖 PF_GENERATOR
     // （生成器/协程内不得生成 TAILCALL，否则复用帧破坏 yield 恢复）。
     bool has_yield = false;
-    for (int i = nparams_total; i < (int)e->kids.size(); i++)
+    for (int i = 0; i < nparams_total && !has_yield; i++)
+        if (e->kids[i]->b && e->kids[i]->late_default)
+            scan_yield(e->kids[i]->b, has_yield);
+    for (int i = nparams_total; i < (int)e->kids.size() && !has_yield; i++)
         scan_yield(e->kids[i], has_yield);
     if (has_yield)
         child.flags |= PF_GENERATOR;
+    // => 延迟求值默认值：在函数体入口按形参顺序检查参数槽是否为 VAL_UNDEF，是则求值并写入形参槽。
+    for (int i = 0; i < nparams_total; i++) {
+        Node *pa = e->kids[i];
+        if (!pa->b || !pa->late_default)
+            continue;
+        LocalVar *lv = child.find_local(pa->str);
+        if (!lv)
+            continue;
+        uint8_t preg = lv->reg;
+        child.cur_line = pa->b->line ? pa->b->line : pa->line;
+        int t = child.reg();
+        child.emit(mk_iABCk(OP_ISNONE, t, preg, 0, 1)); // k=1：检测 VAL_UNDEF（不触发 UnboundLocalError）
+        uint32_t jskip = child.emit(mk_iAsBx(OP_JMPF, t, 0));
+        child.nregs = (int)child.locals.size();
+        int vr = exp(&child, pa->b);
+        if (err.msg.size())
+            return 0;
+        if (vr != preg)
+            child.emit(mk_iABC(OP_MOVE, preg, vr, 0));
+        child.nregs = (int)child.locals.size();
+        child.set_sbx(jskip, OP_JMPF, t, (int32_t)(child.here() - jskip - 1));
+    }
     if (e->kind == NK_Lambda) {
         int r = exp(&child, e->b);
         if (err.msg.size())
@@ -446,7 +475,10 @@ int Codegen::gen_def(FnState *fs, Node *e, bool bind_name) {
     }
     if (e->kind == NK_Def && e->async_fn) {
         bool has_real_yield = false;
-        for (int i = nparams_total; i < (int)e->kids.size(); i++)
+        for (int i = 0; i < nparams_total && !has_real_yield; i++)
+            if (e->kids[i]->b && e->kids[i]->late_default)
+                scan_yield(e->kids[i]->b, has_real_yield, true);
+        for (int i = nparams_total; i < (int)e->kids.size() && !has_real_yield; i++)
             scan_yield(e->kids[i], has_real_yield, true); // 忽略 await：仅 yield/yield from 才是 async generator
         if (has_real_yield)
             child.flags |= PF_ASYNCGEN;
@@ -487,11 +519,18 @@ int Codegen::gen_def(FnState *fs, Node *e, bool bind_name) {
             if (pa->op == 1)
                 break;
             if (pa->b) {
-                int r = exp(fs, pa->b);
-                if (err.msg.size())
-                    return 0;
-                fs->emit(mk_iABC(OP_LIST_APPEND, dl, r, 0));
-                fs->nregs = r; // 临时寄存器回收：下一默认值复用（审计-11 M10）
+                if (pa->late_default) {
+                    int r = fs->reg();
+                    fs->emit(mk_iABx(OP_LOADK, r, fs->kconst(VAL_UNDEF)));
+                    fs->emit(mk_iABCk(OP_LIST_APPEND, dl, r, 0, 1)); // k=1：允许追加 VAL_UNDEF 占位
+                    fs->nregs = r;
+                } else {
+                    int r = exp(fs, pa->b);
+                    if (err.msg.size())
+                        return 0;
+                    fs->emit(mk_iABC(OP_LIST_APPEND, dl, r, 0));
+                    fs->nregs = r; // 临时寄存器回收：下一默认值复用（审计-11 M10）
+                }
             }
         }
         fs->emit(mk_iABC(OP_SETDEF, dst, dl, 0));
@@ -534,11 +573,18 @@ int Codegen::gen_def(FnState *fs, Node *e, bool bind_name) {
         for (Node *pa : kwonlys) {
             if (!pa->b)
                 continue;
-            int r = exp(fs, pa->b);
-            if (err.msg.size())
-                return 0;
-            fs->emit(mk_iABC(OP_LIST_APPEND, dl, r, 0));
-            fs->nregs = r; // 临时寄存器回收（审计-11 M10）
+            if (pa->late_default) {
+                int r = fs->reg();
+                fs->emit(mk_iABx(OP_LOADK, r, fs->kconst(VAL_UNDEF)));
+                fs->emit(mk_iABCk(OP_LIST_APPEND, dl, r, 0, 1)); // k=1：允许追加 VAL_UNDEF 占位
+                fs->nregs = r;
+            } else {
+                int r = exp(fs, pa->b);
+                if (err.msg.size())
+                    return 0;
+                fs->emit(mk_iABC(OP_LIST_APPEND, dl, r, 0));
+                fs->nregs = r; // 临时寄存器回收（审计-11 M10）
+            }
         }
         fs->emit(mk_iABCk(OP_SETDEF, dst, dl, 0, 1));
         fs->nregs = dl + 1;

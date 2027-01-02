@@ -519,3 +519,6 @@ def signature(obj: typing.Any, *, follow_wrapped: bool = True) -> Signature:
     if call is not None and isfunction(call):
         return _signature_from_function(call, skip_first=True)
     raise TypeError('%r is not a callable object' % (obj,))
+
+
+LATE_DEFAULT = (lambda _=>None: _).__defaults__[0]

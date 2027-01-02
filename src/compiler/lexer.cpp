@@ -1343,6 +1343,11 @@ bool Lexer::lex_op(Token &t) {
             t.op = P_EQ;
             return true;
         }
+        if (at(1) == '>') {
+            pos += 2;
+            t.op = P_FATARROW;
+            return true;
+        }
         pos += 1;
         t.op = P_ASSIGN;
         return true;

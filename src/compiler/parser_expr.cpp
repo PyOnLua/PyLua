@@ -1064,7 +1064,8 @@ Node *Parser::parse_lambda() {
         if (star_seen)
             pa->op = 1; // 仅关键字形参标记
         advance();
-        if (at_op(P_ASSIGN)) {
+        if (at_op(P_ASSIGN) || at_op(P_FATARROW)) {
+            pa->late_default = at_op(P_FATARROW);
             advance();
             pa->b = parse_expr();
             if (!pa->b)

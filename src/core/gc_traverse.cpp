@@ -665,6 +665,8 @@ void gc_mark_roots(VM &vm, bool minor) {
     gc_mark_value(vm, &vm.mem_err);
     // NotImplemented 单例：prelude 脚本实例，协议判定每每解引用——常驻根
     gc_mark_value(vm, &vm.not_impl);
+    // <late-default> 单例：=> 延迟默认占位——常驻根
+    gc_mark_value(vm, &vm.late_default);
     gc_mark_value(vm, &vm.last_exc); // 最近捕获异常（sys.exc_info 现状）
     // 监控状态：vm.mon 是裸指针根（sys.monitoring 的全部回调/缓存都在其内）
     gc_mark_obj(vm, &vm.mon);

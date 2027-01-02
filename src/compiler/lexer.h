@@ -46,6 +46,7 @@ enum Pop : uint8_t {
   P_AUG_AND, P_AUG_OR, P_AUG_XOR, P_AUG_SHL, P_AUG_SHR, P_AUG_POW, P_AUG_AT,
   P_BAND, P_BOR, P_BXOR, P_SHL, P_SHR, P_BNOT,
   P_ARROW,  // ->
+  P_FATARROW, // =>
   P_OPTDOT, // ?.（空安全属性访问，PyLua 扩展）
   P_QQ,     // ??（空值合并，PyLua 扩展）
   P_QQDOT,  // ??.（全吞可选链：缺键/缺属性亦得 None，PyLua 扩展）

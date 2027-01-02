@@ -85,7 +85,7 @@ enum Op : uint8_t {
     OP_SETTABLE,
     OP_SELF,
     OP_NEWLIST,
-    OP_LIST_APPEND,
+    OP_LIST_APPEND, // k=0 常规追加 / k=1 允许 VAL_UNDEF（延迟默认值占位）
     OP_NEWTUPLE,
     OP_NEWDICT,
     OP_DICT_INSERT,
@@ -124,7 +124,7 @@ enum Op : uint8_t {
     OP_JMPT,
     OP_GETITER,
     OP_FORITER,
-    OP_ISNONE,
+    OP_ISNONE, // k=0 判 None / k=1 判 VAL_UNDEF（延迟默认值检查）
     OP_TRYGETFIELD, // k=0 属性名（C 为名字常量低位，受 EXTEND 高位累积）/ k=1 表键（C 为键寄存器）
     OP_TAILCALL,
     OP_EXTEND, // 属性指令名字常量下标的高位（EXTENDED_ARG 同型：ext = ext<<8 | C；紧邻前置属性指令）

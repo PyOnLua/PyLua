@@ -381,6 +381,13 @@ void rt_run_prelude(VM &vm) {
     // NotImplemented 单例：prelude 以脚本类 NotImplementedType 的唯一实例落入builtins
     vm.not_impl = VAL_NONE;
     dict_get_str_internal(vm, ::pyl::root_arg(vm, vm.builtins), pyl_str_c(vm, "NotImplemented"), &vm.not_impl);
+    // <late-default> 单例：取回后从 builtins 移除，仅通过 __defaults__/__kwdefaults__/inspect.LATE_DEFAULT 暴露
+    vm.late_default = VAL_NONE;
+    {
+        Root<Str> ldk(vm, pyl_str_c(vm, "__late_default__"));
+        dict_get(vm, ::pyl::root_arg(vm, vm.builtins), ldk.value(), &vm.late_default);
+        dict_del(vm, ::pyl::root_arg(vm, vm.builtins), ldk.value());
+    }
 
     // 注册 builtins 模块（sys.modules['builtins']；globals 指向 vm.builtins，属性写删只读）
     {

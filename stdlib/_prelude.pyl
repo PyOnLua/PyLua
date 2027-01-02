@@ -927,6 +927,17 @@ class NotImplementedType:
 NotImplemented = NotImplementedType()
 del NotImplementedType
 
+# <late-default> 单例：=> 延迟默认参数在 __defaults__/__kwdefaults__ 中的只读占位（rt_run_prelude 取回并从 builtins 移除）
+class _LateDefaultType:
+    def __repr__(self):
+        return '<late-default>'
+    def __setattr__(self, name, value):
+        raise AttributeError("'<late-default>' object has no attribute '" + str(name) + "'")
+    def __delattr__(self, name):
+        raise AttributeError("'<late-default>' object has no attribute '" + str(name) + "'")
+__late_default__ = _LateDefaultType()
+del _LateDefaultType
+
 # 函数 __code__ 的最小载体（typing 轮阶段 1；Phase C 扩参）：CPython 里是代码对象
 # （types.CodeType，类名 code）；本 VM 不暴露字节码层，这里承载内省所需的
 # co_name/co_qualname/co_filename/co_firstlineno/co_argcount，以及 Phase C 的

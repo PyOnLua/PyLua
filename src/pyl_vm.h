@@ -303,6 +303,8 @@ struct VM {
     uint32_t no_gc_depth; // NoGCGuard 嵌套深度（APICHECK 断言用；Release 不增不减）
     // NotImplemented 单例
     Value not_impl;
+    // <late-default> 单例（=> 延迟默认参数在 __defaults__/__kwdefaults__ 中的只读占位）
+    Value late_default;
     // ---- per-VM 状态 ----
     uint64_t rng_state;       // random 内核状态（xorshift64*；每 VM 独立）
     uint64_t throw_count;     // 诊断计数：pyl_throw 调用次数（W2b 回归：API 边界不重复抛）

@@ -53,7 +53,8 @@ void Codegen::collect_comp_walrus(Node *n, std::set<Str *> &bound, std::vector<S
 void Codegen::collect_dflt_bound(Node *fn, std::set<Str *> &bound, std::set<Str *> &gdecl, std::set<Str *> &nldecl,
                                  std::vector<Str *> &order) {
     for (int i = 0; i < (int)fn->ival && i < (int)fn->kids.size(); i++)
-        collect_bound(fn->kids[i]->b, bound, gdecl, nldecl, order);
+        if (!fn->kids[i]->late_default)
+            collect_bound(fn->kids[i]->b, bound, gdecl, nldecl, order);
 }
 void Codegen::collect_bound(Node *n, std::set<Str *> &bound, std::set<Str *> &gdecl, std::set<Str *> &nldecl,
                             std::vector<Str *> &order) {

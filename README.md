@@ -12,7 +12,7 @@
 - **asyncio异步支持**。基于fiber技术，同时支持`async def`（无栈协程）、`fiber.Fiber` / `GreenThread`（栈式纤程）。
 - **内置缓存注解**。见 [缓存注解使用说明](docs/缓存注解使用说明.md)，@Cacheable / @CachePut / @CacheEvict 实现函数级结果缓存/清理。
 - **内置调试功能及性能监测**。`sys.monitoring` 事件层与 Frame/Code 内省、非交互式调试器 bdb、交互式调试器 pdb 与采样剖析 cProfile。
-- **表达式语法扩展**。海象赋值、空安全操作符、管道操作符。~~函数参数默认值的可变容器不共享（已删除，保持兼容）~~
+- **表达式语法扩展**。海象赋值、空安全操作符、管道操作符、显式延迟默认参数 `=>`（PEP 671 风格：缺参调用时求值，可变容器/对象每次新建不共享；`=` 保持与 CPython 一致的兼容语义）。
 - **str字符串**。utf-8编码格式，\0结尾。~~u32str字符串（已删除，因空间大导致效率低，性能达不到预期）~~。内置常用CJK字符集。
 
 ## 概述
@@ -104,7 +104,7 @@ print(name |> (lambda s: s.upper()), describe(Circle(2)))
 - **异常与执行**：内核统一 C++ 异常收口（`PylThrown` / `pyl_land_recover`），无 setjmp/longjmp；每个 OS 线程持有独立 VM 与原生 Fiber/GreenThread 协作调度器（优先级/aging、协作抢占、Timer、WaitQueue、外部事件唤醒），脚本层以 `greenthread` 提供 Fiber 协作原语与通用 `Future`。
 - **指令集与分发**：`op(7)+A(8)+k(1)+B(8)+C(8)`，共 **111 条操作码**（含运行时 quickening 特化变体与窥孔常量变体）；支持尾调用优化、常量运算融合、切片专用指令；`pyluac -o` 输出 `.plc`（v28 明文 / v29 XTEA 加密）以及 `.plz` 归档单文件分发（源码 / `.plc` / `.pil` / 数据共容）。
 - **并发与任务**：`asyncio` 无栈 `async`/`await`（内置 IOCP / epoll / kqueue / select 与 `aio_watch` 桥）；`threads` 每线程独立 VM + `Channel`；`thread_shared` 进程内零拷贝共享区（Buffer / Array / 无锁 MPMC Queue / SharedMap + 线程级同步原语）；`greenthread` Fiber 调度器 + 通用 `greenthread.Future` / `WaitSet` / `delay` / Channel Future 与 Fiber I/O 就绪等待；`executor` 常驻 worker 线程池 / 本线程 Fiber 任务执行器；`blocking` 原生阻塞任务经 FiberEvent / AioWake 唤醒 Future（零轮询）。
-- **对象与语法**：C3 多继承、`metaclass`、魔术方法、描述符协议、`@property` / `@classmethod` / `@staticmethod`、PEP 649 惰性注解、PEP 695 类型参数与类型别名、f-string、`match`/`case`、空安全（`?.` / `??.` / `??`）与管道（`|>`）语法扩展。
+- **对象与语法**：C3 多继承、`metaclass`、魔术方法、描述符协议、`@property` / `@classmethod` / `@staticmethod`、PEP 649 惰性注解、PEP 695 类型参数与类型别名、f-string、`match`/`case`、空安全（`?.` / `??.` / `??`）、管道（`|>`）与显式延迟默认参数（`=>`）语法扩展。
 - **SIMD 与 JIT**：`src/simd` 提供跨架构向量基础层（x86-64 SSE2/AVX2/AVX-512、AArch64 NEON/SVE/SVE2、标量回退），用于 UTF-8、字符串/字节查找、哈希、GC 批量扫描与空位图检测；`src/jit` + `src/vm/vm_jit.cpp` 提供单循环模板 JIT（当前以 int48 快路径为主，监控/剖析/APICHECK 下不进入，`PYLUA_JIT=0/1` 可覆盖；ARM64 后端尚未接入验证）。
 - **标准库**：三层架构——原生模块/内核（`math` `sys` `gc` `serialize` `weakref` `zlib` `array`、`_json` / `_re` / `_os` / `_time` 等）、`stdlib/` 懒载脚本模块（顶层模块 + `_prelude.pyl` + `email`/`html`/`http`/`urllib`/`xml`/`db`/`debugger`/`redis` 包；`asyncio`、`threads`、`thread_shared`、`executor`、`greenthread` 等）、外置 `.pil` 扩展（`_ctypes` / `_socket` / `_ssl` / `_complex` / `_hashlib` / `_aes_gcm_siv` / `pyexpat` / `_sqlite3` / `_mariadb` / `_mysqlclient` / `_psycopg` / `_redis` / `_base64` / `_csv`，按需运行期加载）。
 - **宿主嵌入与扩展**：`src/host/pylua_api.h` 提供 C++20 `pylua::Engine`（`def` / `def_class` / `try_call` / `call_async` / `hold`），`./build.sh` 自动产出 `build/embed-kit/`；二进制扩展插件走纯 C99 `pyl_ApiV1` **ABI v13**（`src/host/pylua_ext.h`，96 个函数槽 + 24 个 `pyl_obj_hooks` 协议钩子；`PYL_ABI_MIN_VERSION == PYL_ABI_VERSION == 13`，旧版 `.pil` 不兼容、必须按 v13 头重编）；`pyl_value` 为“立即数或句柄”，句柄即 GC 根（引用计数 + 17-bit 代际 + 30-bit 槽号，跨调用保存使用 `handle_retain` / `handle_retain_slot` / `handle_release`），`src/host/pylua_ext.hpp` 提供 `TempScope`/`PermHandle`/`DictCursor`/`BufferView`/`SharedView`/`blocking_call`/`ext_entry` 等 C++20 RAII 助手。
@@ -133,7 +133,7 @@ print(name |> (lambda s: s.upper()), describe(Circle(2)))
 
 ## 质量与门禁
 
-- **一致性套件**：`tests/suite/` 中约 **779** 个带 `.out` 的用例（连同辅助模块共 1600+ 文件），`./build/pylua --test-suite tests/suite` 运行；也可用 `tools/run_suite_parallel.sh` / `run_suite_180.py` 并行执行。
+- **一致性套件**：`tests/suite/` 中约 **809** 个带 `.out` 的用例（连同辅助模块共 1600+ 文件），`./build/pylua --test-suite tests/suite` 运行；也可用 `tools/run_suite_parallel.sh` / `run_suite_180.py` 并行执行。
 - **C++ 内核测试**：`./build/tests`（`tests/test_all.cpp` + `regress_cases.inc`）。
 - **静态门禁**：`./build.sh check` 依次运行 `trav_check`、`pin_check`、`reentry_ptr_check`、`safepoint_check`、`check_ptr_hygiene`、`r16_r17_controls`、`r26_barrier_controls` 与环境变量中文转码检查。
 - **运行期调试开关**（见[GC配置](docs/GC配置.md)与[GC内存管理机制](docs/GC内存管理机制.md)）：`PYLUA_GC_STRESS`、`PYLUA_GC_STRESS_MINOR`、对象毒化与守卫开关、`PYLUA_CRASH_DUMP` 小型转储等。
@@ -146,6 +146,7 @@ print(name |> (lambda s: s.upper()), describe(Circle(2)))
 ## 记录
 
 - 2027-01-01 使用语法分析，精确判断各函数是否重入，对代码中的挂根做了清理
+- 2027-01-02 新增显式延迟默认参数 `=>`（PEP 671 风格）与只读 `<late-default>`（`inspect.LATE_DEFAULT`）占位单例；`=` 保持 CPython 定义期求值兼容
 
 ## 感想
 

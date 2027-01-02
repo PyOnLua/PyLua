@@ -1381,7 +1381,29 @@ static Value pyl_getattr_impl(VM &vm, Value obj, Str *name, bool use_getattr, bo
                 if (str_eq(name, pyl_str_c(vm, "__defaults__"))) { // Phase C：位置形参默认值
                     if (!f->defaults || f->defaults->size == 0)
                         return VAL_NONE;
-                    return v_ptrv(pyl_new_tuple(vm, f->defaults->items, f->defaults->size));
+                    List *defs = f->defaults;
+                    bool has_late = false;
+                    for (uint32_t i = 0; i < defs->size; i++) {
+                        if (defs->items[i] == VAL_UNDEF) {
+                            has_late = true;
+                            break;
+                        }
+                    }
+                    if (!has_late)
+                        return v_ptrv(pyl_new_tuple(vm, defs->items, defs->size));
+                    Root<List> rdefs(vm, defs);
+                    uint32_t n = rdefs->size;
+                    Tuple *t = pyl_new_tuple_n(vm, n);
+                    Value late = vm.late_default;
+                    for (uint32_t i = 0; i < n; i++) {
+                        Value v = rdefs->items[i];
+                        t->items[i] = (v == VAL_UNDEF) ? late : v;
+                    }
+                    if (gc_fill_barrier_needed(vm, (GCObject *)t))
+                        for (uint32_t i = 0; i < n; i++)
+                            gc_barrier(vm, (GCObject *)t, t->items[i]);
+                    t->len = n;
+                    return v_ptrv(t);
                 }
                 if (str_eq(name, pyl_str_c(vm, "__kwdefaults__"))) { // Phase C：仅关键字默认值
                     if (!f->kw_defaults || f->p->nkwonly == 0)
@@ -1407,6 +1429,8 @@ static Value pyl_getattr_impl(VM &vm, Value obj, Str *name, bool use_getattr, bo
                         if (!has_kwdef(j))
                             continue;
                         Value dv = dpos < f->kw_defaults->size ? f->kw_defaults->items[dpos] : VAL_NONE;
+                        if (dv == VAL_UNDEF)
+                            dv = vm.late_default;
                         dpos++;
                         // 默认值为 None 也必须出现在 __kwdefaults__（掩码位才是"是否有默认"的唯一判据）
                         dict_set_str_internal(vm, ::pyl::root_arg(vm, kd), f->p->kwonly_names[j], dv);

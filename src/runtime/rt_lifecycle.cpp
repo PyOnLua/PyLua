@@ -317,6 +317,7 @@ VM *vm_create(void *(*alloc_fn_param)(void *, void *, size_t, size_t), void *all
     vm->tb.nofail = 1;              // Traceback 缓冲不抛错扩容
     vm->mem_err = VAL_NONE;         // 预置 MemoryError 单例：prelude 异常类就绪后由 rt_run_prelude 建
     vm->not_impl = VAL_NONE;        // NotImplemented 单例同上（prelude 就绪后由 rt_run_prelude 取回）
+    vm->late_default = VAL_NONE;    // <late-default> 单例同上
     vm->exc_default_init = VAL_UNDEF; // BaseException.__init__ 缓存（prelude 就绪后填）
     vm->meta_call_skip = VAL_UNDEF; // VM 由 calloc 清零，全零不是 VAL_UNDEF——须显式置"无标记"
     vm->type_dict_epoch = 1;        // 0 保留作 Type::hook_epoch 未初始化哨兵

@@ -108,6 +108,7 @@ struct Node {
     Node *ann = nullptr;
     Str *ann_src = nullptr; // 注解源码原文（与 ann 配对——源码串格式 Format.STRING 的数据来源）
     bool posonly = false;
+    bool late_default = false; // NK_ArgDef：=> 延迟求值默认值（PEP 671）
     std::vector<Node *> tparams; // NK_Def / NK_Class：类型参数表（PEP 695）
     Str *annot = nullptr;
 };

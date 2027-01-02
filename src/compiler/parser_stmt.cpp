@@ -967,7 +967,8 @@ Node *Parser::parse_def() {
         advance();
         if (!cap_annot(pa))
             return nullptr; // a: int
-        if (at_op(P_ASSIGN)) {
+        if (at_op(P_ASSIGN) || at_op(P_FATARROW)) {
+            pa->late_default = at_op(P_FATARROW);
             advance();
             pa->b = parse_expr();
             if (!pa->b)
