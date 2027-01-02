@@ -30,6 +30,7 @@
 | `src/compiler/` | Lexer、Parser、Resolver、CodeGen、窥孔优化（`cg_peephole.cpp`）、`.plc` 序列化与校验（`serial.cpp`） |
 | `src/runtime/` | 内置函数（`rt_builtins.cpp`）、类型方法表、`import`、类创建（`rt_class.cpp`）、原生标准库与 `monitoring` |
 | `src/host/` | C++20 宿主 API（`pylua_api.h`）与 `.pil` 插件 C ABI（`pylua_ext.h` / `pylua_ext.hpp`） |
+| `src/capi/` | Python C-API 二进制兼容层（独立构建于 `src/capi/build_capi.sh`，**仅在专门说明进行 Python 二进制兼容功能时使用；通常的编译/优化/测试均不包含此目录**） |
 | `src/jit/` | SSA IR 构建（`jit_frontend.cpp`）、IR 优化（`jit_opt.cpp`）、寄存器分配（`jit_regalloc.cpp`）、x86-64 与 ARM64 后端（`jit_x64.cpp` / `jit_arm64.cpp`） |
 | `src/simd/` | 跨架构 SIMD 基础算子（`simd_x86.cpp` 等） |
 | `src/ext/` | 内置 `.pil` 扩展插件（C++20 编译 + `extern "C"` C ABI 导出；含 `_socket`、`_ssl`、`_ctypes`、`_hashlib`、`_sqlite3`、`_mariadb`、`_mysqlclient`、`_psycopg`、`_redis`、`pyexpat`、`_aes_gcm_siv`、`_base64`、`_csv`、`_complex` 等） |
@@ -73,6 +74,8 @@ PIL=_redis,_ssl ./build.sh release
 # 涉及 GC 改动时叠加压力与毒化测试
 PYLUA_GC_STRESS=1 PYLUA_GC_POISON=1 ./build/tests
 ```
+
+> **`src/capi/` 排除约定**：通常的编译、优化、静态门禁与测试均不包含 `src/capi/`；只有专门说明进行 Python 二进制兼容功能时，才涉及 `src/capi/` 目录及其独立构建脚本 `src/capi/build_capi.sh`。
 
 ---
 
