@@ -194,6 +194,15 @@ struct CapiExtBytes { // PyBytesObject (flexible)
 };
 static_assert(offsetof(CapiExtBytes, ob_sval) == 32, "PyBytesObject ob_sval offset");
 
+struct CapiExtByteArray { // PyByteArrayObject (56 bytes)
+    PyVarObject ob_base; // 0..23
+    Py_ssize_t ob_alloc; // 24
+    char *ob_bytes;      // 32
+    char *ob_start;      // 40
+    Py_ssize_t ob_exports; // 48
+};
+static_assert(sizeof(CapiExtByteArray) == 56, "PyByteArrayObject ABI size");
+
 struct CapiExtUnicodeState { // opaque state word in PyASCIIObject
     uint32_t raw;
 };
@@ -294,6 +303,93 @@ typedef struct {
     unsigned int flags;
     PyType_Slot *slots;
 } PyType_Spec;
+
+typedef struct {
+    const char *name;
+    void *(*getter)(PyObject *, void *);
+    int (*setter)(PyObject *, PyObject *, void *);
+    const char *doc;
+    void *closure;
+} PyGetSetDef;
+
+typedef struct {
+    const char *name;
+    int type;
+    Py_ssize_t offset;
+    int flags;
+    const char *doc;
+} PyMemberDef;
+
+// PyMemberDef types & flags
+#define Py_T_SHORT 0
+#define Py_T_INT 1
+#define Py_T_LONG 2
+#define Py_T_FLOAT 3
+#define Py_T_DOUBLE 4
+#define Py_T_STRING 5
+#define Py_T_OBJECT 6
+#define Py_T_CHAR 7
+#define Py_T_BYTE 8
+#define Py_T_UBYTE 9
+#define Py_T_USHORT 10
+#define Py_T_UINT 11
+#define Py_T_ULONG 12
+#define Py_T_STRING_INPLACE 13
+#define Py_T_BOOL 14
+#define Py_T_LONGLONG 17
+#define Py_T_ULONGLONG 18
+#define Py_T_PYSSIZET 19
+#define Py_T_OBJECT_EX 16
+#define Py_READONLY 1
+
+typedef struct {
+    int _type; // 0=OK, 1=ERROR, 2=EXIT
+    const char *func;
+    const char *err_msg;
+    int exitcode;
+} PyStatus;
+
+typedef struct {
+    Py_ssize_t length;
+    wchar_t **items;
+} PyWideStringList;
+
+typedef struct {
+    int _config_init;
+    int parse_argv;
+    int isolated;
+    int use_environment;
+    int configure_locale;
+    int coerce_c_locale;
+    int coerce_c_locale_warn;
+    int utf8_mode;
+    int dev_mode;
+    int allocator;
+} PyPreConfig;
+
+typedef struct {
+    int _config_init;
+    int isolated;
+    int use_environment;
+    int dev_mode;
+    int install_signal_handlers;
+    int use_hash_seed;
+    unsigned long hash_seed;
+    int faulthandler;
+    int tracemalloc;
+    int import_time;
+    int code_debug_ranges;
+    int show_ref_count;
+    int dump_refs;
+    int dump_refs_file;
+    int malloc_stats;
+    wchar_t *filesystem_encoding;
+    wchar_t *filesystem_errors;
+    wchar_t *pycache_prefix;
+    int parse_argv;
+    PyWideStringList orig_argv;
+    PyWideStringList argv;
+} PyConfig;
 
 // ---- core type objects exported with CPython symbol names ----
 #define CAPI_CORE_TYPE(n) extern "C" PyTypeObject n;
@@ -631,4 +727,41 @@ typedef struct _inittab {
     PyObject *(*initfunc)(void);
 } PyInittab;
 int PyImport_ExtendInittab(PyInittab *newtab);
+
+// PyStatus / PyPreConfig / PyConfig (modern initialization)
+PyStatus PyStatus_Ok(void);
+PyStatus PyStatus_Error(const char *err_msg);
+PyStatus PyStatus_NoMemory(void);
+PyStatus PyStatus_Exit(int exitcode);
+int PyStatus_Exception(PyStatus err);
+int PyStatus_IsError(PyStatus err);
+int PyStatus_IsExit(PyStatus err);
+PyStatus PyWideStringList_Append(PyWideStringList *list, const wchar_t *item);
+PyStatus PyWideStringList_Insert(PyWideStringList *list, Py_ssize_t index, const wchar_t *item);
+void PyPreConfig_InitPythonConfig(PyPreConfig *config);
+void PyPreConfig_InitIsolatedConfig(PyPreConfig *config);
+PyStatus Py_PreInitialize(const PyPreConfig *src_config);
+PyStatus Py_PreInitializeFromBytesArgs(const PyPreConfig *src_config, Py_ssize_t argc, char **argv);
+PyStatus Py_PreInitializeFromArgs(const PyPreConfig *src_config, Py_ssize_t argc, wchar_t **argv);
+void PyConfig_InitPythonConfig(PyConfig *config);
+void PyConfig_InitIsolatedConfig(PyConfig *config);
+void PyConfig_Clear(PyConfig *config);
+PyStatus PyConfig_SetString(PyConfig *config, wchar_t **config_str, const wchar_t *str);
+PyStatus PyConfig_SetBytesString(PyConfig *config, wchar_t **config_str, const char *str);
+PyStatus PyConfig_SetArgv(PyConfig *config, Py_ssize_t argc, wchar_t *const *argv);
+PyStatus PyConfig_SetBytesArgv(PyConfig *config, Py_ssize_t argc, char *const *argv);
+PyStatus PyConfig_SetWideStringList(PyConfig *config, PyWideStringList *list, Py_ssize_t length, wchar_t **items);
+PyStatus PyConfig_Read(PyConfig *config);
+PyStatus Py_InitializeFromConfig(const PyConfig *config);
+void Py_ExitStatusException(PyStatus err);
+
+// custom type & object allocation
+PyObject *PyType_GenericAlloc(PyTypeObject *type, Py_ssize_t nitems);
+PyObject *PyType_GenericNew(PyTypeObject *type, PyObject *args, PyObject *kwds);
+PyObject *PyObject_GenericGetAttr(PyObject *obj, PyObject *name);
+int PyObject_GenericSetAttr(PyObject *obj, PyObject *name, PyObject *value);
+PyObject *_PyObject_New(PyTypeObject *type);
+PyVarObject *_PyObject_NewVar(PyTypeObject *type, Py_ssize_t nitems);
+PyObject *PyObject_Init(PyObject *op, PyTypeObject *type);
+PyVarObject *PyObject_InitVar(PyVarObject *op, PyTypeObject *type, Py_ssize_t size);
 }

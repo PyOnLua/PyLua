@@ -71,8 +71,13 @@ struct ObjMeta {
     std::string mod_name;
     std::string mod_file;
     void *module_state = nullptr;
+    PyObject *mod_dict_cache = nullptr;
     // C function / module def lifetime (module init callback)
     void *cfunc_data = nullptr;
+    // unicode non-ASCII utf8 cache (free on dealloc)
+    char *unicode_utf8_buf = nullptr;
+    // custom C type bridge
+    PyTypeObject *c_type = nullptr;
 };
 
 struct InittabEnt {
@@ -98,6 +103,10 @@ struct Interp {
     std::vector<std::wstring> argv_store;
     std::string path_override;
     PyThreadState *dummy_tstate = reinterpret_cast<PyThreadState *>(0x10);
+    // borrowed ref caches (cleared in Py_FinalizeEx)
+    PyObject *sys_modules_dict = nullptr;
+    PyObject *builtins_dict = nullptr;
+    std::unordered_map<std::string, PyObject *> sys_obj_cache;
 };
 
 extern Interp g;
@@ -166,6 +175,12 @@ PyObject *make_list_pyobj(VM &vm, Value v);
 PyObject *make_tuple_pyobj(VM &vm, Value v);
 PyObject *make_dict_pyobj(VM &vm, Value v);
 PyObject *make_generic_pyobj(VM &vm, Value v, PyTypeObject *tp, CapiKind kind);
+
+// custom C type bridge (capi_type.cpp)
+void clear_capi_types();
+Value custom_type_to_pylua(VM &vm, PyTypeObject *tp);
+Value custom_obj_to_pylua(VM &vm, PyObject *o);
+PyObject *pylua_to_custom_obj(Value v);
 
 // stub logging (capi_core.cpp)
 void capi_stub_hit(const char *name);

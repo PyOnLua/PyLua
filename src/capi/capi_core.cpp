@@ -155,7 +155,15 @@ void erase_meta(PyObject *o) {
     std::lock_guard<std::recursive_mutex> lk(g_meta_mu);
     g_meta.erase(o);
 }
-bool is_immortal_obj(PyObject *o) { return o && (int32_t)o->ob_refcnt < 0; }
+bool is_immortal_obj(PyObject *o) {
+    if (!o)
+        return false;
+    if ((int32_t)o->ob_refcnt < 0)
+        return true;
+    if (o->ob_type == &PyType_Type && !(((PyTypeObject *)o)->tp_flags & Py_TPFLAGS_HEAPTYPE))
+        return true;
+    return false;
+}
 bool is_our_object(PyObject *o) {
     if (!o)
         return false;
@@ -244,12 +252,12 @@ extern "C" {
 void Py_IncRef(PyObject *o) {
     if (!o || capi::is_immortal_obj(o))
         return;
-    o->ob_refcnt++;
+    __atomic_add_fetch(&o->ob_refcnt, 1u, __ATOMIC_RELAXED);
 }
 void Py_DecRef(PyObject *o) {
     if (!o || capi::is_immortal_obj(o))
         return;
-    if (--o->ob_refcnt == 0)
+    if (__atomic_sub_fetch(&o->ob_refcnt, 1u, __ATOMIC_ACQ_REL) == 0)
         _Py_Dealloc(o);
 }
 void _Py_IncRef(PyObject *o) { Py_IncRef(o); }

@@ -6,7 +6,11 @@
 #include <cstring>
 #include <string>
 #include <vector>
-#ifndef _WIN32
+#ifdef _WIN32
+#include <direct.h>
+#include <io.h>
+#include <windows.h>
+#else
 #include <dlfcn.h>
 #include <unistd.h>
 #endif
@@ -50,6 +54,9 @@ static void add_existing_path(const std::string &dir) {
 #ifndef _WIN32
     if (access(dir.c_str(), R_OK) != 0)
         return;
+#else
+    if (_access(dir.c_str(), 0) != 0)
+        return;
 #endif
     try {
         pyl::pyl_add_path(*g.vm, dir.c_str());
@@ -77,14 +84,40 @@ static void preinit_paths_env() {
         cands.push_back(c + "/build/Lib");
     }
 #else
-    cands.push_back("Lib");
-    cands.push_back("stdlib");
-    cands.push_back("build/Lib");
+    HMODULE hm = nullptr;
+    if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                           (LPCSTR)&Py_Initialize, &hm) &&
+        hm) {
+        char mod[MAX_PATH];
+        DWORD n = GetModuleFileNameA(hm, mod, MAX_PATH);
+        if (n > 0 && n < MAX_PATH) {
+            std::string lp(mod, n);
+            size_t sl = lp.find_last_of("/\\");
+            std::string dir = sl == std::string::npos ? "." : lp.substr(0, sl);
+            cands.push_back(dir + "\\..\\..\\stdlib");
+            cands.push_back(dir + "\\..\\Lib");
+            cands.push_back(dir + "\\..\\..\\build\\Lib");
+            cands.push_back(dir + "\\Lib");
+        }
+    }
+    char cwd[4096];
+    if (_getcwd(cwd, sizeof(cwd))) {
+        std::string c(cwd);
+        cands.push_back(c + "\\stdlib");
+        cands.push_back(c + "\\build\\Lib");
+    }
 #endif
     std::string all;
     const char *old = getenv("PYLUAPATH");
     if (old && *old)
         all = old;
+    const char sep =
+#ifdef _WIN32
+        ';'
+#else
+        ':'
+#endif
+        ;
     for (const auto &d : cands) {
         if (d.empty())
             continue;
@@ -98,11 +131,14 @@ static void preinit_paths_env() {
 #ifndef _WIN32
         if (access(d.c_str(), R_OK) != 0)
             continue;
+#else
+        if (_access(d.c_str(), 0) != 0)
+            continue;
 #endif
         if (all.find(d) != std::string::npos)
             continue;
         if (!all.empty())
-            all.push_back(':');
+            all.push_back(sep);
         all.append(d);
     }
     if (!all.empty()) {
@@ -136,9 +172,16 @@ static void setup_paths() {
     const char *envp = getenv("PYLUAPATH");
     if (envp && *envp) {
         std::string all(envp);
+        const char sep =
+#ifdef _WIN32
+            ';'
+#else
+            ':'
+#endif
+            ;
         size_t start = 0;
         while (start <= all.size()) {
-            size_t end = all.find(':', start);
+            size_t end = all.find(sep, start);
             if (end == std::string::npos)
                 end = all.size();
             if (end > start)
@@ -294,6 +337,8 @@ static bool read_stream(FILE *fp, std::string &out) {
 
 extern "C" {
 
+static thread_local int tls_gil_depth = 0;
+
 // ---------------- lifecycle ----------------
 void Py_InitializeEx(int initsigs) {
     (void)initsigs;
@@ -312,6 +357,10 @@ void Py_InitializeEx(int initsigs) {
     }
     capi::g.vm = &capi::g.engine->raw();
     capi::g.initialized = true;
+    if (tls_gil_depth == 0) {
+        capi::g.lock.lock();
+        tls_gil_depth = 1;
+    }
     capi::setup_paths();
     if (!capi::g.argv_store.empty())
         capi::apply_argv();
@@ -337,9 +386,23 @@ int Py_FinalizeEx(void) {
     }
     capi::clear_pyerr();
     capi::clear_module_cache();
+    if (capi::g.sys_modules_dict) {
+        Py_DecRef(capi::g.sys_modules_dict);
+        capi::g.sys_modules_dict = nullptr;
+    }
+    if (capi::g.builtins_dict) {
+        Py_DecRef(capi::g.builtins_dict);
+        capi::g.builtins_dict = nullptr;
+    }
+    for (auto &kv : capi::g.sys_obj_cache) {
+        if (kv.second)
+            Py_DecRef(kv.second);
+    }
+    capi::g.sys_obj_cache.clear();
     capi::g.initialized = false;
     capi::g.vm = nullptr;
     capi::g.engine.reset();
+    capi::clear_capi_types();
     {
         std::lock_guard<std::recursive_mutex> lk(capi::g_meta_mu);
         capi::g_meta.clear();
@@ -349,6 +412,10 @@ int Py_FinalizeEx(void) {
     capi::g.argv_store.clear();
     capi::g.path_override.clear();
     capi::g.threads_initialized = false;
+    while (tls_gil_depth > 0) {
+        tls_gil_depth--;
+        capi::g.lock.unlock();
+    }
     return 0;
 }
 void Py_Finalize(void) { Py_FinalizeEx(); }
@@ -506,6 +573,9 @@ void PySys_SetArgv(int argc, wchar_t **argv) { PySys_SetArgvEx(argc, argv, 1); }
 PyObject *PySys_GetObject(const char *name) {
     if (!capi::g.vm || !name)
         return nullptr;
+    auto it = capi::g.sys_obj_cache.find(name);
+    if (it != capi::g.sys_obj_cache.end())
+        return it->second;
     VM &vm = *capi::g.vm;
     return capi::capi_guard_ret(vm, [&]() -> PyObject * {
         Module *sm = capi::sys_module(vm);
@@ -516,12 +586,21 @@ PyObject *PySys_GetObject(const char *name) {
         if (!pyl::dict_get_str_view(vm, rg.handle(), name, (uint32_t)strlen(name), &out))
             return nullptr;
         pyl::Root<Value> rv(vm, out);
-        return capi::value_to_pyobject(vm, rv.get());
+        PyObject *o = capi::value_to_pyobject(vm, rv.get());
+        if (o)
+            capi::g.sys_obj_cache[name] = o;
+        return o;
     }, (PyObject *)nullptr);
 }
 int PySys_SetObject(const char *name, PyObject *v) {
     if (!capi::g.vm || !name)
         return -1;
+    auto cit = capi::g.sys_obj_cache.find(name);
+    if (cit != capi::g.sys_obj_cache.end()) {
+        if (cit->second)
+            Py_DecRef(cit->second);
+        capi::g.sys_obj_cache.erase(cit);
+    }
     VM &vm = *capi::g.vm;
     return capi::capi_guard_ret(vm, [&]() -> int {
         Module *sm = capi::sys_module(vm);
@@ -556,12 +635,18 @@ void PySys_WriteStderr(const char *format, ...) {
 }
 
 // ---------------- eval / GIL / threads ----------------
+
 PyObject *PyEval_GetBuiltins(void) {
     if (!capi::g.vm)
         return nullptr;
+    if (capi::g.builtins_dict)
+        return capi::g.builtins_dict;
     VM &vm = *capi::g.vm;
     return capi::capi_guard_ret(vm, [&]() -> PyObject * {
-        return capi::value_to_pyobject(vm, pyl::v_ptrv(vm.builtins));
+        PyObject *d = capi::value_to_pyobject(vm, pyl::v_ptrv(vm.builtins));
+        if (d)
+            capi::g.builtins_dict = d;
+        return d;
     }, (PyObject *)nullptr);
 }
 PyObject *PyEval_GetGlobals(void) {
@@ -576,16 +661,51 @@ PyObject *PyEval_GetGlobals(void) {
 PyObject *PyEval_GetLocals(void) { return PyEval_GetGlobals(); }
 void PyEval_InitThreads(void) { capi::g.threads_initialized = true; }
 int PyEval_ThreadsInitialized(void) { return 1; }
-PyThreadState *PyEval_SaveThread(void) { return capi::g.initialized ? capi::g.dummy_tstate : nullptr; }
-void PyEval_RestoreThread(PyThreadState *tstate) { (void)tstate; }
-void PyEval_AcquireLock(void) {}
-void PyEval_ReleaseLock(void) {}
+PyThreadState *PyEval_SaveThread(void) {
+    if (!capi::g.initialized)
+        return nullptr;
+    if (tls_gil_depth > 0) {
+        tls_gil_depth--;
+        capi::g.lock.unlock();
+    }
+    return capi::g.dummy_tstate;
+}
+void PyEval_RestoreThread(PyThreadState *tstate) {
+    (void)tstate;
+    if (!capi::g.initialized)
+        return;
+    capi::g.lock.lock();
+    tls_gil_depth++;
+}
+void PyEval_AcquireLock(void) {
+    capi::g.lock.lock();
+    tls_gil_depth++;
+}
+void PyEval_ReleaseLock(void) {
+    if (tls_gil_depth > 0) {
+        tls_gil_depth--;
+        capi::g.lock.unlock();
+    }
+}
 PyGILState_STATE PyGILState_Ensure(void) {
     capi::g.threads_initialized = true;
+    if (tls_gil_depth > 0) {
+        tls_gil_depth++;
+        return PyGILState_LOCKED;
+    }
+    capi::g.lock.lock();
+    tls_gil_depth = 1;
     return PyGILState_UNLOCKED;
 }
-void PyGILState_Release(PyGILState_STATE state) { (void)state; }
-int PyGILState_Check(void) { return capi::g.initialized ? 1 : 0; }
+void PyGILState_Release(PyGILState_STATE state) {
+    (void)state;
+    if (tls_gil_depth > 0) {
+        tls_gil_depth--;
+        if (tls_gil_depth == 0)
+            capi::g.lock.unlock();
+    }
+}
+int PyGILState_Check(void) { return (capi::g.initialized && tls_gil_depth > 0) ? 1 : 0; }
 PyThreadState *PyGILState_GetThisThreadState(void) { return capi::g.initialized ? capi::g.dummy_tstate : nullptr; }
 PyThreadState *PyThreadState_Get(void) { return capi::g.initialized ? capi::g.dummy_tstate : nullptr; }
 PyThreadState *PyThreadState_GetUnchecked(void) {

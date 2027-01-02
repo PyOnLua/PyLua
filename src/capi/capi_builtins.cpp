@@ -657,14 +657,32 @@ PyObject *PyBytes_FromString(const char *v) {
     return PyBytes_FromStringAndSize(v, (Py_ssize_t)strlen(v));
 }
 char *PyBytes_AsString(PyObject *o) {
-    if (!o || (o->ob_type != &PyBytes_Type && o->ob_type != &PyByteArray_Type)) {
+    if (!o) {
+        capi::set_pyerr_msg("TypeError: expected bytes");
+        return nullptr;
+    }
+    if (o->ob_type == &PyByteArray_Type)
+        return PyByteArray_AsString(o);
+    if (o->ob_type != &PyBytes_Type) {
         capi::set_pyerr_msg("TypeError: expected bytes");
         return nullptr;
     }
     return ((CapiExtBytes *)o)->ob_sval;
 }
 int PyBytes_AsStringAndSize(PyObject *obj, char **buffer, Py_ssize_t *length) {
-    if (!obj || (obj->ob_type != &PyBytes_Type && obj->ob_type != &PyByteArray_Type)) {
+    if (!obj) {
+        capi::set_pyerr_msg("TypeError: expected bytes");
+        return -1;
+    }
+    if (obj->ob_type == &PyByteArray_Type) {
+        auto *ba = (CapiExtByteArray *)obj;
+        if (buffer)
+            *buffer = ba->ob_start ? ba->ob_start : ba->ob_bytes;
+        if (length)
+            *length = ba->ob_base.ob_size;
+        return 0;
+    }
+    if (obj->ob_type != &PyBytes_Type) {
         capi::set_pyerr_msg("TypeError: expected bytes");
         return -1;
     }
@@ -676,26 +694,63 @@ int PyBytes_AsStringAndSize(PyObject *obj, char **buffer, Py_ssize_t *length) {
     return 0;
 }
 Py_ssize_t PyBytes_Size(PyObject *o) {
-    if (!o || (o->ob_type != &PyBytes_Type && o->ob_type != &PyByteArray_Type)) {
+    if (!o) {
+        capi::set_pyerr_msg("TypeError: expected bytes");
+        return -1;
+    }
+    if (o->ob_type == &PyByteArray_Type)
+        return ((CapiExtByteArray *)o)->ob_base.ob_size;
+    if (o->ob_type != &PyBytes_Type) {
         capi::set_pyerr_msg("TypeError: expected bytes");
         return -1;
     }
     return ((CapiExtBytes *)o)->ob_base.ob_size;
 }
 PyObject *PyByteArray_FromStringAndSize(const char *string, Py_ssize_t len) {
-    PyObject *o = PyBytes_FromStringAndSize(string, len);
-    if (!o)
+    if (len < 0) {
+        capi::set_pyerr_msg("ValueError: negative count");
         return nullptr;
-    if (string != nullptr || len == 0) {
-        o->ob_type = &PyByteArray_Type;
-        ObjMeta *m = capi::meta_of(o);
-        if (m)
-            m->kind = capi::CK_BYTEARRAY;
     }
-    return o;
+    auto *ba = (CapiExtByteArray *)calloc(1, sizeof(CapiExtByteArray));
+    if (!ba) {
+        capi::set_pyerr_no_memory();
+        return nullptr;
+    }
+    size_t alloc_sz = (size_t)len + 1;
+    char *buf = (char *)calloc(1, alloc_sz);
+    if (!buf) {
+        free(ba);
+        capi::set_pyerr_no_memory();
+        return nullptr;
+    }
+    if (string && len > 0)
+        memcpy(buf, string, (size_t)len);
+    ba->ob_base.ob_base.ob_refcnt = 1;
+    ba->ob_base.ob_base.ob_type = &PyByteArray_Type;
+    ba->ob_base.ob_size = len;
+    ba->ob_alloc = (Py_ssize_t)alloc_sz;
+    ba->ob_bytes = buf;
+    ba->ob_start = buf;
+    ba->ob_exports = 0;
+    capi::ObjMeta &m = capi::ensure_meta((PyObject *)ba);
+    m.kind = capi::CK_BYTEARRAY;
+    return (PyObject *)ba;
 }
-char *PyByteArray_AsString(PyObject *o) { return PyBytes_AsString(o); }
-Py_ssize_t PyByteArray_Size(PyObject *o) { return PyBytes_Size(o); }
+char *PyByteArray_AsString(PyObject *o) {
+    if (!o || o->ob_type != &PyByteArray_Type) {
+        capi::set_pyerr_msg("TypeError: expected bytearray");
+        return nullptr;
+    }
+    auto *ba = (CapiExtByteArray *)o;
+    return ba->ob_start ? ba->ob_start : ba->ob_bytes;
+}
+Py_ssize_t PyByteArray_Size(PyObject *o) {
+    if (!o || o->ob_type != &PyByteArray_Type) {
+        capi::set_pyerr_msg("TypeError: expected bytearray");
+        return -1;
+    }
+    return ((CapiExtByteArray *)o)->ob_base.ob_size;
+}
 
 // ---------------- lists ----------------
 PyObject *PyList_New(Py_ssize_t len) {

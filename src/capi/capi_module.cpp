@@ -1066,6 +1066,9 @@ PyObject *PyModule_GetDict(PyObject *module) {
     }
     if (!capi::g.vm)
         return nullptr;
+    capi::ObjMeta *m = capi::meta_of(module);
+    if (m && m->mod_dict_cache)
+        return m->mod_dict_cache;
     auto guard = [&]() -> PyObject * {
         Module *pm = capi::module_from_pyobj(module);
         if (!pm)
@@ -1074,7 +1077,10 @@ PyObject *PyModule_GetDict(PyObject *module) {
         auto *cur = (Module *)pyl::v_ptr(rmod.get());
         pyl::Value gv = pyl::v_ptrv(cur->globals);
         pyl::Root<Value> rg(*capi::g.vm, gv);
-        return gv ? capi::value_to_pyobject(*capi::g.vm, rg.get()) : nullptr;
+        PyObject *d = gv ? capi::value_to_pyobject(*capi::g.vm, rg.get()) : nullptr;
+        if (d && m)
+            m->mod_dict_cache = d; // cached borrowed reference (released on module dealloc)
+        return d;
     };
     return capi::capi_guard_ret(*capi::g.vm, guard, (PyObject *)nullptr);
 }
@@ -1382,9 +1388,14 @@ PyObject *PyImport_AddModuleObject(PyObject *name) {
 PyObject *PyImport_GetModuleDict(void) {
     if (!capi::g.vm)
         return nullptr;
+    if (capi::g.sys_modules_dict)
+        return capi::g.sys_modules_dict;
     VM &vm = *capi::g.vm;
     return capi::capi_guard_ret(vm, [&]() -> PyObject * {
-        return capi::value_to_pyobject(vm, pyl::v_ptrv(vm.modules));
+        PyObject *d = capi::value_to_pyobject(vm, pyl::v_ptrv(vm.modules));
+        if (d)
+            capi::g.sys_modules_dict = d;
+        return d;
     }, (PyObject *)nullptr);
 }
 PyObject *PyImport_GetModule(PyObject *name) {

@@ -324,9 +324,25 @@ void capi_dealloc_object(PyObject *o) {
         m->dict_entries.clear();
         unregister_live(o);
     } else if (kind == CK_MODULE) {
+        if (m->mod_dict_cache) {
+            Py_DecRef(m->mod_dict_cache);
+            m->mod_dict_cache = nullptr;
+        }
         if (m->module_state) {
             free(m->module_state);
             m->module_state = nullptr;
+        }
+    } else if (kind == CK_BYTEARRAY) {
+        auto *ba = (CapiExtByteArray *)o;
+        if (ba->ob_bytes) {
+            free(ba->ob_bytes);
+            ba->ob_bytes = nullptr;
+            ba->ob_start = nullptr;
+        }
+    } else if (kind == CK_UNICODE) {
+        if (m->unicode_utf8_buf) {
+            free(m->unicode_utf8_buf);
+            m->unicode_utf8_buf = nullptr;
         }
     } else if (kind == CK_CAPSULE) {
         if (m->cap_dtor) {
@@ -404,24 +420,84 @@ PyObject *make_unicode_pyobj(VM &vm, Value v) {
         dst[len] = 0;
         res = (PyObject *)o;
     } else {
-        size_t sz = sizeof(CapiExtCompactUnicode) + len + 1;
+        // Decode UTF-8 to codepoints and pick UCS1 / UCS2 / UCS4 kind
+        std::vector<uint32_t> cps;
+        cps.reserve(cplen);
+        uint32_t max_cp = 0;
+        const unsigned char *p = (const unsigned char *)data;
+        uint32_t i = 0;
+        while (i < len) {
+            uint32_t cp = 0;
+            unsigned char b = p[i];
+            if (b < 0x80) {
+                cp = b;
+                i += 1;
+            } else if ((b & 0xE0) == 0xC0 && i + 1 < len) {
+                cp = ((uint32_t)(b & 0x1F) << 6) | (p[i + 1] & 0x3F);
+                i += 2;
+            } else if ((b & 0xF0) == 0xE0 && i + 2 < len) {
+                cp = ((uint32_t)(b & 0x0F) << 12) | ((uint32_t)(p[i + 1] & 0x3F) << 6) | (p[i + 2] & 0x3F);
+                i += 3;
+            } else if ((b & 0xF8) == 0xF0 && i + 3 < len) {
+                cp = ((uint32_t)(b & 0x07) << 18) | ((uint32_t)(p[i + 1] & 0x3F) << 12) |
+                     ((uint32_t)(p[i + 2] & 0x3F) << 6) | (p[i + 3] & 0x3F);
+                i += 4;
+            } else {
+                cp = 0xFFFD;
+                i += 1;
+            }
+            if (cp > max_cp)
+                max_cp = cp;
+            cps.push_back(cp);
+        }
+        uint32_t kind = (max_cp <= 0xFF) ? 1u : (max_cp <= 0xFFFF) ? 2u : 4u;
+        size_t data_bytes = (cps.size() + 1) * (size_t)kind;
+        size_t sz = sizeof(CapiExtCompactUnicode) + data_bytes;
         auto *o = (CapiExtCompactUnicode *)calloc(1, sz);
         if (!o) {
             set_pyerr_no_memory();
             return nullptr;
         }
+        char *u8 = (char *)malloc(len + 1);
+        if (!u8) {
+            free(o);
+            set_pyerr_no_memory();
+            return nullptr;
+        }
+        if (len)
+            memcpy(u8, data, len);
+        u8[len] = 0;
         o->_base.ob_base.ob_refcnt = 1;
         o->_base.ob_base.ob_type = &PyUnicode_Type;
-        o->_base.length = (Py_ssize_t)cplen;
+        o->_base.length = (Py_ssize_t)cps.size();
         o->_base.hash = -1;
-        o->_base.state.raw = (1u << 2) | (1u << 5); // kind=1, compact
+        o->_base.state.raw = (kind << 2) | (1u << 5); // kind=1/2/4, compact=1, ascii=0
         o->utf8_length = (Py_ssize_t)len;
+        o->utf8 = u8;
         char *dst = (char *)o + sizeof(CapiExtCompactUnicode);
-        if (len)
-            memcpy(dst, data, len);
-        dst[len] = 0;
-        o->utf8 = dst;
+        if (kind == 1) {
+            auto *d1 = (Py_UCS1 *)dst;
+            for (size_t k = 0; k < cps.size(); ++k)
+                d1[k] = (Py_UCS1)cps[k];
+            d1[cps.size()] = 0;
+        } else if (kind == 2) {
+            auto *d2 = (Py_UCS2 *)dst;
+            for (size_t k = 0; k < cps.size(); ++k)
+                d2[k] = (Py_UCS2)cps[k];
+            d2[cps.size()] = 0;
+        } else {
+            auto *d4 = (Py_UCS4 *)dst;
+            for (size_t k = 0; k < cps.size(); ++k)
+                d4[k] = (Py_UCS4)cps[k];
+            d4[cps.size()] = 0;
+        }
         res = (PyObject *)o;
+        ObjMeta &m = ensure_meta(res);
+        m.kind = CK_UNICODE;
+        m.unicode_utf8_buf = u8;
+        m.handle = bind_value(v);
+        m.has_handle = true;
+        return res;
     }
     ObjMeta &m = ensure_meta(res);
     m.kind = CK_UNICODE;
@@ -633,6 +709,10 @@ PyObject *value_to_pyobject(VM &vm, Value v) {
         return make_generic_pyobj(vm, v, &PyCFunction_Type, CK_FUNCTION);
     case pyl::T_TYPE:
         return make_generic_pyobj(vm, v, &PyType_Type, CK_TYPE);
+    case pyl::T_PLUGIN:
+        if (PyObject *co = pylua_to_custom_obj(v))
+            return co;
+        return make_generic_pyobj(vm, v, &PyBaseObject_Type, CK_OTHER);
     default:
         return make_generic_pyobj(vm, v, &PyBaseObject_Type, CK_OTHER);
     }
@@ -708,6 +788,18 @@ Value pyobject_to_value(VM &vm, PyObject *o, bool *ok) {
         if (ok)
             *ok = true;
         return pyl::pyl_int(vm, (int64_t)v);
+    }
+    if (o->ob_type == &PyType_Type) {
+        Value tv = custom_type_to_pylua(vm, (PyTypeObject *)o);
+        if (ok)
+            *ok = true;
+        return tv;
+    }
+    if (o->ob_type && o->ob_type != &PyBaseObject_Type) {
+        Value pv = custom_obj_to_pylua(vm, o);
+        if (ok)
+            *ok = true;
+        return pv;
     }
     set_pyerr_msg("NotImplementedError: cannot convert object to PyLua value");
     return VAL_NONE;
@@ -1154,12 +1246,6 @@ int PyIter_Check(PyObject *o) {
     return 0;
 }
 
-int PyType_Ready(PyTypeObject *type) {
-    if (!type)
-        return -1;
-    type->tp_flags |= Py_TPFLAGS_READY;
-    return 0;
-}
 int PyType_IsSubtype(PyTypeObject *a, PyTypeObject *b) {
     if (!a || !b)
         return 0;
@@ -1177,6 +1263,11 @@ void PyBuffer_Release(Py_buffer *view) {
     if (!view)
         return;
     if (view->obj) {
+        if (view->obj->ob_type == &PyByteArray_Type) {
+            auto *ba = (CapiExtByteArray *)view->obj;
+            if (ba->ob_exports > 0)
+                ba->ob_exports--;
+        }
         Py_DecRef(view->obj);
         view->obj = nullptr;
     }
@@ -1206,6 +1297,19 @@ int PyObject_GetBuffer(PyObject *obj, Py_buffer *view, int flags) {
         view->len = PyBytes_Size(obj);
         view->itemsize = 1;
         view->readonly = 1;
+        view->ndim = 1;
+        view->format = (char *)"B";
+        return 0;
+    }
+    if (obj->ob_type == &PyByteArray_Type) {
+        auto *ba = (CapiExtByteArray *)obj;
+        ba->ob_exports++;
+        view->buf = ba->ob_start ? ba->ob_start : ba->ob_bytes;
+        view->obj = obj;
+        Py_IncRef(obj);
+        view->len = ba->ob_base.ob_size;
+        view->itemsize = 1;
+        view->readonly = 0;
         view->ndim = 1;
         view->format = (char *)"B";
         return 0;
