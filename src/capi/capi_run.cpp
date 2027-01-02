@@ -105,8 +105,13 @@ static void preinit_paths_env() {
             all.push_back(':');
         all.append(d);
     }
-    if (!all.empty())
+    if (!all.empty()) {
+#ifdef _WIN32
+        _putenv_s("PYLUAPATH", all.c_str());
+#else
         setenv("PYLUAPATH", all.c_str(), 1);
+#endif
+    }
 }
 
 static void setup_paths() {
@@ -310,7 +315,10 @@ void Py_InitializeEx(int initsigs) {
     capi::setup_paths();
     if (!capi::g.argv_store.empty())
         capi::apply_argv();
-    capi::ensure_inittab_loaded();
+    capi::capi_guard_ret(*capi::g.vm, [&]() -> int {
+        capi::ensure_inittab_loaded();
+        return 0;
+    }, -1);
 }
 void Py_Initialize(void) { Py_InitializeEx(1); }
 int Py_IsInitialized(void) { return capi::g.initialized ? 1 : 0; }
@@ -332,6 +340,10 @@ int Py_FinalizeEx(void) {
     capi::g.initialized = false;
     capi::g.vm = nullptr;
     capi::g.engine.reset();
+    {
+        std::lock_guard<std::recursive_mutex> lk(capi::g_meta_mu);
+        capi::g_meta.clear();
+    }
     capi::g.live_containers.clear();
     capi::g.inittab.clear();
     capi::g.argv_store.clear();
@@ -424,7 +436,8 @@ static PyObject *run_file_common(FILE *fp, const char *filename, int start, PyOb
                                  int closeit, bool simple_mode) {
     if (!fp) {
         capi::set_pyerr_msg("OSError: NULL file");
-        return simple_mode ? nullptr : nullptr;
+        (void)simple_mode;
+        return nullptr;
     }
     std::string src;
     bool ok = capi::read_stream(fp, src);
@@ -494,10 +507,10 @@ PyObject *PySys_GetObject(const char *name) {
     if (!capi::g.vm || !name)
         return nullptr;
     VM &vm = *capi::g.vm;
-    Module *sm = capi::sys_module(vm);
-    if (!sm)
-        return nullptr;
     return capi::capi_guard_ret(vm, [&]() -> PyObject * {
+        Module *sm = capi::sys_module(vm);
+        if (!sm)
+            return nullptr;
         pyl::Root<Dict> rg(vm, sm->globals);
         Value out;
         if (!pyl::dict_get_str_view(vm, rg.handle(), name, (uint32_t)strlen(name), &out))
@@ -510,10 +523,10 @@ int PySys_SetObject(const char *name, PyObject *v) {
     if (!capi::g.vm || !name)
         return -1;
     VM &vm = *capi::g.vm;
-    Module *sm = capi::sys_module(vm);
-    if (!sm)
-        return -1;
     return capi::capi_guard_ret(vm, [&]() -> int {
+        Module *sm = capi::sys_module(vm);
+        if (!sm)
+            return -1;
         bool ok = false;
         Value vv = VAL_NONE;
         if (v) {

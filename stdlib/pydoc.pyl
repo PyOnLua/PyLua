@@ -711,6 +711,21 @@ class MarkdownDoc:
         s = s.replace('|', '\\|')
         return s
 
+    def _alloc_anchor(self, base: str) -> str:
+        used = getattr(self, '_used_anchors', None)
+        if used is None:
+            used = set()
+            self._used_anchors = used
+        if base not in used:
+            used.add(base)
+            return base
+        idx = 2
+        while (base + '-' + str(idx)) in used:
+            idx += 1
+        cand = base + '-' + str(idx)
+        used.add(cand)
+        return cand
+
     def slug(self, text: typing.Any) -> str:
         """生成稳定的 Markdown 标题锚点标识。"""
         return _slug(str(text))
@@ -887,10 +902,12 @@ class MarkdownDoc:
             for m in members:
                 if m['kind'] == 'class':
                     klabel = 'Class'
-                    anchor = 'class-' + _slug(m['name'])
+                    anchor = self._alloc_anchor('class-' + _slug(m['name']))
+                    m['_anchor'] = anchor
                 elif m['kind'] == 'function':
                     klabel = 'Function'
-                    anchor = 'function-' + _slug(m['name'])
+                    anchor = self._alloc_anchor('function-' + _slug(m['name']))
+                    m['_anchor'] = anchor
                 else:
                     klabel = 'Data'
                     anchor = 'data'
@@ -910,15 +927,17 @@ class MarkdownDoc:
             self._add(self._heading_block(2, 'Classes', 'classes'))
             for m in classes:
                 slug = _slug(m['name'])
+                anchor_id = m.get('_anchor') or self._alloc_anchor('class-' + slug)
                 self._emit_class(
                     m['obj'], level=2, title='Class ' + m['name'],
-                    anchor_id='class-' + slug, section_prefix=slug)
+                    anchor_id=anchor_id, section_prefix=slug)
         if funcs:
             self._add(self._heading_block(2, 'Functions', 'functions'))
             for m in funcs:
+                anchor_id = m.get('_anchor') or self._alloc_anchor('function-' + _slug(m['name']))
                 self._emit_function(
                     m['obj'], level=3, name=m['name'],
-                    anchor_id='function-' + _slug(m['name']), embedded=True)
+                    anchor_id=anchor_id, embedded=True)
         if datas:
             self._add(self._heading_block(2, 'Data', 'data'))
             rows = []
@@ -1205,11 +1224,8 @@ def locate(path: typing.Any, forceload: bool = False) -> typing.Any:
     """按点分路径定位对象：导入最长可达模块前缀后逐级 getattr。"""
     if not isinstance(path, str):
         return path
-    parts = []
-    for part in path.split('.'):
-        if part:
-            parts.append(part)
-    if not parts:
+    parts = path.split('.')
+    if not path or any(not part for part in parts):
         raise ErrorDuringImport(path, ValueError('empty target path'))
     try:
         cached = sys.modules.get(path, None)
@@ -1234,12 +1250,12 @@ def locate(path: typing.Any, forceload: bool = False) -> typing.Any:
             last_err = ValueError('module not found')
         raise ErrorDuringImport(path, last_err)
     obj = module
-    for part in parts[n:]:
+    for idx, part in enumerate(parts[n:], start=n):
         try:
             obj = getattr(obj, part)
         except AttributeError:
             raise AttributeError('%r has no attribute %r'
-                                 % ('.'.join(parts[:n]), part))
+                                 % ('.'.join(parts[:idx]), part))
     return obj
 
 
@@ -1306,8 +1322,9 @@ def render_module(mod: typing.Any,
 
 def _write_text(path: typing.Any, text: str) -> None:
     """以 UTF-8（无 BOM）与 LF 换行写入文本文件。"""
-    with open(path, 'w', encoding='utf-8', newline='\n') as fp:
-        fp.write(text)
+    norm = text.replace('\r\n', '\n').replace('\r', '\n')
+    with open(path, 'wb') as fp:
+        fp.write(norm.encode('utf-8'))
 
 
 def write_markdown(thing: typing.Any,
@@ -1388,7 +1405,7 @@ def main(argv: typing.Optional[typing.List[str]] = None) -> None:
         except ErrorDuringImport as exc:
             sys.stderr.write('pydoc: %s\n' % (str(exc),))
             sys.exit(2)
-        except (AttributeError, TypeError, ValueError) as exc:
+        except (AttributeError, TypeError, ValueError, Exception) as exc:
             sys.stderr.write('pydoc: cannot document %r: %s\n'
                              % (target, exc))
             sys.exit(2)

@@ -120,6 +120,31 @@ static int os_open_pty_pair(int *out_master, int *out_slave) {
     return 0;
 }
 
+struct FdGuard {
+    int fd;
+    explicit FdGuard(int f = -1) noexcept : fd(f) {}
+    ~FdGuard() {
+        if (fd >= 0)
+            ::close(fd);
+    }
+    FdGuard(const FdGuard &) = delete;
+    FdGuard &operator=(const FdGuard &) = delete;
+    int release() noexcept {
+        int r = fd;
+        fd = -1;
+        return r;
+    }
+};
+
+static int dup2_retry(int oldfd, int newfd) {
+    for (;;) {
+        int r = ::dup2(oldfd, newfd);
+        if (r < 0 && errno == EINTR)
+            continue;
+        return r;
+    }
+}
+
 // 子进程/当前进程把 fd 设为会话首进程控制终端并重定向 stdio（login_tty 语义）。
 static int os_do_login_tty(int fd) {
     if (setsid() < 0)
@@ -128,8 +153,17 @@ static int os_do_login_tty(int fd) {
     if (ioctl(fd, TIOCSCTTY, 0) < 0)
         return -1;
 #endif
-    if (dup2(fd, STDIN_FILENO) < 0 || dup2(fd, STDOUT_FILENO) < 0 || dup2(fd, STDERR_FILENO) < 0)
+    if (dup2_retry(fd, STDIN_FILENO) < 0 || dup2_retry(fd, STDOUT_FILENO) < 0 || dup2_retry(fd, STDERR_FILENO) < 0)
         return -1;
+#ifdef FD_CLOEXEC
+    if (fd <= STDERR_FILENO) {
+        int flags = fcntl(fd, F_GETFD);
+        if (flags >= 0 && (flags & FD_CLOEXEC)) {
+            if (fcntl(fd, F_SETFD, flags & ~FD_CLOEXEC) < 0)
+                return -1;
+        }
+    }
+#endif
     if (fd > STDERR_FILENO && close(fd) < 0)
         return -1;
     return 0;
@@ -140,8 +174,12 @@ static Value os_openpty(VM &vm, uint32_t, int nargs, Handle<Dict>) {
     int master = -1, slave = -1;
     if (os_open_pty_pair(&master, &slave) != 0)
         pyl_os_error(vm, errno, nullptr);
+    FdGuard gm(master), gs(slave);
     Value vals[2] = {pyl_int(vm, master), pyl_int(vm, slave)};
-    return v_ptrv(pyl_new_tuple(vm, vals, 2));
+    Tuple *t = pyl_new_tuple(vm, vals, 2);
+    gm.release();
+    gs.release();
+    return v_ptrv(t);
 }
 
 static Value os_forkpty(VM &vm, uint32_t, int nargs, Handle<Dict>) {
@@ -166,8 +204,11 @@ static Value os_forkpty(VM &vm, uint32_t, int nargs, Handle<Dict>) {
         return v_ptrv(pyl_new_tuple(vm, vals, 2));
     }
     ::close(slave);
+    FdGuard gm(master);
     Value vals[2] = {pyl_int(vm, (int64_t)pid), pyl_int(vm, master)};
-    return v_ptrv(pyl_new_tuple(vm, vals, 2));
+    Tuple *t = pyl_new_tuple(vm, vals, 2);
+    gm.release();
+    return v_ptrv(t);
 }
 
 static Value os_fork(VM &vm, uint32_t, int nargs, Handle<Dict>) {
@@ -205,8 +246,12 @@ static Value os_pipe(VM &vm, uint32_t, int nargs, Handle<Dict>) {
         ::close(fds[1]);
         pyl_os_error(vm, e, nullptr);
     }
+    FdGuard g0(fds[0]), g1(fds[1]);
     Value vals[2] = {pyl_int(vm, fds[0]), pyl_int(vm, fds[1])};
-    return v_ptrv(pyl_new_tuple(vm, vals, 2));
+    Tuple *t = pyl_new_tuple(vm, vals, 2);
+    g0.release();
+    g1.release();
+    return v_ptrv(t);
 }
 
 static Value os__exit(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {

@@ -65,21 +65,29 @@ static int termios_fd_arg(VM &vm, uint32_t args_base, int idx, const char *who) 
     int64_t fd;
     if (v_as_int64(vm, ARG(idx), &fd))
         return termios_check_fd(vm, fd, who);
+    if (v_is_bigint(ARG(idx)))
+        pyl_error(vm, EXC_OVERFLOW, "%s: file descriptor out of range", who);
     Root<Value> obj(vm, ARG(idx));
     Value fnv;
     if (!pyl_trygetattr(vm, obj.get(), pyl_str_c(vm, "fileno"), &fnv))
         pyl_error(vm, EXC_TYPE, "%s: argument must be an integer or have a fileno() method", who);
     Root<Value> rfn(vm, fnv);
     Value res = pyl_call(vm, rfn.get(), nullptr, 0);
-    if (!v_as_int64(vm, res, &fd))
+    if (!v_as_int64(vm, res, &fd)) {
+        if (v_is_bigint(res))
+            pyl_error(vm, EXC_OVERFLOW, "%s: file descriptor out of range", who);
         pyl_error(vm, EXC_TYPE, "%s: fileno() must return an integer", who);
+    }
     return termios_check_fd(vm, fd, who);
 }
 
 static int termios_int_arg(VM &vm, uint32_t args_base, int idx, const char *who, const char *name) {
     int64_t v;
-    if (!v_as_int64(vm, ARG(idx), &v))
+    if (!v_as_int64(vm, ARG(idx), &v)) {
+        if (v_is_bigint(ARG(idx)))
+            pyl_error(vm, EXC_OVERFLOW, "%s: %s out of range", who, name);
         pyl_error(vm, EXC_TYPE, "%s: %s must be int", who, name);
+    }
     if (v < INT_MIN || v > INT_MAX)
         pyl_error(vm, EXC_OVERFLOW, "%s: %s out of range", who, name);
     return (int)v;
@@ -93,8 +101,11 @@ static void termios_exact_args(VM &vm, int nargs, int n, const char *who) {
 // tcsetattr 属性字段：按目标 C 类型宽度读取（兼容负值回绕，CPython SET_FROM_LIST 同型）。
 static uint64_t termios_field_arg(VM &vm, Value v, int idx, size_t width) {
     int64_t iv;
-    if (!v_as_int64(vm, v, &iv))
+    if (!v_as_int64(vm, v, &iv)) {
+        if (v_is_bigint(v))
+            pyl_error(vm, EXC_OVERFLOW, "tcsetattr: attributes[%d] is out of range", idx);
         pyl_error(vm, EXC_TYPE, "tcsetattr: attributes[%d] must be int", idx);
+    }
     if (width >= 8)
         return (uint64_t)iv;
     const uint64_t max = (1ULL << (8 * width)) - 1;
@@ -174,9 +185,14 @@ static Value tc_setattr(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
             mode.c_cc[i] = (cc_t)(unsigned char)((Bytes *)v_ptr(e))->data[0];
         } else {
             int64_t iv;
-            if (!v_as_int64(vm, e, &iv))
+            if (!v_as_int64(vm, e, &iv)) {
+                if (v_is_bigint(e))
+                    pyl_error(vm, EXC_OVERFLOW, "tcsetattr: c_cc element out of range");
                 pyl_error(vm, EXC_TYPE,
                           "tcsetattr: elements of attributes must be bytes objects of length 1 or integers");
+            }
+            if (iv < 0 || iv > 255)
+                pyl_error(vm, EXC_VALUE, "tcsetattr: c_cc element out of range");
             mode.c_cc[i] = (cc_t)iv;
         }
     }
@@ -303,7 +319,7 @@ static Value tc_setwinsize(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) 
 } // namespace
 
 void stdlib_reg_termios(VM &vm) {
-    Module *m = stdlib_new_module(vm, "termios");
+    Root<Module> m(vm, stdlib_new_module(vm, "termios"));
 
     // termios.error（独立异常类，继承 Exception；系统调用失败抛其实例）
     {
@@ -312,27 +328,29 @@ void stdlib_reg_termios(VM &vm) {
             vm.exc_types[EXC_EXCEPTION]) {
             // maybe-reentrant: pyl_call 执行 prelude 建类脚本；实参在入口压栈成根。
             Value name_v = v_ptrv(pyl_str_c(vm, "error"));
-            Value bases_v = v_ptrv(pyl_new_tuple(vm, (Value[]){v_ptrv(vm.exc_types[EXC_EXCEPTION])}, 1));
+            Value bases[1] = {v_ptrv(vm.exc_types[EXC_EXCEPTION])};
+            Value bases_v = v_ptrv(pyl_new_tuple(vm, bases, 1));
             Dict *cdict = pyl_new_dict(vm);
             dict_set_str_internal(vm, ::pyl::root_arg(vm, cdict), pyl_str_c(vm, "__module__"),
                                   v_ptrv(pyl_str_c(vm, "termios")));
             Value dict_v = v_ptrv(cdict);
             Value args[3] = {name_v, bases_v, dict_v};
-            Value cls = pyl_call(vm, cc, args, 3);
-            dict_set_str_internal(vm, ::pyl::root_arg(vm, m->globals), pyl_str_c(vm, "error"), cls);
+            Root<Value> rcls(vm, pyl_call(vm, cc, args, 3));
+            Str *errk = pyl_str_c(vm, "error");
+            dict_set_str_internal(vm, ::pyl::root_arg(vm, m->globals), errk, rcls.get());
         }
     }
 
-    stdlib_mod_fn(vm, m, "tcgetattr", tc_getattr);
-    stdlib_mod_fn(vm, m, "tcsetattr", tc_setattr);
-    stdlib_mod_fn(vm, m, "tcsendbreak", tc_sendbreak);
-    stdlib_mod_fn(vm, m, "tcdrain", tc_drain);
-    stdlib_mod_fn(vm, m, "tcflush", tc_flush);
-    stdlib_mod_fn(vm, m, "tcflow", tc_flow);
-    stdlib_mod_fn(vm, m, "tcgetwinsize", tc_getwinsize);
-    stdlib_mod_fn(vm, m, "tcsetwinsize", tc_setwinsize);
+    stdlib_mod_fn(vm, m.operator->(), "tcgetattr", tc_getattr);
+    stdlib_mod_fn(vm, m.operator->(), "tcsetattr", tc_setattr);
+    stdlib_mod_fn(vm, m.operator->(), "tcsendbreak", tc_sendbreak);
+    stdlib_mod_fn(vm, m.operator->(), "tcdrain", tc_drain);
+    stdlib_mod_fn(vm, m.operator->(), "tcflush", tc_flush);
+    stdlib_mod_fn(vm, m.operator->(), "tcflow", tc_flow);
+    stdlib_mod_fn(vm, m.operator->(), "tcgetwinsize", tc_getwinsize);
+    stdlib_mod_fn(vm, m.operator->(), "tcsetwinsize", tc_setwinsize);
 
-#define TC_CONST(x) stdlib_mod_num(vm, m, #x, (double)(x))
+#define TC_CONST(x) stdlib_mod_num(vm, m.operator->(), #x, (double)(x))
     TC_CONST(B0);
     TC_CONST(B50);
     TC_CONST(B75);

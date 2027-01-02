@@ -65,8 +65,9 @@ int mcl_api_init(void) {
     };
     std::call_once(g_init_once, [&]() {
         const char *missing = nullptr;
-        g_lib = pylua::ext::dynlib_load_first((const void *)&g_sym, names, (int)(sizeof names / sizeof names[0]), true,
-                                              false);
+        pylua::ext::LibGuard guard(pylua::ext::dynlib_load_first((const void *)&g_sym, names,
+                                                                  (int)(sizeof names / sizeof names[0]), true, false));
+        g_lib = guard.h;
         if (!g_lib) {
             snprintf(g_mcl_err, sizeof g_mcl_err, "MariaDB Connector/C library (libmariadb) not found");
             return;
@@ -130,6 +131,7 @@ int mcl_api_init(void) {
     SYMOPT(server_end, "mysql_server_end");
     if (missing) {
         snprintf(g_mcl_err, sizeof g_mcl_err, "MariaDB Connector/C symbol missing: %s", missing);
+        g_lib = nullptr;
         return;
     }
 #ifdef _WIN32
@@ -149,6 +151,7 @@ int mcl_api_init(void) {
         }
     }
 #endif
+    guard.release();
     g_mcl_ok = 1;
     });
     return g_mcl_ok;

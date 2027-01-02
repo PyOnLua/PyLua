@@ -29,8 +29,11 @@ def openpty() -> tuple[int, int]:
     except (AttributeError, OSError):
         pass
     master_fd, slave_name = _open_terminal()
-
-    slave_fd = os.open(slave_name, os.O_RDWR)
+    try:
+        slave_fd = os.open(slave_name, os.O_RDWR)
+    except OSError:
+        os.close(master_fd)
+        raise
     try:
         from fcntl import ioctl, I_PUSH
     except ImportError:
@@ -164,8 +167,11 @@ def _copy(master_fd: int, master_read: Callable[[int], bytes] = _read,
             o_buf += data
 
         if master_fd in wfds:
-            n = os.write(master_fd, i_buf)
-            i_buf = i_buf[n:]
+            try:
+                n = os.write(master_fd, i_buf)
+                i_buf = i_buf[n:]
+            except OSError:
+                i_buf = b''
 
         if stdin_avail and STDIN_FILENO in rfds:
             data = stdin_read(STDIN_FILENO)
@@ -184,7 +190,10 @@ def spawn(argv: str | tuple[str, ...], master_read: Callable[[int], bytes] = _re
 
     pid, master_fd = fork()
     if pid == CHILD:
-        os.execlp(argv[0], *argv)
+        try:
+            os.execlp(argv[0], *argv)
+        except BaseException:
+            os._exit(127)
 
     try:
         mode = tcgetattr(STDIN_FILENO)
@@ -194,10 +203,11 @@ def spawn(argv: str | tuple[str, ...], master_read: Callable[[int], bytes] = _re
         restore = False
 
     try:
-        _copy(master_fd, master_read, stdin_read)
+        try:
+            _copy(master_fd, master_read, stdin_read)
+        finally:
+            if restore:
+                tcsetattr(STDIN_FILENO, tty.TCSAFLUSH, mode)
     finally:
-        if restore:
-            tcsetattr(STDIN_FILENO, tty.TCSAFLUSH, mode)
-
-    close(master_fd)
+        close(master_fd)
     return waitpid(pid, 0)[1]

@@ -69,6 +69,7 @@ struct ObjMeta {
     // module
     PyModuleDef *moddef = nullptr;
     std::string mod_name;
+    std::string mod_file;
     void *module_state = nullptr;
     // C function / module def lifetime (module init callback)
     void *cfunc_data = nullptr;
@@ -132,6 +133,7 @@ void clear_pyerr();
 PyObject *exc_type_by_name(const char *name);
 PyObject *pyexc_from_kind(VM &vm, Value exc);
 PyObject *new_exception_type(const char *name, const char *doc);
+std::string format_python_va(const char *format, va_list ap);
 void ensure_inittab_loaded();
 void clear_module_cache();
 PyObject *build_value_va_pub(const char *format, va_list ap);

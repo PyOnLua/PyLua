@@ -168,20 +168,25 @@ void sync_dict_from_value(PyObject *o) {
     std::vector<std::pair<PyObject *, PyObject *>> out;
     cur = pin.get();
     d = (pyl::Dict *)pyl::v_ptr(cur);
-    for (uint32_t i = 0; i < d->esize; ++i) {
+    for (uint32_t i = 0;; ++i) {
+        d = (pyl::Dict *)pyl::v_ptr(pin.get());
+        if (i >= d->esize)
+            break;
         pyl::Entry e = d->entries[i];
         if (e.k == VAL_UNDEF)
             continue;
+        pyl::Root<Value> rk_pin(*g.vm, e.k);
+        pyl::Root<Value> rv_pin(*g.vm, e.v);
         PyObject *nk = nullptr;
         PyObject *nv = nullptr;
         for (size_t j = 0; j < old.size(); ++j) {
             if (used[j] || !old[j].first)
                 continue;
-            if (value_matches(old[j].first, e.k)) {
+            if (value_matches(old[j].first, rk_pin.get())) {
                 nk = old[j].first;
                 old[j].first = nullptr;
                 used[j] = true;
-                if (old[j].second && value_matches(old[j].second, e.v)) {
+                if (old[j].second && value_matches(old[j].second, rv_pin.get())) {
                     nv = old[j].second;
                     old[j].second = nullptr;
                 } else if (old[j].second) {
@@ -192,12 +197,12 @@ void sync_dict_from_value(PyObject *o) {
             }
         }
         if (!nk) {
-            nk = value_to_pyobject(*g.vm, e.k);
+            nk = value_to_pyobject(*g.vm, rk_pin.get());
             if (!nk)
                 break;
         }
         if (!nv) {
-            nv = value_to_pyobject(*g.vm, e.v);
+            nv = value_to_pyobject(*g.vm, rv_pin.get());
             if (!nv) {
                 Py_DecRef(nk);
                 break;
@@ -244,10 +249,10 @@ void sync_dict_to_value(PyObject *o) {
         Value k = pyobject_to_value(*g.vm, pr.first, &ok);
         if (!ok)
             return;
+        pyl::Root<Value> rk(*g.vm, k);
         Value v = pyobject_to_value(*g.vm, pr.second, &ok);
         if (!ok)
             return;
-        pyl::Root<Value> rk(*g.vm, k);
         pyl::Root<Value> rv(*g.vm, v);
         pyl::dict_set(*g.vm, rd.handle(), rk.get(), rv.get());
     }
@@ -318,6 +323,11 @@ void capi_dealloc_object(PyObject *o) {
         }
         m->dict_entries.clear();
         unregister_live(o);
+    } else if (kind == CK_MODULE) {
+        if (m->module_state) {
+            free(m->module_state);
+            m->module_state = nullptr;
+        }
     } else if (kind == CK_CAPSULE) {
         if (m->cap_dtor) {
             auto dtor = m->cap_dtor;
@@ -668,19 +678,23 @@ Value pyobject_to_value(VM &vm, PyObject *o, bool *ok) {
         if (m->kind == CK_TUPLE) {
             auto *t = (CapiExtTuple *)o;
             Py_ssize_t n = t->ob_base.ob_size;
-            std::vector<Value> items;
-            items.reserve((size_t)n);
+            pyl::RootScope scope(vm);
+            std::vector<pyl::RootScope::Slot> slots;
+            slots.reserve((size_t)n);
             for (Py_ssize_t i = 0; i < n; ++i) {
                 bool iok = false;
                 Value iv = t->ob_item[i] ? pyobject_to_value(vm, t->ob_item[i], &iok) : VAL_NONE;
                 if (!iok)
                     return VAL_NONE;
-                items.push_back(iv);
+                slots.push_back(scope.slot(iv));
             }
-            pyl::RootScope scope(vm);
-            for (Value iv : items)
-                scope.pin(iv);
-            pyl::Tuple *tp = pyl::pyl_new_tuple(vm, items.empty() ? nullptr : items.data(), (uint32_t)items.size());
+            pyl::Tuple *tp = pyl::pyl_new_tuple_n(vm, (uint32_t)n);
+            auto stp = scope.slot(pyl::v_ptrv(tp));
+            tp = (pyl::Tuple *)pyl::v_ptr(scope.get(stp));
+            for (Py_ssize_t i = 0; i < n; ++i)
+                tp->items[i] = scope.get(slots[(size_t)i]);
+            if (n > 0 && pyl::gc_fill_barrier_needed(vm, (GCObject *)tp))
+                pyl::gc_barrier_holder(vm, (GCObject *)tp);
             if (ok)
                 *ok = true;
             return pyl::v_ptrv(tp);
@@ -797,6 +811,7 @@ PyObject *PyObject_GetAttr(PyObject *o, PyObject *name) {
         pyl::Value ov = capi::pyobject_to_value(*capi::g.vm, o, &ok);
         if (!ok)
             return nullptr;
+        pyl::Root<Value> po(*capi::g.vm, ov);
         pyl::Value nv = capi::pyobject_to_value(*capi::g.vm, name, &ok);
         if (!ok)
             return nullptr;
@@ -804,7 +819,7 @@ PyObject *PyObject_GetAttr(PyObject *o, PyObject *name) {
             capi::set_pyerr_msg("TypeError: attribute name must be string");
             return nullptr;
         }
-        pyl::Root<Value> po(*capi::g.vm, ov), pn(*capi::g.vm, nv);
+        pyl::Root<Value> pn(*capi::g.vm, nv);
         pyl::Value r = pyl::pyl_getattr(*capi::g.vm, po.get(), (pyl::Str *)pyl::v_ptr(pn.get()));
         pyl::Root<Value> pr(*capi::g.vm, r);
         return capi::value_to_pyobject(*capi::g.vm, pr.get());
@@ -840,6 +855,7 @@ int PyObject_SetAttr(PyObject *o, PyObject *name, PyObject *v) {
         pyl::Value ov = capi::pyobject_to_value(*capi::g.vm, o, &ok);
         if (!ok)
             return -1;
+        pyl::Root<Value> po(*capi::g.vm, ov);
         pyl::Value nv = capi::pyobject_to_value(*capi::g.vm, name, &ok);
         if (!ok)
             return -1;
@@ -847,13 +863,14 @@ int PyObject_SetAttr(PyObject *o, PyObject *name, PyObject *v) {
             capi::set_pyerr_msg("TypeError: attribute name must be string");
             return -1;
         }
+        pyl::Root<Value> pn(*capi::g.vm, nv);
         pyl::Value vv = VAL_NONE;
         if (v) {
             vv = capi::pyobject_to_value(*capi::g.vm, v, &ok);
             if (!ok)
                 return -1;
         }
-        pyl::Root<Value> po(*capi::g.vm, ov), pn(*capi::g.vm, nv), pv(*capi::g.vm, vv);
+        pyl::Root<Value> pv(*capi::g.vm, vv);
         pyl::pyl_setattr(*capi::g.vm, po.get(), (pyl::Str *)pyl::v_ptr(pn.get()), pv.get());
         capi::refresh_live_containers();
         return 0;
@@ -896,12 +913,13 @@ int PyObject_HasAttr(PyObject *o, PyObject *name) {
         pyl::Value ov = capi::pyobject_to_value(*capi::g.vm, o, &ok);
         if (!ok)
             return 0;
+        pyl::Root<Value> po(*capi::g.vm, ov);
         pyl::Value nv = capi::pyobject_to_value(*capi::g.vm, name, &ok);
         if (!ok)
             return 0;
         if (!pyl::v_is_ptr(nv) || pyl::v_ptr(nv)->tt != pyl::T_STR)
             return 0;
-        pyl::Root<Value> po(*capi::g.vm, ov), pn(*capi::g.vm, nv);
+        pyl::Root<Value> pn(*capi::g.vm, nv);
         pyl::Value out = VAL_NONE;
         bool hit = pyl::pyl_trygetattr(*capi::g.vm, po.get(), (pyl::Str *)pyl::v_ptr(pn.get()), &out);
         return hit ? 1 : 0;
@@ -934,10 +952,11 @@ PyObject *PyObject_GetItem(PyObject *o, PyObject *key) {
         pyl::Value ov = capi::pyobject_to_value(*capi::g.vm, o, &ok);
         if (!ok)
             return nullptr;
+        pyl::Root<Value> po(*capi::g.vm, ov);
         pyl::Value kv = capi::pyobject_to_value(*capi::g.vm, key, &ok);
         if (!ok)
             return nullptr;
-        pyl::Root<Value> po(*capi::g.vm, ov), pk(*capi::g.vm, kv);
+        pyl::Root<Value> pk(*capi::g.vm, kv);
         pyl::Value r = pyl::pyl_getitem(*capi::g.vm, po.get(), pk.get());
         pyl::Root<Value> pr(*capi::g.vm, r);
         return capi::value_to_pyobject(*capi::g.vm, pr.get());
@@ -953,16 +972,18 @@ int PyObject_SetItem(PyObject *o, PyObject *key, PyObject *v) {
         pyl::Value ov = capi::pyobject_to_value(*capi::g.vm, o, &ok);
         if (!ok)
             return -1;
+        pyl::Root<Value> po(*capi::g.vm, ov);
         pyl::Value kv = capi::pyobject_to_value(*capi::g.vm, key, &ok);
         if (!ok)
             return -1;
+        pyl::Root<Value> pk(*capi::g.vm, kv);
         pyl::Value vv = VAL_NONE;
         if (v) {
             vv = capi::pyobject_to_value(*capi::g.vm, v, &ok);
             if (!ok)
                 return -1;
         }
-        pyl::Root<Value> po(*capi::g.vm, ov), pk(*capi::g.vm, kv), pv(*capi::g.vm, vv);
+        pyl::Root<Value> pv(*capi::g.vm, vv);
         pyl::pyl_setitem(*capi::g.vm, po.get(), pk.get(), pv.get());
         capi::refresh_live_containers();
         return 0;
@@ -978,10 +999,11 @@ int PyObject_DelItem(PyObject *o, PyObject *key) {
         pyl::Value ov = capi::pyobject_to_value(*capi::g.vm, o, &ok);
         if (!ok)
             return -1;
+        pyl::Root<Value> po(*capi::g.vm, ov);
         pyl::Value kv = capi::pyobject_to_value(*capi::g.vm, key, &ok);
         if (!ok)
             return -1;
-        pyl::Root<Value> po(*capi::g.vm, ov), pk(*capi::g.vm, kv);
+        pyl::Root<Value> pk(*capi::g.vm, kv);
         pyl::pyl_delitem(*capi::g.vm, po.get(), pk.get());
         capi::refresh_live_containers();
         return 0;
@@ -1026,10 +1048,11 @@ PyObject *PyObject_RichCompare(PyObject *o1, PyObject *o2, int opid) {
         pyl::Value a = capi::pyobject_to_value(*capi::g.vm, o1, &ok);
         if (!ok)
             return nullptr;
+        pyl::Root<Value> pa(*capi::g.vm, a);
         pyl::Value b = capi::pyobject_to_value(*capi::g.vm, o2, &ok);
         if (!ok)
             return nullptr;
-        pyl::Root<Value> pa(*capi::g.vm, a), pb(*capi::g.vm, b);
+        pyl::Root<Value> pb(*capi::g.vm, b);
         bool res = false;
         if (opid == Py_EQ)
             res = pyl::pyl_eq(*capi::g.vm, pa.get(), pb.get());

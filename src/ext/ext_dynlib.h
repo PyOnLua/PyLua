@@ -34,14 +34,19 @@ inline void *dynlib_sym(pyl_ext_lib_t lib, const char *name) noexcept {
 
 #ifdef _WIN32
 inline pyl_ext_lib_t dynlib_load_in_dir(const wchar_t *dir, const char *name) noexcept {
+    if (!dir || !name)
+        return NULL;
     wchar_t wn[256], full[1300];
     int k = 0;
     const char *s = name;
     while (*s && k < 255)
         wn[k++] = (wchar_t)(unsigned char)*s++;
     wn[k] = 0;
-    lstrcpyW(full, dir);
-    lstrcatW(full, wn);
+    size_t dlen = wcslen(dir);
+    if (dlen + (size_t)k >= 1300)
+        return NULL;
+    memcpy(full, dir, dlen * sizeof(wchar_t));
+    memcpy(full + dlen, wn, ((size_t)k + 1) * sizeof(wchar_t));
     return LoadLibraryExW(full, NULL, LOAD_WITH_ALTERED_SEARCH_PATH);
 }
 

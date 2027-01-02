@@ -4,6 +4,7 @@
 #include <cstdarg>
 #include <cstdio>
 #include <cstring>
+#include <deque>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -113,7 +114,6 @@ void set_pyerr_type_msg(PyObject *type, const char *msg) {
             }
         } else {
             g_last_exc_text = msg;
-            return; // store type only via fallback below? keep type if possible
         }
     }
     Py_IncRef(type);
@@ -239,8 +239,16 @@ PyObject *new_exception_type(const char *name, const char *doc) {
     if (!name)
         name = "exceptions.CustomError";
     auto *t = new PyTypeObject();
-    init_exc_type(t, name);
-    t->tp_doc = doc;
+    static std::deque<std::string> g_dyn_strings;
+    g_dyn_strings.emplace_back(name);
+    const char *name_copy = g_dyn_strings.back().c_str();
+    const char *doc_copy = nullptr;
+    if (doc) {
+        g_dyn_strings.emplace_back(doc);
+        doc_copy = g_dyn_strings.back().c_str();
+    }
+    init_exc_type(t, name_copy);
+    t->tp_doc = doc_copy;
     g_dyn_exc_types.push_back(t);
     PyObject *r = (PyObject *)t;
     Py_IncRef(r);
@@ -300,14 +308,12 @@ void PyErr_SetNone(PyObject *type) {
 }
 
 void PyErr_FormatV(PyObject *type, const char *format, va_list vargs) {
-    char buf[1024];
     if (!format) {
         PyErr_SetString(type, "");
         return;
     }
-    vsnprintf(buf, sizeof(buf), format, vargs);
-    buf[sizeof(buf) - 1] = 0;
-    PyErr_SetString(type, buf);
+    std::string msg = capi::format_python_va(format, vargs);
+    PyErr_SetString(type, msg.c_str());
 }
 
 void PyErr_Format(PyObject *type, const char *format, ...) {
@@ -380,7 +386,8 @@ int PyErr_GivenExceptionMatches(PyObject *given, PyObject *exc) {
     if (exc == ::PyExc_BaseException)
         return 1;
     if (exc == ::PyExc_Exception)
-        return given != ::PyExc_BaseException;
+        return given != ::PyExc_BaseException && given != ::PyExc_KeyboardInterrupt &&
+               given != ::PyExc_SystemExit && given != ::PyExc_GeneratorExit;
     return 0;
 }
 

@@ -7,7 +7,7 @@
 #include <cstdio>
 #include <cwchar>
 
-typedef long Py_ssize_t;
+typedef intptr_t Py_ssize_t;
 typedef Py_ssize_t Py_hash_t;
 typedef unsigned char Py_UCS1;
 typedef uint16_t Py_UCS2;

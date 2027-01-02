@@ -46,7 +46,7 @@ deactivate () {
 # unset irrelevant variables
 deactivate nondestructive
 
-VIRTUAL_ENV="__VENV_DIR__"
+VIRTUAL_ENV=__VENV_DIR__
 export VIRTUAL_ENV
 
 _OLD_VIRTUAL_PATH="$PATH"
@@ -70,9 +70,9 @@ fi
 
 if [ -z "${VIRTUAL_ENV_DISABLE_PROMPT:-}" ] ; then
     _OLD_VIRTUAL_PS1="${PS1:-}"
-    PS1="__VENV_PROMPT__${PS1:-}"
+    PS1=__VENV_PROMPT__"${PS1:-}"
     export PS1
-    VIRTUAL_ENV_PROMPT="__VENV_PROMPT__"
+    VIRTUAL_ENV_PROMPT=__VENV_PROMPT__
     export VIRTUAL_ENV_PROMPT
 fi
 '''
@@ -88,8 +88,13 @@ setenv VIRTUAL_ENV "__VENV_DIR__"
 set _OLD_VIRTUAL_PATH="$PATH"
 setenv PATH "$VIRTUAL_ENV/__VENV_BIN_NAME__:$PATH"
 
-set _OLD_PYLUAVENV=""
-set _OLD_PYLUAVENV_SET=0
+if ($?PYLUAVENV) then
+    set _OLD_PYLUAVENV="$PYLUAVENV"
+    set _OLD_PYLUAVENV_SET=1
+else
+    set _OLD_PYLUAVENV=""
+    set _OLD_PYLUAVENV_SET=0
+endif
 setenv PYLUAVENV "$VIRTUAL_ENV"
 
 if ("$?PYTHONHOME" != 0) then
@@ -137,10 +142,10 @@ end
 
 deactivate nondestructive
 
-set -gx VIRTUAL_ENV "__VENV_DIR__"
+set -gx VIRTUAL_ENV __VENV_DIR__
 
 set -gx _OLD_VIRTUAL_PATH $PATH
-set -gx PATH "$VIRTUAL_ENV/__VENV_BIN_NAME__" $PATH
+set -gx PATH "$VIRTUAL_ENV/"__VENV_BIN_NAME__ $PATH
 
 if set -q PYLUAVENV
     set -gx _OLD_PYLUAVENV $PYLUAVENV
@@ -159,12 +164,12 @@ if test -z "$VIRTUAL_ENV_DISABLE_PROMPT"
     functions -c fish_prompt _old_fish_prompt
     function fish_prompt
         set -l old_status $status
-        printf "%s" "__VENV_PROMPT__"
+        printf "%s" __VENV_PROMPT__
         _old_fish_prompt
         return $old_status
     end
     set -gx _OLD_FISH_PROMPT_OVERRIDE 1
-    set -gx VIRTUAL_ENV_PROMPT "__VENV_PROMPT__"
+    set -gx VIRTUAL_ENV_PROMPT __VENV_PROMPT__
 end
 '''
 
@@ -196,10 +201,10 @@ function global:deactivate ([switch]$NonDestructive) {
 
 deactivate -NonDestructive
 
-$env:VIRTUAL_ENV = "__VENV_DIR__"
+$env:VIRTUAL_ENV = __VENV_DIR__
 
 $global:_OLD_VIRTUAL_PATH = $env:PATH
-$env:PATH = $env:VIRTUAL_ENV + "\__VENV_BIN_NAME__;" + $env:PATH
+$env:PATH = (Join-Path $env:VIRTUAL_ENV __VENV_BIN_NAME__) + [System.IO.Path]::PathSeparator + $env:PATH
 
 if (Test-Path Env:PYLUAVENV) {
     $global:_OLD_PYLUAVENV = $env:PYLUAVENV
@@ -216,9 +221,9 @@ if (-not $env:VIRTUAL_ENV_DISABLE_PROMPT) {
     }
     function global:prompt {
         $previous_prompt_value = & $global:_OLD_VIRTUAL_PROMPT
-        "__VENV_PROMPT__$previous_prompt_value"
+        __VENV_PROMPT__ + $previous_prompt_value
     }
-    $env:VIRTUAL_ENV_PROMPT = "__VENV_PROMPT__"
+    $env:VIRTUAL_ENV_PROMPT = __VENV_PROMPT__
 }
 '''
 
@@ -235,17 +240,26 @@ if defined _OLD_VIRTUAL_PATH (
 )
 set "PATH=%VIRTUAL_ENV%\__VENV_BIN_NAME__;%PATH%"
 
-if defined PYLUAVENV (
-    set "_OLD_PYLUAVENV=%PYLUAVENV%"
-    set "_OLD_PYLUAVENV_SET=1"
-) else (
-    set "_OLD_PYLUAVENV_SET=0"
+if not defined _OLD_PYLUAVENV_SET (
+    if defined PYLUAVENV (
+        set "_OLD_PYLUAVENV=%PYLUAVENV%"
+        set "_OLD_PYLUAVENV_SET=1"
+    ) else (
+        set "_OLD_PYLUAVENV_SET=0"
+    )
 )
 set "PYLUAVENV=%VIRTUAL_ENV%"
 
 if defined VIRTUAL_ENV_DISABLE_PROMPT goto :done
+if not defined _OLD_VIRTUAL_PROMPT (
+    if defined PROMPT set "_OLD_VIRTUAL_PROMPT=%PROMPT%"
+)
 set "VIRTUAL_ENV_PROMPT=__VENV_PROMPT__"
-if defined PROMPT set "PROMPT=__VENV_PROMPT__%PROMPT%"
+if defined _OLD_VIRTUAL_PROMPT (
+    set "PROMPT=__VENV_PROMPT__%_OLD_VIRTUAL_PROMPT%"
+) else if defined PROMPT (
+    set "PROMPT=__VENV_PROMPT__%PROMPT%"
+)
 
 :done
 '''
@@ -278,19 +292,98 @@ def _command_line() -> str:
     """返回拼接后的当前创建命令行文本（写入 pyvenv.cfg 的 command 项）。"""
     parts = []
     for arg in sys.argv:
-        text = str(arg)
+        text = str(arg).replace('\r', ' ').replace('\n', ' ')
         if text == '' or ' ' in text or '\t' in text or '"' in text:
             text = '"' + text.replace('"', '\\"') + '"'
         parts.append(text)
     return ' '.join(parts)
 
 
-def _replace_variables(text: str, context: typing.Any) -> str:
-    """把脚本模板中的 __VENV_DIR__ / __VENV_BIN_NAME__ / __VENV_PROMPT__ 占位符替换为环境取值。"""
-    text = text.replace('__VENV_DIR__', str(context.env_dir))
-    text = text.replace('__VENV_BIN_NAME__', str(context.bin_name))
-    text = text.replace('__VENV_PROMPT__', str(context.prompt))
-    return text
+def _quote_sh(val: str) -> str:
+    val = val.replace('\r', ' ').replace('\n', ' ')
+    return "'" + val.replace("'", "'\"'\"'") + "'"
+
+
+def _escape_csh(val: str) -> str:
+    val = val.replace('\r', ' ').replace('\n', ' ')
+    val = val.replace('\\', '\\\\').replace('"', '\\"')
+    val = val.replace('$', '\\$').replace('`', '\\`').replace('!', '\\!')
+    return val
+
+
+def _quote_fish(val: str) -> str:
+    val = val.replace('\r', ' ').replace('\n', ' ')
+    return "'" + val.replace('\\', '\\\\').replace("'", "\\'") + "'"
+
+
+def _quote_ps1(val: str) -> str:
+    val = val.replace('\r', ' ').replace('\n', ' ')
+    return "'" + val.replace("'", "''") + "'"
+
+
+def _escape_bat(val: str) -> str:
+    val = val.replace('\r', ' ').replace('\n', ' ').replace('"', '')
+    return val.replace('%', '%%')
+
+
+def _replace_variables(text: str, context: typing.Any, script_name: str = '') -> str:
+    """按目标 shell 语法单次安全替换 __VENV_DIR__ / __VENV_BIN_NAME__ / __VENV_PROMPT__。"""
+    raw_dir = str(context.env_dir)
+    raw_bin = str(context.bin_name)
+    raw_prompt = str(context.prompt)
+    if script_name == 'activate':
+        mapping = {
+            '__VENV_DIR__': _quote_sh(raw_dir),
+            '__VENV_BIN_NAME__': raw_bin,
+            '__VENV_PROMPT__': _quote_sh(raw_prompt),
+        }
+    elif script_name == 'activate.csh':
+        mapping = {
+            '__VENV_DIR__': _escape_csh(raw_dir),
+            '__VENV_BIN_NAME__': _escape_csh(raw_bin),
+            '__VENV_PROMPT__': _escape_csh(raw_prompt),
+        }
+    elif script_name == 'activate.fish':
+        mapping = {
+            '__VENV_DIR__': _quote_fish(raw_dir),
+            '__VENV_BIN_NAME__': _quote_fish(raw_bin),
+            '__VENV_PROMPT__': _quote_fish(raw_prompt),
+        }
+    elif script_name == 'Activate.ps1':
+        mapping = {
+            '__VENV_DIR__': _quote_ps1(raw_dir),
+            '__VENV_BIN_NAME__': _quote_ps1(raw_bin),
+            '__VENV_PROMPT__': _quote_ps1(raw_prompt),
+        }
+    elif script_name in ('activate.bat', 'deactivate.bat'):
+        mapping = {
+            '__VENV_DIR__': _escape_bat(raw_dir),
+            '__VENV_BIN_NAME__': _escape_bat(raw_bin),
+            '__VENV_PROMPT__': _escape_bat(raw_prompt),
+        }
+    else:
+        mapping = {
+            '__VENV_DIR__': raw_dir,
+            '__VENV_BIN_NAME__': raw_bin,
+            '__VENV_PROMPT__': raw_prompt,
+        }
+    tokens = ('__VENV_DIR__', '__VENV_BIN_NAME__', '__VENV_PROMPT__')
+    out = []
+    i = 0
+    n = len(text)
+    while i < n:
+        hit = None
+        for tok in tokens:
+            if text.startswith(tok, i):
+                hit = tok
+                break
+        if hit is not None:
+            out.append(mapping[hit])
+            i += len(hit)
+        else:
+            out.append(text[i])
+            i += 1
+    return ''.join(out)
 
 
 def _script_templates() -> typing.List[typing.Tuple[str, str]]:
@@ -323,6 +416,8 @@ class EnvBuilder:
                  *,
                  scm_ignore_files: typing.Iterable[str] = ('git',)) -> None:
         """保存创建选项（参数名与语义对齐 CPython venv.EnvBuilder；默认生成 git 忽略文件）。"""
+        if clear and upgrade:
+            raise ValueError("Cannot specify both 'clear' and 'upgrade'")
         self.system_site_packages = system_site_packages
         self.clear = clear
         self.symlinks = symlinks
@@ -338,8 +433,11 @@ class EnvBuilder:
     def create(self, env_dir: str) -> bool:
         """在 env_dir 创建或更新虚拟环境，成功返回 True。"""
         env_dir = os.path.abspath(env_dir)
-        if self.clear and os.path.exists(env_dir):
-            self.clear_directory(env_dir)
+        if self.clear:
+            if os.path.islink(env_dir):
+                os.unlink(env_dir)
+            elif os.path.exists(env_dir):
+                self.clear_directory(env_dir)
         env_name = os.path.basename(env_dir.rstrip('/\\'))
         if not env_name:
             env_name = env_dir
@@ -370,6 +468,9 @@ class EnvBuilder:
 
     def clear_directory(self, env_dir: str) -> None:
         """清空已存在的环境目录内容（目录本身保留，供后续重建）。"""
+        if os.path.islink(env_dir):
+            os.unlink(env_dir)
+            return
         if not os.path.exists(env_dir):
             return
         if not os.path.isdir(env_dir):
@@ -378,12 +479,9 @@ class EnvBuilder:
         for name in os.listdir(env_dir):
             path = os.path.join(env_dir, name)
             if os.path.isdir(path) and not os.path.islink(path):
-                shutil.rmtree(path, ignore_errors=True)
+                shutil.rmtree(path)
             else:
-                try:
-                    os.remove(path)
-                except OSError:
-                    pass
+                os.remove(path)
 
     def ensure_directories(self, context: typing.Any) -> None:
         """创建环境根目录、脚本目录与 Lib/site-packages 目录，并登记到 context。"""
@@ -454,7 +552,7 @@ class EnvBuilder:
         for name, template in _script_templates():
             dst = os.path.join(context.bin_path, name)
             with open(dst, 'w', encoding='utf-8') as f:
-                f.write(_replace_variables(template, context))
+                f.write(_replace_variables(template, context, name))
             if os.name != 'nt' and not name.endswith('.ps1'):
                 try:
                     os.chmod(dst, 0o755)
@@ -478,7 +576,7 @@ class EnvBuilder:
             with open(src, 'r', encoding='utf-8') as f:
                 data = f.read()
             with open(dst, 'w', encoding='utf-8') as f:
-                f.write(_replace_variables(data, context))
+                f.write(_replace_variables(data, context, name))
             if os.name != 'nt':
                 try:
                     os.chmod(dst, 0o755)

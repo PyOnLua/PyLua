@@ -19,25 +19,26 @@ static PyObject *call_impl(PyObject *callable, PyObject *args, PyObject *kwargs)
         if (!ok)
             return nullptr;
         pyl::Root<Value> pf(vm, fv);
-        std::vector<Value> argvals;
+        pyl::RootScope scope(vm);
+        std::vector<pyl::RootScope::Slot> arg_slots;
         if (args && args != py_none()) {
             if (args->ob_type != &PyTuple_Type) {
                 set_pyerr_msg("TypeError: argument list must be a tuple");
                 return nullptr;
             }
             auto *t = (CapiExtTuple *)args;
-            argvals.reserve((size_t)t->ob_base.ob_size);
+            arg_slots.reserve((size_t)t->ob_base.ob_size);
             for (Py_ssize_t i = 0; i < t->ob_base.ob_size; ++i) {
                 PyObject *it = t->ob_item[i];
                 if (!it) {
-                    argvals.push_back(VAL_NONE);
+                    arg_slots.push_back(scope.slot(VAL_NONE));
                     continue;
                 }
                 bool iok = false;
                 Value iv = pyobject_to_value(vm, it, &iok);
                 if (!iok)
                     return nullptr;
-                argvals.push_back(iv);
+                arg_slots.push_back(scope.slot(iv));
             }
         }
         pyl::Root<Dict> rkw(vm, nullptr);
@@ -56,6 +57,10 @@ static PyObject *call_impl(PyObject *callable, PyObject *args, PyObject *kwargs)
             }
             rkw.set(kv);
         }
+        std::vector<Value> argvals;
+        argvals.reserve(arg_slots.size());
+        for (const auto &sl : arg_slots)
+            argvals.push_back(scope.get(sl));
         Value out = VAL_NONE;
         int rc = pyl::pyl_call_status(vm, pf.get(), argvals.empty() ? nullptr : argvals.data(),
                                       (uint32_t)argvals.size(), rkw.handle(), &out);

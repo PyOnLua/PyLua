@@ -15,6 +15,7 @@ endfunction()
 file(GLOB_RECURSE PYL_SRC CONFIGURE_DEPENDS src/*.cpp)
 # src/ext/ 全是外置插件（.pil）源码/适配 TU：单独按 MODULE 编译，不进内核库。
 list(FILTER PYL_SRC EXCLUDE REGEX "/src/ext/")
+list(FILTER PYL_SRC EXCLUDE REGEX "/src/capi/")
 # 可选分配器覆盖适配 TU 不进内核（只在 PYL_USE_MIMALLOC 时编入 mimalloc_override）
 list(REMOVE_ITEM PYL_SRC ${CMAKE_SOURCE_DIR}/src/ext/mimalloc_override.cpp)
 

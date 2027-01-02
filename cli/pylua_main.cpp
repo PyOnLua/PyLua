@@ -803,9 +803,9 @@ int main(int argc, char** argv) {
     // 约定式 -m：导入模块并调用其 main()（本仓脚本模块无 __main__.pyl；与 CPython runpy 语义不同，见已知问题）
     std::string boot = "import sys\nimport ";
     boot += module;
-    boot += " as _m\nsys.argv[0] = getattr(_m, '__file__', '";
+    boot += " as _m\nsys.argv[0] = getattr(_m, '__file__', None) or '";
     boot += module;
-    boot += "')\n_main = getattr(_m, 'main', None)\n"
+    boot += "'\n_main = getattr(_m, 'main', None)\n"
             "if _main is None:\n"
             "    raise SystemExit('pylua: module has no main(): " + std::string(module) + "')\n"
             "_main()\n";

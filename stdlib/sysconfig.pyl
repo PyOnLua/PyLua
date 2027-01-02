@@ -89,9 +89,22 @@ def _expand_vars(scheme: str, vars: typing.Optional[typing.Dict[str, str]] = Non
     out = {}
     for name in _SCHEMES[scheme]:
         text = _SCHEMES[scheme][name]
-        for key in values:
-            text = text.replace('{' + key + '}', values[key])
-        out[name] = text
+        # 单次扫描替换占位符，避免展开值自身含 {key} 时二次替换
+        buf = []
+        i = 0
+        n = len(text)
+        while i < n:
+            if text[i] == '{':
+                end = text.find('}', i + 1)
+                if end != -1:
+                    k = text[i + 1:end]
+                    if k in values:
+                        buf.append(values[k])
+                        i = end + 1
+                        continue
+            buf.append(text[i])
+            i += 1
+        out[name] = ''.join(buf)
     return out
 
 
@@ -106,11 +119,11 @@ def get_platform() -> str:
     machine = (platform.machine() or '').lower()
     if _is_nt():
         if machine in ('amd64', 'x86_64', 'x64'):
-            machine = 'amd64'
-        elif machine in ('x86', 'i386', 'i686'):
-            machine = 'win32'
-        elif not machine:
-            machine = 'amd64'
+            return 'win-amd64'
+        if machine in ('x86', 'i386', 'i686'):
+            return 'win32'
+        if not machine:
+            return 'win-amd64'
         return 'win-' + machine
     if not machine:
         machine = 'unknown'

@@ -184,10 +184,11 @@ static PyObject *num_binop(PyObject *a, PyObject *b, pyl::Op op) {
         Value av = pyobject_to_value(*g.vm, a, &ok);
         if (!ok)
             return nullptr;
+        pyl::Root<Value> pa(*g.vm, av);
         Value bv = pyobject_to_value(*g.vm, b, &ok);
         if (!ok)
             return nullptr;
-        pyl::Root<Value> pa(*g.vm, av), pb(*g.vm, bv);
+        pyl::Root<Value> pb(*g.vm, bv);
         Value r = pyl::pyl_arith(*g.vm, op, pa.get(), pb.get());
         pyl::Root<Value> pr(*g.vm, r);
         return value_to_pyobject(*g.vm, pr.get());
@@ -516,14 +517,13 @@ PyObject *PyUnicode_Concat(PyObject *left, PyObject *right) {
     s.append(r, (size_t)rn);
     return PyUnicode_FromStringAndSize(s.data(), (Py_ssize_t)s.size());
 }
-PyObject *PyUnicode_FromFormat(const char *format, ...) {
-    if (!format) {
-        capi::set_pyerr_msg("TypeError: NULL format");
-        return nullptr;
-    }
+} // extern "C"
+
+namespace capi {
+std::string format_python_va(const char *format, va_list ap) {
     std::string out;
-    va_list ap;
-    va_start(ap, format);
+    va_list copy;
+    va_copy(copy, ap);
     for (const char *p = format; *p; ++p) {
         if (*p != '%') {
             out.push_back(*p);
@@ -534,48 +534,66 @@ PyObject *PyUnicode_FromFormat(const char *format, ...) {
             out.push_back('%');
             continue;
         }
-        bool is_long = false;
-        while (*p == 'l' || *p == 'z' || *p == 't' || *p == 'j') {
-            is_long = true;
+        int len_mod = 0; // 0=int, 1=long, 2=long long, 3=size_t/ssize_t
+        if (*p == 'l') {
+            ++p;
+            if (*p == 'l') {
+                len_mod = 2;
+                ++p;
+            } else {
+                len_mod = 1;
+            }
+        } else if (*p == 'z' || *p == 't' || *p == 'j') {
+            len_mod = 3;
             ++p;
         }
         if (*p == 's') {
-            const char *s = va_arg(ap, const char *);
+            const char *s = va_arg(copy, const char *);
             out.append(s ? s : "(null)");
         } else if (*p == 'd' || *p == 'i') {
-            long long v = is_long ? va_arg(ap, long long) : (long long)va_arg(ap, int);
+            long long v = (len_mod == 2) ? va_arg(copy, long long)
+                        : (len_mod == 3) ? (long long)va_arg(copy, Py_ssize_t)
+                        : (len_mod == 1) ? (long long)va_arg(copy, long)
+                                         : (long long)va_arg(copy, int);
             out.append(std::to_string(v));
         } else if (*p == 'u' || *p == 'x' || *p == 'X' || *p == 'o') {
-            unsigned long long v = is_long ? va_arg(ap, unsigned long long) : (unsigned long long)va_arg(ap, unsigned int);
+            unsigned long long v = (len_mod == 2) ? va_arg(copy, unsigned long long)
+                                 : (len_mod == 3) ? (unsigned long long)va_arg(copy, size_t)
+                                 : (len_mod == 1) ? (unsigned long long)va_arg(copy, unsigned long)
+                                                  : (unsigned long long)va_arg(copy, unsigned int);
             char buf[64];
-            if (*p == 'u')
-                snprintf(buf, sizeof(buf), "%llu", v);
-            else if (*p == 'x')
-                snprintf(buf, sizeof(buf), "%llx", v);
-            else if (*p == 'X')
-                snprintf(buf, sizeof(buf), "%llX", v);
-            else
-                snprintf(buf, sizeof(buf), "%llo", v);
+            snprintf(buf, sizeof(buf),
+                     (*p == 'u') ? "%llu" : (*p == 'x') ? "%llx" : (*p == 'X') ? "%llX" : "%llo", v);
+            out.append(buf);
+        } else if (*p == 'p') {
+            void *ptr = va_arg(copy, void *);
+            char buf[32];
+            snprintf(buf, sizeof(buf), "%p", ptr);
             out.append(buf);
         } else if (*p == 'f' || *p == 'g' || *p == 'e' || *p == 'F') {
-            double d = va_arg(ap, double);
-            char buf[96];
-            snprintf(buf, sizeof(buf), "%f", d);
+            double d = va_arg(copy, double);
+            char buf[128];
+            snprintf(buf, sizeof(buf), "%g", d);
             out.append(buf);
         } else if (*p == 'c') {
-            int c = va_arg(ap, int);
+            int c = va_arg(copy, int);
             out.push_back((char)c);
-        } else if (*p == 'R' || *p == 'S' || *p == 'O') {
-            PyObject *o = va_arg(ap, PyObject *);
-            PyObject *s = (*p == 'R') ? PyObject_Repr(o) : PyObject_Str(o);
-            if (!s) {
-                va_end(ap);
-                return nullptr;
+        } else if (*p == 'R' || *p == 'S' || *p == 'U' || *p == 'O' || *p == 'A') {
+            PyObject *o = va_arg(copy, PyObject *);
+            if (!o) {
+                out.append("<NULL>");
+            } else {
+                PyObject *s = (*p == 'R') ? PyObject_Repr(o) : PyObject_Str(o);
+                if (s) {
+                    const char *u = PyUnicode_AsUTF8(s);
+                    if (u)
+                        out.append(u);
+                    Py_DecRef(s);
+                } else {
+                    clear_pyerr();
+                    out.append("<err>");
+                }
             }
-            const char *u = PyUnicode_AsUTF8(s);
-            if (u)
-                out.append(u);
-            Py_DecRef(s);
         } else if (*p == 0) {
             break;
         } else {
@@ -583,6 +601,21 @@ PyObject *PyUnicode_FromFormat(const char *format, ...) {
             out.push_back(*p);
         }
     }
+    va_end(copy);
+    return out;
+}
+} // namespace capi
+
+extern "C" {
+
+PyObject *PyUnicode_FromFormat(const char *format, ...) {
+    if (!format) {
+        capi::set_pyerr_msg("TypeError: NULL format");
+        return nullptr;
+    }
+    va_list ap;
+    va_start(ap, format);
+    std::string out = capi::format_python_va(format, ap);
     va_end(ap);
     return PyUnicode_FromStringAndSize(out.data(), (Py_ssize_t)out.size());
 }
@@ -598,16 +631,18 @@ PyObject *PyBytes_FromStringAndSize(const char *v, Py_ssize_t len) {
         }
         len = (Py_ssize_t)strlen(v);
     }
-    if (!v && len > 0) {
-        capi::set_pyerr_msg("TypeError: NULL bytes with size");
-        return nullptr;
-    }
     if (len > (Py_ssize_t)UINT32_MAX) {
         capi::set_pyerr_msg("OverflowError: bytes too large");
         return nullptr;
     }
     auto guard = [&]() -> PyObject * {
-        pyl::Bytes *b = pyl::pyl_new_bytes(*capi::g.vm, v ? v : "", (uint32_t)len);
+        pyl::Bytes *b = nullptr;
+        if (v || len == 0) {
+            b = pyl::pyl_new_bytes(*capi::g.vm, v ? v : "", (uint32_t)len);
+        } else {
+            std::string zeros((size_t)len, '\0');
+            b = pyl::pyl_new_bytes(*capi::g.vm, zeros.data(), (uint32_t)len);
+        }
         Value bv = pyl::v_ptrv(b);
         pyl::Root<Value> pin(*capi::g.vm, bv);
         return capi::make_bytes_pyobj(*capi::g.vm, pin.get());
@@ -702,10 +737,11 @@ int PyList_SetItem(PyObject *o, Py_ssize_t i, PyObject *item) {
             Py_DecRef(item);
         return -1;
     }
-    if (lo->ob_item[i] && lo->ob_item[i] != item)
+    if (lo->ob_item[i])
         Py_DecRef(lo->ob_item[i]);
     lo->ob_item[i] = item;
-    capi::sync_list_to_value(o);
+    if (capi::g.vm)
+        capi::capi_guard_ret(*capi::g.vm, [&]() -> int { capi::sync_list_to_value(o); return 0; }, -1);
     return 0;
 }
 int PyList_Append(PyObject *o, PyObject *item) {
@@ -732,12 +768,17 @@ int PyList_Append(PyObject *o, PyObject *item) {
     }
     Py_IncRef(item);
     lo->ob_item[lo->ob_base.ob_size++] = item;
-    capi::sync_list_to_value(o);
+    if (capi::g.vm)
+        capi::capi_guard_ret(*capi::g.vm, [&]() -> int { capi::sync_list_to_value(o); return 0; }, -1);
     return 0;
 }
 int PyList_Insert(PyObject *o, Py_ssize_t where, PyObject *item) {
     if (!o || o->ob_type != &PyList_Type) {
         capi::set_pyerr_msg("TypeError: expected list");
+        return -1;
+    }
+    if (!item) {
+        capi::set_pyerr_msg("TypeError: NULL item");
         return -1;
     }
     auto *lo = (CapiExtList *)o;
@@ -766,7 +807,8 @@ int PyList_Insert(PyObject *o, Py_ssize_t where, PyObject *item) {
     Py_IncRef(item);
     lo->ob_item[where] = item;
     lo->ob_base.ob_size = n + 1;
-    capi::sync_list_to_value(o);
+    if (capi::g.vm)
+        capi::capi_guard_ret(*capi::g.vm, [&]() -> int { capi::sync_list_to_value(o); return 0; }, -1);
     return 0;
 }
 int PyList_Clear(PyObject *o) {
@@ -782,7 +824,8 @@ int PyList_Clear(PyObject *o) {
         }
     }
     lo->ob_base.ob_size = 0;
-    capi::sync_list_to_value(o);
+    if (capi::g.vm)
+        capi::capi_guard_ret(*capi::g.vm, [&]() -> int { capi::sync_list_to_value(o); return 0; }, -1);
     return 0;
 }
 int PyList_Reverse(PyObject *o) {
@@ -797,7 +840,8 @@ int PyList_Reverse(PyObject *o) {
         lo->ob_item[i] = lo->ob_item[n - 1 - i];
         lo->ob_item[n - 1 - i] = t;
     }
-    capi::sync_list_to_value(o);
+    if (capi::g.vm)
+        capi::capi_guard_ret(*capi::g.vm, [&]() -> int { capi::sync_list_to_value(o); return 0; }, -1);
     return 0;
 }
 PyObject *PyList_GetSlice(PyObject *o, Py_ssize_t low, Py_ssize_t high) {
@@ -863,7 +907,8 @@ int PyList_SetSlice(PyObject *o, Py_ssize_t low, Py_ssize_t high, PyObject *list
     for (size_t i = 0; i < repl.size(); ++i)
         lo->ob_item[low + (Py_ssize_t)i] = repl[i];
     lo->ob_base.ob_size = newn;
-    capi::sync_list_to_value(o);
+    if (capi::g.vm)
+        capi::capi_guard_ret(*capi::g.vm, [&]() -> int { capi::sync_list_to_value(o); return 0; }, -1);
     return 0;
 }
 PyObject *PyList_AsTuple(PyObject *o) {
@@ -916,6 +961,8 @@ int PyList_Extend(PyObject *o, PyObject *iterable) {
 
 // ---------------- tuples ----------------
 PyObject *PyTuple_New(Py_ssize_t len) {
+    if (!capi::g.vm)
+        return nullptr;
     auto guard = [&]() -> PyObject * { return capi::make_tuple_new(len); };
     return capi::capi_guard_ret(*capi::g.vm, guard, (PyObject *)nullptr);
 }
@@ -952,7 +999,7 @@ int PyTuple_SetItem(PyObject *o, Py_ssize_t i, PyObject *item) {
             Py_DecRef(item);
         return -1;
     }
-    if (t->ob_item[i] && t->ob_item[i] != item)
+    if (t->ob_item[i])
         Py_DecRef(t->ob_item[i]);
     t->ob_item[i] = item;
     return 0;
@@ -1031,24 +1078,31 @@ static PyObject *dict_get_impl(PyObject *mp, PyObject *key, bool *err) {
             *err = true;
         return nullptr;
     }
-    capi::sync_dict_from_value(mp);
-    capi::ObjMeta *m = capi::meta_of(mp);
-    if (!m) {
+    if (!capi::g.vm) {
         if (err)
             *err = true;
         return nullptr;
     }
-    Py_ssize_t idx = capi::dict_find(*capi::g.vm, m, key);
-    if (idx == -2) {
-        if (err)
-            *err = true;
-        return nullptr;
-    }
-    if (idx < 0)
-        return nullptr;
-    auto *d = (CapiExtDict *)mp;
-    d->ma_used = (Py_ssize_t)m->dict_entries.size();
-    return m->dict_entries[(size_t)idx].second;
+    return capi::capi_guard_ret(*capi::g.vm, [&]() -> PyObject * {
+        capi::sync_dict_from_value(mp);
+        capi::ObjMeta *m = capi::meta_of(mp);
+        if (!m) {
+            if (err)
+                *err = true;
+            return nullptr;
+        }
+        Py_ssize_t idx = capi::dict_find(*capi::g.vm, m, key);
+        if (idx == -2) {
+            if (err)
+                *err = true;
+            return nullptr;
+        }
+        if (idx < 0)
+            return nullptr;
+        auto *d = (CapiExtDict *)mp;
+        d->ma_used = (Py_ssize_t)m->dict_entries.size();
+        return m->dict_entries[(size_t)idx].second;
+    }, (PyObject *)nullptr);
 }
 PyObject *PyDict_GetItem(PyObject *mp, PyObject *key) { return dict_get_impl(mp, key, nullptr); }
 PyObject *PyDict_GetItemWithError(PyObject *mp, PyObject *key) { return dict_get_impl(mp, key, nullptr); }
@@ -1205,7 +1259,8 @@ Py_ssize_t PyDict_Size(PyObject *mp) {
         capi::set_pyerr_msg("TypeError: expected dict");
         return -1;
     }
-    capi::sync_dict_from_value(mp);
+    if (capi::g.vm)
+        capi::capi_guard_ret(*capi::g.vm, [&]() -> int { capi::sync_dict_from_value(mp); return 0; }, -1);
     capi::ObjMeta *m = capi::meta_of(mp);
     if (!m)
         return -1;
@@ -1228,13 +1283,16 @@ void PyDict_Clear(PyObject *mp) {
     }
     auto *d = (CapiExtDict *)mp;
     d->ma_used = 0;
-    capi::sync_dict_to_value(mp);
+    if (capi::g.vm)
+        capi::capi_guard_ret(*capi::g.vm, [&]() -> int { capi::sync_dict_to_value(mp); return 0; }, -1);
 }
 int PyDict_Next(PyObject *mp, Py_ssize_t *pos, PyObject **key, PyObject **value) {
     if (!mp || mp->ob_type != &PyDict_Type || !pos) {
         capi::set_pyerr_msg("TypeError: expected dict");
         return 0;
     }
+    if (*pos == 0 && capi::g.vm)
+        capi::capi_guard_ret(*capi::g.vm, [&]() -> int { capi::sync_dict_from_value(mp); return 0; }, -1);
     capi::ObjMeta *m = capi::meta_of(mp);
     if (!m)
         return 0;
@@ -1269,6 +1327,8 @@ PyObject *PyDict_Values(PyObject *mp) {
         capi::set_pyerr_msg("TypeError: expected dict");
         return nullptr;
     }
+    if (capi::g.vm)
+        capi::capi_guard_ret(*capi::g.vm, [&]() -> int { capi::sync_dict_from_value(mp); return 0; }, -1);
     PyObject *out = PyList_New(0);
     if (!out)
         return nullptr;
@@ -1288,6 +1348,8 @@ PyObject *PyDict_Items(PyObject *mp) {
         capi::set_pyerr_msg("TypeError: expected dict");
         return nullptr;
     }
+    if (capi::g.vm)
+        capi::capi_guard_ret(*capi::g.vm, [&]() -> int { capi::sync_dict_from_value(mp); return 0; }, -1);
     PyObject *out = PyList_New(0);
     if (!out)
         return nullptr;
@@ -1319,6 +1381,8 @@ PyObject *PyDict_Copy(PyObject *mp) {
         capi::set_pyerr_msg("TypeError: expected dict");
         return nullptr;
     }
+    if (capi::g.vm)
+        capi::capi_guard_ret(*capi::g.vm, [&]() -> int { capi::sync_dict_from_value(mp); return 0; }, -1);
     PyObject *out = PyDict_New();
     if (!out)
         return nullptr;

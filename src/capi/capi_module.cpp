@@ -30,13 +30,18 @@ static void bv_skip_ws(BVState &st) {
 
 static PyObject *bv_make_tuple(std::vector<PyObject *> &items) {
     PyObject *t = PyTuple_New((Py_ssize_t)items.size());
-    if (!t)
+    if (!t) {
+        for (PyObject *o : items)
+            Py_DecRef(o);
+        items.clear();
         return nullptr;
+    }
     for (size_t i = 0; i < items.size(); ++i) {
         if (PyTuple_SetItem(t, (Py_ssize_t)i, items[i]) != 0) {
             for (size_t j = i + 1; j < items.size(); ++j)
                 Py_DecRef(items[j]);
             Py_DecRef(t);
+            items.clear();
             return nullptr;
         }
     }
@@ -234,8 +239,8 @@ static PyObject *bv_parse_one(BVState &st) {
         return Py_NewRef(obj);
     }
     case 'b': {
-        unsigned char v = (unsigned char)va_arg(*st.ap, int);
-        return PyBool_FromLong(v != 0);
+        signed char v = (signed char)va_arg(*st.ap, int);
+        return PyLong_FromLong((long)v);
     }
     case 'B': {
         unsigned char v = (unsigned char)va_arg(*st.ap, unsigned int);
@@ -292,7 +297,7 @@ static PyObject *bv_parse_one(BVState &st) {
     case 'c': {
         int v = va_arg(*st.ap, int);
         char buf[1] = {(char)v};
-        return PyUnicode_FromStringAndSize(buf, 1);
+        return PyBytes_FromStringAndSize(buf, 1);
     }
     default:
         st.err = true;
@@ -328,7 +333,7 @@ static PyObject *build_value_va(const char *format, va_list ap) {
     }
     va_end(copy);
     if (items.empty()) {
-        return nullptr;
+        return Py_NewRef(py_none());
     }
     if (items.size() == 1)
         return items[0];
@@ -591,7 +596,16 @@ static bool parse_one_obj(ParseUnit &u, PyObject *obj, bool present, va_list *ap
             *out = obj;
         return true;
     }
-    case 'S':
+    case 'S': {
+        if (!obj || obj->ob_type != &PyBytes_Type) {
+            set_pyerr_msg("TypeError: expected bytes");
+            return false;
+        }
+        PyObject **out = va_arg(*ap, PyObject **);
+        if (out)
+            *out = obj;
+        return true;
+    }
     case 'U': {
         if (!obj || obj->ob_type != &PyUnicode_Type) {
             set_pyerr_msg("TypeError: expected str");
@@ -704,8 +718,6 @@ static PyObject *make_args_tuple(VM &vm, uint32_t args_base, int nargs) {
                 Value v = vm.co->vs.slots[args_base + (uint32_t)i];
                 PyObject *o = value_to_pyobject(vm, v);
                 if (!o) {
-                    for (int j = 0; j < i; ++j)
-                        Py_DecRef(to->ob_item[j]);
                     Py_DecRef(tup);
                     return nullptr;
                 }
@@ -763,13 +775,32 @@ static Value cfunc_trampoline(VM &vm, uint32_t args_base, int nargs, Handle<Dict
             throw_pyerr_as_pylua(vm);
         }
         kwargs_dict = make_kwargs_dict(vm, kw);
+        PyObject *kwnames = nullptr;
+        if ((flags & METH_KEYWORDS) && kwargs_dict && kwargs_dict->ob_type == &PyDict_Type) {
+            Py_ssize_t ksz = PyDict_Size(kwargs_dict);
+            if (ksz > 0) {
+                kwnames = PyTuple_New(ksz);
+                if (kwnames) {
+                    Py_ssize_t pos = 0, idx = 0;
+                    PyObject *kk = nullptr, *kv = nullptr;
+                    while (PyDict_Next(kwargs_dict, &pos, &kk, &kv) && idx < ksz) {
+                        Py_IncRef(kk);
+                        PyTuple_SetItem(kwnames, idx++, kk);
+                        Py_IncRef(kv);
+                        fast_buf.push_back(kv);
+                    }
+                }
+            }
+        }
         auto fn = (PyObject *(*)(PyObject *, PyObject *const *, Py_ssize_t, PyObject *))cd->def.ml_meth;
         if (flags & METH_KEYWORDS) {
-            result = fn(py_self, fast_buf.data(), (Py_ssize_t)nargs, kwargs_dict);
+            result = fn(py_self, fast_buf.data(), (Py_ssize_t)nargs, kwnames);
         } else {
             auto fn2 = (PyObject *(*)(PyObject *, PyObject *const *, Py_ssize_t))cd->def.ml_meth;
             result = fn2(py_self, fast_buf.data(), (Py_ssize_t)nargs);
         }
+        if (kwnames)
+            Py_DecRef(kwnames);
     } else if (flags & METH_NOARGS) {
         auto fn = (PyObject *(*)(PyObject *, PyObject *))cd->def.ml_meth;
         result = fn(py_self, nullptr);
@@ -788,8 +819,7 @@ static Value cfunc_trampoline(VM &vm, uint32_t args_base, int nargs, Handle<Dict
             throw_pyerr_as_pylua(vm);
         auto fn = (PyObject *(*)(PyObject *, PyObject *))cd->def.ml_meth;
         result = fn(py_self, arg);
-        if (result != arg)
-            Py_DecRef(arg);
+        Py_DecRef(arg);
     } else {
         args_tuple = make_args_tuple(vm, args_base, nargs);
         if (!args_tuple)
@@ -873,25 +903,33 @@ static PyObject *create_module_object(const char *name, const char *doc, PyModul
     VM &vm = *g.vm;
     auto guard = [&]() -> PyObject * {
         pyl::RootScope scope(vm);
-        auto *m = (Module *)pyl::gc_alloc(vm, pyl::T_MODULE, sizeof(Module));
-        scope.pin(pyl::v_ptrv(m));
-        m->name = nullptr;
-        m->globals = nullptr;
+        auto *m0 = (Module *)pyl::gc_alloc(vm, pyl::T_MODULE, sizeof(Module));
+        m0->name = nullptr;
+        m0->globals = nullptr;
+        auto sm = scope.slot(pyl::v_ptrv(m0));
         const char *nmstr = (name && *name) ? name : "__capi_module__";
-        Str *nm = pyl::pyl_str_new(vm, nmstr, (uint32_t)strlen(nmstr), false);
-        scope.pin(pyl::v_ptrv(nm));
+        Str *nm0 = pyl::pyl_str_new(vm, nmstr, (uint32_t)strlen(nmstr), false);
+        auto snm = scope.slot(pyl::v_ptrv(nm0));
+        Dict *g0 = pyl::pyl_new_dict(vm);
+        auto sg = scope.slot(pyl::v_ptrv(g0));
+        auto *m = (Module *)pyl::v_ptr(scope.get(sm));
+        auto *nm = (Str *)pyl::v_ptr(scope.get(snm));
+        auto *globals = (Dict *)pyl::v_ptr(scope.get(sg));
         m->name = nm;
-        Dict *globals = pyl::pyl_new_dict(vm);
-        scope.pin(pyl::v_ptrv(globals));
         m->globals = globals;
         pyl::gc_barrier(vm, (GCObject *)m, pyl::v_ptrv(nm));
         pyl::gc_barrier(vm, (GCObject *)m, pyl::v_ptrv(globals));
-        pyl::Root<Dict> rg(vm, globals);
-        pyl::dict_set_str_internal(vm, rg.handle(), pyl::pyl_str_c(vm, "__name__"), pyl::v_ptrv(nm));
+        Str *kname = pyl::pyl_str_c(vm, "__name__");
+        auto skn = scope.slot(pyl::v_ptrv(kname));
+        pyl::dict_set_str_internal(vm, pyl::root_arg<Dict>(vm, (Dict *)pyl::v_ptr(scope.get(sg))),
+                                   (Str *)pyl::v_ptr(scope.get(skn)), scope.get(snm));
         if (doc) {
-            Str *ds = pyl::pyl_str_new(vm, doc, (uint32_t)strlen(doc), false);
-            scope.pin(pyl::v_ptrv(ds));
-            pyl::dict_set_str_internal(vm, rg.handle(), pyl::pyl_str_c(vm, "__doc__"), pyl::v_ptrv(ds));
+            Str *ds0 = pyl::pyl_str_new(vm, doc, (uint32_t)strlen(doc), false);
+            auto sds = scope.slot(pyl::v_ptrv(ds0));
+            Str *kdoc = pyl::pyl_str_c(vm, "__doc__");
+            auto skd = scope.slot(pyl::v_ptrv(kdoc));
+            pyl::dict_set_str_internal(vm, pyl::root_arg<Dict>(vm, (Dict *)pyl::v_ptr(scope.get(sg))),
+                                       (Str *)pyl::v_ptr(scope.get(skd)), scope.get(sds));
         }
         PyObject *w = pyobject_new_raw(&PyModule_Type, CK_MODULE);
         if (!w)
@@ -900,7 +938,7 @@ static PyObject *create_module_object(const char *name, const char *doc, PyModul
         mm.kind = CK_MODULE;
         mm.moddef = def;
         mm.mod_name = nmstr;
-        mm.handle = bind_value(pyl::v_ptrv(m));
+        mm.handle = bind_value(scope.get(sm));
         mm.has_handle = true;
         return w;
     };
@@ -910,8 +948,6 @@ static PyObject *create_module_object(const char *name, const char *doc, PyModul
 static int module_add_object_impl(PyObject *module, const char *name, PyObject *value, bool steal) {
     if (!module || module->ob_type != &PyModule_Type || !name || !value) {
         set_pyerr_msg("TypeError: invalid module add arguments");
-        if (steal && value)
-            Py_DecRef(value);
         return -1;
     }
     if (!g.vm)
@@ -1043,14 +1079,18 @@ PyObject *PyModule_GetDict(PyObject *module) {
     return capi::capi_guard_ret(*capi::g.vm, guard, (PyObject *)nullptr);
 }
 PyObject *PyModule_GetNameObject(PyObject *module) {
-    Module *pm = capi::module_from_pyobj(module);
-    if (!pm)
+    if (!capi::g.vm)
         return nullptr;
-    pyl::Root<Value> rmod(*capi::g.vm, pyl::v_ptrv(pm));
-    auto *cur = (Module *)pyl::v_ptr(rmod.get());
-    if (!cur->name)
-        return nullptr;
-    return PyUnicode_FromStringAndSize(cur->name->data, cur->name->len);
+    return capi::capi_guard_ret(*capi::g.vm, [&]() -> PyObject * {
+        Module *pm = capi::module_from_pyobj(module);
+        if (!pm)
+            return nullptr;
+        pyl::Root<Value> rmod(*capi::g.vm, pyl::v_ptrv(pm));
+        auto *cur = (Module *)pyl::v_ptr(rmod.get());
+        if (!cur->name)
+            return nullptr;
+        return PyUnicode_FromStringAndSize(cur->name->data, cur->name->len);
+    }, (PyObject *)nullptr);
 }
 const char *PyModule_GetName(PyObject *module) {
     if (!module || module->ob_type != &PyModule_Type) {
@@ -1060,13 +1100,16 @@ const char *PyModule_GetName(PyObject *module) {
     capi::ObjMeta *m = capi::meta_of(module);
     if (m && !m->mod_name.empty())
         return m->mod_name.c_str();
-    Module *pm = capi::module_from_pyobj(module);
-    if (!pm || !pm->name)
+    if (!capi::g.vm)
         return nullptr;
-    // caller expects stable pointer; keep cached copy in meta
-    if (m)
-        m->mod_name.assign(pm->name->data, pm->name->len);
-    return m ? m->mod_name.c_str() : "";
+    return capi::capi_guard_ret(*capi::g.vm, [&]() -> const char * {
+        Module *pm = capi::module_from_pyobj(module);
+        if (!pm || !pm->name)
+            return nullptr;
+        if (m)
+            m->mod_name.assign(pm->name->data, pm->name->len);
+        return m ? m->mod_name.c_str() : "";
+    }, (const char *)nullptr);
 }
 PyModuleDef *PyModule_GetDef(PyObject *module) {
     capi::ObjMeta *m = capi::meta_of(module);
@@ -1085,12 +1128,17 @@ void *PyModule_GetState(PyObject *module) {
     return m->module_state;
 }
 const char *PyModule_GetFilename(PyObject *module) {
+    capi::ObjMeta *m = capi::meta_of(module);
+    if (m && !m->mod_file.empty())
+        return m->mod_file.c_str();
     PyObject *fo = PyModule_GetFilenameObject(module);
     if (!fo)
         return nullptr;
     const char *s = PyUnicode_AsUTF8(fo);
+    if (s && m)
+        m->mod_file = s;
     Py_DecRef(fo);
-    return s;
+    return (m && !m->mod_file.empty()) ? m->mod_file.c_str() : nullptr;
 }
 PyObject *PyModule_GetFilenameObject(PyObject *module) {
     PyObject *d = PyModule_GetDict(module);
@@ -1197,16 +1245,21 @@ int PyImport_AppendInittab(const char *name, PyObject *(*initfunc)(void)) {
         PyObject *m = initfunc();
         if (!m)
             return -1;
-        Module *pm = capi::module_from_pyobj(m);
-        if (pm) {
-            pyl::Root<Value> rmod(*capi::g.vm, pyl::v_ptrv(pm));
-            Str *nm = pyl::pyl_str_new(*capi::g.vm, name, (uint32_t)strlen(name), false);
-            pyl::Root<Value> rn(*capi::g.vm, pyl::v_ptrv(nm));
-            pyl::dict_set_str_internal(*capi::g.vm, pyl::root_arg<Dict>(*capi::g.vm, capi::g.vm->modules),
-                                       (Str *)pyl::v_ptr(rn.get()), rmod.get());
-        }
+        int rc = capi::capi_guard_ret(*capi::g.vm, [&]() -> int {
+            Module *pm = capi::module_from_pyobj(m);
+            if (pm) {
+                pyl::Root<Value> rmod(*capi::g.vm, pyl::v_ptrv(pm));
+                Str *nm = pyl::pyl_str_new(*capi::g.vm, name, (uint32_t)strlen(name), false);
+                pyl::Root<Value> rn(*capi::g.vm, pyl::v_ptrv(nm));
+                pyl::dict_set_str_internal(*capi::g.vm, pyl::root_arg<Dict>(*capi::g.vm, capi::g.vm->modules),
+                                           (Str *)pyl::v_ptr(rn.get()), rmod.get());
+            }
+            return 0;
+        }, -1);
         m = capi::module_wrapper_cached(name, m);
         Py_DecRef(m);
+        if (rc != 0)
+            return -1;
     }
     return 0;
 }

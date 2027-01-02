@@ -78,9 +78,8 @@ static void init_singleton(PyObject *o, PyTypeObject *tp) {
 }
 
 void capi_static_init() {
-    static std::atomic<bool> done{false};
-    if (done.load(std::memory_order_acquire))
-        return;
+    static std::once_flag once;
+    std::call_once(once, []() {
     init_type(&PyType_Type, "type", 944, 0, 0x80804c00UL);
     reinterpret_cast<PyObject *>(&PyType_Type)->ob_type = &PyType_Type;
     init_type(&PyBaseObject_Type, "object", 16, 0, 0x1400UL);
@@ -138,7 +137,7 @@ void capi_static_init() {
     init_singleton(py_ellipsis(), &PyEllipsis_Type);
 
     capi_errors_init();
-    done.store(true, std::memory_order_release);
+    });
 }
 
 ObjMeta *meta_of(PyObject *o) {

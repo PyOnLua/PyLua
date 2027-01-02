@@ -1,6 +1,7 @@
 // stdlib_sys.cpp — sys、gc、weakref、_cProfile 与标准库总注册入口
 
 #include "stdlib_internal.h"
+#include "../core/fs_path.h"
 
 namespace pyl {
 
@@ -190,6 +191,16 @@ static bool init_venv_impl(VM &vm, const char *root) {
     char *txt = pyl_read_file(&vm, cfg_path.c_str(), &len);
     if (!txt)
         return false; // 非 venv 目录——静默（启动探测的常态路径）
+    struct TxtGuard {
+        VM *vm_ptr = nullptr;
+        char **p_ptr = nullptr;
+        ~TxtGuard() {
+            if (p_ptr && *p_ptr) {
+                gc_block_free(*vm_ptr, *p_ptr, 0);
+                *p_ptr = nullptr;
+            }
+        }
+    } txt_guard{&vm, &txt};
     std::string home;
     bool include_system = false;
     {
@@ -198,19 +209,25 @@ static bool init_venv_impl(VM &vm, const char *root) {
         while (pos <= body.size()) {
             size_t nl = body.find('\n', pos);
             std::string line = body.substr(pos, nl == std::string::npos ? std::string::npos : nl - pos);
-            while (!line.empty() && (line.back() == '\r' || line.back() == ' '))
+            while (!line.empty() && (line.back() == '\r' || line.back() == ' ' || line.back() == '\t'))
                 line.pop_back();
             size_t eq = line.find('=');
             if (eq != std::string::npos) {
                 std::string k = line.substr(0, eq), v = line.substr(eq + 1);
-                while (!k.empty() && k.back() == ' ')
+                while (!k.empty() && (k.front() == ' ' || k.front() == '\t'))
+                    k.erase(k.begin());
+                while (!k.empty() && (k.back() == ' ' || k.back() == '\t'))
                     k.pop_back();
-                while (!v.empty() && v.front() == ' ')
+                while (!v.empty() && (v.front() == ' ' || v.front() == '\t'))
                     v.erase(v.begin());
                 if (k == "home")
                     home = v;
-                if (k == "include-system-site-packages")
+                if (k == "include-system-site-packages") {
+                    for (char &c : v)
+                        if (c >= 'A' && c <= 'Z')
+                            c = (char)(c - 'A' + 'a');
                     include_system = (v == "true");
+                }
             }
             if (nl == std::string::npos)
                 break;
@@ -227,7 +244,7 @@ static bool init_venv_impl(VM &vm, const char *root) {
     std::error_code fec;
     for (const char *t : TAILS) {
         std::string cand = std::string(root) + "/" + t;
-        if (fs::exists(cand, fec)) {
+        if (fs::exists(fs_path_of(cand), fec)) {
             adds.push_back(cand);
             break;
         }
@@ -235,7 +252,7 @@ static bool init_venv_impl(VM &vm, const char *root) {
     if (include_system && !home.empty())
         for (const char *t : TAILS) {
             std::string cand = home + "/" + t;
-            if (fs::exists(cand, fec)) {
+            if (fs::exists(fs_path_of(cand), fec)) {
                 adds.push_back(cand);
                 break;
             }
@@ -247,7 +264,7 @@ static bool init_venv_impl(VM &vm, const char *root) {
         const char *LIBS[2] = {"Lib", "lib"};
         for (const char *t : LIBS) {
             std::string cand = home + "/" + t;
-            if (fs::exists(cand, fec)) {
+            if (fs::exists(fs_path_of(cand), fec)) {
                 base_lib = cand;
                 break;
             }
@@ -262,9 +279,11 @@ static bool init_venv_impl(VM &vm, const char *root) {
     Str *root_s = pyl_str_new(vm, root, (uint32_t)strlen(root), false);
     dict_set_str_internal(vm, ::pyl::root_arg(vm, sys->globals), pyl_str_c(vm, "prefix"), v_ptrv(root_s));
     dict_set_str_internal(vm, ::pyl::root_arg(vm, sys->globals), pyl_str_c(vm, "exec_prefix"), v_ptrv(root_s));
-    if (!home.empty())
-        dict_set_str_internal(vm, ::pyl::root_arg(vm, sys->globals), pyl_str_c(vm, "base_prefix"),
-                     v_ptrv(pyl_str_new(vm, home.data(), (uint32_t)home.size(), false)));
+    if (!home.empty()) {
+        Str *home_s = pyl_str_new(vm, home.data(), (uint32_t)home.size(), false);
+        dict_set_str_internal(vm, ::pyl::root_arg(vm, sys->globals), pyl_str_c(vm, "base_prefix"), v_ptrv(home_s));
+        dict_set_str_internal(vm, ::pyl::root_arg(vm, sys->globals), pyl_str_c(vm, "base_exec_prefix"), v_ptrv(home_s));
+    }
     Value pv;
     if (dict_get_str_internal(vm, ::pyl::root_arg(vm, sys->globals), pyl_str_c(vm, "path"), &pv) && v_is_ptr(pv) &&
         v_ptr(pv)->tt == T_LIST) {
@@ -449,23 +468,33 @@ Value gc_get_young_auto(VM &vm, uint32_t args_base, int nargs, Handle<Dict>);
 
 // ============================================================
 
-static std::string current_exe_dir() {
-    char exe[MAX_PATH];
+static std::string current_exe_path_u8() {
 #ifdef _WIN32
-    DWORD nn = GetModuleFileNameA(nullptr, exe, sizeof exe);
-    if (nn > 0 && nn < sizeof exe) {
-        std::string ep(exe, nn);
+    wchar_t wexe[1024];
+    DWORD nn = GetModuleFileNameW(nullptr, wexe, 1024);
+    if (nn > 0 && nn < 1024) {
+        char *u = pyl_wide_to_u8(wexe, (uint32_t)nn);
+        if (u) {
+            std::string r(u);
+            free(u);
+            return r;
+        }
+    }
+#else
+    char exe[MAX_PATH];
+    ssize_t nn = readlink("/proc/self/exe", exe, sizeof exe - 1);
+    if (nn > 0)
+        return std::string(exe, (size_t)nn);
+#endif
+    return {};
+}
+
+static std::string current_exe_dir() {
+    std::string ep = current_exe_path_u8();
+    if (!ep.empty()) {
         size_t sl = ep.find_last_of("/\\");
         return sl == std::string::npos ? "." : ep.substr(0, sl);
     }
-#else
-    ssize_t nn = readlink("/proc/self/exe", exe, sizeof exe - 1);
-    if (nn > 0) {
-        std::string ep(exe, nn);
-        size_t sl = ep.find_last_of('/');
-        return sl == std::string::npos ? "." : ep.substr(0, sl);
-    }
-#endif
     return ".";
 }
 
@@ -568,14 +597,9 @@ void rt_register_stdlib(VM &vm) {
                      v_ptrv(pyl_str_c(vm, little ? "little" : "big")));
     }
     {
-        char exe[MAX_PATH];
-#ifdef _WIN32
-        DWORD n = GetModuleFileNameA(nullptr, exe, sizeof exe);
-#else
-        ssize_t n = readlink("/proc/self/exe", exe, sizeof exe - 1);
-#endif
-        if (n > 0 && n < sizeof exe) {
-            Str *ex = pyl_str_new(vm, exe, (uint32_t)n, false);
+        std::string ep = current_exe_path_u8();
+        if (!ep.empty()) {
+            Str *ex = pyl_str_new(vm, ep.data(), (uint32_t)ep.size(), false);
             dict_set_str_internal(vm, ::pyl::root_arg(vm, sys->globals), pyl_str_c(vm, "executable"), v_ptrv(ex));
         } else {
             dict_set_str_internal(vm, ::pyl::root_arg(vm, sys->globals), pyl_str_c(vm, "executable"),
@@ -789,23 +813,41 @@ void rt_register_stdlib(VM &vm) {
         dict_set_str_internal(vm, ::pyl::root_arg(vm, sys->globals), pyl_str_c(vm, "exec_prefix"), v_ptrv(dir_s));
         dict_set_str_internal(vm, ::pyl::root_arg(vm, sys->globals), pyl_str_c(vm, "base_exec_prefix"), v_ptrv(dir_s));
         // venv 探测：PYLUAVENV 显式指定 → exe 目录 pyvenv.cfg → 启动器目录（bin/Scripts）的父目录 pyvenv.cfg
-        const char *venv_env = getenv("PYLUAVENV");
+        std::string venv_env_u8;
+#ifdef _WIN32
+        if (const wchar_t *wvenv = _wgetenv(L"PYLUAVENV")) {
+            if (*wvenv) {
+                if (char *u = pyl_wide_to_u8(wvenv, (uint32_t)wcslen(wvenv))) {
+                    venv_env_u8 = u;
+                    free(u);
+                }
+            }
+        }
+#else
+        if (const char *venv_env = getenv("PYLUAVENV")) {
+            if (*venv_env)
+                venv_env_u8 = venv_env;
+        }
+#endif
         bool venv_ok = false;
-        if (venv_env && *venv_env)
-            venv_ok = init_venv_impl(vm, venv_env);
+        if (!venv_env_u8.empty())
+            venv_ok = init_venv_impl(vm, venv_env_u8.c_str());
         if (!venv_ok)
             venv_ok = init_venv_impl(vm, exe_dir.c_str()); // 无 cfg 时 impl 内部静默返回
         if (!venv_ok) {
             namespace fs = std::filesystem;
-            fs::path ep(exe_dir);
-            std::string leaf = ep.filename().string();
+            fs::path ep = fs_path_of(exe_dir);
+            std::string leaf = fs_path_u8(ep.filename());
             for (char &c : leaf)
                 if (c >= 'A' && c <= 'Z')
                     c = (char)(c - 'A' + 'a');
             if (leaf == "bin" || leaf == "scripts") { // <env>/bin/pylua 或 <env>/Scripts/pylua.exe
                 fs::path parent = ep.parent_path();
-                if (!parent.empty() && parent != ep)
-                    init_venv_impl(vm, parent.string().c_str());
+                if (!parent.empty() && parent != ep) {
+                    std::string p_u8 = fs_path_u8(parent);
+                    if (!p_u8.empty())
+                        init_venv_impl(vm, p_u8.c_str());
+                }
             }
         }
     }

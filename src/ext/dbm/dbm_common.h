@@ -39,11 +39,11 @@ inline bool value_to_bytes(const pyl_ApiV1 *api, pyl_vm *vm, pyl_value v, std::s
             api->raise_exception(vm, "builtins", "MemoryError", "out of memory");
             return false;
         }
-        out.assign(p ? p : "", n);
-        if (out.size() > (size_t)INT_MAX) {
+        if (n > (size_t)INT_MAX) {
             api->raise_exception(vm, "builtins", "OverflowError", "size does not fit in an int");
             return false;
         }
+        out.assign(p ? p : "", n);
         return true;
     }
     // bytes / bytearray / memoryview 等缓冲区统一按 s# 语义接受（与 CPython _gdbm 一致）
@@ -53,11 +53,15 @@ inline bool value_to_bytes(const pyl_ApiV1 *api, pyl_vm *vm, pyl_value v, std::s
         if (api->buffer_info(vm, v, &bi, &err) != 0) {
             if (api->pending(vm))
                 return false;
-            out.assign((const char *)(bi.data ? bi.data : ""), bi.len);
-            if (out.size() > (size_t)INT_MAX) {
+            if (!bi.data && bi.len) {
+                api->raise_exception(vm, "builtins", "BufferError", "invalid null buffer");
+                return false;
+            }
+            if (bi.len > (size_t)INT_MAX) {
                 api->raise_exception(vm, "builtins", "OverflowError", "size does not fit in an int");
                 return false;
             }
+            out.assign((const char *)(bi.data ? bi.data : ""), bi.len);
             return true;
         }
         if (api->pending(vm))

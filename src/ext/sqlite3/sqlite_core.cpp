@@ -183,8 +183,9 @@ static void api_init(void) {
     };
     std::call_once(g_init_once, [&]() {
         const char *missing = NULL;
-    g_lib = pylua::ext::dynlib_load_first((const void *)&g_sym, names, (int)(sizeof names / sizeof names[0]), true,
-                                          false);
+    pylua::ext::LibGuard guard(pylua::ext::dynlib_load_first((const void *)&g_sym, names,
+                                                              (int)(sizeof names / sizeof names[0]), true, false));
+    g_lib = guard.h;
     if (!g_lib) {
         snprintf(g_err, sizeof g_err, "SQLite library not found");
         return;
@@ -241,8 +242,10 @@ static void api_init(void) {
         missing = NULL;
     if (missing) {
         snprintf(g_err, sizeof g_err, "SQLite symbol missing: %s", missing);
+        g_lib = nullptr;
         return;
     }
+    guard.release();
     g_ok = 1;
     });
 }

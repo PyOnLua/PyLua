@@ -69,16 +69,16 @@ static void gdbm_api_init() {
     std::call_once(g_once, []() {
         static const char *const names[] = {"libgdbm.so.6", "libgdbm.so", "libgdbm.dylib",
                                             "gdbm.dll",      "libgdbm.dll"};
-        void *lib = pylua::ext::dynlib_load_first((const void *)&gdbm_api_init, names,
-                                                  (int)(sizeof names / sizeof names[0]), true, false);
-        if (!lib) {
+        pylua::ext::LibGuard lib(pylua::ext::dynlib_load_first((const void *)&gdbm_api_init, names,
+                                                               (int)(sizeof names / sizeof names[0]), true, false));
+        if (!lib.h) {
             snprintf(g_err, sizeof g_err, "libgdbm not found (tried libgdbm.so.6/libgdbm.so/libgdbm.dylib)");
             return;
         }
         const char *missing = nullptr;
 #define GDBM_REQ(field, sym)                                                                                           \
     do {                                                                                                               \
-        g.field = reinterpret_cast<decltype(g.field)>(pylua::ext::dynlib_sym(lib, sym));                               \
+        g.field = reinterpret_cast<decltype(g.field)>(pylua::ext::dynlib_sym(lib.h, sym));                             \
         if (!g.field)                                                                                                  \
             missing = sym;                                                                                             \
     } while (0)
@@ -108,10 +108,11 @@ static void gdbm_api_init() {
             snprintf(g_err, sizeof g_err, "libgdbm symbol missing: %s", missing);
             return;
         }
-        g.count = reinterpret_cast<decltype(g.count)>(pylua::ext::dynlib_sym(lib, "gdbm_count"));
+        g.count = reinterpret_cast<decltype(g.count)>(pylua::ext::dynlib_sym(lib.h, "gdbm_count"));
         g.errno_location =
-            reinterpret_cast<decltype(g.errno_location)>(pylua::ext::dynlib_sym(lib, "gdbm_errno_location"));
-        g.errno_var = reinterpret_cast<int *>(pylua::ext::dynlib_sym(lib, "gdbm_errno"));
+            reinterpret_cast<decltype(g.errno_location)>(pylua::ext::dynlib_sym(lib.h, "gdbm_errno_location"));
+        g.errno_var = reinterpret_cast<int *>(pylua::ext::dynlib_sym(lib.h, "gdbm_errno"));
+        lib.release();
         g_ok = 1;
     });
 }
@@ -195,6 +196,8 @@ static pyl_value f_keys(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int nargs
         dbm_datum key = g.firstkey(o->db);
         while (key.dptr) {
             std::unique_ptr<char, pylua::FreeDeleter> key_guard(key.dptr);
+            if (key.dsize < 0)
+                return raise_gdbm_error(api, vm, "gdbm_firstkey() negative size");
             pyl_value item = api->new_bytes(vm, key.dptr, (size_t)key.dsize);
             if (api->pending(vm))
                 return PYL_UNDEF;
@@ -224,6 +227,8 @@ static pyl_value f_firstkey(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int n
         if (!key.dptr)
             return PYL_NONE;
         std::unique_ptr<char, pylua::FreeDeleter> guard(key.dptr);
+        if (key.dsize < 0)
+            return raise_gdbm_error(api, vm, "gdbm_firstkey() negative size");
         return api->new_bytes(vm, key.dptr, (size_t)key.dsize);
     });
 }
@@ -245,6 +250,8 @@ static pyl_value f_nextkey(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int na
         if (!next.dptr)
             return PYL_NONE;
         std::unique_ptr<char, pylua::FreeDeleter> guard(next.dptr);
+        if (next.dsize < 0)
+            return raise_gdbm_error(api, vm, "gdbm_nextkey() negative size");
         return api->new_bytes(vm, next.dptr, (size_t)next.dsize);
     });
 }
@@ -323,6 +330,8 @@ static pyl_value f_get(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int nargs,
         if (!d.dptr)
             return nargs >= 2 ? api->arg(vm, 1) : PYL_NONE;
         std::unique_ptr<char, pylua::FreeDeleter> guard(d.dptr);
+        if (d.dsize < 0)
+            return raise_gdbm_error(api, vm, "gdbm_fetch() negative size");
         return api->new_bytes(vm, d.dptr, (size_t)d.dsize);
     });
 }
@@ -343,12 +352,16 @@ static pyl_value f_setdefault(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int
         dbm_datum d = g.fetch(o->db, k);
         if (d.dptr) {
             std::unique_ptr<char, pylua::FreeDeleter> guard(d.dptr);
+            if (d.dsize < 0)
+                return raise_gdbm_error(api, vm, "gdbm_fetch() negative size");
             return api->new_bytes(vm, d.dptr, (size_t)d.dsize);
         }
-        pyl_value def = nargs >= 2 ? api->arg(vm, 1) : PYL_NONE;
         std::string vs;
-        if (!dbm_ext::value_to_bytes(api, vm, def, vs, "gdbm mappings have bytes or string indices only"))
-            return PYL_UNDEF;
+        if (nargs >= 2) {
+            if (!dbm_ext::value_to_bytes(api, vm, api->arg(vm, 1), vs,
+                                         "gdbm mappings have bytes or string indices only"))
+                return PYL_UNDEF;
+        }
         o->size = -1;
         dbm_datum v{vs.data(), (int)vs.size()};
         errno = 0;
@@ -517,6 +530,10 @@ static pyl_value h_getitem(const pyl_ApiV1 *api, pyl_vm *vm, void *self, pyl_val
             return PYL_UNDEF; // 宿主抛 KeyError(repr(key))
         }
         std::unique_ptr<char, pylua::FreeDeleter> guard(d.dptr);
+        if (d.dsize < 0) {
+            *err = 1;
+            return raise_gdbm_error(api, vm, "gdbm_fetch() negative size");
+        }
         return api->new_bytes(vm, d.dptr, (size_t)d.dsize);
     });
 }
@@ -739,16 +756,18 @@ static pyl_value f_open(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int nargs
     });
 }
 
-static void mod_set(const pyl_ApiV1 *api, pyl_vm *vm, pyl_value m, const char *name, pyl_value v) {
+static bool mod_set(const pyl_ApiV1 *api, pyl_vm *vm, pyl_value m, const char *name, pyl_value v) {
     if (api->pending(vm) || v == PYL_UNDEF) {
         if (!api->pending(vm))
             api->raise(vm, "_gdbm: failed to initialize '%s'", name);
-        return;
+        return false;
     }
     if (api->module_set(vm, m, name, v) != 0 || api->pending(vm)) {
         if (!api->pending(vm))
             api->raise(vm, "_gdbm: module_set failed");
+        return false;
     }
+    return true;
 }
 
 } // namespace
@@ -779,10 +798,11 @@ extern "C" pyl_value pyl_module__gdbm(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t
             return PYL_UNDEF;
         if (errcls == PYL_NONE || errcls == PYL_UNDEF)
             return api->raise(vm, "_gdbm: failed to create error type");
-        mod_set(api, vm, m, "error", errcls);
-        mod_set(api, vm, m, "open", api->new_function(vm, f_open, nullptr));
-        mod_set(api, vm, m, "open_flags", api->new_str(vm, "rwcnfsu", 7));
-        if (api->pending(vm))
+        if (!mod_set(api, vm, m, "error", errcls))
+            return PYL_UNDEF;
+        if (!mod_set(api, vm, m, "open", api->new_function(vm, f_open, nullptr)))
+            return PYL_UNDEF;
+        if (!mod_set(api, vm, m, "open_flags", api->new_str(vm, "rwcnfsu", 7)))
             return PYL_UNDEF;
         return m;
     } catch (const std::bad_alloc &) {

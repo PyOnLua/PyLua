@@ -56,43 +56,44 @@ static void ndbm_api_init() {
             "libdb-6.2.so", "libdb-5.3.so", "libdb.so", "libdb.dylib",
             "ndbm.dll", "gdbm_compat.dll",
         };
-        void *lib = nullptr;
+        pylua::ext::LibGuard lib(nullptr);
         const char *chosen = nullptr;
         // 逐个候选测试：只有全套 dbm_* 符号齐全的库才算可用（libdb 通常不带 dbm_* 兼容符号）。
         for (const char *nm : names) {
-            void *h = pylua::ext::dynlib_load_first((const void *)&ndbm_api_init, &nm, 1, true, false);
-            if (!h)
+            pylua::ext::LibGuard h(pylua::ext::dynlib_load_first((const void *)&ndbm_api_init, &nm, 1, true, false));
+            if (!h.h)
                 continue;
             bool all = true;
             static const char *const req[] = {"dbm_open",  "dbm_close",    "dbm_fetch",     "dbm_store",
                                               "dbm_delete", "dbm_firstkey", "dbm_nextkey", "dbm_error",
                                               "dbm_clearerr"};
             for (const char *sym : req) {
-                if (!pylua::ext::dynlib_sym(h, sym)) {
+                if (!pylua::ext::dynlib_sym(h.h, sym)) {
                     all = false;
                     break;
                 }
             }
             if (all) {
-                lib = h;
+                lib.h = h.release();
                 chosen = nm;
                 break;
             }
         }
-        if (!lib) {
+        if (!lib.h) {
             snprintf(g_err, sizeof g_err,
                      "ndbm library not found (tried libgdbm_compat.so.4/libgdbm_compat.so/libgdbm_compat.dylib)");
             return;
         }
-        g.open = reinterpret_cast<decltype(g.open)>(pylua::ext::dynlib_sym(lib, "dbm_open"));
-        g.close = reinterpret_cast<decltype(g.close)>(pylua::ext::dynlib_sym(lib, "dbm_close"));
-        g.fetch = reinterpret_cast<decltype(g.fetch)>(pylua::ext::dynlib_sym(lib, "dbm_fetch"));
-        g.store = reinterpret_cast<decltype(g.store)>(pylua::ext::dynlib_sym(lib, "dbm_store"));
-        g.delitem = reinterpret_cast<decltype(g.delitem)>(pylua::ext::dynlib_sym(lib, "dbm_delete"));
-        g.firstkey = reinterpret_cast<decltype(g.firstkey)>(pylua::ext::dynlib_sym(lib, "dbm_firstkey"));
-        g.nextkey = reinterpret_cast<decltype(g.nextkey)>(pylua::ext::dynlib_sym(lib, "dbm_nextkey"));
-        g.error_fn = reinterpret_cast<decltype(g.error_fn)>(pylua::ext::dynlib_sym(lib, "dbm_error"));
-        g.clearerr_fn = reinterpret_cast<decltype(g.clearerr_fn)>(pylua::ext::dynlib_sym(lib, "dbm_clearerr"));
+        g.open = reinterpret_cast<decltype(g.open)>(pylua::ext::dynlib_sym(lib.h, "dbm_open"));
+        g.close = reinterpret_cast<decltype(g.close)>(pylua::ext::dynlib_sym(lib.h, "dbm_close"));
+        g.fetch = reinterpret_cast<decltype(g.fetch)>(pylua::ext::dynlib_sym(lib.h, "dbm_fetch"));
+        g.store = reinterpret_cast<decltype(g.store)>(pylua::ext::dynlib_sym(lib.h, "dbm_store"));
+        g.delitem = reinterpret_cast<decltype(g.delitem)>(pylua::ext::dynlib_sym(lib.h, "dbm_delete"));
+        g.firstkey = reinterpret_cast<decltype(g.firstkey)>(pylua::ext::dynlib_sym(lib.h, "dbm_firstkey"));
+        g.nextkey = reinterpret_cast<decltype(g.nextkey)>(pylua::ext::dynlib_sym(lib.h, "dbm_nextkey"));
+        g.error_fn = reinterpret_cast<decltype(g.error_fn)>(pylua::ext::dynlib_sym(lib.h, "dbm_error"));
+        g.clearerr_fn = reinterpret_cast<decltype(g.clearerr_fn)>(pylua::ext::dynlib_sym(lib.h, "dbm_clearerr"));
+        lib.release();
         if (chosen && strstr(chosen, "libdb"))
             snprintf(g_library, sizeof g_library, "Berkeley DB");
         else
@@ -160,6 +161,8 @@ static pyl_value f_keys(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int nargs
             return PYL_UNDEF;
         uint32_t mark = api->temp_mark(vm);
         for (dbm_datum key = g.firstkey(o->db); key.dptr; key = g.nextkey(o->db)) {
+            if (key.dsize < 0)
+                return dbm_ext::raise_error(api, vm, "_dbm", "dbm_firstkey() negative size");
             pyl_value item = api->new_bytes(vm, key.dptr, (size_t)key.dsize);
             if (api->pending(vm))
                 return PYL_UNDEF;
@@ -213,6 +216,8 @@ static pyl_value f_get(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int nargs,
         dbm_datum d = g.fetch(o->db, k);
         if (!d.dptr)
             return nargs >= 2 ? api->arg(vm, 1) : PYL_NONE;
+        if (d.dsize < 0)
+            return dbm_ext::raise_error(api, vm, "_dbm", "dbm_fetch() negative size");
         return api->new_bytes(vm, d.dptr, (size_t)d.dsize);
     });
 }
@@ -231,8 +236,11 @@ static pyl_value f_setdefault(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int
             return raise_closed(api, vm);
         dbm_datum k{ks.data(), (int)ks.size()};
         dbm_datum d = g.fetch(o->db, k);
-        if (d.dptr)
+        if (d.dptr) {
+            if (d.dsize < 0)
+                return dbm_ext::raise_error(api, vm, "_dbm", "dbm_fetch() negative size");
             return api->new_bytes(vm, d.dptr, (size_t)d.dsize);
+        }
         pyl_value def = nargs >= 2 ? api->arg(vm, 1) : PYL_NONE;
         std::string vs;
         if (nargs < 2) {
@@ -379,6 +387,10 @@ static pyl_value h_getitem(const pyl_ApiV1 *api, pyl_vm *vm, void *self, pyl_val
                 g.clearerr_fn(o->db);
             *err = 1;
             return dbm_ext::raise_error(api, vm, "_dbm", "");
+        }
+        if (d.dsize < 0) {
+            *err = 1;
+            return dbm_ext::raise_error(api, vm, "_dbm", "dbm_fetch() negative size");
         }
         return api->new_bytes(vm, d.dptr, (size_t)d.dsize);
     });
@@ -592,16 +604,18 @@ static pyl_value f_open(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int nargs
     });
 }
 
-static void mod_set(const pyl_ApiV1 *api, pyl_vm *vm, pyl_value m, const char *name, pyl_value v) {
+static bool mod_set(const pyl_ApiV1 *api, pyl_vm *vm, pyl_value m, const char *name, pyl_value v) {
     if (api->pending(vm) || v == PYL_UNDEF) {
         if (!api->pending(vm))
             api->raise(vm, "_dbm: failed to initialize '%s'", name);
-        return;
+        return false;
     }
     if (api->module_set(vm, m, name, v) != 0 || api->pending(vm)) {
         if (!api->pending(vm))
             api->raise(vm, "_dbm: module_set failed");
+        return false;
     }
+    return true;
 }
 
 } // namespace
@@ -632,10 +646,11 @@ extern "C" pyl_value pyl_module__dbm(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t 
             return PYL_UNDEF;
         if (errcls == PYL_NONE || errcls == PYL_UNDEF)
             return api->raise(vm, "_dbm: failed to create error type");
-        mod_set(api, vm, m, "error", errcls);
-        mod_set(api, vm, m, "open", api->new_function(vm, f_open, nullptr));
-        mod_set(api, vm, m, "library", api->new_str(vm, g_library, strlen(g_library)));
-        if (api->pending(vm))
+        if (!mod_set(api, vm, m, "error", errcls))
+            return PYL_UNDEF;
+        if (!mod_set(api, vm, m, "open", api->new_function(vm, f_open, nullptr)))
+            return PYL_UNDEF;
+        if (!mod_set(api, vm, m, "library", api->new_str(vm, g_library, strlen(g_library))))
             return PYL_UNDEF;
         return m;
     } catch (const std::bad_alloc &) {

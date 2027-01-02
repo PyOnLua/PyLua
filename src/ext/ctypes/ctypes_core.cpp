@@ -912,12 +912,14 @@ static pyl_value f_setfields_many(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab,
     unsigned char *base = (unsigned char *)(uintptr_t)addr;
     int vt = api->type(vm, vals);
     bool is_seq = (vt == PYL_T_LIST || vt == PYL_T_TUPLE);
+    uint32_t mk = api->temp_mark(vm);
     for (int64_t i = 0; i < n; i++) {
         if ((i & 1023) == 0)
             api->gc_poll(vm);
         pyl_value v = is_seq ? api->seq_get(vm, vals, i, &err)
                              : api->getitem(vm, vals, api->new_int(vm, i), &err);
         if (err) {
+            api->temp_release(vm, mk);
             api->raise(vm, "setfields_many: values read failed at %lld", (long long)i);
             return PYL_UNDEF;
         }
@@ -939,8 +941,10 @@ static pyl_value f_setfields_many(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab,
             }
             *(double *)p = d;
         } else if (ct_store_int(api, vm, v, (int)kind, p, "setfields_many") < 0) {
+            api->temp_release(vm, mk);
             return PYL_UNDEF; // ct_store_int 已登记 pending
         }
+        api->temp_release(vm, mk);
     }
     return PYL_NONE;
 }
