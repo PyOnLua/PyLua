@@ -161,9 +161,10 @@
 - **序列化**：`serialize` 为唯一底座（容器/bigint/bytes/Decimal/实例/循环引用；无协议版本参数）；**不实现 pickle/marshal**；未来如需要仅做 `serialize` 薄封装。
 - **暂缓**：`tarfile`。
 - **已完成（2026-12-03）**：`urllib/http/email/xml/ipaddress/socketserver/ssl` 与 `_socket.pil`、`pyexpat.pil`、`_ssl.pil`（详见 `已知问题.md` §3.3 与 `标准库说明.md`）。
-- **以后做**：`dbm/shelve`（需 C，单独立项；`sqlite3` 已于 Phase F 落地）、`bz2/lzma`（需 C）。
+- **以后做**：`shelve`（依赖 pickle，本仓未实现；CPython 3.15 的 `serializer`/`deserializer` 后续可基于 `serialize` 单独立项）、`bz2/lzma`（需 C）。
 - **明确不做**：`threading/_thread/queue/multiprocessing/concurrent.futures` 兼容层（保留现有 `threads` 多 VM 模型）、GUI（`tkinter/turtle/curses`）、`pip/ensurepip` 安装链、CPython `.pyd` 扩展 ABI。
 - **已完成（2027-01-02）**：`venv` 基础能力与最小 `sysconfig`（`EnvBuilder`/`create`/`main`、`pylua -m venv ENV`、全套激活脚本、启动期 `pyvenv.cfg` 父目录探测与 `<home>/Lib` 注入；无 pip/ensurepip、`symlinks` 回退复制；偏差见 `已知问题.md` §3.3）。
+- **已完成（2027-01-02）**：`dbm` 模块家族（基线 CPython 3.15.2）：门面 `dbm`（`open`/`whichdb`/`error` 二元组）+ 纯脚本 `dbm.sqlite3`/`dbm.dumb` + 外置 `_gdbm.pil`/`_dbm.pil` 动态加载 `libgdbm`/`libgdbm_compat` 的 `dbm.gnu`/`dbm.ndbm`；探测序与 CPython 一致，四种磁盘格式与 CPython 双向互通（手工互读验证），用例 986–990；详见[dbm 模块设计及使用说明](子模块/dbm模块设计及使用说明.md)与 `已知问题.md` §3.3。
 - **已完成（2027-01-02）**：POSIX 终端与伪终端 `termios`（POSIX 原生内置模块，平台条件常量 + `error` 异常类）、`tty`（`cfmakeraw/cfmakecbreak/setraw/setcbreak`）、`pty`（`openpty/fork/spawn`）与 `_os` POSIX 原语（`openpty/forkpty/fork/login_tty/setsid/pipe/_exit/waitpid/execlp/get_blocking/set_blocking/isatty/ttyname`）；Windows 上不可用（与 CPython 一致）；用例 984/985；详见[tty/pty 终端与伪终端模块设计及使用说明](子模块/tty_pty终端与伪终端模块设计及使用说明.md)与 `已知问题.md` §3.3。
 - **只做接口桩**：`ast/dis/tokenize/symtable` 与自研字节码强绑定，提供接口存在性并在文档标注不可用细节。
 

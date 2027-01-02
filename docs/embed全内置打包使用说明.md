@@ -17,7 +17,7 @@ PyOnLua 的脚本标准库默认以**文件形态**部署：`stdlib/*.pyl` 构�
 
 它**只内嵌脚本标准库**，不包括：
 
-- 外置原生插件 `.pil`（`_ctypes.pil`、`_base64.pil`、`_csv.pil`、`_socket.pil`、`_fibersocket.pil`、`_ssl.pil`、`_complex.pil`、`_hashlib.pil`、`_aes_gcm_siv.pil`、`pyexpat.pil`、`_sqlite3.pil`、`_mariadb.pil`、`_mysqlclient.pil`、`_psycopg.pil`、`_redis.pil` 等）；
+- 外置原生插件 `.pil`（`_ctypes.pil`、`_base64.pil`、`_csv.pil`、`_socket.pil`、`_fibersocket.pil`、`_ssl.pil`、`_complex.pil`、`_hashlib.pil`、`_aes_gcm_siv.pil`、`pyexpat.pil`、`_sqlite3.pil`、`_gdbm.pil`、`_dbm.pil`、`_mariadb.pil`、`_mysqlclient.pil`、`_psycopg.pil`、`_redis.pil` 等）；
 - 这些插件依赖的第三方动态库（`sqlite3.dll`、`libmariadb.dll`、`libpq.dll`、OpenSSL `libssl/libcrypto` 等）；
 - 运行期数据文件、locale 资源、用户脚本与用户数据；
 - 未登记进内嵌名单的脚本模块/包（当前 `email`/`html`/`http`/`urllib`/`xml` 等不在内嵌表，见 §2.4）。
@@ -31,7 +31,7 @@ PyOnLua 的脚本标准库默认以**文件形态**部署：`stdlib/*.pyl` 构�
 
 ```text
 stdlib/（脚本标准库源头）
-  │  顶层模块 .pyl + PACKAGES 包目录（db/debugger/redis）
+  │  顶层模块 .pyl + PACKAGES 包目录（db/dbm/debugger/redis）
   ▼
 tools/embed_stdlib.py gen [--plc-only]
   │  遍历 PRELUDE + LAZY + PACKAGES
@@ -61,7 +61,7 @@ src/runtime/prelude.cpp
 - **双层守卫**：`.inc` 文件存在本身不生效；必须同时定义 `PYLUA_EMBED_STDLIB`（`build.sh` 的 embed 分支会加 `-DPYLUA_EMBED_STDLIB`），`prelude.cpp` 才 `#include "prelude_src.inc"`。反之，定义宏但 `.inc` 缺失会触发 `#error`。
 - **`.inc` 不检入仓库**（`.gitignore`）；每次 `embed` 构建重新生成，禁止手改。
 - **生成物形态**：默认优先使用**新鲜** `.plc`（`mtime(.plc) >= mtime(.pyl)`），否则回退 `.pyl` 源码；`--plc-only` 要求所有内嵌项都有新鲜 `.plc`，否则构建失败（不混入明文源码）。
-- **包条目**：`db`/`debugger`/`redis` 目录下的 `__init__.pyl` 记为包（`is_pkg=1`），子模块按点分名登记（如 `db.dbapi`、`db.drivers.sqlite3`）。
+- **包条目**：`db`/`dbm`/`debugger`/`redis` 目录下的 `__init__.pyl` 记为包（`is_pkg=1`），子模块按点分名登记（如 `db.dbapi`、`db.drivers.sqlite3`、`dbm.dumb`、`dbm.sqlite3`）。
 
 ### 1.3 运行期解析优先级
 
@@ -155,14 +155,14 @@ EMBED_GEN_FLAGS=--plc-only ./build.sh release embed
 
 - `PRELUDE = "_prelude"`：异常类层级（非模块），bootstrap 阶段装载；
 - `LAZY`：懒加载顶层脚本模块清单（首次 `import` 时解析，embed 下经内嵌回退）；
-- `PACKAGES`：递归内嵌的包目录（当前 `db`、`debugger`、`redis`）。
+- `PACKAGES`：递归内嵌的包目录（当前 `db`、`dbm`、`debugger`、`redis`）。
 
 生成规则/纪律：
 
 - `stdlib/` 顶层出现未登记在 `ALL_NAMES`（`PRELUDE + LAZY`）的 `.pyl` 时，`gen` 报 `FATAL: stdlib/ 存在未登记模块 [...]`；新增顶层模块必须加入 `LAZY`。
 - `PACKAGES` 中登记的目录不存在时 `gen` 报 `FATAL: PACKAGES 登记的包目录不存在`；新增包需加入 `PACKAGES` 并确保有 `__init__.pyl`。
 - 未登记的包目录**不会自动内嵌**；当前 `email`、`html`、`http`、`urllib`、`xml` 不在 `PACKAGES` 中（保持既有“包不入内嵌表”行为），embed 构建下这些包仍需外置文件或自行加入 `PACKAGES`。
-- 当前 `PACKAGES` 中的 `db` 包含 `db.dbapi`/`db.drivers.*` 等，`debugger` 包含 `debugger.bdb/pdb`，`redis` 同理；顶层 `dbapi`/`sqlite3`/`mariadb`/`psycopg`/`MySQLdb`/`bdb`/`pdb` 等 shim 在 `LAZY` 中（`MySQLdb` 已为单文件模块，不再作为包目录内嵌）。
+- 当前 `PACKAGES` 中的 `db` 包含 `db.dbapi`/`db.drivers.*` 等，`dbm` 包含 `dbm.dumb`/`dbm.sqlite3`/`dbm.gnu`/`dbm.ndbm`（后两者仍需外置 `_gdbm.pil`/`_dbm.pil` 与系统 gdbm 库），`debugger` 包含 `debugger.bdb/pdb`，`redis` 同理；顶层 `dbapi`/`sqlite3`/`mariadb`/`psycopg`/`MySQLdb`/`bdb`/`pdb` 等 shim 在 `LAZY` 中（`MySQLdb` 已为单文件模块，不再作为包目录内嵌）。
 - `gen` 输出 `gen OK: src/runtime/prelude_src.inc（SRC×N + PLC×M，共 K 条）`；条目由 `EMB_TABLE[]` 静态表线性查找，`pyl_embedded_std` 返回 `kind`（0=未命中/1=SRC/2=PLC）、`is_pkg` 与数据指针/长度。
 
 ### 2.5 普通构建与 embed 切换的清理行为
@@ -197,7 +197,7 @@ find stdlib -name '*.plc' -delete
 
 - **文件优先（普通模块）**：`import.cpp` 先按 `sys.path` 七步探测文件，只有全部未命中才查内嵌表；因此 `<exe>/Lib/*.pyl` 或 `PYLUAPATH` 下的同名文件会覆盖内嵌版本。这允许外部覆盖/补丁，也意味着“纯内嵌”部署必须**不携带**这些 `.pyl`/`.plc`。
 - **预置/特殊模块优先内嵌**：`_prelude`、`threads` 由 `resolve_std_proto` 先查内嵌表，再探文件；不受普通文件优先规则影响。
-- **外置 `.pil`**：内嵌表不含 `.pil`；`import _sqlite3`/`ctypes`/`hashlib`/`ssl`/`socket`/`redis` 等仍按文件探测/`Lib/` 加载插件，并把对应动态库放在系统搜索路径或 `Lib/`。缺 `.pil` 时前端模块可能导入失败或在使用时失败（按模块实现）。
+- **外置 `.pil`**：内嵌表不含 `.pil`；`import _sqlite3`/`_gdbm`/`_dbm`/`ctypes`/`hashlib`/`ssl`/`socket`/`redis` 等仍按文件探测/`Lib/` 加载插件，并把对应动态库放在系统搜索路径或 `Lib/`。缺 `.pil` 时前端模块可能导入失败或在使用时失败（按模块实现）。
 - **`sys.path`/`PYLUAPATH`**：仍可指向外部目录以加载未内嵌的模块（如 `email`/`html`/`http`/`urllib`/`xml`）或外置 `.pil`；`pyl_add_path` + `pyl_load_stdlib` 的宿主补装逻辑仍有效（幂等）。
 - **`embed-kit` 宿主**：embed 构建下 `embed-kit/lib/libpylua.a` 与 `lib/pylua.dll` 内含内嵌表；宿主可不部署 `stdlib/` 的 `.pyl`/`.plc`，但仍需按需部署外置 `.pil` 与第三方 DLL；`embed-kit/stdlib/` 仍随包提供文件（供非内嵌/覆盖/未内嵌包使用），不要把其 `.pyl` 放到 `<exe>/Lib` 除非希望覆盖内嵌版本。
 - **`pylua` CLI**：`build/pylua` 在 embed 构建下带内嵌表；`pylua -c`/REPL/脚本运行均可使用内嵌模块。`pyluac`/`tests` 链接同一核心对象，也带内嵌表（但 `pyluac` 主要用于编译，不依赖脚本标准库）。

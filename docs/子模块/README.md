@@ -81,6 +81,7 @@
 | [complex / cmath](complex.md) | `_complex`（`.pil`） | `complex` / `cmath` | 复数类型（脚本类）与复数数学函数 |
 | [sqlite3](sqlite3.md) | `_sqlite3`（`.pil`，动态加载系统 SQLite） | `sqlite3`（`db.drivers.sqlite3`） | DB-API 2.0 SQLite 驱动（qmark/命名占位符、事务、Row、转换器、UDF） |
 | [fibersocket](fibersocket.md) | `_fibersocket`（`.pil`，ABI v13） | `fibersocket` | Fiber 协作非阻塞 socket（GreenThread `fiber._io_wait` 等待；缓冲区零拷贝/容器直通/对象协议钩子；TCP/UDP/地址解析） |
+| [dbm](dbm模块设计及使用说明.md) | `_gdbm` / `_dbm`（`.pil`，运行期动态加载系统 libgdbm / libgdbm_compat） | `dbm`（门面）+ `dbm.sqlite3`/`dbm.dumb`（纯脚本）+ `dbm.gnu`/`dbm.ndbm`（转发） | 键值数据库门面与四后端：`open`/`whichdb`/`error`；sqlite3/dumb 纯脚本，gnu/ndbm 原生动态加载；`whichdb` 魔数判定与 CPython 双向格式互通；`shelve` 未移植 |
 
 ### 1.5 使用说明、专题与数据库驱动文档
 
