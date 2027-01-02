@@ -698,6 +698,12 @@ PyObject *value_to_pyobject(VM &vm, Value v) {
         return make_tuple_pyobj(vm, v);
     case pyl::T_DICT:
         return make_dict_pyobj(vm, v);
+    case pyl::T_SET: {
+        auto *s = (pyl::Set *)pyl::v_ptr(v);
+        return make_generic_pyobj(vm, v, s->frozen ? &PyFrozenSet_Type : &PySet_Type, CK_SET);
+    }
+    case pyl::T_PROTO:
+        return make_generic_pyobj(vm, v, &PyCode_Type, CK_CODE);
     case pyl::T_INT64:
     case pyl::T_BIGINT:
         return make_long_pyobj(vm, v);
@@ -773,6 +779,7 @@ Value pyobject_to_value(VM &vm, PyObject *o, bool *ok) {
             tp = (pyl::Tuple *)pyl::v_ptr(scope.get(stp));
             for (Py_ssize_t i = 0; i < n; ++i)
                 tp->items[i] = scope.get(slots[(size_t)i]);
+            tp->len = (uint32_t)n;
             if (n > 0 && pyl::gc_fill_barrier_needed(vm, (GCObject *)tp))
                 pyl::gc_barrier_holder(vm, (GCObject *)tp);
             if (ok)

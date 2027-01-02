@@ -764,4 +764,90 @@ PyObject *_PyObject_New(PyTypeObject *type);
 PyVarObject *_PyObject_NewVar(PyTypeObject *type, Py_ssize_t nitems);
 PyObject *PyObject_Init(PyObject *op, PyTypeObject *type);
 PyVarObject *PyObject_InitVar(PyVarObject *op, PyTypeObject *type, Py_ssize_t size);
+
+// P1: types & constants
+extern PyTypeObject PySet_Type;
+extern PyTypeObject PyFrozenSet_Type;
+extern PyTypeObject PyCode_Type;
+#define Py_mod_create 1
+#define Py_mod_exec 2
+#define PyUnicode_1BYTE_KIND 1
+#define PyUnicode_2BYTE_KIND 2
+#define PyUnicode_4BYTE_KIND 4
+#define PY_VECTORCALL_ARGUMENTS_OFFSET ((size_t)1 << (8 * sizeof(size_t) - 1))
+
+// P1: Set / FrozenSet
+PyObject *PySet_New(PyObject *iterable);
+PyObject *PyFrozenSet_New(PyObject *iterable);
+Py_ssize_t PySet_Size(PyObject *anyset);
+int PySet_Contains(PyObject *anyset, PyObject *key);
+int PySet_Add(PyObject *set, PyObject *key);
+int PySet_Discard(PyObject *set, PyObject *key);
+int PySet_Clear(PyObject *set);
+PyObject *PySet_Pop(PyObject *set);
+
+// P1: Sequence protocol
+int PySequence_Check(PyObject *o);
+Py_ssize_t PySequence_Size(PyObject *o);
+Py_ssize_t PySequence_Length(PyObject *o);
+PyObject *PySequence_GetItem(PyObject *o, Py_ssize_t i);
+int PySequence_SetItem(PyObject *o, Py_ssize_t i, PyObject *v);
+int PySequence_DelItem(PyObject *o, Py_ssize_t i);
+PyObject *PySequence_GetSlice(PyObject *o, Py_ssize_t i1, Py_ssize_t i2);
+int PySequence_Contains(PyObject *seq, PyObject *ob);
+PyObject *PySequence_Concat(PyObject *o1, PyObject *o2);
+PyObject *PySequence_Repeat(PyObject *o, Py_ssize_t count);
+PyObject *PySequence_Tuple(PyObject *v);
+PyObject *PySequence_List(PyObject *v);
+PyObject *PySequence_Fast(PyObject *v, const char *m);
+
+// P1: Mapping protocol
+int PyMapping_Check(PyObject *o);
+Py_ssize_t PyMapping_Size(PyObject *o);
+Py_ssize_t PyMapping_Length(PyObject *o);
+int PyMapping_HasKeyString(PyObject *o, const char *key);
+int PyMapping_HasKey(PyObject *o, PyObject *key);
+PyObject *PyMapping_GetItemString(PyObject *o, const char *key);
+int PyMapping_SetItemString(PyObject *o, const char *key, PyObject *value);
+PyObject *PyMapping_Keys(PyObject *o);
+PyObject *PyMapping_Values(PyObject *o);
+PyObject *PyMapping_Items(PyObject *o);
+
+// P1: Vectorcall
+PyObject *PyObject_Vectorcall(PyObject *callable, PyObject *const *args, size_t nargsf, PyObject *kwnames);
+PyObject *PyObject_VectorcallDict(PyObject *callable, PyObject *const *args, size_t nargsf, PyObject *kwargs);
+PyObject *PyObject_VectorcallMethod(PyObject *name, PyObject *const *args, size_t nargsf, PyObject *kwnames);
+PyObject *PyVectorcall_Call(PyObject *callable, PyObject *tuple, PyObject *dict);
+
+// P1: Compile & Eval
+PyObject *Py_CompileString(const char *str, const char *filename, int start);
+PyObject *Py_CompileStringExFlags(const char *str, const char *filename, int start, void *flags, int optimize);
+PyObject *Py_CompileStringObject(const char *str, PyObject *filename, int start, void *flags, int optimize);
+PyObject *PyEval_EvalCode(PyObject *co, PyObject *globals, PyObject *locals);
+PyObject *PyEval_EvalCodeEx(PyObject *co, PyObject *globals, PyObject *locals,
+                            PyObject *const *args, int argcount,
+                            PyObject *const *kws, int kwcount,
+                            PyObject *const *defs, int defcount,
+                            PyObject *kwdefs, PyObject *closure);
+
+// P1: PEP 489 multi-phase init
+PyObject *PyModuleDef_Init(PyModuleDef *def);
+PyObject *PyModule_FromDefAndSpec2(PyModuleDef *def, PyObject *spec, int module_api_version);
+int PyModule_ExecDef(PyObject *module, PyModuleDef *def);
+
+// P1: Exceptions
+PyObject *PyErr_SetFromErrno(PyObject *exc);
+PyObject *PyErr_SetFromErrnoWithFilename(PyObject *exc, const char *filename);
+PyObject *PyErr_SetFromErrnoWithFilenameObject(PyObject *exc, PyObject *filenameObject);
+void PyErr_NormalizeException(PyObject **exc, PyObject **val, PyObject **tb);
+void PyErr_WriteUnraisable(PyObject *obj);
+
+// P1: Unicode & Int
+PyObject *PyUnicode_DecodeFSDefault(const char *s);
+PyObject *PyUnicode_DecodeFSDefaultAndSize(const char *s, Py_ssize_t size);
+PyObject *PyUnicode_EncodeFSDefault(PyObject *unicode);
+PyObject *PyUnicode_AsEncodedString(PyObject *unicode, const char *encoding, const char *errors);
+PyObject *PyUnicode_FromKindAndData(int kind, const void *buffer, Py_ssize_t size);
+void PyUnicode_InternInPlace(PyObject **unicode);
+unsigned long long PyLong_AsUnsignedLongLongMask(PyObject *o);
 }

@@ -312,10 +312,58 @@ unsigned long PyLong_AsUnsignedLong(PyObject *o) {
     return (unsigned long)v;
 }
 unsigned long long PyLong_AsUnsignedLongLong(PyObject *o) {
-    long long v = PyLong_AsLongLong(o);
-    if (v == -1 && PyErr_Occurred())
+    if (!capi::g.vm || !o) {
+        capi::set_pyerr_msg("TypeError: an integer is required");
         return (unsigned long long)-1;
-    return (unsigned long long)v;
+    }
+    auto guard = [&]() -> unsigned long long {
+        bool ok = false;
+        Value v = capi::pyobject_to_value(*capi::g.vm, o, &ok);
+        if (!ok)
+            return (unsigned long long)-1;
+        if (pyl::v_is_bigint(v)) {
+            uint64_t u = 0;
+            if (pyl::bi_as_u64((pyl::BigInt *)pyl::v_ptr(v), &u))
+                return (unsigned long long)u;
+            capi::set_pyerr_msg("OverflowError: int too big to convert");
+            return (unsigned long long)-1;
+        }
+        int64_t iv = 0;
+        if (pyl::v_as_int64(*capi::g.vm, v, &iv)) {
+            if (iv < 0) {
+                capi::set_pyerr_msg("OverflowError: can't convert negative value to unsigned int");
+                return (unsigned long long)-1;
+            }
+            return (unsigned long long)iv;
+        }
+        capi::set_pyerr_msg("TypeError: an integer is required");
+        return (unsigned long long)-1;
+    };
+    return capi::capi_guard_ret(*capi::g.vm, guard, (unsigned long long)-1);
+}
+unsigned long long PyLong_AsUnsignedLongLongMask(PyObject *o) {
+    if (!capi::g.vm || !o) {
+        capi::set_pyerr_msg("TypeError: an integer is required");
+        return (unsigned long long)-1;
+    }
+    auto guard = [&]() -> unsigned long long {
+        bool ok = false;
+        Value v = capi::pyobject_to_value(*capi::g.vm, o, &ok);
+        if (!ok)
+            return (unsigned long long)-1;
+        if (pyl::v_is_bigint(v)) {
+            uint64_t u = 0;
+            if (pyl::bi_as_u64((pyl::BigInt *)pyl::v_ptr(v), &u))
+                return (unsigned long long)u;
+            return (unsigned long long)PyLong_AsLongLong(o);
+        }
+        int64_t iv = 0;
+        if (pyl::v_as_int64(*capi::g.vm, v, &iv))
+            return (unsigned long long)iv;
+        capi::set_pyerr_msg("TypeError: an integer is required");
+        return (unsigned long long)-1;
+    };
+    return capi::capi_guard_ret(*capi::g.vm, guard, (unsigned long long)-1);
 }
 Py_ssize_t PyLong_AsSsize_t(PyObject *o) { return (Py_ssize_t)PyLong_AsLongLong(o); }
 size_t PyLong_AsSize_t(PyObject *o) { return (size_t)PyLong_AsUnsignedLongLong(o); }
@@ -449,6 +497,73 @@ PyObject *PyUnicode_AsUTF8String(PyObject *unicode) {
     if (!p)
         return nullptr;
     return PyBytes_FromStringAndSize(p, n);
+}
+PyObject *PyUnicode_DecodeFSDefault(const char *s) {
+    return PyUnicode_FromString(s ? s : "");
+}
+PyObject *PyUnicode_DecodeFSDefaultAndSize(const char *s, Py_ssize_t size) {
+    return PyUnicode_FromStringAndSize(s, size);
+}
+PyObject *PyUnicode_EncodeFSDefault(PyObject *unicode) {
+    return PyUnicode_AsUTF8String(unicode);
+}
+PyObject *PyUnicode_AsEncodedString(PyObject *unicode, const char *encoding, const char *errors) {
+    if (!unicode || unicode->ob_type != &PyUnicode_Type) {
+        capi::set_pyerr_msg("TypeError: expected str");
+        return nullptr;
+    }
+    if (!encoding || strcmp(encoding, "utf-8") == 0 || strcmp(encoding, "utf8") == 0 ||
+        strcmp(encoding, "UTF-8") == 0) {
+        return PyUnicode_AsUTF8String(unicode);
+    }
+    return PyObject_CallMethod(unicode, "encode", "ss", encoding, errors ? errors : "strict");
+}
+PyObject *PyUnicode_FromKindAndData(int kind, const void *buffer, Py_ssize_t size) {
+    if (size < 0 || (!buffer && size > 0)) {
+        capi::set_pyerr_msg("ValueError: invalid string size or buffer");
+        return nullptr;
+    }
+    std::string utf8;
+    auto push_cp = [&](uint32_t cp) {
+        if (cp <= 0x7Fu) {
+            utf8.push_back((char)cp);
+        } else if (cp <= 0x7FFu) {
+            utf8.push_back((char)(0xC0u | (cp >> 6)));
+            utf8.push_back((char)(0x80u | (cp & 0x3Fu)));
+        } else if (cp <= 0xFFFFu) {
+            utf8.push_back((char)(0xE0u | (cp >> 12)));
+            utf8.push_back((char)(0x80u | ((cp >> 6) & 0x3Fu)));
+            utf8.push_back((char)(0x80u | (cp & 0x3Fu)));
+        } else if (cp <= 0x10FFFFu) {
+            utf8.push_back((char)(0xF0u | (cp >> 18)));
+            utf8.push_back((char)(0x80u | ((cp >> 12) & 0x3Fu)));
+            utf8.push_back((char)(0x80u | ((cp >> 6) & 0x3Fu)));
+            utf8.push_back((char)(0x80u | (cp & 0x3Fu)));
+        }
+    };
+    if (kind == PyUnicode_1BYTE_KIND) {
+        const auto *p = (const uint8_t *)buffer;
+        utf8.reserve((size_t)size);
+        for (Py_ssize_t i = 0; i < size; ++i)
+            push_cp(p[i]);
+    } else if (kind == PyUnicode_2BYTE_KIND) {
+        const auto *p = (const uint16_t *)buffer;
+        utf8.reserve((size_t)size * 2);
+        for (Py_ssize_t i = 0; i < size; ++i)
+            push_cp(p[i]);
+    } else if (kind == PyUnicode_4BYTE_KIND) {
+        const auto *p = (const uint32_t *)buffer;
+        utf8.reserve((size_t)size * 3);
+        for (Py_ssize_t i = 0; i < size; ++i)
+            push_cp(p[i]);
+    } else {
+        capi::set_pyerr_msg("SystemError: invalid Unicode kind");
+        return nullptr;
+    }
+    return PyUnicode_FromStringAndSize(utf8.data(), (Py_ssize_t)utf8.size());
+}
+void PyUnicode_InternInPlace(PyObject **unicode) {
+    (void)unicode;
 }
 Py_ssize_t PyUnicode_GetLength(PyObject *unicode) {
     if (!unicode || unicode->ob_type != &PyUnicode_Type) {

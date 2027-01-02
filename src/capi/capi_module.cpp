@@ -348,31 +348,52 @@ struct ParseUnit {
     bool hash = false;
     bool bang = false;
     bool amp = false;
+    bool star = false;
     bool optional = false;
+    bool kwonly = false;
+    std::vector<ParseUnit> sub;
 };
 
-static bool scan_parse_units(const char *format, std::vector<ParseUnit> &units) {
-    if (!format)
-        return false;
-    bool optional = false;
-    for (const char *p = format; *p;) {
+static bool scan_parse_units_range(const char *&p, std::vector<ParseUnit> &units, bool in_parens,
+                                   bool &optional, bool &kwonly) {
+    while (*p) {
         char c = *p++;
         if (c == ' ' || c == '\t' || c == '\n' || c == '\r')
             continue;
-        if (c == ':')
+        if (c == ':' || c == ';') {
+            while (*p)
+                ++p;
             break;
-        if (c == ';')
-            break;
+        }
         if (c == '|') {
             optional = true;
             continue;
         }
-        if (c == '(' || c == ')' || c == '[' || c == ']' || c == '{' || c == '}') {
+        if (c == '$') {
+            kwonly = true;
             continue;
         }
+        if (c == '(') {
+            ParseUnit u;
+            u.c = '(';
+            u.optional = optional;
+            u.kwonly = kwonly;
+            bool sub_opt = false;
+            bool sub_kw = false;
+            if (!scan_parse_units_range(p, u.sub, true, sub_opt, sub_kw))
+                return false;
+            units.push_back(std::move(u));
+            continue;
+        }
+        if (c == ')') {
+            return in_parens;
+        }
+        if (c == '[' || c == ']' || c == '{' || c == '}')
+            continue;
         ParseUnit u;
         u.c = c;
         u.optional = optional;
+        u.kwonly = kwonly;
         if (*p == '#') {
             u.hash = true;
             ++p;
@@ -382,10 +403,22 @@ static bool scan_parse_units(const char *format, std::vector<ParseUnit> &units) 
         } else if (*p == '&') {
             u.amp = true;
             ++p;
+        } else if (*p == '*') {
+            u.star = true;
+            ++p;
         }
-        units.push_back(u);
+        units.push_back(std::move(u));
     }
-    return true;
+    return !in_parens;
+}
+
+static bool scan_parse_units(const char *format, std::vector<ParseUnit> &units) {
+    if (!format)
+        return false;
+    const char *p = format;
+    bool optional = false;
+    bool kwonly = false;
+    return scan_parse_units_range(p, units, false, optional, kwonly);
 }
 
 static bool get_tuple_items(PyObject *args, std::vector<PyObject *> &out) {
@@ -404,6 +437,11 @@ static bool get_tuple_items(PyObject *args, std::vector<PyObject *> &out) {
 
 // Parse one unit from obj, reading extra arguments from ap and writing outputs.
 static void skip_one_args(ParseUnit &u, va_list *ap) {
+    if (u.c == '(') {
+        for (auto &su : u.sub)
+            skip_one_args(su, ap);
+        return;
+    }
     int nptrs = 1;
     if (u.hash || u.bang || u.amp)
         nptrs = 2;
@@ -421,8 +459,107 @@ static bool parse_one_obj(ParseUnit &u, PyObject *obj, bool present, va_list *ap
         return false;
     }
     switch (u.c) {
+    case '(': {
+        PyObject *tup = nullptr;
+        bool own = false;
+        if (obj && obj->ob_type == &PyTuple_Type) {
+            tup = obj;
+        } else if (obj && PySequence_Check(obj)) {
+            tup = PySequence_Tuple(obj);
+            if (!tup)
+                return false;
+            own = true;
+        } else {
+            set_pyerr_msg("TypeError: expected tuple or sequence");
+            return false;
+        }
+        Py_ssize_t n = PyTuple_Size(tup);
+        if (n != (Py_ssize_t)u.sub.size()) {
+            if (own)
+                Py_DecRef(tup);
+            set_pyerr_msg("TypeError: tuple unpack size mismatch");
+            return false;
+        }
+        for (size_t i = 0; i < u.sub.size(); ++i) {
+            PyObject *it = PyTuple_GetItem(tup, (Py_ssize_t)i);
+            if (!parse_one_obj(u.sub[i], it, true, ap)) {
+                if (own)
+                    Py_DecRef(tup);
+                return false;
+            }
+        }
+        if (own)
+            Py_DecRef(tup);
+        return true;
+    }
+    case 'p': {
+        int t = PyObject_IsTrue(obj);
+        if (t < 0)
+            return false;
+        int *out = va_arg(*ap, int *);
+        if (out)
+            *out = t ? 1 : 0;
+        return true;
+    }
+    case 'y': {
+        if (u.star) {
+            Py_buffer *view = va_arg(*ap, Py_buffer *);
+            if (!view)
+                return false;
+            return PyObject_GetBuffer(obj, view, 0) == 0;
+        }
+        if (u.hash) {
+            const char **out = va_arg(*ap, const char **);
+            Py_ssize_t *outn = va_arg(*ap, Py_ssize_t *);
+            if (obj && obj->ob_type == &PyBytes_Type) {
+                char *buf = nullptr;
+                Py_ssize_t len = 0;
+                if (PyBytes_AsStringAndSize(obj, &buf, &len) != 0)
+                    return false;
+                if (out) *out = buf;
+                if (outn) *outn = len;
+                return true;
+            }
+            if (obj && obj->ob_type == &PyByteArray_Type) {
+                if (out) *out = PyByteArray_AsString(obj);
+                if (outn) *outn = PyByteArray_Size(obj);
+                return true;
+            }
+            set_pyerr_msg("TypeError: expected bytes-like object");
+            return false;
+        }
+        if (!obj || obj->ob_type != &PyBytes_Type) {
+            set_pyerr_msg("TypeError: expected bytes");
+            return false;
+        }
+        const char **out = va_arg(*ap, const char **);
+        if (out)
+            *out = PyBytes_AsString(obj);
+        return true;
+    }
     case 's':
     case 'u': {
+        if (u.star) {
+            Py_buffer *view = va_arg(*ap, Py_buffer *);
+            if (!view)
+                return false;
+            if (obj && obj->ob_type == &PyUnicode_Type) {
+                Py_ssize_t len = 0;
+                const char *p = PyUnicode_AsUTF8AndSize(obj, &len);
+                if (!p)
+                    return false;
+                memset(view, 0, sizeof(*view));
+                view->buf = (void *)p;
+                view->obj = Py_NewRef(obj);
+                view->len = len;
+                view->itemsize = 1;
+                view->readonly = 1;
+                view->ndim = 1;
+                view->format = (char *)"B";
+                return true;
+            }
+            return PyObject_GetBuffer(obj, view, 0) == 0;
+        }
         if (!obj || obj->ob_type != &PyUnicode_Type) {
             set_pyerr_msg("TypeError: expected str");
             return false;
@@ -473,35 +610,6 @@ static bool parse_one_obj(ParseUnit &u, PyObject *obj, bool present, va_list *ap
             if (outn)
                 *outn = n;
         }
-        return true;
-    }
-    case 'y': {
-        if (!obj || (obj->ob_type != &PyBytes_Type && obj->ob_type != &PyByteArray_Type)) {
-            set_pyerr_msg("TypeError: expected bytes");
-            return false;
-        }
-        auto *b = (CapiExtBytes *)obj;
-        if (u.hash) {
-            const char **out = va_arg(*ap, const char **);
-            Py_ssize_t *outn = va_arg(*ap, Py_ssize_t *);
-            if (out)
-                *out = b->ob_sval;
-            if (outn)
-                *outn = b->ob_base.ob_size;
-        } else {
-            const char **out = va_arg(*ap, const char **);
-            if (out)
-                *out = b->ob_sval;
-        }
-        return true;
-    }
-    case 'p': {
-        int t = PyObject_IsTrue(obj);
-        if (t < 0)
-            return false;
-        int *out = va_arg(*ap, int *);
-        if (out)
-            *out = t;
         return true;
     }
     case 'c': {
@@ -633,8 +741,10 @@ static int parse_tuple_common(PyObject *args, PyObject *kw, const char *format, 
         return 0;
     std::vector<PyObject *> objs(units.size(), nullptr);
     std::vector<bool> present(units.size(), false);
-    if (pos.size() > units.size()) {
-        // Extra positional args allowed if no kwlist? CPython errors.
+    size_t max_pos = 0;
+    while (max_pos < units.size() && !units[max_pos].kwonly)
+        ++max_pos;
+    if (pos.size() > max_pos) {
         set_pyerr_msg("TypeError: too many arguments");
         return 0;
     }
@@ -1058,6 +1168,65 @@ PyObject *PyModule_Create2(PyModuleDef *def, int module_api_version) {
     if (def->m_name)
         m = capi::module_wrapper_cached(def->m_name, m);
     return m;
+}
+PyObject *PyModule_FromDefAndSpec2(PyModuleDef *def, PyObject *spec, int module_api_version) {
+    (void)module_api_version;
+    if (!def || !capi::g.vm) {
+        capi::set_pyerr_msg("SystemError: invalid module definition");
+        return nullptr;
+    }
+    PyModuleDef_Init(def);
+    const char *mname = def->m_name ? def->m_name : "";
+    PyObject *sname_obj = spec ? PyObject_GetAttrString(spec, "name") : nullptr;
+    std::string sname_buf;
+    if (sname_obj) {
+        const char *s = PyUnicode_AsUTF8(sname_obj);
+        if (s && *s) {
+            sname_buf = s;
+            mname = sname_buf.c_str();
+        }
+        Py_DecRef(sname_obj);
+    } else {
+        PyErr_Clear();
+    }
+    if (def->m_slots) {
+        for (PyModuleDef_Slot *sl = def->m_slots; sl->slot != 0; ++sl) {
+            if (sl->slot == Py_mod_create && sl->value) {
+                auto fn = (PyObject *(*)(PyObject *, PyModuleDef *))sl->value;
+                PyObject *m = fn(spec, def);
+                if (m) {
+                    capi::ObjMeta *meta = capi::meta_of(m);
+                    if (meta)
+                        meta->moddef = def;
+                }
+                return m;
+            }
+        }
+    }
+    PyObject *m = capi::create_module_object(mname, def->m_doc, def);
+    if (m && *mname)
+        m = capi::module_wrapper_cached(mname, m);
+    return m;
+}
+int PyModule_ExecDef(PyObject *module, PyModuleDef *def) {
+    if (!module || !def) {
+        capi::set_pyerr_msg("SystemError: invalid module exec");
+        return -1;
+    }
+    if (def->m_methods) {
+        if (PyModule_AddFunctions(module, def->m_methods) != 0)
+            return -1;
+    }
+    if (def->m_slots) {
+        for (PyModuleDef_Slot *sl = def->m_slots; sl->slot != 0; ++sl) {
+            if (sl->slot == Py_mod_exec && sl->value) {
+                auto fn = (int (*)(PyObject *))sl->value;
+                if (fn(module) != 0)
+                    return -1;
+            }
+        }
+    }
+    return 0;
 }
 PyObject *PyModule_GetDict(PyObject *module) {
     if (!module || module->ob_type != &PyModule_Type) {

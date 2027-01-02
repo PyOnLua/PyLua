@@ -47,6 +47,8 @@ enum CapiKind : uint8_t {
     CK_LIST,
     CK_TUPLE,
     CK_DICT,
+    CK_SET,
+    CK_CODE,
     CK_MODULE,
     CK_FUNCTION,
     CK_TYPE,

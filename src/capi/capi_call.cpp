@@ -87,13 +87,6 @@ static PyObject *call_with_built_args(PyObject *callable, const char *format, va
             return call_impl(callable, nullptr, nullptr);
         }
         if (argst->ob_type != &PyTuple_Type) {
-            wrapper = capi::pyobject_new_raw(&PyTuple_Type, capi::CK_TUPLE);
-            if (!wrapper) {
-                Py_DecRef(argst);
-                return nullptr;
-            }
-            // Represent wrapper as a 1-tuple (allocate tuple object properly)
-            Py_DecRef(wrapper);
             // Build tuple using public helper through PyTuple_New/SetItem
             PyObject *t = PyTuple_New(1);
             if (!t) {
@@ -239,6 +232,87 @@ PyObject *PyEval_CallMethod(PyObject *obj, const char *name, const char *format,
     va_end(ap);
     Py_DecRef(fn);
     return r;
+}
+
+PyObject *PyObject_Vectorcall(PyObject *callable, PyObject *const *args, size_t nargsf, PyObject *kwnames) {
+    if (!callable) {
+        capi::set_pyerr_msg("TypeError: NULL callable");
+        return nullptr;
+    }
+    size_t nargs = nargsf & ~PY_VECTORCALL_ARGUMENTS_OFFSET;
+    Py_ssize_t nkw = 0;
+    if (kwnames && kwnames != capi::py_none()) {
+        if (kwnames->ob_type != &PyTuple_Type) {
+            capi::set_pyerr_msg("TypeError: kwnames must be a tuple");
+            return nullptr;
+        }
+        nkw = PyTuple_Size(kwnames);
+    }
+    PyObject *tup = PyTuple_New((Py_ssize_t)nargs);
+    if (!tup)
+        return nullptr;
+    for (size_t i = 0; i < nargs; ++i) {
+        Py_IncRef(args[i]);
+        PyTuple_SetItem(tup, (Py_ssize_t)i, args[i]);
+    }
+    PyObject *kwdict = nullptr;
+    if (nkw > 0) {
+        kwdict = PyDict_New();
+        if (!kwdict) {
+            Py_DecRef(tup);
+            return nullptr;
+        }
+        for (Py_ssize_t j = 0; j < nkw; ++j) {
+            PyObject *k = PyTuple_GetItem(kwnames, j);
+            PyObject *v = args[nargs + (size_t)j];
+            if (PyDict_SetItem(kwdict, k, v) != 0) {
+                Py_DecRef(kwdict);
+                Py_DecRef(tup);
+                return nullptr;
+            }
+        }
+    }
+    PyObject *res = capi::call_impl(callable, tup, kwdict);
+    Py_DecRef(tup);
+    if (kwdict)
+        Py_DecRef(kwdict);
+    return res;
+}
+
+PyObject *PyObject_VectorcallDict(PyObject *callable, PyObject *const *args, size_t nargsf, PyObject *kwargs) {
+    if (!callable) {
+        capi::set_pyerr_msg("TypeError: NULL callable");
+        return nullptr;
+    }
+    size_t nargs = nargsf & ~PY_VECTORCALL_ARGUMENTS_OFFSET;
+    PyObject *tup = PyTuple_New((Py_ssize_t)nargs);
+    if (!tup)
+        return nullptr;
+    for (size_t i = 0; i < nargs; ++i) {
+        Py_IncRef(args[i]);
+        PyTuple_SetItem(tup, (Py_ssize_t)i, args[i]);
+    }
+    PyObject *res = capi::call_impl(callable, tup, kwargs);
+    Py_DecRef(tup);
+    return res;
+}
+
+PyObject *PyObject_VectorcallMethod(PyObject *name, PyObject *const *args, size_t nargsf, PyObject *kwnames) {
+    size_t nargs = nargsf & ~PY_VECTORCALL_ARGUMENTS_OFFSET;
+    if (!name || !args || nargs < 1 || !args[0]) {
+        capi::set_pyerr_msg("TypeError: invalid vectorcall method arguments");
+        return nullptr;
+    }
+    PyObject *fn = PyObject_GetAttr(args[0], name);
+    if (!fn)
+        return nullptr;
+    PyObject *res = PyObject_Vectorcall(fn, args + 1, nargs - 1, kwnames);
+    Py_DecRef(fn);
+    return res;
+}
+
+PyObject *PyVectorcall_Call(PyObject *callable, PyObject *tuple, PyObject *dict) {
+    return capi::call_impl(callable, tuple, dict);
 }
 
 } // extern "C"

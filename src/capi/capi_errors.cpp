@@ -1,6 +1,7 @@
 // capi_errors.cpp — PyExc_* data symbols, exception type objects, PyErr_* state
 // and PyLua exception conversion helpers.
 #include "capi_internal.h"
+#include <cerrno>
 #include <cstdarg>
 #include <cstdio>
 #include <cstring>
@@ -69,6 +70,68 @@ void capi_errors_init() {
     }
     if (::PyExc_RuntimeError)
         g_exc_by_name["RuntimeError"] = ::PyExc_RuntimeError;
+
+    auto set_base = [](PyObject *child, PyObject *parent) {
+        if (child && parent)
+            reinterpret_cast<PyTypeObject *>(child)->tp_base = reinterpret_cast<PyTypeObject *>(parent);
+    };
+    set_base(::PyExc_Exception, ::PyExc_BaseException);
+    set_base(::PyExc_KeyboardInterrupt, ::PyExc_BaseException);
+    set_base(::PyExc_SystemExit, ::PyExc_BaseException);
+    set_base(::PyExc_GeneratorExit, ::PyExc_BaseException);
+
+    set_base(::PyExc_ArithmeticError, ::PyExc_Exception);
+    set_base(::PyExc_ZeroDivisionError, ::PyExc_ArithmeticError);
+    set_base(::PyExc_OverflowError, ::PyExc_ArithmeticError);
+    set_base(::PyExc_FloatingPointError, ::PyExc_ArithmeticError);
+
+    set_base(::PyExc_LookupError, ::PyExc_Exception);
+    set_base(::PyExc_IndexError, ::PyExc_LookupError);
+    set_base(::PyExc_KeyError, ::PyExc_LookupError);
+
+    set_base(::PyExc_ValueError, ::PyExc_Exception);
+    set_base(::PyExc_UnicodeError, ::PyExc_ValueError);
+    set_base(::PyExc_UnicodeDecodeError, ::PyExc_UnicodeError);
+    set_base(::PyExc_UnicodeEncodeError, ::PyExc_UnicodeError);
+    set_base(::PyExc_UnicodeTranslateError, ::PyExc_UnicodeError);
+
+    set_base(::PyExc_OSError, ::PyExc_Exception);
+    set_base(::PyExc_FileNotFoundError, ::PyExc_OSError);
+    set_base(::PyExc_FileExistsError, ::PyExc_OSError);
+    set_base(::PyExc_PermissionError, ::PyExc_OSError);
+    set_base(::PyExc_IsADirectoryError, ::PyExc_OSError);
+    set_base(::PyExc_NotADirectoryError, ::PyExc_OSError);
+    set_base(::PyExc_TimeoutError, ::PyExc_OSError);
+    set_base(::PyExc_ConnectionError, ::PyExc_OSError);
+    set_base(::PyExc_BrokenPipeError, ::PyExc_ConnectionError);
+    set_base(::PyExc_ConnectionResetError, ::PyExc_ConnectionError);
+    set_base(::PyExc_ConnectionRefusedError, ::PyExc_ConnectionError);
+
+    set_base(::PyExc_RuntimeError, ::PyExc_Exception);
+    set_base(::PyExc_NotImplementedError, ::PyExc_RuntimeError);
+    set_base(::PyExc_RecursionError, ::PyExc_RuntimeError);
+    set_base(::PyExc_ImportError, ::PyExc_Exception);
+    set_base(::PyExc_ModuleNotFoundError, ::PyExc_ImportError);
+    set_base(::PyExc_NameError, ::PyExc_Exception);
+    set_base(::PyExc_UnboundLocalError, ::PyExc_NameError);
+    set_base(::PyExc_SyntaxError, ::PyExc_Exception);
+    set_base(::PyExc_IndentationError, ::PyExc_SyntaxError);
+    set_base(::PyExc_TabError, ::PyExc_IndentationError);
+    set_base(::PyExc_TypeError, ::PyExc_Exception);
+    set_base(::PyExc_AttributeError, ::PyExc_Exception);
+    set_base(::PyExc_EOFError, ::PyExc_Exception);
+    set_base(::PyExc_MemoryError, ::PyExc_Exception);
+    set_base(::PyExc_SystemError, ::PyExc_Exception);
+    set_base(::PyExc_AssertionError, ::PyExc_Exception);
+    set_base(::PyExc_StopIteration, ::PyExc_Exception);
+    set_base(::PyExc_StopAsyncIteration, ::PyExc_Exception);
+    set_base(::PyExc_BufferError, ::PyExc_Exception);
+    set_base(::PyExc_Warning, ::PyExc_Exception);
+    set_base(::PyExc_UserWarning, ::PyExc_Warning);
+    set_base(::PyExc_DeprecationWarning, ::PyExc_Warning);
+    set_base(::PyExc_RuntimeWarning, ::PyExc_Warning);
+    set_base(::PyExc_FutureWarning, ::PyExc_Warning);
+    set_base(::PyExc_ResourceWarning, ::PyExc_Warning);
 }
 
 PyObject *exc_type_by_name(const char *name) {
@@ -437,5 +500,64 @@ void PyErr_SetRaisedException(PyObject *exc) {
     capi::g.err_type = t;
     capi::g.err_value = exc;
     capi::g.err_tb = nullptr;
+}
+
+PyObject *PyErr_SetFromErrnoWithFilenameObject(PyObject *exc, PyObject *filenameObject) {
+    int e = errno;
+    const char *msg = strerror(e);
+    const char *fn = filenameObject ? PyUnicode_AsUTF8(filenameObject) : nullptr;
+    if (!exc)
+        exc = ::PyExc_OSError;
+    if (exc == ::PyExc_OSError) {
+        if (e == ENOENT)
+            exc = ::PyExc_FileNotFoundError ? ::PyExc_FileNotFoundError : exc;
+        else if (e == EEXIST)
+            exc = ::PyExc_FileExistsError ? ::PyExc_FileExistsError : exc;
+        else if (e == EACCES || e == EPERM)
+            exc = ::PyExc_PermissionError ? ::PyExc_PermissionError : exc;
+        else if (e == EISDIR)
+            exc = ::PyExc_IsADirectoryError ? ::PyExc_IsADirectoryError : exc;
+        else if (e == ENOTDIR)
+            exc = ::PyExc_NotADirectoryError ? ::PyExc_NotADirectoryError : exc;
+    }
+    if (fn && *fn)
+        PyErr_Format(exc, "[Errno %d] %s: '%s'", e, msg ? msg : "error", fn);
+    else
+        PyErr_Format(exc, "[Errno %d] %s", e, msg ? msg : "error");
+    return nullptr;
+}
+
+PyObject *PyErr_SetFromErrnoWithFilename(PyObject *exc, const char *filename) {
+    PyObject *fn = filename ? PyUnicode_FromString(filename) : nullptr;
+    PyObject *r = PyErr_SetFromErrnoWithFilenameObject(exc, fn);
+    if (fn)
+        Py_DecRef(fn);
+    return r;
+}
+
+PyObject *PyErr_SetFromErrno(PyObject *exc) {
+    return PyErr_SetFromErrnoWithFilenameObject(exc, nullptr);
+}
+
+void PyErr_NormalizeException(PyObject **exc, PyObject **val, PyObject **tb) {
+    (void)tb;
+    if (!exc || !*exc)
+        return;
+    if (val && !*val) {
+        *val = PyUnicode_FromString("");
+    }
+}
+
+void PyErr_WriteUnraisable(PyObject *obj) {
+    if (obj) {
+        PyObject *r = PyObject_Repr(obj);
+        const char *rs = r ? PyUnicode_AsUTF8(r) : nullptr;
+        fprintf(stderr, "Exception ignored in: %s\n", rs ? rs : "<object>");
+        if (r)
+            Py_DecRef(r);
+    } else {
+        fprintf(stderr, "Exception ignored in: <unknown>\n");
+    }
+    PyErr_PrintEx(0);
 }
 }

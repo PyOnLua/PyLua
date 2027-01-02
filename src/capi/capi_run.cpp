@@ -634,6 +634,120 @@ void PySys_WriteStderr(const char *format, ...) {
     va_end(ap);
 }
 
+// ---------------- compile / eval code ----------------
+PyObject *Py_CompileStringExFlags(const char *str, const char *filename, int start, void *flags, int optimize) {
+    (void)flags;
+    (void)optimize;
+    if (!capi::g.vm || !str) {
+        capi::set_pyerr_msg("TypeError: NULL source");
+        return nullptr;
+    }
+    VM &vm = *capi::g.vm;
+    return capi::capi_guard_ret(vm, [&]() -> PyObject * {
+        std::string wrapped;
+        const char *use_src = str;
+        size_t use_len = strlen(str);
+        if (start == Py_eval_input) {
+            wrapped.reserve(use_len + 32);
+            wrapped.append("__capi_eval_result__ = (\n");
+            wrapped.append(str, use_len);
+            wrapped.append("\n)\n");
+            use_src = wrapped.data();
+            use_len = wrapped.size();
+        }
+        Proto *p = pyl::pyl_compile(vm, use_src, (uint32_t)use_len, filename ? filename : "<string>", "__main__", false, false);
+        if (!p) {
+            capi::set_pyerr_msg("SyntaxError: invalid syntax");
+            return nullptr;
+        }
+        pyl::Root<Value> rp(vm, pyl::v_ptrv(p));
+        return capi::value_to_pyobject(vm, rp.get());
+    }, (PyObject *)nullptr);
+}
+
+PyObject *Py_CompileString(const char *str, const char *filename, int start) {
+    return Py_CompileStringExFlags(str, filename, start, nullptr, -1);
+}
+
+PyObject *Py_CompileStringObject(const char *str, PyObject *filename, int start, void *flags, int optimize) {
+    const char *fn = filename ? PyUnicode_AsUTF8(filename) : "<string>";
+    if (filename && !fn)
+        return nullptr;
+    return Py_CompileStringExFlags(str, fn, start, flags, optimize);
+}
+
+PyObject *PyEval_EvalCode(PyObject *co, PyObject *globals, PyObject *locals) {
+    if (!capi::g.vm || !co) {
+        capi::set_pyerr_msg("TypeError: NULL code object");
+        return nullptr;
+    }
+    VM &vm = *capi::g.vm;
+    return capi::capi_guard_ret(vm, [&]() -> PyObject * {
+        bool ok = false;
+        Value cv = capi::pyobject_to_value(vm, co, &ok);
+        if (!ok || !pyl::v_is_ptr(cv) || pyl::v_ptr(cv)->tt != pyl::T_PROTO) {
+            if (!PyErr_Occurred())
+                capi::set_pyerr_msg("TypeError: expected code object");
+            return nullptr;
+        }
+        pyl::Root<Value> rproto(vm, cv);
+        Value envv = VAL_NONE;
+        if (globals && globals != capi::py_none()) {
+            bool gok = false;
+            envv = capi::pyobject_to_value(vm, globals, &gok);
+            if (!gok || !pyl::v_is_ptr(envv) || pyl::v_ptr(envv)->tt != pyl::T_DICT) {
+                if (!PyErr_Occurred())
+                    capi::set_pyerr_msg("TypeError: globals must be a dict");
+                return nullptr;
+            }
+        } else if (locals && locals != capi::py_none()) {
+            bool lok = false;
+            envv = capi::pyobject_to_value(vm, locals, &lok);
+            if (!lok || !pyl::v_is_ptr(envv) || pyl::v_ptr(envv)->tt != pyl::T_DICT) {
+                if (!PyErr_Occurred())
+                    capi::set_pyerr_msg("TypeError: locals must be a dict");
+                return nullptr;
+            }
+        } else {
+            envv = pyl::v_ptrv(capi::g.engine->env());
+        }
+        pyl::Root<Value> penv(vm, envv);
+        pyl::Root<Dict> rd(vm, (Dict *)pyl::v_ptr(penv.get()));
+        Proto *pp = (Proto *)pyl::v_ptr(rproto.get());
+        Value fnv = pyl::pyl_make_module_fn(vm, pp, rd.handle());
+        pyl::Root<Value> rfn(vm, fnv);
+        Value call_out = VAL_NONE;
+        Value dummy = VAL_NONE;
+        int rc = pyl::pyl_pcall(vm, rfn.get(), &dummy, 0, &call_out);
+        if (rc != 0) {
+            pyl::Root<Value> pe(vm, call_out);
+            capi::set_pyerr_from_exc(vm, pe.get());
+            return nullptr;
+        }
+        capi::refresh_live_containers();
+        Str *key = pyl::pyl_str_c(vm, "__capi_eval_result__");
+        pyl::Root<Value> rk(vm, pyl::v_ptrv(key));
+        Value res = VAL_NONE;
+        bool hit = pyl::dict_get_str_internal(vm, rd.handle(), (Str *)pyl::v_ptr(rk.get()), &res);
+        if (hit) {
+            pyl::dict_del_str_internal(vm, rd.handle(), (Str *)pyl::v_ptr(rk.get()));
+            pyl::Root<Value> rres(vm, res);
+            return capi::value_to_pyobject(vm, rres.get());
+        }
+        return Py_NewRef(capi::py_none());
+    }, (PyObject *)nullptr);
+}
+
+PyObject *PyEval_EvalCodeEx(PyObject *co, PyObject *globals, PyObject *locals,
+                            PyObject *const *args, int argcount,
+                            PyObject *const *kws, int kwcount,
+                            PyObject *const *defs, int defcount,
+                            PyObject *kwdefs, PyObject *closure) {
+    (void)args; (void)argcount; (void)kws; (void)kwcount;
+    (void)defs; (void)defcount; (void)kwdefs; (void)closure;
+    return PyEval_EvalCode(co, globals, locals);
+}
+
 // ---------------- eval / GIL / threads ----------------
 
 PyObject *PyEval_GetBuiltins(void) {
