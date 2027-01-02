@@ -1,0 +1,236 @@
+# 987_dbm_sqlite3 — dbm.sqlite3 后端（纯脚本，复用本仓 sqlite3 驱动）：URI 规范化、
+# r/w/c/n 打开语义、CRUD/键值编码、关闭/重初始化/只读错误、reorganize(VACUUM)、
+# 路径形态与文件头；需 _sqlite3.pil（缺失时本用例前置要求该后端可用）。
+import os
+import shutil
+from pathlib import Path
+
+import dbm.sqlite3
+
+BASE = 'build/_987_dbm_sq'
+if os.path.exists(BASE):
+    shutil.rmtree(BASE)
+os.makedirs(BASE)
+
+res = {}
+fails = []
+
+
+def check(name, ok):
+    res[name] = bool(ok)
+    if not ok:
+        fails.append(name)
+
+
+def expect(fn, exc, msg_part=None):
+    try:
+        fn()
+    except exc as e:
+        if msg_part is not None and msg_part not in str(e):
+            return False
+        return True
+    except Exception:
+        return False
+    return False
+
+
+def rm(path):
+    try:
+        os.remove(path)
+    except OSError:
+        pass
+
+
+class FakePath:
+    def __init__(self, path):
+        self._p = path
+
+    def __fspath__(self):
+        return self._p
+
+
+CHECKS = [
+    'imports',
+    'normalize-uri',
+    'create-modes',
+    'invalid-flag',
+    'crud',
+    'encoding',
+    'persistence',
+    'closed-reinit',
+    'readonly',
+    'reorganize',
+    'paths-and-header',
+    'context-manager',
+]
+for _n in CHECKS:
+    res[_n] = True
+
+# ---------------------------------------------------------------- imports
+check('imports',
+      hasattr(dbm.sqlite3, 'open') and hasattr(dbm.sqlite3, '_normalize_uri') and
+      hasattr(dbm.sqlite3, '_Database') and issubclass(dbm.sqlite3.error, OSError))
+
+# ---------------------------------------------------------------- normalize URI
+ok = True
+for path, normalized in (('/absolute/////b/c', '/absolute/b/c'),
+                         ('PRE#MID##END', 'PRE%23MID%23%23END'),
+                         ('%#?%%#', '%25%23%3F%25%25%23')):
+    ok = ok and dbm.sqlite3._normalize_uri(path).endswith(normalized)
+check('normalize-uri', ok)
+
+# ---------------------------------------------------------------- create / rw / c / n
+f = BASE + '/a.db'
+for suf in ('', '-wal', '-shm'):
+    rm(f + suf)
+d = dbm.sqlite3.open(f, 'n')
+ok = os.path.exists(f) and d.keys() == [] and len(d) == 0
+d[b'x'] = b'1'
+d.close()
+with dbm.sqlite3.open(f, 'c') as d:
+    ok = ok and d[b'x'] == b'1'
+    d[b'y'] = b'2'
+with dbm.sqlite3.open(f, 'w') as d:
+    ok = ok and sorted(d.keys()) == [b'x', b'y']
+    d[b'z'] = b'3'
+with dbm.sqlite3.open(f, 'n') as d:
+    ok = ok and d.keys() == []
+check('create-modes',
+      ok and expect(lambda: dbm.sqlite3.open(BASE + '/missing_w.db', 'w'), dbm.sqlite3.error) and
+      expect(lambda: dbm.sqlite3.open(BASE + '/missing_r.db', 'r'), dbm.sqlite3.error))
+
+# ---------------------------------------------------------------- invalid flag
+check('invalid-flag',
+      expect(lambda: dbm.sqlite3.open(f, 'x'), ValueError,
+             "Flag must be one of 'r', 'w', 'c', or 'n'"))
+
+# ---------------------------------------------------------------- CRUD
+f = BASE + '/crud.db'
+for suf in ('', '-wal', '-shm'):
+    rm(f + suf)
+d = dbm.sqlite3.open(f, 'n')
+d[b'a'] = b'1'
+d[b'b'] = b'2'
+d[b'c'] = b'3'
+ok = sorted(d.keys()) == [b'a', b'b', b'c'] and len(d) == 3
+ok = ok and d[b'a'] == b'1' and d.get(b'b') == b'2' and d.get(b'zz') is None
+ok = ok and d.get(b'zz', b'def') == b'def'
+ok = ok and b'a' in d and b'zz' not in d
+ok = ok and sorted(list(d)) == [b'a', b'b', b'c']
+ok = ok and sorted(d.items()) == [(b'a', b'1'), (b'b', b'2'), (b'c', b'3')]
+ok = ok and d.setdefault(b'zz', b'foo') == b'foo' and d[b'zz'] == b'foo'
+del d[b'b']
+ok = ok and sorted(d.keys()) == [b'a', b'c', b'zz']
+ok = ok and expect(lambda: d[b'missing'], KeyError)
+ok = ok and expect(lambda: d.__delitem__(b'missing'), KeyError)
+d.close()
+check('crud', ok)
+
+# ---------------------------------------------------------------- encoding
+f = BASE + '/enc.db'
+for suf in ('', '-wal', '-shm'):
+    rm(f + suf)
+with dbm.sqlite3.open(f, 'n') as d:
+    d['k'] = 'v'
+    d['caf\u00e9'] = 'val\u00e9'
+    d[b'raw\xbd'] = b'bin\xbd'
+with dbm.sqlite3.open(f, 'r') as d:
+    ok = d[b'k'] == b'v' and d['k'] == b'v'
+    ok = ok and d[b'caf\xc3\xa9'] == 'val\u00e9'.encode('utf-8')
+    ok = ok and d[b'raw\xbd'] == b'bin\xbd'
+    ok = ok and sorted(d.keys()) == sorted([b'k', b'caf\xc3\xa9', b'raw\xbd'])
+check('encoding', ok)
+
+# ---------------------------------------------------------------- persistence
+with dbm.sqlite3.open(f, 'r') as d:
+    ok = d[b'k'] == b'v' and sorted(d.keys()) == sorted([b'k', b'caf\xc3\xa9', b'raw\xbd'])
+with dbm.sqlite3.open(f, 'c') as d:
+    ok = ok and len(d) == 3
+    d[b'new'] = b'1'
+with dbm.sqlite3.open(f, 'n') as d:
+    ok = ok and len(d) == 0
+check('persistence', ok)
+
+# ---------------------------------------------------------------- closed / reinit
+f = BASE + '/closed.db'
+for suf in ('', '-wal', '-shm'):
+    rm(f + suf)
+d = dbm.sqlite3.open(f, 'n')
+d[b'a'] = b'1'
+d.close()
+ok = expect(lambda: d.keys(), dbm.sqlite3.error, 'DBM object has already been closed')
+ok = ok and expect(lambda: len(d), dbm.sqlite3.error, 'DBM object has already been closed')
+ok = ok and expect(lambda: list(d), dbm.sqlite3.error, 'DBM object has already been closed')
+ok = ok and expect(lambda: d[b'a'], dbm.sqlite3.error, 'DBM object has already been closed')
+ok = ok and expect(lambda: d.__setitem__(b'a', b'2'), dbm.sqlite3.error, 'DBM object has already been closed')
+ok = ok and expect(lambda: d.reorganize(), dbm.sqlite3.error, 'DBM object has already been closed')
+ok = ok and expect(lambda: d.__init__(f, flag='r', mode=0o666), dbm.sqlite3.error,
+                   'DBM object does not support reinitialization')
+d.close()  # 再次 close 幂等
+check('closed-reinit', ok)
+
+# ---------------------------------------------------------------- readonly
+f = BASE + '/ro.db'
+for suf in ('', '-wal', '-shm'):
+    rm(f + suf)
+with dbm.sqlite3.open(f, 'n') as d:
+    d[b'k'] = b'v'
+    d[b'k2'] = b'v2'
+r = dbm.sqlite3.open(f, 'r')
+ok = sorted(r.keys()) == [b'k', b'k2'] and len(r) == 2 and r[b'k'] == b'v'
+ok = ok and expect(lambda: r.__setitem__(b'x', b'y'), dbm.sqlite3.error)
+ok = ok and expect(lambda: r.__delitem__(b'k'), dbm.sqlite3.error)
+ok = ok and expect(lambda: r.reorganize(), dbm.sqlite3.error)
+ok = ok and r[b'k'] == b'v' and len(r) == 2
+r.close()
+check('readonly', ok)
+
+# ---------------------------------------------------------------- reorganize (VACUUM)
+f = BASE + '/reorg.db'
+for suf in ('', '-wal', '-shm'):
+    rm(f + suf)
+with dbm.sqlite3.open(f, 'n') as d:
+    for i in range(20):
+        d[('k%d' % i).encode()] = b'x' * 500
+    for i in range(19):
+        del d[('k%d' % i).encode()]
+    d.reorganize()
+with dbm.sqlite3.open(f, 'r') as d:
+    ok = sorted(d.keys()) == [b'k19'] and d[b'k19'] == b'x' * 500
+# 只读 reorganize 失败（VACUUM 写库）
+with dbm.sqlite3.open(f, 'r') as d:
+    ok = ok and expect(lambda: d.reorganize(), dbm.sqlite3.error)
+check('reorganize', ok)
+
+# ---------------------------------------------------------------- path forms + header
+f = BASE + '/paths.db'
+for suf in ('', '-wal', '-shm'):
+    rm(f + suf)
+with dbm.sqlite3.open(Path(f), 'n') as d:
+    d[b'p'] = b'1'
+with dbm.sqlite3.open(os.fsencode(f), 'r') as d:
+    ok = d[b'p'] == b'1'
+with dbm.sqlite3.open(FakePath(f), 'r') as d:
+    ok = ok and d[b'p'] == b'1'
+with dbm.sqlite3.open(FakePath(os.fsencode(f)), 'r') as d:
+    ok = ok and d[b'p'] == b'1'
+with open(f, 'rb') as fp:
+    head = fp.read(16)
+ok = ok and head == b'SQLite format 3\x00'
+check('paths-and-header', ok)
+
+# ---------------------------------------------------------------- context manager
+f = BASE + '/ctx.db'
+for suf in ('', '-wal', '-shm'):
+    rm(f + suf)
+with dbm.sqlite3.open(f, 'c') as d:
+    d['cm'] = 'yes'
+ok = expect(lambda: d.keys(), dbm.sqlite3.error, 'DBM object has already been closed')
+with dbm.sqlite3.open(f, 'r') as d:
+    ok = ok and list(d.keys()) == [b'cm'] and d[b'cm'] == b'yes'
+check('context-manager', ok)
+
+for name in CHECKS:
+    print('%s: %s' % (name, 'ok' if res.get(name, True) else 'FAIL'))
+print('failures:', len(fails))
+print('987 dbm.sqlite3 done')

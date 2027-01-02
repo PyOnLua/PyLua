@@ -1,0 +1,6 @@
+# dbm.gnu — GNU dbm 后端转发层（CPython 3.15 Lib/dbm/gnu.py 移植）
+# 原生低层为外置插件 _gdbm.pil（运行期动态加载系统 libgdbm；缺库/缺插件时此处 ImportError，
+# dbm.open 按探测顺序回退下一后端）。
+"""Provide the _gdbm module as a dbm submodule."""
+
+from _gdbm import *

@@ -1,0 +1,17 @@
+names-order: ok
+error-tuple: ok
+whichdb-none: ok
+whichdb-unrecognized: ok
+whichdb-magics: ok
+whichdb-dumb-files: ok
+whichdb-ndbm-files: ok
+whichdb-backends: ok
+open-missing: ok
+open-c-n-reset: ok
+open-existing-dumb: ok
+open-existing-native: ok
+open-invalid-content: ok
+open-path-forms: ok
+defaultmod: ok
+failures: 0
+988 dbm whichdb/open done

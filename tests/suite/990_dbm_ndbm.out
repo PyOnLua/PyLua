@@ -1,0 +1,15 @@
+platform-probe: ok
+attrs: ok
+modes: ok
+open-errors: ok
+crud: ok
+get-setdefault-clear: ok
+unicode-bytes: ok
+empty-value: ok
+readonly-delete: ok
+closed-errors: ok
+context: ok
+paths: ok
+nonascii-filename: ok
+failures: 0
+990 dbm.ndbm done

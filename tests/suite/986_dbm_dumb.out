@@ -1,0 +1,20 @@
+imports: ok
+create-flags: ok
+invalid-flag-missing: ok
+crud: ok
+persistence: ok
+unicode-bytes: ok
+type-errors: ok
+line-endings: ok
+sync-close: ok
+context-closed: ok
+reorganize: ok
+readonly: ok
+dir-format: ok
+dir-parser-escapes: ok
+reject-code-exec: ok
+paths: ok
+nonascii-filename: ok
+overwrite-delete: ok
+failures: 0
+986 dbm.dumb done

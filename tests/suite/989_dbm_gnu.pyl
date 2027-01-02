@@ -1,0 +1,310 @@
+# 989_dbm_gnu — dbm.gnu 后端（_gdbm.pil 运行期动态加载 libgdbm）：类型/错误子类、
+# flags（r/w/c/n + f/s/u）、CRUD/空值/二进制/Unicode、firstkey/nextkey/keys、
+# get/setdefault/clear、只读/关闭错误、context manager、reorganize 文件收缩、
+# 路径形态与错误信息（filename 属性）。
+# 跨平台归一：库缺失平台（如 Windows 无 gdbm.dll）import 失败后跳过功能检查并保持
+# 相同标签输出（POSIX 侧执行完整断言），保证共享 .out 双平台一致。
+import os
+import shutil
+from pathlib import Path
+
+try:
+    import dbm.gnu as gdbm
+    avail = True
+except ImportError:
+    gdbm = None
+    avail = False
+
+BASE = 'build/_989_dbm_gnu'
+if os.path.exists(BASE):
+    shutil.rmtree(BASE)
+os.makedirs(BASE)
+
+res = {}
+fails = []
+
+
+def check(name, ok):
+    res[name] = bool(ok)
+    if not ok:
+        fails.append(name)
+
+
+def expect(fn, exc, msg_part=None):
+    try:
+        fn()
+    except exc as e:
+        if msg_part is not None and msg_part not in str(e):
+            return False
+        return True
+    except Exception:
+        return False
+    return False
+
+
+def rm(path):
+    try:
+        os.remove(path)
+    except OSError:
+        pass
+
+
+def do_setitem(obj, k, v):
+    obj[k] = v
+
+
+def do_delitem(obj, k):
+    del obj[k]
+
+
+class FakePath:
+    def __init__(self, path):
+        self._p = path
+
+    def __fspath__(self):
+        return self._p
+
+
+CHECKS = [
+    'platform-probe',
+    'attrs',
+    'open-modes-flags',
+    'open-errors',
+    'crud',
+    'key-methods',
+    'get-setdefault-clear',
+    'unicode-bytes',
+    'empty-value',
+    'readonly-delete',
+    'closed-errors',
+    'context',
+    'reorganize',
+    'paths',
+    'nonascii-filename',
+]
+for _n in CHECKS:
+    res[_n] = True
+
+if not avail:
+    # 平台无 libgdbm：import dbm.gnu 已抛 ImportError（dbm.open 会跳过该后端）
+    check('platform-probe', True)
+else:
+    check('platform-probe', True)
+
+    # ---------------------------------------------------------------- attrs
+    d = gdbm.open(BASE + '/attrs', 'n')
+    ok = issubclass(gdbm.error, OSError) and gdbm.open_flags == 'rwcnfsu'
+    ok = ok and type(d).__name__ == 'gdbm' and type(d).__module__ == '_gdbm'
+    for m in ('close', 'keys', 'firstkey', 'nextkey', 'reorganize', 'sync', 'get', 'setdefault', 'clear'):
+        ok = ok and hasattr(d, m)
+    d.close()
+    check('attrs', ok)
+
+    # ---------------------------------------------------------------- open modes / flags
+    p = BASE + '/modes'
+    rm(p)
+    ok = True
+    all_flags = set(gdbm.open_flags)
+    modes = sorted(all_flags - set('fsu'))
+    extra = sorted(all_flags - set('crwn'))
+    for mode in modes:
+        d = gdbm.open(p, mode)
+        d.close()
+    for mode in modes:
+        for fl in extra:
+            d = gdbm.open(p, mode + fl)
+            d.close()
+    ok = ok and expect(lambda: gdbm.open(p, 'rx').close(), gdbm.error, "Flag 'x' is not supported.")
+    ok = ok and expect(lambda: gdbm.open(p, 'x').close(), gdbm.error,
+                       "First flag must be one of 'r', 'w', 'c' or 'n'")
+    check('open-modes-flags', ok)
+
+    # ---------------------------------------------------------------- open errors
+    p = BASE + '/nonexisting-file'
+    rm(p)
+    ok = expect(lambda: gdbm.open(p, 'r'), gdbm.error)
+    # filename 属性与路径包含校验（上游 test_nonexisting_file 口径）
+    try:
+        gdbm.open(p, 'r')
+    except gdbm.error as e:
+        ok = ok and p in str(e) and getattr(e, 'filename', None) == p
+    ok = ok and expect(lambda: gdbm.open(p, 'r'), gdbm.error, p)
+    ok = ok and expect(lambda: gdbm.open(BASE + '/nul\x00path', 'c'), ValueError, 'embedded null character')
+    check('open-errors', ok)
+
+    # ---------------------------------------------------------------- CRUD
+    p = BASE + '/crud'
+    rm(p)
+    d = gdbm.open(p, 'c')
+    ok = d.keys() == [] and len(d) == 0 and bool(d) is False
+    d['a'] = 'b'
+    d['12345678910'] = '019237410982340912840198242'
+    d[b'bytes'] = b'data'
+    ok = ok and sorted(d.keys()) == sorted([b'a', b'bytes', b'12345678910'])
+    ok = ok and 'a' in d and b'a' in d and b'bytes' in d and b'zz' not in d
+    ok = ok and d[b'bytes'] == b'data' and d['a'] == b'b'
+    ok = ok and len(d) == 3 and bool(d) is True
+    ok = ok and d.get(b'a') == b'b' and d.get(b'xxx') is None and d.get(b'xxx', b'foo') == b'foo'
+    ok = ok and expect(lambda: d[b'xxx'], KeyError)
+    del d[b'a']
+    ok = ok and len(d) == 2 and b'a' not in d and expect(lambda: do_delitem(d, b'nope'), KeyError)
+    d.close()
+    check('crud', ok)
+
+    # ---------------------------------------------------------------- keys / firstkey / nextkey
+    p = BASE + '/walk'
+    rm(p)
+    d = gdbm.open(p, 'c')
+    for i in range(30):
+        d[('k%02d' % i).encode()] = b'v'
+    keyset = set(d.keys())
+    ok = len(keyset) == 30
+    walked = set()
+    k = d.firstkey()
+    guard = 0
+    while k and guard < 100:
+        walked.add(k)
+        k = d.nextkey(k)
+        guard += 1
+    ok = ok and walked == keyset and k is None
+    d.close()
+    check('key-methods', ok)
+
+    # ---------------------------------------------------------------- get / setdefault / clear
+    p = BASE + '/gsc'
+    rm(p)
+    d = gdbm.open(p, 'c')
+    ok = d.setdefault(b'xxx', b'foo') == b'foo' and d[b'xxx'] == b'foo'
+    ok = ok and d.setdefault(b'xxx', b'bar') == b'foo'
+    ok = ok and expect(lambda: d.setdefault(b'none_default'), TypeError)
+    d[b'2'] = b'22'
+    d.clear()
+    ok = ok and len(d) == 0 and d.keys() == [] and b'xxx' not in d
+    d.close()
+    check('get-setdefault-clear', ok)
+
+    # ---------------------------------------------------------------- unicode / bytes
+    p = BASE + '/uni'
+    rm(p)
+    with gdbm.open(p, 'c') as d:
+        d['Unicode key \U0001f40d'] = 'Unicode value \U0001f40d'
+        d[b'bytes key \xbd'] = b'bytes value \xbd'
+        d[b'bin\x00key'] = b'bin\x00val'
+    with gdbm.open(p, 'r') as d:
+        uk = 'Unicode key \U0001f40d'.encode('utf-8')
+        uv = 'Unicode value \U0001f40d'.encode('utf-8')
+        ok = sorted(d.keys()) == sorted([uk, b'bytes key \xbd', b'bin\x00key'])
+        ok = ok and d[uk] == uv and d['Unicode key \U0001f40d'] == uv
+        ok = ok and d[b'bytes key \xbd'] == b'bytes value \xbd'
+        ok = ok and d[b'bin\x00key'] == b'bin\x00val'
+    check('unicode-bytes', ok)
+
+    # ---------------------------------------------------------------- empty value
+    p = BASE + '/empty'
+    rm(p)
+    with gdbm.open(p, 'c') as d:
+        ok = d.keys() == []
+        d[b'empty'] = b''
+        ok = ok and d.keys() == [b'empty'] and b'empty' in d
+        ok = ok and d[b'empty'] == b'' and d.get(b'empty') == b''
+        ok = ok and d.setdefault(b'empty') == b''
+    check('empty-value', ok)
+
+    # ---------------------------------------------------------------- readonly / delete
+    p = BASE + '/ro'
+    rm(p)
+    with gdbm.open(p, 'c') as d:
+        d[b'bytes key'] = b'bytes value'
+    with gdbm.open(p, 'r') as d:
+        ok = d[b'bytes key'] == b'bytes value'
+        ok = ok and expect(lambda: do_delitem(d, b'not exist key'), gdbm.error)
+        ok = ok and expect(lambda: do_delitem(d, b'bytes key'), gdbm.error)
+        ok = ok and expect(lambda: do_setitem(d, b'not exist key', b'v'), gdbm.error)
+        ok = ok and expect(lambda: d.clear(), gdbm.error)
+        ok = ok and expect(lambda: d.reorganize(), gdbm.error)
+        ok = ok and d[b'bytes key'] == b'bytes value'
+    with gdbm.open(p, 'c') as d:
+        ok = ok and expect(lambda: do_delitem(d, b'missing'), KeyError)
+        del d[b'bytes key']
+        ok = ok and b'bytes key' not in d
+    check('readonly-delete', ok)
+
+    # ---------------------------------------------------------------- closed errors
+    p = BASE + '/closed'
+    rm(p)
+    d = gdbm.open(p, 'c')
+    d[b'a'] = b'b'
+    d.close()
+    d.close()  # 幂等
+    ok = expect(lambda: d.keys(), gdbm.error, 'GDBM object has already been closed')
+    ok = ok and expect(lambda: d[b'a'], gdbm.error, 'GDBM object has already been closed')
+    ok = ok and expect(lambda: do_setitem(d, b'a', b'c'), gdbm.error, 'GDBM object has already been closed')
+    ok = ok and expect(lambda: do_delitem(d, b'a'), gdbm.error, 'GDBM object has already been closed')
+    ok = ok and expect(lambda: b'a' in d, gdbm.error, 'GDBM object has already been closed')
+    ok = ok and expect(lambda: len(d), gdbm.error, 'GDBM object has already been closed')
+    ok = ok and expect(lambda: bool(d), gdbm.error, 'GDBM object has already been closed')
+    ok = ok and expect(lambda: d.get(b'a'), gdbm.error, 'GDBM object has already been closed')
+    ok = ok and expect(lambda: d.firstkey(), gdbm.error, 'GDBM object has already been closed')
+    ok = ok and expect(lambda: d.clear(), gdbm.error, 'GDBM object has already been closed')
+    ok = ok and expect(lambda: d.reorganize(), gdbm.error, 'GDBM object has already been closed')
+    ok = ok and expect(lambda: d.sync(), gdbm.error, 'GDBM object has already been closed')
+    check('closed-errors', ok)
+
+    # ---------------------------------------------------------------- context manager
+    p = BASE + '/ctx'
+    rm(p)
+    with gdbm.open(p, 'c') as db:
+        db['gdbm context manager'] = 'context manager'
+    with gdbm.open(p, 'r') as db:
+        ok = list(db.keys()) == [b'gdbm context manager']
+    ok = ok and expect(lambda: db.keys(), gdbm.error, 'GDBM object has already been closed')
+    check('context', ok)
+
+    # ---------------------------------------------------------------- reorganize
+    p = BASE + '/reorg'
+    rm(p)
+    d = gdbm.open(p, 'c')
+    size0 = os.stat(p).st_size
+    d[b'x'] = b'x' * max(size0, 10000)
+    d[b'keep'] = b'k'
+    size1 = os.stat(p).st_size
+    del d[b'x']
+    size2 = size1
+    ok = size1 > size0
+    # 删除后文件不缩（gdbm 语义），reorganize 后回缩
+    ok = ok and os.stat(p).st_size == size1
+    d.reorganize()
+    size2 = os.stat(p).st_size
+    d.close()
+    ok = ok and size2 < size1 and size2 >= size0
+    with gdbm.open(p, 'r') as d:
+        ok = ok and d[b'keep'] == b'k' and b'x' not in d
+    check('reorganize', ok)
+
+    # ---------------------------------------------------------------- paths
+    p = BASE + '/paths'
+    rm(p)
+    with gdbm.open(Path(p), 'c') as d:
+        d[b'p'] = b'1'
+    ok = os.path.exists(p)
+    with gdbm.open(os.fsencode(p), 'r') as d:
+        ok = ok and d[b'p'] == b'1'
+    with gdbm.open(FakePath(p), 'r') as d:
+        ok = ok and d[b'p'] == b'1'
+    with gdbm.open(FakePath(os.fsencode(p)), 'r') as d:
+        ok = ok and d[b'p'] == b'1'
+    check('paths', ok)
+
+    # ---------------------------------------------------------------- nonascii filename
+    p = BASE + '/nonascii_caf\u00e9'
+    rm(p)
+    with gdbm.open(p, 'c') as d:
+        d[b'key'] = b'value'
+    with gdbm.open(p, 'r') as d:
+        ok = list(d.keys()) == [b'key'] and d[b'key'] == b'value'
+    check('nonascii-filename', ok)
+
+for name in CHECKS:
+    print('%s: %s' % (name, 'ok' if res.get(name, True) else 'FAIL'))
+print('failures:', len(fails))
+print('989 dbm.gnu done')

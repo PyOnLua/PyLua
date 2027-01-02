@@ -1,0 +1,397 @@
+# 986_dbm_dumb — dbm.dumb 纯脚本后端：CRUD/键值编码/持久化/sync/close/reorganize/
+# .dir 文本格式与解析器（无 ast 专用解析、拒绝表达式注入）/路径形态/只读/错误路径。
+# 跨平台归一：全部检查在平台无关逻辑下执行，输出标签双平台一致。
+import os
+import io
+import shutil
+from pathlib import Path
+
+import dbm.dumb as dumbdbm
+
+BASE = 'build/_986_dbm'
+if os.path.exists(BASE):
+    shutil.rmtree(BASE)
+os.makedirs(BASE)
+
+res = {}
+fails = []
+
+
+def check(name, ok):
+    res[name] = bool(ok)
+    if not ok:
+        fails.append(name)
+
+
+def expect(fn, exc, msg_part=None):
+    try:
+        fn()
+    except exc as e:
+        if msg_part is not None and msg_part not in str(e):
+            return False
+        return True
+    except Exception:
+        return False
+    return False
+
+
+def rm(path):
+    try:
+        os.remove(path)
+    except OSError:
+        pass
+
+
+CHECKS = [
+    'imports',
+    'create-flags',
+    'invalid-flag-missing',
+    'crud',
+    'persistence',
+    'unicode-bytes',
+    'type-errors',
+    'line-endings',
+    'sync-close',
+    'context-closed',
+    'reorganize',
+    'readonly',
+    'dir-format',
+    'dir-parser-escapes',
+    'reject-code-exec',
+    'paths',
+    'nonascii-filename',
+    'overwrite-delete',
+]
+# 默认未设 = 通过（后续缺失平台可保持 True）
+for _n in CHECKS:
+    res[_n] = True
+
+# ---------------------------------------------------------------- imports
+check('imports',
+      hasattr(dumbdbm, 'open') and hasattr(dumbdbm, 'error') and
+      dumbdbm.error is OSError and dumbdbm.__all__ == ['error', 'open'])
+
+# ---------------------------------------------------------------- create / flags
+fname = BASE + '/db1'
+rm(fname + '.dir'); rm(fname + '.dat'); rm(fname + '.bak')
+d = dumbdbm.open(fname)
+check('create-flags',
+      os.path.exists(fname + '.dir') and os.path.exists(fname + '.dat') and
+      not os.path.exists(fname + '.bak') and d.keys() == [] and len(d) == 0)
+d.close()
+
+bad = BASE + '/missing_a'
+for suffix in ('.dir', '.dat', '.bak'):
+    rm(bad + suffix)
+ok = expect(lambda: dumbdbm.open(bad, 'r'), FileNotFoundError) and \
+     expect(lambda: dumbdbm.open(bad, 'w'), FileNotFoundError)
+ok = ok and not os.path.exists(bad + '.dir') and not os.path.exists(bad + '.dat')
+# 非法 flag 在构造前抛出 ValueError（不创建任何文件）
+ok2 = expect(lambda: dumbdbm.open(BASE + '/flag_bad', 'x'), ValueError,
+             "Flag must be one of 'r', 'w', 'c', or 'n'")
+check('invalid-flag-missing', ok and ok2 and not os.path.exists(BASE + '/flag_bad.dir'))
+
+# ---------------------------------------------------------------- CRUD
+fname = BASE + '/db2'
+for suffix in ('.dir', '.dat', '.bak'):
+    rm(fname + suffix)
+d = dumbdbm.open(fname, 'n')
+data = {b'0': b'', b'a': b'Python:', b'b': b'Programming', b'c': b'the',
+        b'd': b'way', b'f': b'Guido', b'g': b'intended',
+        b'h': bytearray(b'bytearray_value'),
+        '\u00fc'.encode('utf-8'): b'!',
+        b'bin\xbdkey': b'bin\xbdval'}
+for k in data:
+    d[k] = data[k]
+ok = sorted(d.keys()) == sorted(data.keys())
+ok = ok and len(d) == len(data) and b'a' in d and b'zzz' not in d and '\u00fc' in d
+ok = ok and d[b'a'] == b'Python:' and d['\u00fc'] == b'!'
+ok = ok and d.get(b'a') == b'Python:' and d.get(b'zzz', b'foo') == b'foo' and d.get(b'zzz') is None
+ok = ok and d.setdefault(b'xxx', b'foo') == b'foo' and d[b'xxx'] == b'foo'
+ok = ok and d.setdefault(b'xxx', b'bar') == b'foo'
+# items 单独按 bytes 值比较
+items = sorted(d.items())
+want = sorted(list(data.items()) + [(b'xxx', b'foo')])
+ok = ok and [k for k, _ in items] == [k for k, _ in want]
+ok = ok and all(bytes(v) == bytes(w) for (_, v), (_, w) in zip(items, want))
+check('crud', ok)
+d.close()
+
+# ---------------------------------------------------------------- persistence
+d = dumbdbm.open(fname, 'r')
+ok = sorted(d.keys()) == sorted(list(data.keys()) + [b'xxx'])
+ok = ok and all(d[k] == bytes(v) for k, v in data.items()) and d[b'xxx'] == b'foo'
+d.close()
+# 'c' 保留既有数据；'n' 清空
+with dumbdbm.open(fname, 'c') as d:
+    ok = ok and len(d) == len(data) + 1
+with dumbdbm.open(fname, 'n') as d:
+    ok = ok and d.keys() == []
+check('persistence', ok)
+
+# ---------------------------------------------------------------- unicode / bytes
+fname = BASE + '/db3'
+for suffix in ('.dir', '.dat', '.bak'):
+    rm(fname + suffix)
+with dumbdbm.open(fname, 'n') as d:
+    d['Unicode key \U0001f40d'] = 'Unicode value \U0001f40d'
+    d[b'raw\xbd'] = b'raw\xbd'
+with dumbdbm.open(fname, 'r') as d:
+    uk = 'Unicode key \U0001f40d'.encode('utf-8')
+    uv = 'Unicode value \U0001f40d'.encode('utf-8')
+    ok = sorted(d.keys()) == sorted([uk, b'raw\xbd'])
+    ok = ok and d[uk] == uv and d['Unicode key \U0001f40d'] == uv
+    ok = ok and d[b'raw\xbd'] == b'raw\xbd'
+check('unicode-bytes', ok)
+
+# ---------------------------------------------------------------- type errors
+fname = BASE + '/db4'
+for suffix in ('.dir', '.dat', '.bak'):
+    rm(fname + suffix)
+with dumbdbm.open(fname, 'n') as d:
+    ok = expect(lambda: d.__setitem__(bytearray(b'bytearray_key'), b'value'), TypeError)
+    ok = ok and expect(lambda: d.__setitem__(1, b'value'), TypeError)
+    ok = ok and expect(lambda: d.__setitem__(b'key', 1), TypeError)
+    d[b'ok'] = b'1'
+    ok = ok and d[b'ok'] == b'1'
+    # bytearray 作为值可接受，读取返回 bytes
+    d[b'ba'] = bytearray(b'val')
+    ok = ok and d[b'ba'] == b'val' and isinstance(d[b'ba'], bytes)
+check('type-errors', ok)
+
+# ---------------------------------------------------------------- line endings
+fname = BASE + '/db5'
+for suffix in ('.dir', '.dat', '.bak'):
+    rm(fname + suffix)
+with dumbdbm.open(fname, 'n') as d:
+    d[b'1'] = b'hello'
+    d[b'2'] = b'hello2'
+with io.open(fname + '.dir', 'rb') as f:
+    raw = f.read()
+if os.linesep == '\n':
+    raw = raw.replace(b'\n', b'\r\n')
+else:
+    raw = raw.replace(b'\r\n', b'\n')
+with io.open(fname + '.dir', 'wb') as f:
+    f.write(raw)
+d = dumbdbm.open(fname)
+ok = d[b'1'] == b'hello' and d[b'2'] == b'hello2'
+d.close()
+check('line-endings', ok)
+
+# ---------------------------------------------------------------- sync / close / closed checks
+fname = BASE + '/db6'
+for suffix in ('.dir', '.dat', '.bak'):
+    rm(fname + suffix)
+d = dumbdbm.open(fname, 'n')
+f = dumbdbm.open(fname, 'c')
+f[b'a'] = b'b'
+f.sync()
+ok = os.path.exists(fname + '.bak')
+f.close()
+f.close()  # 幂等
+d.close()
+# sync 未修改：不产生 .bak、也不重写缺失的 .dir（上游 test_sync_empty_unmodified 语义）
+fname = BASE + '/db7'
+for suffix in ('.dir', '.dat', '.bak'):
+    rm(fname + suffix)
+with dumbdbm.open(fname, 'n') as d:
+    pass
+rm(fname + '.dir')
+with dumbdbm.open(fname, 'c') as d:
+    d.sync()
+    ok = ok and not os.path.exists(fname + '.bak') and os.path.exists(fname + '.dir')
+    rm(fname + '.dir')
+    d.sync()
+    ok = ok and not os.path.exists(fname + '.dir') and not os.path.exists(fname + '.bak')
+check('sync-close', ok)
+
+# ---------------------------------------------------------------- context manager / closed
+fname = BASE + '/db8'
+for suffix in ('.dir', '.dat', '.bak'):
+    rm(fname + suffix)
+with dumbdbm.open(fname, 'c') as db:
+    db['dumbdbm context manager'] = 'context manager'
+with dumbdbm.open(fname, 'r') as db:
+    ok = list(db.keys()) == [b'dumbdbm context manager']
+ok = ok and expect(lambda: db.keys(), dumbdbm.error, 'DBM object has already been closed')
+# 关闭后的写删对只读对象先报只读错误（CPython 顺序：_readonly 检查先于 _verify_open）
+ok = ok and expect(lambda: db[b'x'], dumbdbm.error, 'DBM object has already been closed')
+# 以可写句柄复核关闭后全操作面（上游 test_check_closed 口径）
+dbw = dumbdbm.open(fname, 'c')
+dbw.close()
+ok = ok and expect(lambda: dbw.keys(), dumbdbm.error, 'DBM object has already been closed')
+ok = ok and expect(lambda: dbw.iterkeys(), dumbdbm.error, 'DBM object has already been closed')
+ok = ok and expect(lambda: dbw.items(), dumbdbm.error, 'DBM object has already been closed')
+ok = ok and expect(lambda: len(dbw), dumbdbm.error, 'DBM object has already been closed')
+ok = ok and expect(lambda: dbw[b'x'], dumbdbm.error, 'DBM object has already been closed')
+ok = ok and expect(lambda: dbw.__setitem__(b'x', b'y'), dumbdbm.error, 'DBM object has already been closed')
+ok = ok and expect(lambda: dbw.__delitem__(b'x'), dumbdbm.error, 'DBM object has already been closed')
+ok = ok and expect(lambda: b'x' in dbw, dumbdbm.error, 'DBM object has already been closed')
+check('context-closed', ok)
+
+# ---------------------------------------------------------------- reorganize
+fname = BASE + '/db9'
+for suffix in ('.dir', '.dat', '.bak'):
+    rm(fname + suffix)
+with dumbdbm.open(fname, 'n') as d:
+    d[b'deleted'] = b'x'
+    d[b'deleted'] = b'x'
+    d[b'retained'] = b'value'
+    d[b'other'] = b'v2'
+    del d[b'deleted']
+    size_before = os.stat(fname + '.dat').st_size
+    d.reorganize()
+    size_after = os.stat(fname + '.dat').st_size
+ok = size_after <= size_before
+with dumbdbm.open(fname, 'r') as d:
+    ok = ok and d[b'retained'] == b'value' and d[b'other'] == b'v2'
+    ok = ok and b'deleted' not in d and sorted(d.keys()) == [b'other', b'retained']
+with dumbdbm.open(fname, 'r') as d:
+    ok = ok and expect(lambda: d.reorganize(), dumbdbm.error, 'The database is opened for reading only')
+check('reorganize', ok)
+
+# ---------------------------------------------------------------- readonly
+fname = BASE + '/db10'
+for suffix in ('.dir', '.dat', '.bak'):
+    rm(fname + suffix)
+with dumbdbm.open(fname, 'n') as d:
+    d[b'k'] = b'v'
+with dumbdbm.open(fname, 'r') as d:
+    ok = d[b'k'] == b'v' and b'k' in d
+    ok = ok and expect(lambda: d.__setitem__(b'g', b'x'), dumbdbm.error, 'The database is opened for reading only')
+    ok = ok and expect(lambda: d.__delitem__(b'k'), dumbdbm.error, 'The database is opened for reading only')
+check('readonly', ok)
+
+# ---------------------------------------------------------------- .dir format
+fname = BASE + '/db11'
+for suffix in ('.dir', '.dat', '.bak'):
+    rm(fname + suffix)
+with dumbdbm.open(fname, 'n') as d:
+    d[b"a'b"] = b'1'
+    d[b'a\\b'] = b'2'
+    d[b'caf\xc3\xa9'] = b'3'
+with io.open(fname + '.dir', 'rb') as f:
+    dirtxt = f.read()
+ok = len(dirtxt) > 0 and dirtxt[0] in (39, 34)  # b"'" / b'"'
+# 与 CPython 的 "%r, %r\n" 格式一致：含单引号键用双引号包裹，非 ASCII 可打印字节保持原字节（Latin-1 往返）
+ok = ok and b"\"a'b\", (" in dirtxt
+ok = ok and b"'a\\\\b', (" in dirtxt
+ok = ok and b"'caf\xc3\xa9', (" in dirtxt
+check('dir-format', ok)
+
+# ---------------------------------------------------------------- .dir parser escapes
+fname = BASE + '/db12'
+for suffix in ('.dir', '.dat', '.bak'):
+    rm(fname + suffix)
+entries = [("'plain', (0, 3)", 0, b'one'),
+           ('"dq\\"key", (512, 3)', 512, b'two'),
+           ("'caf\\xe9', (1024, 2)", 1024, b'hi'),
+           ("'bs\\\\key', (1536, 1)", 1536, b'z'),
+           ("'tab\\tkey', (2048, 1)", 2048, b'q')]
+f = io.open(fname + '.dir', 'w', encoding='Latin-1')
+for e in entries:
+    f.write(e[0] + '\n')
+f.close()
+f = io.open(fname + '.dat', 'wb')
+for e in entries:
+    f.seek(e[1])
+    f.write(e[2])
+f.close()
+with dumbdbm.open(fname, 'r') as d:
+    ok = sorted(d.keys()) == sorted([b'plain', b'dq"key', b'caf\xe9', b'bs\\key', b'tab\tkey'])
+    ok = ok and d[b'plain'] == b'one' and d[b'dq"key'] == b'two'
+    ok = ok and d[b'caf\xe9'] == b'hi' and d[b'bs\\key'] == b'z' and d[b'tab\tkey'] == b'q'
+check('dir-parser-escapes', ok)
+
+# ---------------------------------------------------------------- reject code exec
+fname = BASE + '/db13'
+marker = BASE + '/hacked.marker'
+rm(marker)
+for suffix in ('.dir', '.dat', '.bak'):
+    rm(fname + suffix)
+f = io.open(fname + '.dir', 'w', encoding='utf-8')
+f.write("open('" + marker + "', 'w'), 0\n")
+f.close()
+io.open(fname + '.dat', 'w').close()
+ok = expect(lambda: dumbdbm.open(fname, 'r'), ValueError)
+ok = ok and not os.path.exists(marker)
+# 非法语法行同样 ValueError（非 SyntaxError 泄漏）
+fname = BASE + '/db14'
+for suffix in ('.dir', '.dat', '.bak'):
+    rm(fname + suffix)
+f = io.open(fname + '.dir', 'w', encoding='utf-8')
+f.write("str(print('Hacked!')), 0\n")
+f.close()
+io.open(fname + '.dat', 'w').close()
+ok = ok and expect(lambda: dumbdbm.open(fname, 'r'), ValueError)
+check('reject-code-exec', ok)
+
+# ---------------------------------------------------------------- path forms
+class FakePath:
+    def __init__(self, path):
+        self._p = path
+
+    def __fspath__(self):
+        return self._p
+
+
+fname = BASE + '/db15'
+for suffix in ('.dir', '.dat', '.bak'):
+    rm(fname + suffix)
+with dumbdbm.open(Path(fname), 'n') as d:
+    d[b'p'] = b'1'
+ok = os.path.exists(fname + '.dir')
+with dumbdbm.open(os.fsencode(fname), 'r') as d:
+    ok = ok and d[b'p'] == b'1'
+with dumbdbm.open(FakePath(fname), 'r') as d:
+    ok = ok and d[b'p'] == b'1'
+with dumbdbm.open(FakePath(os.fsencode(fname)), 'r') as d:
+    ok = ok and d[b'p'] == b'1'
+# 第三个 mode 参数可接受（本机无 os.umask 时不裁剪，仅验证接口）
+with dumbdbm.open(fname, 'c', 0o644) as d:
+    ok = ok and d[b'p'] == b'1'
+check('paths', ok)
+
+# ---------------------------------------------------------------- nonascii filename
+fname = BASE + '/db_caf\u00e9'
+for suffix in ('.dir', '.dat', '.bak'):
+    rm(fname + suffix)
+with dumbdbm.open(fname, 'c') as d:
+    d[b'key'] = b'value'
+ok = os.path.exists(fname + '.dat') and os.path.exists(fname + '.dir')
+with dumbdbm.open(fname, 'r') as d:
+    ok = ok and list(d.keys()) == [b'key'] and d[b'key'] == b'value'
+check('nonascii-filename', ok)
+
+# ---------------------------------------------------------------- overwrite / delete cycles
+fname = BASE + '/db16'
+for suffix in ('.dir', '.dat', '.bak'):
+    rm(fname + suffix)
+mirror = {}
+ok = True
+with dumbdbm.open(fname, 'c') as d:
+    for i in range(40):
+        k = ('k%d' % (i % 7)).encode()
+        v = bytes([65 + (i % 26)]) * ((i % 5) * 120 + 1)
+        d[k] = v
+        mirror[k] = v
+    for k in list(mirror.keys())[:3]:
+        del d[k]
+        del mirror[k]
+    for i in range(10):
+        k = ('k%d' % (i % 7)).encode()
+        v = b'z' * (i * 37 % 200)
+        d[k] = v
+        mirror[k] = v
+    ok = sorted(d.keys()) == sorted(mirror.keys())
+    ok = ok and all(d[k] == mirror[k] for k in mirror)
+with dumbdbm.open(fname, 'r') as d:
+    ok = ok and sorted(d.keys()) == sorted(mirror.keys())
+    ok = ok and all(d[k] == mirror[k] for k in mirror)
+check('overwrite-delete', ok)
+
+for name in CHECKS:
+    print('%s: %s' % (name, 'ok' if res.get(name, True) else 'FAIL'))
+print('failures:', len(fails))
+print('986 dbm.dumb done')

@@ -1,0 +1,14 @@
+imports: ok
+normalize-uri: ok
+create-modes: ok
+invalid-flag: ok
+crud: ok
+encoding: ok
+persistence: ok
+closed-reinit: ok
+readonly: ok
+reorganize: ok
+paths-and-header: ok
+context-manager: ok
+failures: 0
+987 dbm.sqlite3 done

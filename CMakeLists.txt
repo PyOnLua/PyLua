@@ -359,6 +359,31 @@ if(WIN32)
   endif()
 endif()
 
+# ---- GNU dbm / ndbm 原生核插件（2027-01-02 dbm 模块轮）：_gdbm.pil / _dbm.pil ----
+# 不链接 libgdbm：运行期动态加载系统库（libgdbm / libgdbm_compat / libdb；缺库时
+# 模块入口抛 ImportError，dbm.open() 自动跳过）。
+add_library(_gdbm MODULE src/ext/dbm/gdbm_core.cpp)
+pyl_ext_cxx(_gdbm)
+target_include_directories(_gdbm PRIVATE src)
+if(NOT WIN32)
+  target_link_libraries(_gdbm PRIVATE dl)
+endif()
+set_target_properties(_gdbm PROPERTIES PREFIX "" SUFFIX ".pil"
+  LIBRARY_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/Lib
+  RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/Lib)
+add_dependencies(_gdbm stdlib_lib)
+
+add_library(_dbm MODULE src/ext/dbm/ndbm_core.cpp)
+pyl_ext_cxx(_dbm)
+target_include_directories(_dbm PRIVATE src)
+if(NOT WIN32)
+  target_link_libraries(_dbm PRIVATE dl)
+endif()
+set_target_properties(_dbm PROPERTIES PREFIX "" SUFFIX ".pil"
+  LIBRARY_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/Lib
+  RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/Lib)
+add_dependencies(_dbm stdlib_lib)
+
 # ---- MariaDB 原生核插件（2026-12-04）：_mariadb.pil（运行期动态加载 MariaDB Connector/C）----
 # 不链接 libmariadb：Windows 优先 .pil/exe 同目录 libmariadb.dll；macOS
 # libmariadb.3.dylib；POSIX libmariadb.so.3。Windows 构建后把 tools/mariadb-win/<arch>/

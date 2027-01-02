@@ -56,7 +56,7 @@ fi
 # 重编译——手册式构建（改解释器、跑 suite）只编 C++ 内核。PIL=all 全量强制；PIL=a,b
 # 只强制点名目标（未点名且缺失的仍会生成）；未知名字 fail-fast 防拼写错误静默跳过。
 PIL="${PIL:-}"
-PIL_KNOWN="_base64 _csv _socket _fibersocket _ctypes _complex _hashlib _ssl _sqlite3 _mariadb _mysqlclient _psycopg pyexpat _aes_gcm_siv _redis testext testcxx badlayout"
+PIL_KNOWN="_base64 _csv _socket _fibersocket _ctypes _complex _hashlib _ssl _sqlite3 _gdbm _dbm _mariadb _mysqlclient _psycopg pyexpat _aes_gcm_siv _redis testext testcxx badlayout"
 if [ -n "$PIL" ] && [ "$PIL" != "all" ] && [ "$PIL" != "1" ]; then
   pil_old_ifs="$IFS"; IFS=','
   for pil_name in $PIL; do
@@ -455,6 +455,21 @@ if [ -n "$SQLITE_ARCH" ] && [ -f "$SQLITE_TOOLS/$SQLITE_ARCH/sqlite3.dll" ]; the
   cp "$SQLITE_TOOLS/$SQLITE_ARCH/sqlite3.dll" build/Lib/
 fi
 
+# ---- GNU dbm / ndbm 原生核插件 _gdbm.pil / _dbm.pil（2027-01-02 dbm 模块轮）----
+# 不链接 libgdbm：运行期动态加载系统库（POSIX: libgdbm.so.6 → .so → .dylib；
+# ndbm 走 libgdbm_compat.so.4 → .so → .dylib / Berkeley libdb 候选；Windows: .pil/
+# 可执行同目录 gdbm.dll / libgdbm_compat.dll → 系统搜索序）。缺库时模块入口抛
+# ImportError，dbm.open() 自动跳过该后端（与 CPython 平台差异一致）。
+if pil_want build/Lib/_gdbm.pil; then
+  "$CXX" $PIL_CXXFLAGS -shared src/ext/dbm/gdbm_core.cpp     $([ "$MINGW" = 1 ] && echo "" || echo "-ldl") \
+    -o build/Lib/_gdbm.pil
+fi
+if pil_want build/Lib/_dbm.pil; then
+  "$CXX" $PIL_CXXFLAGS -shared src/ext/dbm/ndbm_core.cpp \
+    $([ "$MINGW" = 1 ] && echo "" || echo "-ldl") \
+    -o build/Lib/_dbm.pil
+fi
+
 # ---- MariaDB 原生核插件 _mariadb.pil（2026-12-04 MariaDB 驱动轮）----
 # 不链接 libmariadb：运行期动态加载 MariaDB Connector/C（Windows: .pil/exe 同目录
 # libmariadb.dll；macOS: libmariadb.3.dylib；POSIX: libmariadb.so.3）。Windows
@@ -721,4 +736,4 @@ fi
 if pil_want build/badlayout.pil; then
   "$CC_" $OPT -shared -fPIC -Isrc tests/ext/badlayout.c -o build/badlayout.pil
 fi
-echo "== OK: pylua/pyluac/tests/testext.pil + build/testcxx.pil + build/badlayout.pil + Lib/_base64.pil + Lib/_csv.pil + Lib/_ctypes.pil + Lib/_complex.pil + Lib/_hashlib.pil + Lib/_aes_gcm_siv.pil + Lib/_socket.pil + Lib/_fibersocket.pil + Lib/_ssl.pil + Lib/pyexpat.pil + Lib/_sqlite3.pil + Lib/_mariadb.pil + Lib/_mysqlclient.pil + Lib/_psycopg.pil + Lib/_redis.pil + libpylua.a + $DYLIB + embed-kit =="
+echo "== OK: pylua/pyluac/tests/testext.pil + build/testcxx.pil + build/badlayout.pil + Lib/_base64.pil + Lib/_csv.pil + Lib/_ctypes.pil + Lib/_complex.pil + Lib/_hashlib.pil + Lib/_aes_gcm_siv.pil + Lib/_socket.pil + Lib/_fibersocket.pil + Lib/_ssl.pil + Lib/pyexpat.pil + Lib/_sqlite3.pil + Lib/_gdbm.pil + Lib/_dbm.pil + Lib/_mariadb.pil + Lib/_mysqlclient.pil + Lib/_psycopg.pil + Lib/_redis.pil + libpylua.a + $DYLIB + embed-kit =="

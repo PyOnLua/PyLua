@@ -1,0 +1,308 @@
+# 988_dbm_whichdb_open — dbm 门面：_names/error 元组/whichdb 魔数与文件组合判定/
+# open 的 r/w/c/n 语义、默认后端优先序、字节/PathLike 路径、已有各后端库经 dbm.open 打开。
+import os
+import io
+import shutil
+import struct
+from pathlib import Path
+
+import dbm
+
+BASE = 'build/_988_dbm'
+if os.path.exists(BASE):
+    shutil.rmtree(BASE)
+os.makedirs(BASE)
+
+res = {}
+fails = []
+
+
+def check(name, ok):
+    res[name] = bool(ok)
+    if not ok:
+        fails.append(name)
+
+
+def expect(fn, exc, msg_part=None):
+    try:
+        fn()
+    except exc as e:
+        if msg_part is not None and msg_part not in str(e):
+            return False
+        return True
+    except Exception:
+        return False
+    return False
+
+
+def rm(path):
+    try:
+        os.remove(path)
+    except OSError:
+        pass
+
+
+class FakePath:
+    def __init__(self, path):
+        self._p = path
+
+    def __fspath__(self):
+        return self._p
+
+
+def avail(name):
+    try:
+        __import__(name)
+        return True
+    except ImportError:
+        return False
+
+
+gnu_avail = avail('dbm.gnu')
+ndbm_avail = avail('dbm.ndbm')
+sq_avail = avail('dbm.sqlite3')
+dumb_avail = avail('dbm.dumb')
+
+CHECKS = [
+    'names-order',
+    'error-tuple',
+    'whichdb-none',
+    'whichdb-unrecognized',
+    'whichdb-magics',
+    'whichdb-dumb-files',
+    'whichdb-ndbm-files',
+    'whichdb-backends',
+    'open-missing',
+    'open-c-n-reset',
+    'open-existing-dumb',
+    'open-existing-native',
+    'open-invalid-content',
+    'open-path-forms',
+    'defaultmod',
+]
+for _n in CHECKS:
+    res[_n] = True
+
+# ---------------------------------------------------------------- names / error
+check('names-order', dbm._names == ['dbm.sqlite3', 'dbm.gnu', 'dbm.ndbm', 'dbm.dumb'])
+
+ok = isinstance(dbm.error, tuple) and len(dbm.error) == 2 and \
+    issubclass(dbm.error[0], Exception) and not issubclass(dbm.error[0], OSError) and \
+    dbm.error[1] is OSError
+def raise_dbm_err():
+    raise dbm.error[0]('x')
+
+
+def raise_os_err():
+    raise OSError('y')
+
+
+ok = ok and expect(raise_dbm_err, dbm.error)
+ok = ok and expect(raise_os_err, dbm.error)
+check('error-tuple', ok)
+
+# ---------------------------------------------------------------- whichdb: none / unrecognized
+p = BASE + '/w_none'
+rm(p)
+check('whichdb-none', dbm.whichdb(p) is None and dbm.whichdb(Path(p)) is None)
+# 空文件 / 短文件 / 未知 4+ 字节 → ""
+ok = True
+for content in (b'', b'A', b'ABC', b'ABCD', b'0123456789abcdef'):
+    q = BASE + '/w_unrec'
+    rm(q)
+    with open(q, 'wb') as f:
+        f.write(content)
+    ok = ok and dbm.whichdb(q) == ''
+check('whichdb-unrecognized', ok)
+
+# ---------------------------------------------------------------- whichdb: magics
+q = BASE + '/w_sqlite_magic'
+rm(q)
+with open(q, 'wb') as f:
+    f.write(b'SQLite format 3\x00' + b'0' * 16)
+ok = dbm.whichdb(q) == 'dbm.sqlite3'
+for magic in (0x13579ace, 0x13579acd, 0x13579acf):
+    q = BASE + '/w_gnu_magic'
+    rm(q)
+    with open(q, 'wb') as f:
+        f.write(struct.pack('=l', magic) + b'\x00' * 12)
+    ok = ok and dbm.whichdb(q) == 'dbm.gnu'
+# 12 字节前缀的 Berkeley db hash 头（无已知魔数后 4 字节 → 仍不可识别为已知后端）
+q = BASE + '/w_berk_magic'
+rm(q)
+with open(q, 'wb') as f:
+    f.write(b'\x00' * 12 + struct.pack('=l', 0x13579ace))
+ok = ok and dbm.whichdb(q) == ''
+check('whichdb-magics', ok)
+
+# ---------------------------------------------------------------- whichdb: dumb files
+q = BASE + '/w_dumb'
+for suf in ('', '.dir', '.dat'):
+    rm(q + suf)
+with open(q + '.dat', 'wb') as f:
+    f.write(b'x')
+with open(q + '.dir', 'wb') as f:
+    pass
+ok = dbm.whichdb(q) == 'dbm.dumb'
+with open(q + '.dir', 'wb') as f:
+    f.write(b"'a', (0, 1)\n")
+ok = ok and dbm.whichdb(q) == 'dbm.dumb'
+with open(q + '.dir', 'wb') as f:
+    f.write(b'"a", (0, 1)\n')
+ok = ok and dbm.whichdb(q) == 'dbm.dumb'
+# 只有 .dir 没有 .dat → 不认
+for suf in ('.dir', '.dat'):
+    rm(q + suf)
+with open(q + '.dir', 'wb') as f:
+    f.write(b"'a', (0, 1)\n")
+ok = ok and dbm.whichdb(q) is None
+check('whichdb-dumb-files', ok)
+
+# ---------------------------------------------------------------- whichdb: ndbm files
+q = BASE + '/w_ndbm'
+for suf in ('', '.dir', '.pag', '.dat'):
+    rm(q + suf)
+with open(q + '.pag', 'wb') as f:
+    pass
+with open(q + '.dir', 'wb') as f:
+    pass
+ok = dbm.whichdb(q) == 'dbm.ndbm'
+# ndbm 判定优先于 dumb（同时存在 .pag/.dir 与 .dat/.dir）
+with open(q + '.dat', 'wb') as f:
+    pass
+ok = ok and dbm.whichdb(q) == 'dbm.ndbm'
+check('whichdb-ndbm-files', ok)
+
+# ---------------------------------------------------------------- whichdb: real backends
+ok = True
+for name in ('dbm.sqlite3', 'dbm.gnu', 'dbm.ndbm', 'dbm.dumb'):
+    try:
+        mod = __import__(name, fromlist=['open'])
+    except ImportError:
+        continue
+    q = BASE + '/w_real_' + name.replace('.', '_')
+    for suf in ('', '-wal', '-shm', '.dir', '.dat', '.bak', '.pag', '.db'):
+        rm(q + suf)
+    with mod.open(q, 'n') as d:
+        d[b'k'] = b'v'
+    ok = ok and dbm.whichdb(q) == name
+check('whichdb-backends', ok)
+
+# ---------------------------------------------------------------- dbm.open missing
+p = BASE + '/o_missing'
+ok = expect(lambda: dbm.open(p, 'r'), dbm.error[0],
+            "db file doesn't exist; use 'c' or 'n' flag to create a new db")
+ok = ok and expect(lambda: dbm.open(p, 'w'), dbm.error[0], "db file doesn't exist")
+ok = ok and not os.path.exists(p)
+check('open-missing', ok)
+
+# ---------------------------------------------------------------- open 'c' / 'n'
+# 默认后端（首个可用）创建；当前构建 sqlite3 始终可用
+p = BASE + '/o_default'
+for suf in ('', '-wal', '-shm'):
+    rm(p + suf)
+d = dbm.open(p, 'c')
+ok = sq_avail and type(d).__name__ == '_Database' and dbm._modules.get('dbm.sqlite3') is not None
+d[b'k'] = b'v'
+d.close()
+ok = ok and dbm.whichdb(p) == 'dbm.sqlite3'
+# 'c' 保留既有数据
+with dbm.open(p, 'c') as d:
+    ok = ok and d[b'k'] == b'v'
+    d[b'k2'] = b'v2'
+# 'n' 清空并重建
+with dbm.open(p, 'n') as d:
+    ok = ok and d.keys() == []
+    d[b'fresh'] = b'1'
+with dbm.open(p, 'r') as d:
+    ok = ok and sorted(d.keys()) == [b'fresh']
+# 显式第三参 mode 可接受
+with dbm.open(p, 'n', 0o644) as d:
+    ok = ok and d.keys() == []
+check('open-c-n-reset', ok)
+
+# ---------------------------------------------------------------- open existing dumb
+p = BASE + '/o_dumb'
+for suf in ('', '.dir', '.dat', '.bak'):
+    rm(p + suf)
+import dbm.dumb
+with dbm.dumb.open(p, 'n') as d:
+    d[b'dk'] = b'dv'
+d = dbm.open(p, 'r')
+ok = dumb_avail and dbm.whichdb(p) == 'dbm.dumb'
+ok = ok and d[b'dk'] == b'dv'
+ok = ok and type(d).__name__ == '_Database'
+d.close()
+with dbm.open(p, 'c') as d:
+    d[b'dk2'] = b'dv2'
+with dbm.dumb.open(p, 'r') as d:
+    ok = ok and sorted(d.keys()) == [b'dk', b'dk2']
+check('open-existing-dumb', ok)
+
+# ---------------------------------------------------------------- open existing gnu/ndbm
+ok = True
+if gnu_avail:
+    p = BASE + '/o_gnu'
+    rm(p)
+    import dbm.gnu
+    with dbm.gnu.open(p, 'n') as d:
+        d[b'gk'] = b'gv'
+    ok = ok and dbm.whichdb(p) == 'dbm.gnu'
+    d = dbm.open(p, 'r')
+    ok = ok and type(d).__name__ == 'gdbm' and d[b'gk'] == b'gv'
+    d.close()
+if ndbm_avail:
+    p = BASE + '/o_ndbm'
+    for suf in ('', '.dir', '.pag', '.db'):
+        rm(p + suf)
+    import dbm.ndbm
+    with dbm.ndbm.open(p, 'n') as d:
+        d[b'nk'] = b'nv'
+    ok = ok and dbm.whichdb(p) == 'dbm.ndbm'
+    d = dbm.open(p, 'r')
+    ok = ok and type(d).__name__ == 'dbm' and d[b'nk'] == b'nv'
+    d.close()
+check('open-existing-native', ok)
+
+# ---------------------------------------------------------------- invalid content + c / n
+p = BASE + '/o_invalid'
+for suf in ('', '-wal', '-shm', '.dir', '.dat'):
+    rm(p + suf)
+with open(p, 'wb') as f:
+    f.write(b'not a database format at all')
+ok = expect(lambda: dbm.open(p, 'c'), dbm.error[0], 'db type could not be determined')
+# 'n' 跳过 whichdb，直接按默认后端重建
+with dbm.open(p, 'n') as d:
+    ok = ok and d.keys() == []
+    d[b'k'] = b'v'
+with dbm.open(p, 'r') as d:
+    ok = ok and d[b'k'] == b'v'
+check('open-invalid-content', ok)
+
+# ---------------------------------------------------------------- path forms
+p = BASE + '/o_paths'
+for suf in ('', '-wal', '-shm'):
+    rm(p + suf)
+with dbm.open(os.fsencode(p), 'n') as d:
+    d[b'bp'] = b'1'
+with dbm.open(Path(p), 'r') as d:
+    ok = d[b'bp'] == b'1'
+with dbm.open(FakePath(p), 'r') as d:
+    ok = ok and d[b'bp'] == b'1'
+with dbm.open(FakePath(os.fsencode(p)), 'r') as d:
+    ok = ok and d[b'bp'] == b'1'
+ok = ok and dbm.whichdb(os.fsencode(p)) == 'dbm.sqlite3'
+check('open-path-forms', ok)
+
+# ---------------------------------------------------------------- _defaultmod / _modules
+ok = dbm._defaultmod is not None and dbm._defaultmod.__name__ == 'dbm.sqlite3'
+ok = ok and 'dbm.sqlite3' in dbm._modules and 'dbm.dumb' in dbm._modules
+ok = ok and dbm._modules['dbm.dumb'] is dbm.dumb
+ok = ok and (not gnu_avail or 'dbm.gnu' in dbm._modules)
+ok = ok and (not ndbm_avail or 'dbm.ndbm' in dbm._modules)
+check('defaultmod', ok)
+
+for name in CHECKS:
+    print('%s: %s' % (name, 'ok' if res.get(name, True) else 'FAIL'))
+print('failures:', len(fails))
+print('988 dbm whichdb/open done')

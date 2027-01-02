@@ -1,0 +1,501 @@
+# dbm.dumb — 便携纯脚本 DBM 后端（CPython 3.15 Lib/dbm/dumb.py 移植）
+# 磁盘格式与 CPython 相同：<base>.dir 文本索引（"%r, (%d, %d)" 行）+ <base>.dat 二进制数据
+# + <base>.bak 索引备份；含 CPython 3.15 新增的 reorganize()。
+# 偏差：
+#   * 本仓没有 ast 模块，.dir 行的字面量解析改为内置专用解析器 _parse_dir_line()，
+#     仅接受 "%r, (pos, siz)" 形状（非字面量行抛 ValueError，不执行任何代码）；
+#   * 路径统一按 str 处理（仓内 open() 只接受 str 路径），bytes/PathLike 入口经 _to_path() 归一；
+#   * os.umask 缺失时沿用 CPython 的 AttributeError 回退（不按 umask 裁剪 mode）。
+"""A dumb and slow but simple dbm clone.
+
+For database spam, spam.dir contains the index (a text file),
+spam.bak *may* contain a backup of the index (also a text file),
+while spam.dat contains the data (a binary file).
+
+XXX TO DO:
+
+- seems to contain a bug when updating...
+
+- reclaim free space (currently, space once occupied by deleted or expanded
+items is not reused except if .reorganize() is called)
+
+- support concurrent access (currently, if two processes take turns making
+updates, they can mess up the index)
+
+- support efficient access to large databases (currently, the whole index
+is read when the database is opened, and some updates rewrite the whole index)
+
+"""
+
+import io as _io
+import os as _os
+import collections.abc
+
+__all__ = ["error", "open"]
+
+_BLOCKSIZE = 512
+
+error = OSError
+
+
+def _to_path(base):
+    """把 bytes / str / PathLike 数据库基名规整为 str 路径。"""
+    if isinstance(base, str):
+        return base
+    if isinstance(base, bytes):
+        return base.decode('utf-8', 'surrogateescape')
+    if hasattr(base, '__fspath__'):
+        p = base.__fspath__()
+        if isinstance(p, bytes):
+            return p.decode('utf-8', 'surrogateescape')
+        if isinstance(p, str):
+            return p
+    raise TypeError('expected str, bytes or os.PathLike object, not ' +
+                    type(base).__name__)
+
+
+def _parse_dir_line(line):
+    """解析 .dir 中的一行 "'key', (pos, siz)"（CPython ast.literal_eval 的专用替代）。
+
+    只接受字符串字面量 + 二元整数元组，支持 CPython repr 产生的全部转义
+    （\\xHH / \\uHHHH / \\UHHHHHHHH / \\n \\r \\t \\a \\b \\f \\v \\\\ \\' \\" / 八进制）。
+    任何其它内容（包括函数调用等表达式）一律 ValueError，不执行代码。
+    """
+    s = line.strip()
+    if not s:
+        raise ValueError("malformed dumbdbm line: %r" % (line,))
+    quote = s[0]
+    if quote != "'" and quote != '"':
+        raise ValueError("malformed dumbdbm line: %r" % (line,))
+    i = 1
+    n = len(s)
+    out = []
+    closed = False
+    while i < n:
+        ch = s[i]
+        if ch == quote:
+            i += 1
+            closed = True
+            break
+        if ch != '\\':
+            out.append(ch)
+            i += 1
+            continue
+        i += 1
+        if i >= n:
+            raise ValueError("malformed dumbdbm line: %r" % (line,))
+        esc = s[i]
+        i += 1
+        if esc == 'x':
+            if i + 2 > n:
+                raise ValueError("malformed dumbdbm line: %r" % (line,))
+            try:
+                out.append(chr(int(s[i:i + 2], 16)))
+            except ValueError:
+                raise ValueError("malformed dumbdbm line: %r" % (line,)) from None
+            i += 2
+        elif esc == 'u':
+            if i + 4 > n:
+                raise ValueError("malformed dumbdbm line: %r" % (line,))
+            try:
+                out.append(chr(int(s[i:i + 4], 16)))
+            except ValueError:
+                raise ValueError("malformed dumbdbm line: %r" % (line,)) from None
+            i += 4
+        elif esc == 'U':
+            if i + 8 > n:
+                raise ValueError("malformed dumbdbm line: %r" % (line,))
+            try:
+                out.append(chr(int(s[i:i + 8], 16)))
+            except ValueError:
+                raise ValueError("malformed dumbdbm line: %r" % (line,)) from None
+            i += 8
+        elif esc == 'n':
+            out.append('\n')
+        elif esc == 'r':
+            out.append('\r')
+        elif esc == 't':
+            out.append('\t')
+        elif esc == 'a':
+            out.append('\a')
+        elif esc == 'b':
+            out.append('\b')
+        elif esc == 'f':
+            out.append('\f')
+        elif esc == 'v':
+            out.append('\v')
+        elif esc == '\\' or esc == "'" or esc == '"':
+            out.append(esc)
+        elif esc == '\n':
+            pass
+        elif esc >= '0' and esc <= '7':
+            oct_digits = esc
+            while len(oct_digits) < 3 and i < n and s[i] >= '0' and s[i] <= '7':
+                oct_digits += s[i]
+                i += 1
+            out.append(chr(int(oct_digits, 8)))
+        else:
+            # 未知转义：Python 字面量保留反斜杠（literal_eval 同）
+            out.append('\\')
+            out.append(esc)
+    if not closed:
+        raise ValueError("malformed dumbdbm line: %r" % (line,))
+    key = ''.join(out)
+    rest = s[i:]
+    j = 0
+    m = len(rest)
+    while j < m and rest[j].isspace():
+        j += 1
+    if j >= m or rest[j] != ',':
+        raise ValueError("malformed dumbdbm line: %r" % (line,))
+    j += 1
+    while j < m and rest[j].isspace():
+        j += 1
+    if j >= m or rest[j] != '(':
+        raise ValueError("malformed dumbdbm line: %r" % (line,))
+    j += 1
+    nums = []
+    for want in (0, 1):
+        if want == 1:
+            while j < m and rest[j].isspace():
+                j += 1
+            if j >= m or rest[j] != ',':
+                raise ValueError("malformed dumbdbm line: %r" % (line,))
+            j += 1
+        while j < m and rest[j].isspace():
+            j += 1
+        start = j
+        if j < m and (rest[j] == '+' or rest[j] == '-'):
+            j += 1
+        dstart = j
+        while j < m and '0' <= rest[j] <= '9':
+            j += 1
+        if j == dstart:
+            raise ValueError("malformed dumbdbm line: %r" % (line,))
+        nums.append(int(rest[start:j]))
+    while j < m and rest[j].isspace():
+        j += 1
+    if j >= m or rest[j] != ')':
+        raise ValueError("malformed dumbdbm line: %r" % (line,))
+    j += 1
+    while j < m and rest[j].isspace():
+        j += 1
+    if j != m:
+        raise ValueError("malformed dumbdbm line: %r" % (line,))
+    return key, (nums[0], nums[1])
+
+
+class _Database(collections.abc.MutableMapping):
+
+    # The on-disk directory and data files can remain in mutually
+    # inconsistent states for an arbitrarily long time (see comments
+    # at the end of __setitem__).  This is only repaired when _commit()
+    # gets called.  One place _commit() gets called is from __del__(),
+    # and if that occurs at program shutdown time, module globals may
+    # already have gotten rebound to None.  Since it's crucial that
+    # _commit() finish successfully, we can't ignore shutdown races
+    # here, and _commit() must not reference any globals.
+    _os = _os       # for _commit()
+    _io = _io       # for _commit()
+
+    def __init__(self, filebasename, mode, flag='c'):
+        filebasename = _to_path(filebasename)
+        self._mode = mode
+        self._readonly = (flag == 'r')
+
+        # The directory file is a text file.  Each line looks like
+        #    "%r, (%d, %d)\n" % (key, pos, siz)
+        # where key is the string key, pos is the offset into the dat
+        # file of the associated value's first byte, and siz is the number
+        # of bytes in the associated value.
+        self._dirfile = filebasename + '.dir'
+
+        # The data file is a binary file pointed into by the directory
+        # file, and holds the values associated with keys.  Each value
+        # begins at a _BLOCKSIZE-aligned byte offset, and is a raw
+        # binary 8-bit string value.
+        self._datfile = filebasename + '.dat'
+        self._bakfile = filebasename + '.bak'
+
+        # The index is an in-memory dict, mirroring the directory file.
+        self._index = None  # maps keys to (pos, siz) pairs
+
+        # Handle the creation
+        self._create(flag)
+        self._update(flag)
+
+    def _create(self, flag):
+        if flag == 'n':
+            for filename in (self._datfile, self._bakfile, self._dirfile):
+                try:
+                    _os.remove(filename)
+                except OSError:
+                    pass
+        # Mod by Jack: create data file if needed
+        try:
+            f = _io.open(self._datfile, 'r', encoding="Latin-1")
+        except OSError:
+            if flag not in ('c', 'n'):
+                raise
+            with _io.open(self._datfile, 'w', encoding="Latin-1") as f:
+                self._chmod(self._datfile)
+        else:
+            f.close()
+
+    # Read directory file into the in-memory index dict.
+    def _update(self, flag):
+        self._modified = False
+        self._index = {}
+        try:
+            f = _io.open(self._dirfile, 'r', encoding="Latin-1")
+        except OSError:
+            if flag not in ('c', 'n'):
+                raise
+            with self._io.open(self._dirfile, 'w', encoding="Latin-1") as f:
+                self._chmod(self._dirfile)
+        else:
+            with f:
+                for line in f:
+                    line = line.rstrip()
+                    key, pos_and_siz_pair = _parse_dir_line(line)
+                    key = key.encode('Latin-1')
+                    self._index[key] = pos_and_siz_pair
+
+    # Write the index dict to the directory file.  The original directory
+    # file (if any) is renamed with a .bak extension first.  If a .bak
+    # file currently exists, it's deleted.
+    def _commit(self):
+        # CAUTION:  It's vital that _commit() succeed, and _commit() can
+        # be called from __del__().  Therefore we must never reference a
+        # global in this routine.
+        if self._index is None or not self._modified:
+            return  # nothing to do
+
+        try:
+            # 本仓 os 未提供 unlink 别名（等价 CPython os.remove）。
+            self._os.remove(self._bakfile)
+        except OSError:
+            pass
+
+        try:
+            self._os.rename(self._dirfile, self._bakfile)
+        except OSError:
+            pass
+
+        with self._io.open(self._dirfile, 'w', encoding="Latin-1") as f:
+            self._chmod(self._dirfile)
+            for key, pos_and_siz_pair in self._index.items():
+                # Use Latin-1 since it has no qualms with any value in any
+                # position; UTF-8, though, does care sometimes.
+                entry = "%r, %r\n" % (key.decode('Latin-1'), pos_and_siz_pair)
+                f.write(entry)
+        self._modified = False
+
+    sync = _commit
+
+    def _verify_open(self):
+        if self._index is None:
+            raise error('DBM object has already been closed')
+
+    def __getitem__(self, key):
+        if isinstance(key, str):
+            key = key.encode('utf-8')
+        self._verify_open()
+        pos, siz = self._index[key]     # may raise KeyError
+        with _io.open(self._datfile, 'rb') as f:
+            f.seek(pos)
+            dat = f.read(siz)
+        return dat
+
+    # Append val to the data file, starting at a _BLOCKSIZE-aligned
+    # offset.  The data file is first padded with NUL bytes (if needed)
+    # to get to an aligned offset.  Return pair
+    #     (starting offset of val, len(val))
+    def _addval(self, val):
+        with _io.open(self._datfile, 'rb+') as f:
+            f.seek(0, 2)
+            pos = int(f.tell())
+            npos = ((pos + _BLOCKSIZE - 1) // _BLOCKSIZE) * _BLOCKSIZE
+            f.write(b'\0'*(npos-pos))
+            pos = npos
+            f.write(val)
+        return (pos, len(val))
+
+    # Write val to the data file, starting at offset pos.  The caller
+    # is responsible for ensuring that there's enough room starting at
+    # pos to hold val, without overwriting some other value.  Return
+    # pair (pos, len(val)).
+    def _setval(self, pos, val):
+        with _io.open(self._datfile, 'rb+') as f:
+            f.seek(pos)
+            f.write(val)
+        return (pos, len(val))
+
+    # key is a new key whose associated value starts in the data file
+    # at offset pos and with length siz.  Add an index record to
+    # the in-memory index dict, and append one to the directory file.
+    def _addkey(self, key, pos_and_siz_pair):
+        self._index[key] = pos_and_siz_pair
+        with _io.open(self._dirfile, 'a', encoding="Latin-1") as f:
+            self._chmod(self._dirfile)
+            f.write("%r, %r\n" % (key.decode("Latin-1"), pos_and_siz_pair))
+
+    def __setitem__(self, key, val):
+        if self._readonly:
+            raise error('The database is opened for reading only')
+        if isinstance(key, str):
+            key = key.encode('utf-8')
+        elif not isinstance(key, (bytes, bytearray)):
+            raise TypeError("keys must be bytes or strings")
+        if isinstance(val, str):
+            val = val.encode('utf-8')
+        elif not isinstance(val, (bytes, bytearray)):
+            raise TypeError("values must be bytes or strings")
+        self._verify_open()
+        self._modified = True
+        if key not in self._index:
+            self._addkey(key, self._addval(val))
+        else:
+            # See whether the new value is small enough to fit in the
+            # (padded) space currently occupied by the old value.
+            pos, siz = self._index[key]
+            oldblocks = (siz + _BLOCKSIZE - 1) // _BLOCKSIZE
+            newblocks = (len(val) + _BLOCKSIZE - 1) // _BLOCKSIZE
+            if newblocks <= oldblocks:
+                self._index[key] = self._setval(pos, val)
+            else:
+                # The new value doesn't fit in the (padded) space used
+                # by the old value.  The blocks used by the old value are
+                # forever lost.
+                self._index[key] = self._addval(val)
+
+            # Note that _index may be out of synch with the directory
+            # file now:  _setval() and _addval() don't update the directory
+            # file.  This also means that the on-disk directory and data
+            # files are in a mutually inconsistent state, and they'll
+            # remain that way until _commit() is called.  Note that this
+            # is a disaster (for the database) if the program crashes
+            # (so that _commit() never gets called).
+
+    def __delitem__(self, key):
+        if self._readonly:
+            raise error('The database is opened for reading only')
+        if isinstance(key, str):
+            key = key.encode('utf-8')
+        self._verify_open()
+        self._modified = True
+        # The blocks used by the associated value are lost.
+        del self._index[key]
+        # XXX It's unclear why we do a _commit() here (the code always
+        # XXX has, so I'm not changing it).  __setitem__ doesn't try to
+        # XXX keep the directory file in synch.  Why should we?  Or
+        # XXX why shouldn't __setitem__?
+        self._commit()
+
+    def keys(self):
+        try:
+            return list(self._index)
+        except TypeError:
+            raise error('DBM object has already been closed') from None
+
+    def items(self):
+        self._verify_open()
+        return [(key, self[key]) for key in self._index.keys()]
+
+    def __contains__(self, key):
+        if isinstance(key, str):
+            key = key.encode('utf-8')
+        try:
+            return key in self._index
+        except TypeError:
+            if self._index is None:
+                raise error('DBM object has already been closed') from None
+            else:
+                raise
+
+    def iterkeys(self):
+        try:
+            return iter(self._index)
+        except TypeError:
+            raise error('DBM object has already been closed') from None
+    __iter__ = iterkeys
+
+    def __len__(self):
+        try:
+            return len(self._index)
+        except TypeError:
+            raise error('DBM object has already been closed') from None
+
+    def close(self):
+        try:
+            self._commit()
+        finally:
+            self._index = self._datfile = self._dirfile = self._bakfile = None
+
+    __del__ = close
+
+    def _chmod(self, file):
+        self._os.chmod(file, self._mode)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        self.close()
+
+    def reorganize(self):
+        if self._readonly:
+            raise error('The database is opened for reading only')
+        self._verify_open()
+        # Ensure all changes are committed before reorganizing.
+        self._commit()
+        # Open file in r+ to allow changing in-place.
+        with _io.open(self._datfile, 'rb+') as f:
+            reorganize_pos = 0
+
+            # Iterate over existing keys, sorted by starting byte.
+            for key in sorted(self._index, key=lambda k: self._index[k][0]):
+                pos, siz = self._index[key]
+                f.seek(pos)
+                val = f.read(siz)
+
+                f.seek(reorganize_pos)
+                f.write(val)
+                self._index[key] = (reorganize_pos, siz)
+
+                blocks_occupied = (siz + _BLOCKSIZE - 1) // _BLOCKSIZE
+                reorganize_pos += blocks_occupied * _BLOCKSIZE
+
+            f.truncate(reorganize_pos)
+        self._modified = True
+        # Commit changes to index, which were not in-place.
+        self._commit()
+
+
+def open(file, flag='c', mode=0o666):
+    """Open the database file, filename, and return corresponding object.
+
+    The flag argument, used to control how the database is opened in the
+    other DBM implementations, supports only the semantics of 'c' and 'n'
+    values.  Other values will default to the semantics of 'c' value:
+    the database will always opened for update and will be created if it
+    does not exist.
+
+    The optional mode argument is the UNIX mode of the file, used only when
+    the database has to be created.  It defaults to octal code 0o666 (and
+    will be modified by the prevailing umask).
+
+    """
+
+    # Modify mode depending on the umask
+    try:
+        um = _os.umask(0)
+        _os.umask(um)
+    except AttributeError:
+        pass
+    else:
+        # Turn off any bits that are set in the umask
+        mode = mode & (~um)
+    if flag not in ('r', 'w', 'c', 'n'):
+        raise ValueError("Flag must be one of 'r', 'w', 'c', or 'n'")
+    return _Database(file, mode, flag=flag)

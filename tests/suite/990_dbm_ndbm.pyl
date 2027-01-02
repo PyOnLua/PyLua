@@ -1,0 +1,270 @@
+# 990_dbm_ndbm — dbm.ndbm 后端（_dbm.pil 运行期动态加载 libgdbm_compat/libdb）：
+# 类型/错误子类/library 属性、r/w/rw/c/n 打开、CRUD/空值/Unicode/二进制、
+# get/setdefault/clear、只读/关闭错误、context manager、路径形态与错误信息。
+# 跨平台归一：库缺失平台（如 Windows 无 ndbm/gdbm_compat 库）import 失败后跳过功能
+# 检查并保持相同标签输出（POSIX 侧执行完整断言），共享 .out 双平台一致。
+import os
+import shutil
+from pathlib import Path
+
+try:
+    import dbm.ndbm as ndbm
+    avail = True
+except ImportError:
+    ndbm = None
+    avail = False
+
+BASE = 'build/_990_dbm_ndbm'
+if os.path.exists(BASE):
+    shutil.rmtree(BASE)
+os.makedirs(BASE)
+
+res = {}
+fails = []
+
+
+def check(name, ok):
+    res[name] = bool(ok)
+    if not ok:
+        fails.append(name)
+
+
+def expect(fn, exc, msg_part=None):
+    try:
+        fn()
+    except exc as e:
+        if msg_part is not None and msg_part not in str(e):
+            return False
+        return True
+    except Exception:
+        return False
+    return False
+
+
+def rm(path):
+    try:
+        os.remove(path)
+    except OSError:
+        pass
+
+
+def do_setitem(obj, k, v):
+    obj[k] = v
+
+
+def do_delitem(obj, k):
+    del obj[k]
+
+
+class FakePath:
+    def __init__(self, path):
+        self._p = path
+
+    def __fspath__(self):
+        return self._p
+
+
+CHECKS = [
+    'platform-probe',
+    'attrs',
+    'modes',
+    'open-errors',
+    'crud',
+    'get-setdefault-clear',
+    'unicode-bytes',
+    'empty-value',
+    'readonly-delete',
+    'closed-errors',
+    'context',
+    'paths',
+    'nonascii-filename',
+]
+for _n in CHECKS:
+    res[_n] = True
+
+if not avail:
+    check('platform-probe', True)
+else:
+    check('platform-probe', True)
+
+    # ---------------------------------------------------------------- attrs
+    p = BASE + '/attrs'
+    d = ndbm.open(p, 'c')
+    ok = issubclass(ndbm.error, OSError)
+    ok = ok and isinstance(ndbm.library, str) and len(ndbm.library) > 0
+    ok = ok and type(d).__name__ == 'dbm' and type(d).__module__ == '_dbm'
+    for m in ('close', 'keys', 'get', 'setdefault', 'clear'):
+        ok = ok and hasattr(d, m)
+    # 3.15 _dbm 对象无 reorganize/firstkey/nextkey/sync（ndbm API 无对应原语）
+    for m in ('reorganize', 'firstkey', 'nextkey', 'sync'):
+        ok = ok and not hasattr(d, m)
+    d.close()
+    check('attrs', ok)
+
+    # ---------------------------------------------------------------- modes
+    p = BASE + '/modes'
+    for suf in ('', '.dir', '.pag', '.db'):
+        rm(p + suf)
+    ndbm.open(p, 'c').close()
+    ok = True
+    for mode in ('r', 'rw', 'w', 'n', 'c'):
+        d = ndbm.open(p, mode)
+        d.close()
+    ok = ok and expect(lambda: ndbm.open(p, 'x').close(), ndbm.error,
+                       "arg 2 to open should be 'r', 'w', 'c', or 'n'")
+    check('modes', ok)
+
+    # ---------------------------------------------------------------- open errors
+    p = BASE + '/nonexisting-file'
+    for suf in ('', '.dir', '.pag', '.db'):
+        rm(p + suf)
+    ok = expect(lambda: ndbm.open(p, 'r'), ndbm.error)
+    try:
+        ndbm.open(p, 'r')
+    except ndbm.error as e:
+        ok = ok and p in str(e) and getattr(e, 'filename', None) == p
+    ok = ok and expect(lambda: ndbm.open(p, 'r'), ndbm.error, p)
+    ok = ok and expect(lambda: ndbm.open(BASE + '/nul\x00path', 'c'), ValueError, 'embedded null character')
+    check('open-errors', ok)
+
+    # ---------------------------------------------------------------- CRUD
+    p = BASE + '/crud'
+    for suf in ('', '.dir', '.pag', '.db'):
+        rm(p + suf)
+    d = ndbm.open(p, 'c')
+    ok = d.keys() == [] and len(d) == 0 and bool(d) is False
+    d['a'] = 'b'
+    d[b'bytes'] = b'data'
+    d['12345678910'] = '019237410982340912840198242'
+    ok = ok and sorted(d.keys()) == sorted([b'a', b'bytes', b'12345678910'])
+    ok = ok and 'a' in d and b'a' in d and b'bytes' in d and b'zz' not in d
+    ok = ok and d[b'bytes'] == b'data' and d['a'] == b'b'
+    ok = ok and len(d) == 3 and bool(d) is True
+    ok = ok and d.get(b'a') == b'b' and d.get(b'xxx') is None and d.get(b'xxx', b'foo') == b'foo'
+    ok = ok and expect(lambda: d[b'xxx'], KeyError)
+    ok = ok and expect(lambda: do_delitem(d, b'missing'), KeyError)
+    del d[b'a']
+    ok = ok and len(d) == 2 and b'a' not in d
+    d.close()
+    check('crud', ok)
+
+    # ---------------------------------------------------------------- get / setdefault / clear
+    p = BASE + '/gsc'
+    for suf in ('', '.dir', '.pag', '.db'):
+        rm(p + suf)
+    d = ndbm.open(p, 'c')
+    ok = d.get(b'xxx', b'foo') == b'foo' and d.get(b'xxx') is None
+    ok = ok and d.setdefault(b'xxx', b'foo') == b'foo' and d[b'xxx'] == b'foo'
+    ok = ok and d.setdefault(b'xxx', b'bar') == b'foo'
+    # 缺省 default 为 b''
+    ok = ok and d.setdefault(b'empty_def') == b'' and d[b'empty_def'] == b''
+    ok = ok and b'empty_def' in d
+    d[b'2'] = b'22'
+    d.clear()
+    ok = ok and len(d) == 0 and d.keys() == [] and b'xxx' not in d
+    d.close()
+    check('get-setdefault-clear', ok)
+
+    # ---------------------------------------------------------------- unicode / bytes
+    p = BASE + '/uni'
+    for suf in ('', '.dir', '.pag', '.db'):
+        rm(p + suf)
+    with ndbm.open(p, 'c') as d:
+        d['Unicode key \U0001f40d'] = 'Unicode value \U0001f40d'
+        d[b'bytes key \xbd'] = b'bytes value \xbd'
+        d[b'bin\x00key'] = b'bin\x00val'
+    with ndbm.open(p, 'r') as d:
+        uk = 'Unicode key \U0001f40d'.encode('utf-8')
+        uv = 'Unicode value \U0001f40d'.encode('utf-8')
+        ok = sorted(d.keys()) == sorted([uk, b'bytes key \xbd', b'bin\x00key'])
+        ok = ok and d[uk] == uv and d['Unicode key \U0001f40d'] == uv
+        ok = ok and d[b'bytes key \xbd'] == b'bytes value \xbd'
+        ok = ok and d[b'bin\x00key'] == b'bin\x00val'
+    check('unicode-bytes', ok)
+
+    # ---------------------------------------------------------------- empty value
+    p = BASE + '/empty'
+    for suf in ('', '.dir', '.pag', '.db'):
+        rm(p + suf)
+    if ndbm.library == 'Berkeley DB':
+        # Berkeley DB 不区分空值与缺失（CPython 测试同跳）
+        check('empty-value', True)
+    else:
+        d = ndbm.open(p, 'c')
+        ok = d.keys() == []
+        d['empty'] = ''
+        ok = ok and d.keys() == [b'empty'] and b'empty' in d
+        ok = ok and d[b'empty'] == b'' and d.get(b'empty') == b''
+        ok = ok and d.setdefault(b'empty') == b''
+        d.close()
+        check('empty-value', ok)
+
+    # ---------------------------------------------------------------- readonly / delete
+    p = BASE + '/ro'
+    for suf in ('', '.dir', '.pag', '.db'):
+        rm(p + suf)
+    with ndbm.open(p, 'c') as d:
+        d[b'bytes key'] = b'bytes value'
+    with ndbm.open(p, 'r') as d:
+        ok = d[b'bytes key'] == b'bytes value'
+        ok = ok and expect(lambda: do_delitem(d, b'not exist key'), ndbm.error)
+        ok = ok and expect(lambda: do_delitem(d, b'bytes key'), ndbm.error)
+        ok = ok and expect(lambda: do_setitem(d, b'not exist key', b'v'), ndbm.error)
+        ok = ok and expect(lambda: d.clear(), ndbm.error)
+        ok = ok and d[b'bytes key'] == b'bytes value'
+    with ndbm.open(p, 'c') as d:
+        del d[b'bytes key']
+        ok = ok and b'bytes key' not in d
+    check('readonly-delete', ok)
+
+    # ---------------------------------------------------------------- closed / context
+    p = BASE + '/ctx'
+    for suf in ('', '.dir', '.pag', '.db'):
+        rm(p + suf)
+    with ndbm.open(p, 'c') as db:
+        db['ndbm context manager'] = 'context manager'
+    with ndbm.open(p, 'r') as db:
+        ok = list(db.keys()) == [b'ndbm context manager']
+    db.close()  # 幂等
+    ok = ok and expect(lambda: db.keys(), ndbm.error, 'DBM object has already been closed')
+    ok = ok and expect(lambda: db[b'x'], ndbm.error, 'DBM object has already been closed')
+    ok = ok and expect(lambda: do_setitem(db, b'x', b'y'), ndbm.error, 'DBM object has already been closed')
+    ok = ok and expect(lambda: do_delitem(db, b'x'), ndbm.error, 'DBM object has already been closed')
+    ok = ok and expect(lambda: b'x' in db, ndbm.error, 'DBM object has already been closed')
+    ok = ok and expect(lambda: len(db), ndbm.error, 'DBM object has already been closed')
+    ok = ok and expect(lambda: bool(db), ndbm.error, 'DBM object has already been closed')
+    ok = ok and expect(lambda: db.get(b'x'), ndbm.error, 'DBM object has already been closed')
+    ok = ok and expect(lambda: db.clear(), ndbm.error, 'DBM object has already been closed')
+    check('closed-errors', ok)
+    check('context', ok)
+
+    # ---------------------------------------------------------------- paths
+    p = BASE + '/paths'
+    for suf in ('', '.dir', '.pag', '.db'):
+        rm(p + suf)
+    with ndbm.open(Path(p), 'c') as d:
+        d[b'p'] = b'1'
+    ok = os.path.exists(p + '.pag') or os.path.exists(p + '.dir') or os.path.exists(p + '.db')
+    with ndbm.open(os.fsencode(p), 'r') as d:
+        ok = ok and d[b'p'] == b'1'
+    with ndbm.open(FakePath(p), 'r') as d:
+        ok = ok and d[b'p'] == b'1'
+    with ndbm.open(FakePath(os.fsencode(p)), 'r') as d:
+        ok = ok and d[b'p'] == b'1'
+    check('paths', ok)
+
+    # ---------------------------------------------------------------- nonascii filename
+    p = BASE + '/nonascii_caf\u00e9'
+    for suf in ('', '.dir', '.pag', '.db'):
+        rm(p + suf)
+    with ndbm.open(p, 'c') as d:
+        d[b'key'] = b'value'
+    ok = os.path.exists(p + '.pag') or os.path.exists(p + '.dir') or os.path.exists(p + '.db')
+    with ndbm.open(p, 'r') as d:
+        ok = ok and list(d.keys()) == [b'key'] and d[b'key'] == b'value'
+    check('nonascii-filename', ok)
+
+for name in CHECKS:
+    print('%s: %s' % (name, 'ok' if res.get(name, True) else 'FAIL'))
+print('failures:', len(fails))
+print('990 dbm.ndbm done')

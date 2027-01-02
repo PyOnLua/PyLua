@@ -1,0 +1,17 @@
+platform-probe: ok
+attrs: ok
+open-modes-flags: ok
+open-errors: ok
+crud: ok
+key-methods: ok
+get-setdefault-clear: ok
+unicode-bytes: ok
+empty-value: ok
+readonly-delete: ok
+closed-errors: ok
+context: ok
+reorganize: ok
+paths: ok
+nonascii-filename: ok
+failures: 0
+989 dbm.gnu done
