@@ -191,7 +191,7 @@ fi
 
 # 内核源集含 src/mm（Immix 子系统，M3 opt-in）。
 # 内核源集：src/ext/ 下的插件源码（含改为 .cpp 的内置 .pil 核）单独编译，不进内核库。
-SRC=$(find src -name '*.cpp' ! -path 'src/ext/*' | sort)
+SRC=$(find src -name '*.cpp' ! -path 'src/ext/*' ! -path 'src/capi/*' | sort)
 mkdir -p build build/tmp   # build/tmp：suite 155/160 的 os.mkdir 暂存父目录（非递归）
 # 对象目录必须从空开始：下方 OBJS 用 find 全目录收集，删除/改名 .cpp 后的陈旧 .o 会被静默链入
 rm -rf build/obj

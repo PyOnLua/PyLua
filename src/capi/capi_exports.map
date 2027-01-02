@@ -1,0 +1,8 @@
+{
+  global:
+    Py*;
+    _Py*;
+    PY_TIMEOUT_MAX;
+  local:
+    *;
+};

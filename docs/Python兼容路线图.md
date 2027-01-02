@@ -14,7 +14,7 @@
   - **原生层**：C++ 直实现，`vm_bootstrap` 注册；公开模块/内核（`math`/`sys`/`gc`/`serialize`/`weakref`/`zlib`/`array` 与 `_time`/`_json`/`_os`/`_re`/`_random`/`_decimal` 等）多数配 `stdlib/` 脚本前端，其余原生模块首次导入懒注册（见[标准库说明 §1](标准库说明.md)）。
   - **脚本层**：`stdlib/` 顶层模块 + 包目录（`email/html/http/urllib/xml` 镜像 CPython；`db`、`debugger` 为项目扩展，顶层留兼容 shim）。
   - **外置 `.pil` 层**：二进制插件（当前 C99 ABI v12，70 槽；ABI 演进见 [插件开发](插件开发.md)）+ 脚本前端，先例为 `_ctypes.pil`。
-- 不支持 CPython `.pyd`/`.so` C 扩展 ABI；`import` 探测链为源码/`.py`/`.plc`/`.pil`。
+- 不支持场景 A（在 `import` 链加载磁盘 CPython `.pyd`/`.so` 扩展 ABI）；`import` 探测链为源码/`.py`/`.plc`/`.pil`。场景 B（外部宿主链接/加载 `libpython3.15.so` / `python315.dll` 二进制兼容库驱动内嵌 PyLua）已于 2027-01-02 落地基础版，见 [Python 3.15 二进制兼容计划及说明](python3.15二进制兼容计划及说明.md)。
 - 兼容口径是**接口级**：模块可导入、常用 API 存在、常见路径行为正确；边界与偏差逐条写入[已知问题](已知问题.md) §3.3。
 
 ### 决策摘要
